@@ -25,6 +25,10 @@ pub struct Finished {
     pub generation: u64,
     pub image: Result<Option<Frame>, String>,
 }
+pub enum WorkerEvent {
+    Reference { generation: u64, active: bool },
+    Finished(Finished),
+}
 struct Queue {
     pending: VecDeque<Job>,
     closed: bool,
@@ -32,7 +36,7 @@ struct Queue {
 pub struct Worker {
     generation: Arc<AtomicU64>,
     queue: Arc<(Mutex<Queue>, Condvar)>,
-    pub completed: mpsc::Receiver<Finished>,
+    pub completed: mpsc::Receiver<WorkerEvent>,
 }
 
 impl Worker {
@@ -74,7 +78,16 @@ impl Worker {
                     let job = q.pending.pop_front().unwrap();
                     drop(q);
                     let gen = job.generation;
-                    let image = processor.process(job, &|| active.load(Ordering::Relaxed) != gen);
+                    let image = processor.process(
+                        job,
+                        &|| active.load(Ordering::Relaxed) != gen,
+                        &|active| {
+                            let _ = tx.send(WorkerEvent::Reference {
+                                generation: gen,
+                                active,
+                            });
+                        },
+                    );
                     if image
                         .as_ref()
                         .err()
@@ -90,11 +103,11 @@ impl Worker {
                         crate::record(&log, &format!("処理エラー: {e}"));
                     }
                     if tx
-                        .send(Finished {
+                        .send(WorkerEvent::Finished(Finished {
                             status: processor.status.clone(),
                             generation: gen,
                             image,
-                        })
+                        }))
                         .is_err()
                     {
                         break;
@@ -180,7 +193,7 @@ impl Processor {
         }
         Ok(self.engine.as_ref().unwrap())
     }
-    fn learn(&mut self, book: &str, frame: &Frame) -> Result<(), String> {
+    fn learn(&mut self, book: &str, frame: &Frame, learning: &dyn Fn(bool)) -> Result<(), String> {
         let key = format!(
             "{}:{}",
             MODEL_ID,
@@ -189,12 +202,22 @@ impl Processor {
         if self.store.reference_key(book)?.as_deref() == Some(&key) {
             return Ok(());
         }
-        let data = self.model()?.reference(frame)?;
-        self.store.put_reference(book, &key, &data)?;
+        learning(true);
+        let saved = self
+            .model()
+            .and_then(|engine| engine.reference(frame))
+            .and_then(|data| self.store.put_reference(book, &key, &data));
+        learning(false);
+        saved?;
         crate::record(&self.log, "カラー原稿の参照を保存");
         Ok(())
     }
-    fn process(&mut self, job: Job, cancelled: &dyn Fn() -> bool) -> Result<Option<Frame>, String> {
+    fn process(
+        &mut self,
+        job: Job,
+        cancelled: &dyn Fn() -> bool,
+        learning: &dyn Fn(bool),
+    ) -> Result<Option<Frame>, String> {
         if self.device != job.device || self.selected != job.model {
             self.selected = job.model;
             self.last_cover_probe = None;
@@ -217,7 +240,7 @@ impl Processor {
         let mixed = wide && (info.left_color != info.right_color);
         if info.is_color && !mixed {
             if use_reference && info.reference_eligible {
-                self.learn(&book, &frame)?;
+                self.learn(&book, &frame, learning)?;
             }
             return Ok(None);
         }
@@ -227,7 +250,7 @@ impl Processor {
             if scene::inspect(original.width, original.height, &original.rgb)
                 .is_some_and(|s| s.reference_eligible)
             {
-                self.learn(&book, &original)?;
+                self.learn(&book, &original, learning)?;
             }
         }
         let model_prefix = format!("{MODEL_ID}:");
@@ -243,7 +266,7 @@ impl Processor {
         {
             self.last_cover_probe = Some(book.clone());
             match crate::cover::candidate(&book) {
-                Ok(Some(original)) => match self.learn(&book, &original) {
+                Ok(Some(original)) => match self.learn(&book, &original, &|_| {}) {
                     Ok(()) => current_reference = true,
                     Err(e) => crate::record(&self.log, &format!("表紙の参照を保存できません: {e}")),
                 },

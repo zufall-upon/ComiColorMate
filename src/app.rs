@@ -1,5 +1,5 @@
 use crate::{
-    jobs::{Job, Worker},
+    jobs::{Job, Worker, WorkerEvent},
     layout::Area,
     scene,
     window::{Frame, Platform, View},
@@ -60,6 +60,7 @@ struct Reader {
     candidate: Option<Candidate>,
     generation: u64,
     fade_started: Option<Instant>,
+    reference_fade: Option<Instant>,
     log: PathBuf,
     next_capture: Instant,
     last_err: Option<(String, Instant)>,
@@ -75,6 +76,7 @@ impl Reader {
         self.generation = self.generation.wrapping_add(1);
         self.platform.hide();
         self.fade_started = None;
+        self.reference_fade = None;
         self.platform.status(if self.enabled {
             "待機中（ページを確認中）"
         } else {
@@ -285,7 +287,33 @@ impl Reader {
                 }
             }
         }
-        while let Ok(done) = self.worker.completed.try_recv() {
+        if let Some(start) = self.reference_fade {
+            let remaining = 1.0 - start.elapsed().as_secs_f64() / 0.28;
+            if remaining <= 0.0 {
+                self.platform.hide();
+                self.reference_fade = None;
+            } else {
+                let _ = self.platform.set_opacity((208.0 * remaining) as u8);
+            }
+        }
+        while let Ok(event) = self.worker.completed.try_recv() {
+            let done = match event {
+                WorkerEvent::Reference { generation, active } => {
+                    if generation == self.generation {
+                        if active {
+                            self.reference_fade = None;
+                            match self.platform.show_reference_border(&v) {
+                                Ok(()) => self.platform.status("カラー原稿の配色を取り込み中"),
+                                Err(e) => crate::record(&self.log, &e),
+                            }
+                        } else {
+                            self.reference_fade = Some(Instant::now());
+                        }
+                    }
+                    continue;
+                }
+                WorkerEvent::Finished(done) => done,
+            };
             if done.generation != self.generation {
                 crate::record(
                     &self.log,
@@ -298,6 +326,7 @@ impl Reader {
                     if let Some(c) = &self.candidate {
                         match self.platform.present_region(&v, c.area.x, c.area.y, &image) {
                             Ok(()) => {
+                                self.reference_fade = None;
                                 self.fade_started = Some(Instant::now());
                                 self.platform.status(&done.status);
                                 crate::record(
@@ -314,7 +343,11 @@ impl Reader {
                     }
                 }
                 Ok(None) => self.platform.status(&done.status),
-                Err(e) => self.error(e, now),
+                Err(e) => {
+                    self.reference_fade = None;
+                    self.platform.hide();
+                    self.error(e, now);
+                }
             }
         }
     }
@@ -435,13 +468,15 @@ impl Reader {
                 self.next_capture = Instant::now();
             }
             self.track(Instant::now());
-            std::thread::sleep(Duration::from_millis(if self.fade_started.is_some() {
-                15
-            } else if self.view.is_some() {
-                35
-            } else {
-                180
-            }));
+            std::thread::sleep(Duration::from_millis(
+                if self.fade_started.is_some() || self.reference_fade.is_some() {
+                    15
+                } else if self.view.is_some() {
+                    35
+                } else {
+                    180
+                },
+            ));
         }
         self.platform.hide();
     }
@@ -518,6 +553,7 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         candidate: None,
         generation: 0,
         fade_started: None,
+        reference_fade: None,
         log,
         next_capture: now,
         last_err: None,

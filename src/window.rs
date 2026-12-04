@@ -1,6 +1,8 @@
 //! Windows shell, source-window capture, and click-through color presentation.
 //! The source is painted by its own process. No desktop fallback is used: a
 //! composite that includes this window must never be used as a color reference.
+#[path = "window_reference.rs"]
+mod reference;
 #[path = "window_wgc.rs"]
 mod wgc;
 
@@ -306,12 +308,14 @@ pub struct Events {
 struct Surface {
     info: BitmapInfo,
     bgra: Vec<u8>,
+    reference_border: bool,
 }
 impl Surface {
     fn new() -> Self {
         Self {
             info: BitmapInfo::default(),
             bgra: Vec::new(),
+            reference_border: false,
         }
     }
 }
@@ -400,7 +404,9 @@ unsafe extern "system" fn overlay_proc(hwnd: Handle, msg: u32, wp: usize, lp: is
                 if let Some(surface) = ptr.as_ref() {
                     let info = &surface.info;
                     let h = info.height.unsigned_abs();
-                    if !surface.bgra.is_empty() {
+                    if surface.reference_border {
+                        reference::paint(hwnd, dc);
+                    } else if !surface.bgra.is_empty() {
                         SetDIBitsToDevice(
                             dc,
                             0,
@@ -1140,6 +1146,7 @@ impl Platform {
             self.hide();
             return Err("対象画面が変わりました".into());
         }
+        self.clear_reference_shape()?;
         self.surface.info = BitmapInfo::rgb32(frame.width, frame.height);
         self.surface.bgra.clear();
         self.surface

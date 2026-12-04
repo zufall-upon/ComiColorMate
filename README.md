@@ -2,9 +2,9 @@
 
 NeeView・Chrome・Edge・Firefoxで白黒漫画を開くと、元の明るさと線を生かした淡い色がつきます。Windows x64用のポータブルアプリです。着色は手元のPCで実行し、原本への書き込みはありません。
 
-**[Windows x64 ポータブル版をダウンロード](https://github.com/zufall-upon/ComiColorMate/releases/download/v0.1/ComiColorMate-v0.1-windows-x64.zip)**
+**[Windows x64 ポータブル版 v0.2.0 をダウンロード](https://github.com/zufall-upon/ComiColorMate/releases/download/v0.2.0/ComiColorMate-v0.2.0-windows-x64.zip)**
 
-公開済みのv0.1は濃さ45%です。濃さの切り替えとSana Manga Coloringは、このリポジトリの `main` をビルドすると使えます。
+標準のColorUNetとSana Manga Coloringを同梱しています。ZIPをすべて展開すると、どちらのモデルもオフラインで使えます。
 
 ## 着色の例
 
@@ -23,10 +23,12 @@ NeeView・Chrome・Edge・Firefoxで白黒漫画を開くと、元の明るさ�
 ## 読み始める
 
 1. リリースのZIPを、書き込み可能なフォルダーに展開します。画像付きの操作案内は、同梱の `はじめに.html` で開けます。
-2. EXEをダブルクリックします。初回は同じ場所に `ComiColorMate-data` ができ、約152 MiBのモデルと実行用ファイルが展開されます。その後は通知領域に常駐します。
+2. `ComiColorMate-data` をEXEの隣に置いたまま、EXEをダブルクリックします。初回に約152 MiBの標準モデルと実行用ファイルを追加で展開し、通知領域に常駐します。
 3. NeeViewまたは対応ブラウザを手前にして読みます。白黒ページが静止してから着色を開始します。NeeViewでColorUNetを選んでカラーの表紙や口絵を表示すると、その色を以後のページの参考にします。
 
 推論またはキャッシュの読み出しが終わると、選んだフェード時間（初期設定は0.375秒）をかけて、選んだ濃さまで色が浮かびます。ページをめくると前の色が消えます。トレイの右クリックメニューでは、有効な項目の左にチェックがつきます。
+
+NeeViewでColorUNetがカラー原稿の配色を取り込んでいる間、ウィンドウの縁にミントから薄紫、杏色へ移る細い枠が出ます。保存が終わると枠がすっと消えます。すでに記憶した同じ配色を使うときや、配色参照を使わないSanaでは表示されません。
 
 | 操作 | 方法 |
 | --- | --- |
@@ -56,11 +58,11 @@ NeeView 46のイベントスクリプトを一度設定すると、作品の途�
 
 標準の着色モデルは参照画像対応のColorUNet-Manga-61M（FP16）です。本ごとにカラー原稿の特徴量を保存します。「自動」はRadeon 780Mを優先し、使用できない場合はCPUで推論します。GPU名を選ぶと、そのGPUでDirectMLを試します。CPU推論は最大4スレッドです。キャッシュ済みのページは、デバイスを切り替えた後もすぐに復元できます。トレイアイコンにマウスを置くと、待機・処理中・着色表示中の状態を確認できます。 [モデルカード](https://huggingface.co/PianoNic/ColorUNet-Manga-61M)
 
-追加のlookx2/manga-colorization（INT8）は長辺576ピクセルで色を推定します。ZIPは標準モデルだけで動作します。追加モデルを自分で入手した場合は、次の表の場所に置いてアプリを再起動すると、トレイの「着色モデル」から選べます。[追加モデルの配布元](https://huggingface.co/lookx2/manga-colorization)
+追加のlookx2/manga-colorization（INT8）は長辺576ピクセルで色を推定します。このモデルを自分で入手した場合は、次の表の場所に置いてアプリを再起動すると、トレイの「着色モデル」から選べます。[追加モデルの配布元](https://huggingface.co/lookx2/manga-colorization)
 
 ### Sanaで彩度や配色を選ぶ
 
-Sana Manga Coloringは漫画用の拡散モデルです。導入には約2.7 GBの追加ダウンロードが必要です。ソースのフォルダーで次のコマンドを実行し、使用するexeの隣にあるデータフォルダーを指定します。スクリプトが取得したモデルとDirectML用に調整したグラフのSHA-256を照合します。
+Sana Manga Coloringは漫画用の拡散モデルです。ポータブルZIPにはDirectML対応のモデル（展開後約2.7 GB）が入っています。ソースからビルドする場合は、次のコマンドでビルド先にモデルを追加できます。スクリプトが取得したモデルとDirectML用に調整したグラフのSHA-256を照合します。
 
 ```powershell
 .\tools\install-sana.ps1 -Destination '.\dist\ComiColorMate-data\models\sana-4ce79a1-dml'
