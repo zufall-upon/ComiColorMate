@@ -1,0 +1,13 @@
+Sana Manga Coloring and its ONNX INT8 export are by masterofaudio2077.
+https://huggingface.co/masterofaudio2077/sana-manga-coloring
+https://huggingface.co/masterofaudio2077/sana-manga-coloring-onnx-int8
+Revision 4ce79a17ba0d7d18936c6f444ad072ddb79a51d7
+
+The model cards designate Apache License 2.0.
+https://www.apache.org/licenses/LICENSE-2.0
+The portable runtime includes the license in runtime-0.1/licenses/Apache-2.0.txt.
+
+ComiColorMate uses its own native ONNX inference implementation. Its installer
+changes the Reshape allowzero attributes in the five pinned execution graphs
+for compatibility with ONNX Runtime DirectML on non-empty page tensors.
+The learned weights are unchanged.

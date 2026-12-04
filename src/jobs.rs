@@ -7,11 +7,13 @@ use crate::{
 };
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 
 pub struct Job {
     pub model: Model,
+    pub sana: crate::engine::sana::Options,
     pub device: String,
     pub generation: u64,
     pub book: String,
@@ -28,6 +30,7 @@ struct Queue {
     closed: bool,
 }
 pub struct Worker {
+    generation: Arc<AtomicU64>,
     queue: Arc<(Mutex<Queue>, Condvar)>,
     pub completed: mpsc::Receiver<Finished>,
 }
@@ -42,6 +45,8 @@ impl Worker {
             Condvar::new(),
         ));
         let input = queue.clone();
+        let generation = Arc::new(AtomicU64::new(0));
+        let active = generation.clone();
         let (tx, rx) = mpsc::channel();
         let (startup, ready) = mpsc::sync_channel(1);
         thread::Builder::new()
@@ -69,7 +74,14 @@ impl Worker {
                     let job = q.pending.pop_front().unwrap();
                     drop(q);
                     let gen = job.generation;
-                    let image = processor.process(job);
+                    let image = processor.process(job, &|| active.load(Ordering::Relaxed) != gen);
+                    if image
+                        .as_ref()
+                        .err()
+                        .is_some_and(|e| e == crate::engine::sana::CANCELLED)
+                    {
+                        continue;
+                    }
                     if let Some(reason) = processor.engine.as_ref().and_then(Engine::take_fallback)
                     {
                         crate::record(&log, &format!("DirectML → CPU: {reason}"));
@@ -92,6 +104,7 @@ impl Worker {
             .map_err(|e| e.to_string())?;
         ready.recv().map_err(|e| e.to_string())??;
         Ok(Self {
+            generation,
             queue,
             completed: rx,
         })
@@ -109,7 +122,8 @@ impl Worker {
         q.pending.push_back(job);
         signal.notify_one();
     }
-    pub fn discard_unseen(&self) {
+    pub fn discard_unseen(&self, generation: u64) {
+        self.generation.store(generation, Ordering::Relaxed);
         self.queue
             .0
             .lock()
@@ -120,6 +134,7 @@ impl Worker {
 }
 impl Drop for Worker {
     fn drop(&mut self) {
+        self.generation.fetch_add(1, Ordering::Relaxed);
         let mut q = self.queue.0.lock().unwrap();
         q.closed = true;
         q.pending.clear();
@@ -179,7 +194,7 @@ impl Processor {
         crate::record(&self.log, "カラー原稿の参照を保存");
         Ok(())
     }
-    fn process(&mut self, job: Job) -> Result<Option<Frame>, String> {
+    fn process(&mut self, job: Job, cancelled: &dyn Fn() -> bool) -> Result<Option<Frame>, String> {
         if self.device != job.device || self.selected != job.model {
             self.selected = job.model;
             self.last_cover_probe = None;
@@ -236,7 +251,10 @@ impl Processor {
                 Err(e) => crate::record(&self.log, &format!("表紙を読み出せません: {e}")),
             }
         }
-        let page = scene::pixel_key(frame.width, frame.height, &frame.rgb);
+        let mut page = scene::pixel_key(frame.width, frame.height, &frame.rgb);
+        if self.selected == Model::Sana {
+            page.push_str(&format!("-{}", job.sana.key()));
+        }
         if let Some(mut bytes) = self.store.cached(&book, &page, self.selected.id())? {
             if bytes.len() == frame.rgb.len() {
                 if web {
@@ -264,11 +282,18 @@ impl Processor {
             None
         };
         let start = std::time::Instant::now();
+        let model = self.selected;
+        let engine = self.model()?;
+        let paint = |frame: &Frame| {
+            if model == Model::Sana {
+                engine.sana_colorize(frame, job.sana, cancelled)
+            } else {
+                engine.colorize(frame, ref_data.as_deref())
+            }
+        };
         let mut result = if mixed {
             let area = side[if info.left_color { 1 } else { 0 }];
-            let colored = self
-                .model()?
-                .colorize(&area.extract(&frame), ref_data.as_deref())?;
+            let colored = paint(&area.extract(&frame))?;
             let mut out = frame.clone();
             area.write(&mut out, &colored);
             out
@@ -279,14 +304,12 @@ impl Processor {
             if wants_split {
                 let mut out = frame.clone();
                 for a in side {
-                    let c = self
-                        .model()?
-                        .colorize(&a.extract(&frame), ref_data.as_deref())?;
+                    let c = paint(&a.extract(&frame))?;
                     a.write(&mut out, &c);
                 }
                 out
             } else {
-                self.model()?.colorize(&frame, ref_data.as_deref())?
+                paint(&frame)?
             }
         };
         if web {

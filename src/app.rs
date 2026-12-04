@@ -40,7 +40,7 @@ impl FadeTime {
     }
 }
 
-const OPACITY: u8 = 115;
+pub const STRENGTHS: [u8; 3] = [45, 80, 100];
 struct Candidate {
     frame: Option<Frame>,
     observed: Instant,
@@ -81,7 +81,7 @@ impl Reader {
             "自動着色はオフ"
         });
         self.candidate = None;
-        self.worker.discard_unseen();
+        self.worker.discard_unseen(self.generation);
     }
     fn error(&mut self, msg: String, now: Instant) {
         if self.last_err.as_ref().is_some_and(|(last, at)| {
@@ -248,6 +248,7 @@ impl Reader {
                             .status(&format!("ページ処理中（{}）", choice.name));
                         self.worker.submit(Job {
                             model: self.platform.model(),
+                            sana: self.platform.sana_options(),
                             device: choice.key,
                             generation: self.generation,
                             book: self.book.clone(),
@@ -262,7 +263,8 @@ impl Reader {
             let elapsed = started.elapsed();
             let duration = Duration::from_millis(self.platform.fade_time().millis());
             let progress = (elapsed.as_secs_f64() / duration.as_secs_f64()).min(1.0);
-            let alpha = (f64::from(OPACITY) * progress) as u8;
+            let maximum = (u16::from(self.platform.strength()) * 255 + 50) / 100;
+            let alpha = (f64::from(maximum) * progress) as u8;
             match self.platform.set_opacity(alpha) {
                 Ok(()) if elapsed >= duration => {
                     self.fade_started = None;
@@ -373,6 +375,35 @@ impl Reader {
                     Err(e) => self.error(e, Instant::now()),
                 }
             }
+            if let Some(strength) = events.strength {
+                match self
+                    .settings
+                    .save_setting("strength_percent", &strength.to_string())
+                {
+                    Ok(()) => {
+                        self.platform.set_strength(strength);
+                        crate::record(&self.log, &format!("着色の濃さ {strength}%"));
+                    }
+                    Err(e) => self.error(e, Instant::now()),
+                }
+            }
+            if let Some((field, id)) = events.sana_option {
+                let mut options = self.platform.sana_options();
+                options.0[field] = id;
+                match self.settings.save_setting("sana_options", &options.key()) {
+                    Ok(()) => {
+                        self.platform.set_sana_options(options);
+                        if self.platform.model() == crate::engine::Model::Sana
+                            && !events.menu_closed
+                        {
+                            self.invalidate("Sana options");
+                            self.next_capture = Instant::now();
+                        }
+                        crate::record(&self.log, &format!("Sana 設定 {}", options.key()));
+                    }
+                    Err(e) => self.error(e, Instant::now()),
+                }
+            }
             if events.toggle_web {
                 let on = !self.platform.web();
                 match self
@@ -422,21 +453,43 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         .setting("device")?
         .unwrap_or_else(|| crate::gpu::AUTO.into());
     let selected = settings.setting("model")?;
+    let has_sana = crate::engine::sana::installed(&runtime);
     let has_int8 = crate::engine::Model::int8_file(&runtime).is_file();
     let model = crate::engine::Model::ALL
         .into_iter()
         .find(|m| {
-            Some(m.id()) == selected.as_deref() && (*m != crate::engine::Model::Int8 || has_int8)
+            Some(m.id()) == selected.as_deref()
+                && (*m != crate::engine::Model::Int8 || has_int8)
+                && (*m != crate::engine::Model::Sana || has_sana)
         })
         .unwrap_or(crate::engine::Model::ColorUnet);
     let web = settings.setting("web")?.as_deref() != Some("0");
     let fade = FadeTime::from_setting(settings.setting("fade_ms")?.as_deref());
-    let platform = Platform::new(compare_display, &key, model, has_int8, web, fade)?;
+    let strength = settings
+        .setting("strength_percent")?
+        .and_then(|v| v.parse().ok())
+        .filter(|v| STRENGTHS.contains(v))
+        .unwrap_or(45);
+    let sana = settings
+        .setting("sana_options")?
+        .and_then(|v| crate::engine::sana::Options::parse(&v))
+        .unwrap_or_default();
+    let platform = Platform::new(
+        compare_display,
+        &key,
+        model,
+        has_int8,
+        web,
+        fade,
+        strength,
+        has_sana,
+        sana,
+    )?;
     let log = data.join("ComiColorMate.log");
     crate::record(
         &log,
         &format!(
-            "起動 / 推論設定: {} / {} / フェード {}",
+            "起動 / 推論設定: {} / {} / フェード {} / 濃さ {strength}%",
             platform.device().name,
             model.name(),
             fade.label()

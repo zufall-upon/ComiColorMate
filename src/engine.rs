@@ -13,19 +13,22 @@ pub const MODEL_ID: &str = "ColorUNet-d817d90/768-v1";
 pub enum Model {
     ColorUnet,
     Int8,
+    Sana,
 }
 impl Model {
-    pub const ALL: [Self; 2] = [Self::ColorUnet, Self::Int8];
+    pub const ALL: [Self; 3] = [Self::ColorUnet, Self::Int8, Self::Sana];
     pub fn id(self) -> &'static str {
         match self {
             Self::ColorUnet => MODEL_ID,
             Self::Int8 => "lookx2-cbf5f19/576-v1",
+            Self::Sana => "sana-4ce79a1/512-v1",
         }
     }
     pub fn name(self) -> &'static str {
         match self {
             Self::ColorUnet => "ColorUNet-Manga-61M（FP16・表紙参照）",
             Self::Int8 => "lookx2/manga-colorization（INT8）",
+            Self::Sana => "Sana Manga Coloring",
         }
     }
     pub fn int8_file(runtime: &Path) -> std::path::PathBuf {
@@ -142,6 +145,8 @@ macro_rules! ort {
         mem::transmute::<*const c_void, $ty>(*$api.slots.add($n))
     }};
 }
+#[path = "sana.rs"]
+pub mod sana;
 type OutHandle = *mut Handle;
 type SetInt = unsafe extern "system" fn(Handle, i32) -> Status;
 type SetEntry = unsafe extern "system" fn(Handle, *const c_char, *const c_char) -> Status;
@@ -223,6 +228,16 @@ impl Api {
         gpu: Option<i32>,
         model: Model,
     ) -> Result<Owned, String> {
+        self.session_for_shape(env, path, gpu, model, &[])
+    }
+    fn session_for_shape(
+        &self,
+        env: &Owned,
+        path: &Path,
+        gpu: Option<i32>,
+        model: Model,
+        shape: &[(&CStr, i64)],
+    ) -> Result<Owned, String> {
         unsafe {
             let mut raw = ptr::null_mut();
             self.check(ort!(
@@ -231,16 +246,31 @@ impl Api {
                 unsafe extern "system" fn(OutHandle) -> Status
             )(&mut raw))?;
             let options = Owned(raw, ort!(self, 100, Release));
+            for (name, extent) in shape {
+                self.check(ort!(
+                    self,
+                    124,
+                    unsafe extern "system" fn(Handle, *const c_char, i64) -> Status
+                )(options.0, name.as_ptr(), *extent))?;
+            }
             self.check(ort!(self, 24, SetInt)(options.0, 4))?;
             self.check(ort!(self, 25, SetInt)(options.0, 1))?;
             // ORT 1.22's extended graph optimizations crash during DirectML session
             // creation with the lookx2 quantized graph. Its basic pass works on the same GPU.
-            let optimization = if model == Model::Int8 && gpu.is_some() {
+            let optimization = if matches!(model, Model::Int8 | Model::Sana) && gpu.is_some() {
                 1
             } else {
                 2
             };
             self.check(ort!(self, 23, SetInt)(options.0, optimization))?;
+            if model == Model::Sana {
+                self.check(ort!(self, 19, unsafe extern "system" fn(Handle) -> Status)(
+                    options.0,
+                ))?;
+                self.check(ort!(self, 17, unsafe extern "system" fn(Handle) -> Status)(
+                    options.0,
+                ))?;
+            }
             self.check(ort!(self, 130, SetEntry)(
                 options.0,
                 c"session.intra_op.allow_spinning".as_ptr(),
@@ -338,7 +368,9 @@ impl Api {
 struct Sessions {
     page: Owned,
     encoder: Option<Owned>,
+    sana: Option<sana::Stages>,
     gpu: bool,
+    sana_size: (usize, usize),
 }
 impl Sessions {
     fn load(
@@ -347,8 +379,10 @@ impl Sessions {
         dir: &Path,
         model: Model,
         index: Option<i32>,
+        sana_size: (usize, usize),
     ) -> Result<Self, String> {
         let models = dir.join("models");
+        let mut sana = None;
         let (page, encoder) = match model {
             Model::ColorUnet => (
                 api.session(env, &models.join("colorizer-ref-fp16.onnx"), index, model)?,
@@ -358,11 +392,67 @@ impl Sessions {
                 api.session(env, &Model::int8_file(dir), index, model)?,
                 None,
             ),
+            Model::Sana => {
+                let root = sana::directory(dir);
+                let (w, h) = (sana_size.0 as i64, sana_size.1 as i64);
+                let (lh, lw) = (h / 32, w / 32);
+                let session = |name: &str, shape: &[(&CStr, i64)]| {
+                    api.session_for_shape(
+                        env,
+                        &root.join(name),
+                        index,
+                        model,
+                        if index.is_some() { shape } else { &[] },
+                    )
+                };
+                sana = Some(sana::Stages {
+                    encode: session("encode.onnx", &[(c"s4", h), (c"s22", w)])?,
+                    blocks: session(
+                        "blocks.onnx",
+                        &[
+                            (c"s30", 2),
+                            (c"s49", lh * lw),
+                            (c"s31", lh),
+                            (c"s44", lw),
+                            (c"s62", 2),
+                        ],
+                    )?,
+                    out: session(
+                        "out.onnx",
+                        &[
+                            (c"s17", 2),
+                            (c"s49", lh * lw),
+                            (c"s64", 2),
+                            (c"s31", lh),
+                            (c"s44", lw),
+                        ],
+                    )?,
+                    decode: session(
+                        "decode.onnx",
+                        &[(c"s59", lh), (c"s38", lw), (c"32*s59", h), (c"32*s38", w)],
+                    )?,
+                });
+                (
+                    session(
+                        "head.onnx",
+                        &[
+                            (c"s64", 2),
+                            (c"s22", lh),
+                            (c"s44", lw),
+                            (c"s13", 2),
+                            (c"s73", 2),
+                        ],
+                    )?,
+                    None,
+                )
+            }
         };
         Ok(Self {
             page,
             encoder,
+            sana,
             gpu: index.is_some(),
+            sana_size,
         })
     }
 }
@@ -370,10 +460,11 @@ impl Sessions {
 /// Create and use an Engine on one worker thread. Fields drop in declaration order; native
 /// sessions must be released before the environment and before unloading the DLL.
 pub struct Engine {
+    gpu_index: Option<i32>,
     model: Model,
     gpu_name: String,
     fallback: RefCell<Option<String>>,
-    sessions: RefCell<Sessions>,
+    sessions: RefCell<Option<Sessions>>,
     memory: Owned,
     env: Owned,
     api: Api,
@@ -418,16 +509,18 @@ impl Engine {
         let index = adapter.as_ref().filter(|_| directml.is_some()).map(|a| a.0);
         #[cfg(not(windows))]
         let index = None;
-        let load = |i| Sessions::load(&api, &env, dir, model, i);
-        let sessions = match index {
-            Some(i) => load(Some(i)).or_else(|error| {
+        let load = |i| Sessions::load(&api, &env, dir, model, i, (512, 768));
+        let sessions = match (model, index) {
+            (Model::Sana, _) => None, // DirectML compiles Sana for the first actual page size.
+            (_, Some(i)) => Some(load(Some(i)).or_else(|error| {
                 fallback = Some(error);
                 load(None)
-            })?,
-            None => load(None)?,
+            })?),
+            (_, None) => Some(load(None)?),
         };
         Ok(Self {
             model,
+            gpu_index: index,
             gpu_name: adapter.map(|(_, name)| name).unwrap_or_default(),
             fallback: RefCell::new(fallback),
             sessions: RefCell::new(sessions),
@@ -441,7 +534,12 @@ impl Engine {
         })
     }
     pub fn device(&self) -> &str {
-        if self.sessions.borrow().gpu {
+        if self
+            .sessions
+            .borrow()
+            .as_ref()
+            .map_or(self.gpu_index.is_some(), |s| s.gpu)
+        {
             &self.gpu_name
         } else {
             "CPU"
@@ -454,13 +552,19 @@ impl Engine {
         &self,
         mut operation: impl FnMut(&Sessions) -> Result<T, String>,
     ) -> Result<T, String> {
-        let result = operation(&self.sessions.borrow());
+        let run = |op: &mut dyn FnMut(&Sessions) -> Result<T, String>| {
+            let sessions = self.sessions.borrow();
+            op(sessions.as_ref().ok_or("推論セッションが未準備です")?)
+        };
+        let result = run(&mut operation);
         if let Err(error) = &result {
-            if self.sessions.borrow().gpu {
+            if self.sessions.borrow().as_ref().is_some_and(|s| s.gpu) && error != sana::CANCELLED {
                 self.fallback.replace(Some(error.clone()));
-                let cpu = Sessions::load(&self.api, &self.env, &self.dir, self.model, None)?;
-                self.sessions.replace(cpu);
-                return operation(&self.sessions.borrow());
+                let size = self.sessions.borrow().as_ref().unwrap().sana_size;
+                self.sessions.take();
+                let cpu = Sessions::load(&self.api, &self.env, &self.dir, self.model, None, size)?;
+                self.sessions.replace(Some(cpu));
+                return run(&mut operation);
             }
         }
         result
@@ -563,6 +667,9 @@ impl Engine {
         })
     }
     pub fn colorize(&self, frame: &Frame, reference: Option<&[u8]>) -> Result<Frame, String> {
+        if self.model == Model::Sana {
+            return self.sana_colorize(frame, sana::Options::default(), &|| false);
+        }
         let (w, h) = validate_frame(frame)?;
         if self.model == Model::Int8 {
             return self.int8(frame, w, h);

@@ -266,6 +266,9 @@ const COLOR_ENABLED: isize = 1;
 const TARGET_SELECTED: isize = 2;
 const MODEL_FIRST: usize = 20;
 const FADE_FIRST: usize = 30;
+const STRENGTH_FIRST: usize = 40;
+const SANA_FIRST: usize = 1000;
+const OPTION_STRIDE: usize = 32;
 const DEVICE_FIRST: usize = 100;
 const HWND_TOPMOST: Handle = -1;
 
@@ -288,6 +291,8 @@ pub struct Frame {
 }
 #[derive(Default)]
 pub struct Events {
+    pub strength: Option<u8>,
+    pub sana_option: Option<(usize, u8)>,
     pub menu_closed: bool,
     pub toggle_web: bool,
     pub model: Option<Model>,
@@ -420,6 +425,9 @@ unsafe extern "system" fn overlay_proc(hwnd: Handle, msg: u32, wp: usize, lp: is
     }
 }
 struct TrayState {
+    strength: u8,
+    has_sana: bool,
+    sana: crate::engine::sana::Options,
     fade: FadeTime,
     web: bool,
     model: Model,
@@ -471,6 +479,59 @@ fn tray_menu(state: &TrayState) -> Handle {
             let models = CreatePopupMenu();
             if models != 0 {
                 for (i, m) in Model::ALL.iter().enumerate() {
+                    if *m == Model::Sana {
+                        if !state.has_sana {
+                            AppendMenuW(
+                                models,
+                                1,
+                                MODEL_FIRST + i,
+                                utf16("Sana Manga Coloring（未導入）").as_ptr(),
+                            );
+                            continue;
+                        }
+                        let sana = CreatePopupMenu();
+                        if sana == 0 {
+                            continue;
+                        }
+                        let checked = if state.model == *m { MF_CHECKED } else { 0 };
+                        AppendMenuW(
+                            sana,
+                            checked,
+                            MODEL_FIRST + i,
+                            utf16("このモデルを使う").as_ptr(),
+                        );
+                        AppendMenuW(sana, 0x800, 0, null());
+                        for (field, (name, options)) in
+                            crate::engine::sana::FIELDS.iter().enumerate()
+                        {
+                            let list = CreatePopupMenu();
+                            if list == 0 {
+                                continue;
+                            }
+                            let selected = usize::from(state.sana.0[field]);
+                            for (id, label) in options.iter().enumerate() {
+                                AppendMenuW(
+                                    list,
+                                    if id == selected { MF_CHECKED } else { 0 },
+                                    SANA_FIRST + field * OPTION_STRIDE + id,
+                                    utf16(label).as_ptr(),
+                                );
+                            }
+                            AppendMenuW(
+                                sana,
+                                0x10,
+                                list as usize,
+                                utf16(&format!("{name}（{}）", options[selected])).as_ptr(),
+                            );
+                        }
+                        AppendMenuW(
+                            models,
+                            0x10 | checked,
+                            sana as usize,
+                            utf16(m.name()).as_ptr(),
+                        );
+                        continue;
+                    }
                     let missing = *m == Model::Int8 && !state.has_int8;
                     let name = if missing {
                         format!("{}（未導入）", m.name())
@@ -495,6 +556,18 @@ fn tray_menu(state: &TrayState) -> Handle {
                     AppendMenuW(fades, flags, FADE_FIRST + i, utf16(&fade.label()).as_ptr());
                 }
                 AppendMenuW(menu, 0x10, fades as usize, utf16("フェード時間").as_ptr());
+            }
+            let strengths = CreatePopupMenu();
+            if strengths != 0 {
+                for (i, v) in crate::app::STRENGTHS.into_iter().enumerate() {
+                    AppendMenuW(
+                        strengths,
+                        if v == state.strength { MF_CHECKED } else { 0 },
+                        STRENGTH_FIRST + i,
+                        utf16(&format!("{v}%")).as_ptr(),
+                    );
+                }
+                AppendMenuW(menu, 0x10, strengths as usize, utf16("着色の濃さ").as_ptr());
             }
             AppendMenuW(
                 menu,
@@ -610,6 +683,9 @@ impl Platform {
         has_int8: bool,
         web: bool,
         fade: FadeTime,
+        strength: u8,
+        has_sana: bool,
+        sana: crate::engine::sana::Options,
     ) -> Result<Self, String> {
         unsafe {
             SetProcessDpiAwarenessContext(-4);
@@ -633,6 +709,9 @@ impl Platform {
         let selected = devices.iter().position(|d| d.key == saved).unwrap_or(0);
         let mut platform = Self {
             menu: Box::new(TrayState {
+                strength,
+                has_sana,
+                sana,
                 fade,
                 model,
                 has_int8,
@@ -689,6 +768,18 @@ impl Platform {
     }
     pub fn fade_time(&self) -> FadeTime {
         self.menu.fade
+    }
+    pub fn strength(&self) -> u8 {
+        self.menu.strength
+    }
+    pub fn set_strength(&mut self, v: u8) {
+        self.menu.strength = v;
+    }
+    pub fn sana_options(&self) -> crate::engine::sana::Options {
+        self.menu.sana
+    }
+    pub fn set_sana_options(&mut self, v: crate::engine::sana::Options) {
+        self.menu.sana = v;
     }
     pub fn set_fade_time(&mut self, fade: FadeTime) {
         self.menu.fade = fade;
@@ -794,6 +885,22 @@ impl Platform {
                     QUIT => events.quit = true,
                     WEB => events.toggle_web = !events.toggle_web,
                     MENU_CLOSED => events.menu_closed = true,
+                    id if (STRENGTH_FIRST..STRENGTH_FIRST + crate::app::STRENGTHS.len())
+                        .contains(&id) =>
+                    {
+                        events.strength = Some(crate::app::STRENGTHS[id - STRENGTH_FIRST]);
+                    }
+                    id if id >= SANA_FIRST => {
+                        let field = (id - SANA_FIRST) / OPTION_STRIDE;
+                        let option = (id - SANA_FIRST) % OPTION_STRIDE;
+                        if self.menu.has_sana
+                            && crate::engine::sana::FIELDS
+                                .get(field)
+                                .is_some_and(|(_, v)| option < v.len())
+                        {
+                            events.sana_option = Some((field, option as u8));
+                        }
+                    }
                     id if (FADE_FIRST..FADE_FIRST + FadeTime::ALL.len()).contains(&id) => {
                         events.fade = Some(FadeTime::ALL[id - FADE_FIRST]);
                     }
@@ -801,7 +908,9 @@ impl Platform {
                     GENERIC => events.generic = !events.generic,
                     id if (MODEL_FIRST..MODEL_FIRST + Model::ALL.len()).contains(&id) => {
                         let m = Model::ALL[id - MODEL_FIRST];
-                        if m != Model::Int8 || self.menu.has_int8 {
+                        if (m != Model::Int8 || self.menu.has_int8)
+                            && (m != Model::Sana || self.menu.has_sana)
+                        {
                             events.model = Some(m);
                         }
                     }
@@ -1128,6 +1237,9 @@ mod tests {
     fn menu_shows_both_current_settings_independently() {
         for state in 0..4 {
             let menu = tray_menu(&TrayState {
+                strength: 45,
+                has_sana: true,
+                sana: Default::default(),
                 fade: FadeTime::Standard,
                 model: Model::ColorUnet,
                 has_int8: true,
@@ -1157,6 +1269,9 @@ mod tests {
     fn native_menu_checks_only_the_selected_device() {
         let keys = ["auto", "cpu", "first-gpu", "second-gpu"];
         let mut state = TrayState {
+            strength: 80,
+            has_sana: true,
+            sana: Default::default(),
             fade: FadeTime::Standard,
             model: Model::Int8,
             has_int8: true,
@@ -1187,8 +1302,35 @@ mod tests {
                 assert_eq!(flags & MF_CHECKED != 0, fade == state.fade);
             }
             let models = unsafe { GetSubMenu(menu, 5) };
+            let strengths = unsafe { GetSubMenu(menu, 7) };
+            for (j, v) in crate::app::STRENGTHS.iter().enumerate() {
+                let flags = unsafe { GetMenuState(strengths, (STRENGTH_FIRST + j) as u32, 0) };
+                assert_ne!(flags, u32::MAX);
+                assert_eq!(flags & MF_CHECKED != 0, *v == state.strength);
+            }
+            let sana = unsafe { GetSubMenu(models, 2) };
+            assert_ne!(sana, 0);
+            for (field, (_, opts)) in crate::engine::sana::FIELDS.iter().enumerate() {
+                let sub = unsafe { GetSubMenu(sana, (field + 2) as i32) };
+                for id in 0..opts.len() {
+                    let flags = unsafe {
+                        GetMenuState(sub, (SANA_FIRST + field * OPTION_STRIDE + id) as u32, 0)
+                    };
+                    assert_ne!(flags, u32::MAX);
+                    assert_eq!(
+                        flags & MF_CHECKED != 0,
+                        id == usize::from(state.sana.0[field])
+                    );
+                }
+            }
             for (j, m) in Model::ALL.iter().enumerate() {
-                let flags = unsafe { GetMenuState(models, (MODEL_FIRST + j) as u32, 0) };
+                let flags = unsafe {
+                    GetMenuState(
+                        if *m == Model::Sana { sana } else { models },
+                        (MODEL_FIRST + j) as u32,
+                        0,
+                    )
+                };
                 assert_ne!(flags, u32::MAX);
                 assert_eq!(flags & MF_CHECKED != 0, *m == state.model);
             }
