@@ -4,6 +4,16 @@ NeeView・Chrome・Edge・Firefoxで白黒漫画を開くと、元の明るさ�
 
 **[Windows x64 ポータブル版をダウンロード](https://github.com/zufall-upon/ComiColorMate/releases/download/v0.1/ComiColorMate-v0.1-windows-x64.zip)**
 
+## 着色の例
+
+### オリジナル漫画『鉢植えの新入り』
+
+![花屋の店員が葉をかき分けると、植木鉢から子猫が顔を出す。左は白黒、右は同じページに45%の着色を重ねた実画面](docs/flower-shop-comparison.jpg)
+
+花屋の店先を描いた4コマです。左が着色オフ、右がオン。人物の頬や葉、植木鉢に淡く色がつき、せりふや網点もそのまま読めます。白黒原稿はこの作例のためにAIで生成しました。右の色は、Chromeで同じページを開き、ComiColorMate v0.1の標準モデル（ColorUNet）で表紙を参照せずに推定したものです。[白黒原稿を開く（PNG）](docs/flower-shop-page.png)
+
+### 葛飾北斎『北斎漫画』
+
 ![葛飾北斎の描いた旅人と馬。左は着色オフ、右は標準モデルの着色を45%重ねた画面](docs/hokusai-comparison.jpg)
 
 葛飾北斎『北斎漫画』初編の一図を白黒で表示し、同じ画面で着色を切り替えました。右は表紙の参照なしで標準モデルが推定した色です。原画像はメトロポリタン美術館のオープンアクセス資料です（CC0、Rogers Fund, 1931、JIB81.1）。[作品と原画像](https://www.metmuseum.org/art/collection/search/57679) · [画像の利用条件](https://www.metmuseum.org/about-the-met/policies-and-documents/open-access)
