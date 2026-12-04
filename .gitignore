@@ -1,0 +1,6 @@
+/target/
+/dist/
+/portable-assets/
+/ComiColorMate-data/
+/ComiColorMate.exe
+*.pdb

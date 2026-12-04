@@ -1,0 +1,694 @@
+//! Local ColorUNet inference. Tensor I/O follows the publisher's training/export/to_web.py.
+use crate::window::Frame;
+use std::cell::RefCell;
+use std::ffi::{c_char, c_void, CStr};
+use std::path::Path;
+use std::{mem, ptr};
+
+const REF_LEN: usize = 64 * 256;
+const MAX_PIXELS: usize = 32_000_000;
+pub const MODEL_ID: &str = "ColorUNet-d817d90/768-v1";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Model {
+    ColorUnet,
+    Int8,
+}
+impl Model {
+    pub const ALL: [Self; 2] = [Self::ColorUnet, Self::Int8];
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::ColorUnet => MODEL_ID,
+            Self::Int8 => "lookx2-cbf5f19/576-v1",
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::ColorUnet => "ColorUNet-Manga-61M（FP16・表紙参照）",
+            Self::Int8 => "lookx2/manga-colorization（INT8）",
+        }
+    }
+    pub fn int8_file(runtime: &Path) -> std::path::PathBuf {
+        runtime
+            .with_file_name("models")
+            .join("manga-colorizer-int8.onnx")
+    }
+}
+type Handle = *mut c_void;
+type Status = Handle;
+type Release = unsafe extern "system" fn(Handle);
+
+#[cfg(windows)]
+mod loader {
+    use super::*;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryExW(path: *const u16, file: Handle, flags: u32) -> Handle;
+        fn GetProcAddress(module: Handle, name: *const c_char) -> *const c_void;
+        fn FreeLibrary(module: Handle) -> i32;
+    }
+    pub type PathChar = u16;
+    pub fn path_buf(path: &Path) -> Result<Vec<u16>, String> {
+        Ok(path.as_os_str().encode_wide().chain(Some(0)).collect())
+    }
+    pub fn open(dir: &Path) -> Result<Handle, String> {
+        open_named(&dir.join("onnxruntime.dll"))
+    }
+    pub fn open_named(file: &Path) -> Result<Handle, String> {
+        let path = std::fs::canonicalize(file).map_err(|e| e.to_string())?;
+        let name = path_buf(&path)?;
+        // Search only the DLL's own directory and system32 for its dependencies.
+        let lib = unsafe { LoadLibraryExW(name.as_ptr(), ptr::null_mut(), 0x100 | 0x800) };
+        if lib.is_null() {
+            Err(format!(
+                "ONNX Runtime を読み込めません: {}",
+                std::io::Error::last_os_error()
+            ))
+        } else {
+            Ok(lib)
+        }
+    }
+    pub unsafe fn symbol(lib: Handle, name: &CStr) -> *const c_void {
+        GetProcAddress(lib, name.as_ptr())
+    }
+    pub unsafe fn close(lib: Handle) {
+        FreeLibrary(lib);
+    }
+}
+
+#[cfg(unix)]
+mod loader {
+    use super::*;
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    #[link(name = "dl")]
+    extern "C" {
+        fn dlopen(file: *const c_char, flags: i32) -> Handle;
+        fn dlsym(module: Handle, name: *const c_char) -> *const c_void;
+        fn dlclose(module: Handle) -> i32;
+    }
+    pub type PathChar = u8;
+    pub fn path_buf(path: &Path) -> Result<Vec<u8>, String> {
+        CString::new(path.as_os_str().as_bytes())
+            .map(|s| s.into_bytes_with_nul())
+            .map_err(|e| e.to_string())
+    }
+    pub fn open(dir: &Path) -> Result<Handle, String> {
+        let p = path_buf(&dir.join("libonnxruntime.so"))?;
+        let lib = unsafe { dlopen(p.as_ptr().cast(), 2) };
+        if lib.is_null() {
+            Err("Cannot open local libonnxruntime.so".to_string())
+        } else {
+            Ok(lib)
+        }
+    }
+    pub unsafe fn symbol(lib: Handle, name: &CStr) -> *const c_void {
+        dlsym(lib, name.as_ptr())
+    }
+    pub unsafe fn close(lib: Handle) {
+        dlclose(lib);
+    }
+}
+
+struct Library(Handle);
+impl Drop for Library {
+    fn drop(&mut self) {
+        unsafe { loader::close(self.0) }
+    }
+}
+struct Owned(Handle, Release);
+impl Drop for Owned {
+    fn drop(&mut self) {
+        unsafe { (self.1)(self.0) }
+    }
+}
+
+#[repr(C)]
+struct ApiBase {
+    get_api: unsafe extern "system" fn(u32) -> *const *const c_void,
+    version: unsafe extern "system" fn() -> *const c_char,
+}
+struct Api {
+    slots: *const *const c_void,
+    library: Library,
+}
+
+// OrtApi is an append-only function-pointer table. Indices below are offsetof(field)/sizeof(void*)
+// from the official v1.22.1 header; GetApi(22) rejects an incompatible library.
+macro_rules! ort {
+    ($api:expr, $n:expr, $ty:ty) => {{
+        mem::transmute::<*const c_void, $ty>(*$api.slots.add($n))
+    }};
+}
+type OutHandle = *mut Handle;
+type SetInt = unsafe extern "system" fn(Handle, i32) -> Status;
+type SetEntry = unsafe extern "system" fn(Handle, *const c_char, *const c_char) -> Status;
+type MakeTensor =
+    unsafe extern "system" fn(Handle, Handle, usize, *const i64, usize, i32, OutHandle) -> Status;
+type Run = unsafe extern "system" fn(
+    Handle,
+    Handle,
+    *const *const c_char,
+    *const Handle,
+    usize,
+    *const *const c_char,
+    usize,
+    *mut Handle,
+) -> Status;
+
+impl Api {
+    fn load(dir: &Path) -> Result<Self, String> {
+        let library = Library(loader::open(dir)?);
+        unsafe {
+            let symbol = loader::symbol(library.0, c"OrtGetApiBase");
+            if symbol.is_null() {
+                return Err("OrtGetApiBase is missing".into());
+            }
+            let get_base =
+                mem::transmute::<_, unsafe extern "system" fn() -> *const ApiBase>(symbol);
+            let base = get_base().as_ref().ok_or("Invalid ORT API base")?;
+            let slots = (base.get_api)(22);
+            if slots.is_null() {
+                return Err("ONNX Runtime 1.22 以降が必要です".into());
+            }
+            Ok(Self { slots, library })
+        }
+    }
+    unsafe fn check(&self, status: Status) -> Result<(), String> {
+        if status.is_null() {
+            return Ok(());
+        }
+        let get = ort!(self, 2, unsafe extern "system" fn(Handle) -> *const c_char);
+        let s = get(status);
+        let message = if s.is_null() {
+            "ONNX Runtime error".into()
+        } else {
+            CStr::from_ptr(s).to_string_lossy().into_owned()
+        };
+        ort!(self, 93, Release)(status);
+        Err(message)
+    }
+    fn env(&self) -> Result<Owned, String> {
+        unsafe {
+            let mut raw = ptr::null_mut();
+            self.check(ort!(
+                self,
+                3,
+                unsafe extern "system" fn(i32, *const c_char, OutHandle) -> Status
+            )(3, c"ComiColorMate".as_ptr(), &mut raw))?;
+            let env = Owned(raw, ort!(self, 92, Release));
+            self.check(ort!(self, 6, unsafe extern "system" fn(Handle) -> Status)(
+                env.0,
+            ))?;
+            Ok(env)
+        }
+    }
+    fn memory(&self) -> Result<Owned, String> {
+        unsafe {
+            let mut raw = ptr::null_mut();
+            self.check(ort!(
+                self,
+                69,
+                unsafe extern "system" fn(i32, i32, OutHandle) -> Status
+            )(1, 0, &mut raw))?;
+            Ok(Owned(raw, ort!(self, 94, Release)))
+        }
+    }
+    fn session(
+        &self,
+        env: &Owned,
+        path: &Path,
+        gpu: Option<i32>,
+        model: Model,
+    ) -> Result<Owned, String> {
+        unsafe {
+            let mut raw = ptr::null_mut();
+            self.check(ort!(
+                self,
+                10,
+                unsafe extern "system" fn(OutHandle) -> Status
+            )(&mut raw))?;
+            let options = Owned(raw, ort!(self, 100, Release));
+            self.check(ort!(self, 24, SetInt)(options.0, 4))?;
+            self.check(ort!(self, 25, SetInt)(options.0, 1))?;
+            // ORT 1.22's extended graph optimizations crash during DirectML session
+            // creation with the lookx2 quantized graph. Its basic pass works on the same GPU.
+            let optimization = if model == Model::Int8 && gpu.is_some() {
+                1
+            } else {
+                2
+            };
+            self.check(ort!(self, 23, SetInt)(options.0, optimization))?;
+            self.check(ort!(self, 130, SetEntry)(
+                options.0,
+                c"session.intra_op.allow_spinning".as_ptr(),
+                c"0".as_ptr(),
+            ))?;
+            if let Some(index) = gpu {
+                self.check(ort!(self, 17, unsafe extern "system" fn(Handle) -> Status)(
+                    options.0,
+                ))?;
+                let ptr = loader::symbol(
+                    self.library.0,
+                    c"OrtSessionOptionsAppendExecutionProvider_DML",
+                );
+                if ptr.is_null() {
+                    return Err("DirectML provider is unavailable".into());
+                }
+                self.check(mem::transmute::<_, SetInt>(ptr)(options.0, index))?;
+            }
+            let model = loader::path_buf(path)?;
+            let mut session = ptr::null_mut();
+            self.check(ort!(
+                self,
+                7,
+                unsafe extern "system" fn(
+                    Handle,
+                    *const loader::PathChar,
+                    Handle,
+                    OutHandle,
+                ) -> Status
+            )(env.0, model.as_ptr(), options.0, &mut session))?;
+            Ok(Owned(session, ort!(self, 95, Release)))
+        }
+    }
+    fn tensor(
+        &self,
+        memory: &Owned,
+        data: *mut f32,
+        len: usize,
+        shape: &[i64],
+    ) -> Result<Owned, String> {
+        unsafe {
+            let mut raw = ptr::null_mut();
+            self.check(ort!(self, 49, MakeTensor)(
+                memory.0,
+                data.cast(),
+                len * 4,
+                shape.as_ptr(),
+                shape.len(),
+                1,
+                &mut raw,
+            ))?;
+            Ok(Owned(raw, ort!(self, 96, Release)))
+        }
+    }
+    fn run(
+        &self,
+        session: &Owned,
+        memory: &Owned,
+        inputs: &[(&CStr, &[i64], &[f32])],
+        outputs: &mut [(&CStr, &[i64], &mut [f32])],
+    ) -> Result<(), String> {
+        let mut keep = Vec::with_capacity(inputs.len() + outputs.len());
+        let mut in_names = Vec::new();
+        let mut out_names = Vec::new();
+        let mut in_values = Vec::new();
+        let mut out_values = Vec::new();
+        for (name, shape, data) in inputs {
+            // ONNX Run treats its input OrtValues as const. Caller-owned slices outlive the call.
+            let tensor = self.tensor(memory, data.as_ptr().cast_mut(), data.len(), shape)?;
+            in_names.push(name.as_ptr());
+            in_values.push(tensor.0);
+            keep.push(tensor);
+        }
+        for (name, shape, data) in outputs {
+            let tensor = self.tensor(memory, data.as_mut_ptr(), data.len(), shape)?;
+            out_names.push(name.as_ptr());
+            out_values.push(tensor.0);
+            keep.push(tensor);
+        }
+        unsafe {
+            self.check(ort!(self, 9, Run)(
+                session.0,
+                ptr::null_mut(),
+                in_names.as_ptr(),
+                in_values.as_ptr(),
+                in_values.len(),
+                out_names.as_ptr(),
+                out_names.len(),
+                out_values.as_mut_ptr(),
+            ))
+        }
+    }
+}
+
+struct Sessions {
+    page: Owned,
+    encoder: Option<Owned>,
+    gpu: bool,
+}
+impl Sessions {
+    fn load(
+        api: &Api,
+        env: &Owned,
+        dir: &Path,
+        model: Model,
+        index: Option<i32>,
+    ) -> Result<Self, String> {
+        let models = dir.join("models");
+        let (page, encoder) = match model {
+            Model::ColorUnet => (
+                api.session(env, &models.join("colorizer-ref-fp16.onnx"), index, model)?,
+                Some(api.session(env, &models.join("ref-encoder-fp16.onnx"), index, model)?),
+            ),
+            Model::Int8 => (
+                api.session(env, &Model::int8_file(dir), index, model)?,
+                None,
+            ),
+        };
+        Ok(Self {
+            page,
+            encoder,
+            gpu: index.is_some(),
+        })
+    }
+}
+
+/// Create and use an Engine on one worker thread. Fields drop in declaration order; native
+/// sessions must be released before the environment and before unloading the DLL.
+pub struct Engine {
+    model: Model,
+    gpu_name: String,
+    fallback: RefCell<Option<String>>,
+    sessions: RefCell<Sessions>,
+    memory: Owned,
+    env: Owned,
+    api: Api,
+    #[cfg(windows)]
+    _directml: Option<Library>,
+    dir: std::path::PathBuf,
+    null: Vec<f32>,
+}
+impl Engine {
+    pub fn load(dir: &Path) -> Result<Self, String> {
+        Self::load_for(dir, "auto", Model::ColorUnet)
+    }
+    pub fn load_for(dir: &Path, device_key: &str, model: Model) -> Result<Self, String> {
+        let api = Api::load(dir)?;
+        let models = dir.join("models");
+        let file = std::fs::read(models.join("null-tokens.bin")).map_err(|e| e.to_string())?;
+        let null = read_floats(&file, REF_LEN)?;
+        let env = api.env()?;
+        let memory = api.memory()?;
+        #[cfg(windows)]
+        let adapter = crate::gpu::inference_adapter(device_key);
+        #[cfg(not(windows))]
+        let adapter: Option<(i32, String)> = {
+            let _ = device_key;
+            None
+        };
+        let mut fallback = None;
+        // DML is loaded on first use by ORT. Pin the verified portable DLL instead of
+        // letting a deferred load resolve the system copy or the working directory.
+        #[cfg(windows)]
+        let directml =
+            adapter
+                .as_ref()
+                .and_then(|_| match loader::open_named(&dir.join("DirectML.dll")) {
+                    Ok(lib) => Some(Library(lib)),
+                    Err(e) => {
+                        fallback = Some(e);
+                        None
+                    }
+                });
+        #[cfg(windows)]
+        let index = adapter.as_ref().filter(|_| directml.is_some()).map(|a| a.0);
+        #[cfg(not(windows))]
+        let index = None;
+        let load = |i| Sessions::load(&api, &env, dir, model, i);
+        let sessions = match index {
+            Some(i) => load(Some(i)).or_else(|error| {
+                fallback = Some(error);
+                load(None)
+            })?,
+            None => load(None)?,
+        };
+        Ok(Self {
+            model,
+            gpu_name: adapter.map(|(_, name)| name).unwrap_or_default(),
+            fallback: RefCell::new(fallback),
+            sessions: RefCell::new(sessions),
+            env,
+            memory,
+            api,
+            #[cfg(windows)]
+            _directml: directml,
+            dir: dir.to_owned(),
+            null,
+        })
+    }
+    pub fn device(&self) -> &str {
+        if self.sessions.borrow().gpu {
+            &self.gpu_name
+        } else {
+            "CPU"
+        }
+    }
+    pub fn take_fallback(&self) -> Option<String> {
+        self.fallback.take()
+    }
+    fn with_sessions<T>(
+        &self,
+        mut operation: impl FnMut(&Sessions) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let result = operation(&self.sessions.borrow());
+        if let Err(error) = &result {
+            if self.sessions.borrow().gpu {
+                self.fallback.replace(Some(error.clone()));
+                let cpu = Sessions::load(&self.api, &self.env, &self.dir, self.model, None)?;
+                self.sessions.replace(cpu);
+                return operation(&self.sessions.borrow());
+            }
+        }
+        result
+    }
+    pub fn reference(&self, frame: &Frame) -> Result<Vec<u8>, String> {
+        let (w, h) = validate_frame(frame)?;
+        let side = 256usize;
+        let pixels = side * side;
+        let mut image = vec![0f32; 3 * pixels];
+        let xs = axis(w, side);
+        let ys = axis(h, side);
+        for y in 0..side {
+            for x in 0..side {
+                for c in 0..3 {
+                    image[c * pixels + y * side + x] = bilinear(xs[x], ys[y], |i, j| {
+                        f32::from(frame.rgb[(j * w + i) * 3 + c]) / 255.
+                    });
+                }
+            }
+        }
+        let mut tokens = vec![0f32; REF_LEN];
+        let mut brake = [0f32];
+        self.with_sessions(|s| {
+            self.api.run(
+                s.encoder.as_ref().ok_or("表紙参照に未対応のモデルです")?,
+                &self.memory,
+                &[(c"ref", &[1, 3, 256, 256], &image)],
+                &mut [
+                    (c"tokens", &[1, 64, 256], &mut tokens),
+                    (c"brake", &[1], &mut brake),
+                ],
+            )
+        })?;
+        if tokens.iter().chain(&brake).any(|v| !v.is_finite()) {
+            return Err("Model produced invalid cover features".into());
+        }
+        let mut blob = Vec::with_capacity(4 * (REF_LEN + 1));
+        for v in tokens.into_iter().chain(brake) {
+            blob.extend_from_slice(&v.to_le_bytes());
+        }
+        Ok(blob)
+    }
+    fn int8(&self, frame: &Frame, w: usize, h: usize) -> Result<Frame, String> {
+        use image::imageops::{resize, FilterType};
+        let (cw, ch) = fit(w, h, 576, 1);
+        let (pw, ph) = (cw.next_multiple_of(32), ch.next_multiple_of(32));
+        let gray: Vec<u8> = frame
+            .rgb
+            .chunks_exact(3)
+            .map(|p| {
+                ((299 * u32::from(p[0]) + 587 * u32::from(p[1]) + 114 * u32::from(p[2]) + 500)
+                    / 1000) as u8
+            })
+            .collect();
+        let src = image::GrayImage::from_raw(frame.width, frame.height, gray)
+            .ok_or("Invalid grayscale frame")?;
+        let small = resize(&src, cw as u32, ch as u32, FilterType::Triangle);
+        let plane = pw * ph;
+        let mut input = vec![0.; 5 * plane];
+        input[..plane].fill(1.);
+        for (y, row) in small.chunks_exact(cw).enumerate() {
+            for (x, p) in row.iter().enumerate() {
+                input[y * pw + x] = f32::from(*p) / 255.;
+            }
+        }
+        let mut pred = vec![0.; 3 * plane];
+        self.with_sessions(|s| {
+            self.api.run(
+                &s.page,
+                &self.memory,
+                &[(c"sketch_and_hints", &[1, 5, ph as i64, pw as i64], &input)],
+                &mut [(c"rgb", &[1, 3, ph as i64, pw as i64], &mut pred)],
+            )
+        })?;
+        if pred.iter().any(|p| !p.is_finite()) {
+            return Err("INT8モデルが無効な色を返しました".into());
+        }
+        let xs = axis(cw, w);
+        let ys = axis(ch, h);
+        let mut rgb = Vec::with_capacity(frame.rgb.len());
+        for (y, &sy) in ys.iter().enumerate() {
+            for (x, &sx) in xs.iter().enumerate() {
+                let ink = src.as_raw()[y * w + x];
+                if ink < 18 {
+                    rgb.extend_from_slice(&[ink; 3]);
+                    continue;
+                }
+                let low = bilinear(sx, sy, |i, j| input[j * pw + i]);
+                let ratio = ((f32::from(ink) / 255. + 0.02) / (low + 0.02)).min(2.);
+                for c in 0..3 {
+                    let guess = bilinear(sx, sy, |i, j| pred[c * plane + j * pw + i]);
+                    rgb.push(((guess * 0.5 + 0.5) * ratio * 255.).clamp(0., 255.).round() as u8);
+                }
+            }
+        }
+        Ok(Frame {
+            width: frame.width,
+            height: frame.height,
+            rgb,
+        })
+    }
+    pub fn colorize(&self, frame: &Frame, reference: Option<&[u8]>) -> Result<Frame, String> {
+        let (w, h) = validate_frame(frame)?;
+        if self.model == Model::Int8 {
+            return self.int8(frame, w, h);
+        }
+        let source_gray: Vec<f32> = frame
+            .rgb
+            .chunks_exact(3)
+            .map(|rgb| {
+                (0.2126 * f32::from(rgb[0])
+                    + 0.7152 * f32::from(rgb[1])
+                    + 0.0722 * f32::from(rgb[2]))
+                    / 255.
+            })
+            .collect();
+        // The graph's guided full-resolution merge is costly at 4K. Predict on a bounded
+        // page, then add the source's high-frequency luminance back during compositing.
+        let (gw, gh) = fit(w, h, 1152, 1);
+        let (sw, sh) = fit(w, h, 768, 32);
+        let gray = resize(&source_gray, w, h, gw, gh);
+        let small = resize(&source_gray, w, h, sw, sh);
+        let features = reference.map(|r| read_floats(r, REF_LEN + 1)).transpose()?;
+        let (tokens, brake) = match features.as_deref() {
+            Some(v) => v.split_at(REF_LEN),
+            None => (self.null.as_slice(), &[1f32][..]),
+        };
+        let mut rgb = vec![0f32; 3 * gw * gh];
+        self.with_sessions(|s| {
+            self.api.run(
+                &s.page,
+                &self.memory,
+                &[
+                    (c"gray", &[1, 1, gh as i64, gw as i64], &gray),
+                    (c"small", &[1, 1, sh as i64, sw as i64], &small),
+                    (c"tokens", &[1, 64, 256], tokens),
+                    (c"brake", &[1], brake),
+                ],
+                &mut [(c"rgb", &[1, 3, gh as i64, gw as i64], &mut rgb)],
+            )
+        })?;
+        if rgb.iter().any(|v| !v.is_finite()) {
+            return Err("Model produced invalid colors".into());
+        }
+        let mut result = Vec::with_capacity(w * h * 3);
+        let xs = axis(gw, w);
+        let ys = axis(gh, h);
+        for y in 0..h {
+            for x in 0..w {
+                let l = source_gray[y * w + x];
+                for c in 0..3 {
+                    let delta = bilinear(xs[x], ys[y], |i, j| {
+                        rgb[c * gw * gh + j * gw + i] - gray[j * gw + i]
+                    });
+                    result.push(((l + delta).clamp(0., 1.) * 255.).round() as u8);
+                }
+            }
+        }
+        Ok(Frame {
+            width: frame.width,
+            height: frame.height,
+            rgb: result,
+        })
+    }
+}
+
+fn validate_frame(frame: &Frame) -> Result<(usize, usize), String> {
+    let (w, h) = (frame.width as usize, frame.height as usize);
+    let count = w.checked_mul(h).ok_or("Image dimensions overflow")?;
+    if count == 0 || count > MAX_PIXELS || frame.rgb.len() != count * 3 {
+        return Err("Invalid RGB frame dimensions".into());
+    }
+    Ok((w, h))
+}
+fn read_floats(bytes: &[u8], count: usize) -> Result<Vec<f32>, String> {
+    if bytes.len() != count * 4 {
+        return Err("Color reference size mismatch".into());
+    }
+    let v: Vec<f32> = bytes
+        .chunks_exact(4)
+        .map(|s| f32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+        .collect();
+    if v.iter().any(|f| !f.is_finite()) {
+        return Err("Color reference contains invalid values".into());
+    }
+    Ok(v)
+}
+fn fit(w: usize, h: usize, long: usize, unit: usize) -> (usize, usize) {
+    let scale = (long as f64 / (w.max(h) as f64)).min(1.);
+    let dim = |n| ((n as f64 * scale / unit as f64).round() as usize).max(1) * unit;
+    (dim(w), dim(h))
+}
+#[derive(Copy, Clone)]
+struct Sample {
+    a: usize,
+    b: usize,
+    t: f32,
+}
+fn axis(source: usize, target: usize) -> Vec<Sample> {
+    (0..target)
+        .map(|p| {
+            let at = (((p as f64 + 0.5) * source as f64 / target as f64) - 0.5)
+                .clamp(0., (source - 1) as f64);
+            let a = at as usize;
+            Sample {
+                a,
+                b: (a + 1).min(source - 1),
+                t: (at - a as f64) as f32,
+            }
+        })
+        .collect()
+}
+#[inline]
+fn bilinear(x: Sample, y: Sample, get: impl Fn(usize, usize) -> f32) -> f32 {
+    let row = |j| get(x.a, j) * (1. - x.t) + get(x.b, j) * x.t;
+    row(y.a) * (1. - y.t) + row(y.b) * y.t
+}
+fn resize(src: &[f32], w: usize, h: usize, new_w: usize, new_h: usize) -> Vec<f32> {
+    if w == new_w && h == new_h {
+        return src.to_vec();
+    }
+    let xs = axis(w, new_w);
+    let ys = axis(h, new_h);
+    let mut v = Vec::with_capacity(new_w * new_h);
+    for &y in &ys {
+        for &x in &xs {
+            v.push(bilinear(x, y, |i, j| src[j * w + i]));
+        }
+    }
+    v
+}

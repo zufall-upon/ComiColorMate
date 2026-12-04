@@ -1,0 +1,1205 @@
+//! Windows shell, source-window capture, and click-through color presentation.
+//! The source is painted by its own process. No desktop fallback is used: a
+//! composite that includes this window must never be used as a color reference.
+#[path = "window_wgc.rs"]
+mod wgc;
+
+use crate::{app::FadeTime, browser::ReaderKind, engine::Model};
+use std::cell::RefCell;
+use std::ffi::c_void;
+use std::mem::{size_of, zeroed};
+use std::ptr::{null, null_mut};
+
+type Handle = isize;
+type Bool = i32;
+type Lresult = isize;
+type WndProc = unsafe extern "system" fn(Handle, u32, usize, isize) -> Lresult;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Point {
+    x: i32,
+    y: i32,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Rect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+#[repr(C)]
+struct WinClass {
+    style: u32,
+    proc_: Option<WndProc>,
+    class_extra: i32,
+    window_extra: i32,
+    instance: Handle,
+    icon: Handle,
+    cursor: Handle,
+    brush: Handle,
+    menu: *const u16,
+    name: *const u16,
+}
+#[repr(C)]
+struct Message {
+    hwnd: Handle,
+    msg: u32,
+    wparam: usize,
+    lparam: isize,
+    time: u32,
+    position: Point,
+    private: u32,
+}
+#[repr(C)]
+struct Paint {
+    dc: Handle,
+    erase: Bool,
+    rect: Rect,
+    restore: Bool,
+    update: Bool,
+    reserved: [u8; 32],
+}
+#[repr(C)]
+struct GuiThreadInfo {
+    size: u32,
+    flags: u32,
+    active: Handle,
+    focus: Handle,
+    capture: Handle,
+    menu_owner: Handle,
+    move_size: Handle,
+    caret: Handle,
+    caret_rect: Rect,
+}
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct BitmapInfo {
+    size: u32,
+    width: i32,
+    height: i32,
+    planes: u16,
+    bits: u16,
+    compression: u32,
+    image_size: u32,
+    x_ppm: i32,
+    y_ppm: i32,
+    color_used: u32,
+    important_colors: u32,
+    color_table: u32,
+}
+impl BitmapInfo {
+    fn rgb32(width: u32, height: u32) -> Self {
+        Self {
+            size: 40,
+            width: width as i32,
+            height: -(height as i32),
+            planes: 1,
+            bits: 32,
+            ..Self::default()
+        }
+    }
+}
+#[repr(C)]
+struct NotifyIcon {
+    size: u32,
+    hwnd: Handle,
+    id: u32,
+    flags: u32,
+    callback: u32,
+    icon: Handle,
+    tip: [u16; 128],
+    state: u32,
+    state_mask: u32,
+    info: [u16; 256],
+    timeout: u32,
+    info_title: [u16; 64],
+    info_flags: u32,
+    guid: [u8; 16],
+    balloon_icon: Handle,
+}
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn SetProcessDpiAwarenessContext(context: isize) -> Bool;
+    fn RegisterClassW(class: *const WinClass) -> u16;
+    fn CreateWindowExW(
+        ex_style: u32,
+        class: *const u16,
+        title: *const u16,
+        style: u32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        parent: Handle,
+        menu: Handle,
+        instance: Handle,
+        param: *mut c_void,
+    ) -> Handle;
+    fn DefWindowProcW(hwnd: Handle, msg: u32, wp: usize, lp: isize) -> Lresult;
+    fn DestroyWindow(hwnd: Handle) -> Bool;
+    fn PeekMessageW(msg: *mut Message, hwnd: Handle, min: u32, max: u32, remove: u32) -> Bool;
+    fn TranslateMessage(msg: *const Message) -> Bool;
+    fn DispatchMessageW(msg: *const Message) -> Lresult;
+    fn PostMessageW(hwnd: Handle, msg: u32, wp: usize, lp: isize) -> Bool;
+    fn RegisterHotKey(hwnd: Handle, id: i32, modifiers: u32, key: u32) -> Bool;
+    fn UnregisterHotKey(hwnd: Handle, id: i32) -> Bool;
+    fn RegisterWindowMessageW(name: *const u16) -> u32;
+    fn GetForegroundWindow() -> Handle;
+    fn GetWindowThreadProcessId(hwnd: Handle, pid: *mut u32) -> u32;
+    fn GetGUIThreadInfo(thread: u32, info: *mut GuiThreadInfo) -> Bool;
+    fn IsWindowVisible(hwnd: Handle) -> Bool;
+    fn IsIconic(hwnd: Handle) -> Bool;
+    fn IsHungAppWindow(hwnd: Handle) -> Bool;
+    fn GetWindow(hwnd: Handle, command: u32) -> Handle;
+    fn GetClassNameW(hwnd: Handle, name: *mut u16, count: i32) -> i32;
+    fn GetWindowTextW(hwnd: Handle, text: *mut u16, count: i32) -> i32;
+    fn GetClientRect(hwnd: Handle, rect: *mut Rect) -> Bool;
+    fn ClientToScreen(hwnd: Handle, pt: *mut Point) -> Bool;
+    fn GetCursorPos(pt: *mut Point) -> Bool;
+    fn GetDC(hwnd: Handle) -> Handle;
+    fn ReleaseDC(hwnd: Handle, dc: Handle) -> i32;
+    fn PrintWindow(hwnd: Handle, dc: Handle, flags: u32) -> Bool;
+    fn SetWindowDisplayAffinity(hwnd: Handle, affinity: u32) -> Bool;
+    fn ShowWindow(hwnd: Handle, how: i32) -> Bool;
+    fn SetLayeredWindowAttributes(hwnd: Handle, key: u32, alpha: u8, flags: u32) -> Bool;
+    fn SetWindowPos(
+        hwnd: Handle,
+        after: Handle,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        flags: u32,
+    ) -> Bool;
+    fn SetWindowLongPtrW(hwnd: Handle, index: i32, value: isize) -> isize;
+    fn GetWindowLongPtrW(hwnd: Handle, index: i32) -> isize;
+    fn BeginPaint(hwnd: Handle, paint: *mut Paint) -> Handle;
+    fn EndPaint(hwnd: Handle, paint: *const Paint) -> Bool;
+    fn InvalidateRect(hwnd: Handle, rect: *const Rect, erase: Bool) -> Bool;
+    fn UpdateWindow(hwnd: Handle) -> Bool;
+    fn LoadImageW(
+        instance: Handle,
+        name: *const u16,
+        kind: u32,
+        width: i32,
+        height: i32,
+        flags: u32,
+    ) -> Handle;
+    fn GetSystemMetrics(index: i32) -> i32;
+    fn LoadIconW(instance: Handle, name: *const u16) -> Handle;
+    fn CreatePopupMenu() -> Handle;
+    fn AppendMenuW(menu: Handle, flags: u32, id: usize, text: *const u16) -> Bool;
+    fn TrackPopupMenu(
+        menu: Handle,
+        flags: u32,
+        x: i32,
+        y: i32,
+        reserved: i32,
+        hwnd: Handle,
+        rect: *const Rect,
+    ) -> i32;
+    fn DestroyMenu(menu: Handle) -> Bool;
+    fn SetForegroundWindow(hwnd: Handle) -> Bool;
+}
+#[link(name = "gdi32")]
+unsafe extern "system" {
+    fn CreateCompatibleDC(dc: Handle) -> Handle;
+    fn DeleteDC(dc: Handle) -> Bool;
+    fn CreateDIBSection(
+        dc: Handle,
+        info: *const BitmapInfo,
+        usage: u32,
+        bits: *mut *mut u8,
+        section: Handle,
+        offset: u32,
+    ) -> Handle;
+    fn SelectObject(dc: Handle, object: Handle) -> Handle;
+    fn DeleteObject(object: Handle) -> Bool;
+    fn GdiFlush() -> Bool;
+    fn SetDIBitsToDevice(
+        dc: Handle,
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+        source_x: i32,
+        source_y: i32,
+        start: u32,
+        lines: u32,
+        bits: *const u8,
+        info: *const BitmapInfo,
+        usage: u32,
+    ) -> i32;
+}
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetModuleHandleW(name: *const u16) -> Handle;
+    fn OpenProcess(access: u32, inherit: Bool, pid: u32) -> Handle;
+    fn QueryFullProcessImageNameW(
+        process: Handle,
+        flags: u32,
+        path: *mut u16,
+        size: *mut u32,
+    ) -> Bool;
+    fn CloseHandle(h: Handle) -> Bool;
+    fn GetCurrentProcessId() -> u32;
+}
+#[link(name = "shell32")]
+unsafe extern "system" {
+    fn Shell_NotifyIconW(message: u32, data: *mut NotifyIcon) -> Bool;
+}
+
+const WM_TRAY: u32 = 0x8001;
+const WM_USER_ACTION: u32 = 0x8002;
+const TOGGLE: usize = 1;
+const GENERIC: usize = 2;
+const QUIT: usize = 3;
+const MENU_CLOSED: usize = 4;
+const WEB: usize = 5;
+const HOTKEY_MODIFIERS: u32 = 0x4000 | 0x0001 | 0x0002;
+const GWLP_USERDATA: i32 = -21;
+const MF_CHECKED: u32 = 0x0008;
+const COLOR_ENABLED: isize = 1;
+const TARGET_SELECTED: isize = 2;
+const MODEL_FIRST: usize = 20;
+const FADE_FIRST: usize = 30;
+const DEVICE_FIRST: usize = 100;
+const HWND_TOPMOST: Handle = -1;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct View {
+    pub hwnd: isize,
+    pub pid: u32,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub title: String,
+    pub kind: ReaderKind,
+}
+#[derive(Clone, Debug)]
+pub struct Frame {
+    pub width: u32,
+    pub height: u32,
+    pub rgb: Vec<u8>,
+}
+#[derive(Default)]
+pub struct Events {
+    pub menu_closed: bool,
+    pub toggle_web: bool,
+    pub model: Option<Model>,
+    pub fade: Option<FadeTime>,
+    pub device: Option<crate::gpu::Choice>,
+    pub quit: bool,
+    pub toggle: bool,
+    pub generic: bool,
+}
+
+struct Surface {
+    info: BitmapInfo,
+    bgra: Vec<u8>,
+}
+impl Surface {
+    fn new() -> Self {
+        Self {
+            info: BitmapInfo::default(),
+            bgra: Vec::new(),
+        }
+    }
+}
+struct CaptureBitmap {
+    dc: Handle,
+    bitmap: Handle,
+    previous: Handle,
+    bits: *mut u8,
+    w: u32,
+    h: u32,
+}
+impl CaptureBitmap {
+    unsafe fn new(hwnd: Handle, w: u32, h: u32) -> Option<Self> {
+        let target = unsafe { GetDC(hwnd) };
+        if target == 0 {
+            return None;
+        }
+        let dc = unsafe { CreateCompatibleDC(target) };
+        let mut bits = null_mut();
+        let bitmap =
+            unsafe { CreateDIBSection(target, &BitmapInfo::rgb32(w, h), 0, &mut bits, 0, 0) };
+        unsafe {
+            ReleaseDC(hwnd, target);
+        }
+        if dc == 0 || bitmap == 0 || bits.is_null() {
+            if dc != 0 {
+                unsafe {
+                    DeleteDC(dc);
+                }
+            }
+            if bitmap != 0 {
+                unsafe {
+                    DeleteObject(bitmap);
+                }
+            }
+            return None;
+        }
+        let previous = unsafe { SelectObject(dc, bitmap) };
+        if previous == 0 || previous == -1 {
+            unsafe {
+                DeleteDC(dc);
+                DeleteObject(bitmap);
+            }
+            return None;
+        }
+        Some(Self {
+            dc,
+            bitmap,
+            previous,
+            bits,
+            w,
+            h,
+        })
+    }
+}
+impl Drop for CaptureBitmap {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.previous);
+            DeleteObject(self.bitmap);
+            DeleteDC(self.dc);
+        }
+    }
+}
+
+fn utf16(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(Some(0)).collect()
+}
+fn write_wide(buffer: &mut [u16], text: &str) {
+    let available = buffer.len().saturating_sub(1);
+    for (slot, ch) in buffer.iter_mut().take(available).zip(text.encode_utf16()) {
+        *slot = ch;
+    }
+}
+
+unsafe extern "system" fn overlay_proc(hwnd: Handle, msg: u32, wp: usize, lp: isize) -> Lresult {
+    unsafe {
+        match msg {
+            0x0084 => -1, // WM_NCHITTEST / HTTRANSPARENT
+            0x0021 => 3,  // WM_MOUSEACTIVATE / MA_NOACTIVATE
+            0x0014 => 1,  // WM_ERASEBKGND: the presented bitmap covers the client
+            0x000f => {
+                let mut paint: Paint = zeroed();
+                let dc = BeginPaint(hwnd, &mut paint);
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Surface;
+                if let Some(surface) = ptr.as_ref() {
+                    let info = &surface.info;
+                    let h = info.height.unsigned_abs();
+                    if !surface.bgra.is_empty() {
+                        SetDIBitsToDevice(
+                            dc,
+                            0,
+                            0,
+                            info.width as u32,
+                            h,
+                            0,
+                            0,
+                            0,
+                            h,
+                            surface.bgra.as_ptr(),
+                            info,
+                            0,
+                        );
+                    }
+                }
+                EndPaint(hwnd, &paint);
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+}
+struct TrayState {
+    fade: FadeTime,
+    web: bool,
+    model: Model,
+    has_int8: bool,
+    overlay: Handle,
+    flags: isize,
+    devices: Vec<crate::gpu::Choice>,
+    selected: usize,
+    status: String,
+}
+fn tray_menu(state: &TrayState) -> Handle {
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu != 0 {
+            let checked = |bit| {
+                if state.flags & bit != 0 {
+                    MF_CHECKED
+                } else {
+                    0
+                }
+            };
+            AppendMenuW(menu, 1, 0, utf16(&state.status).as_ptr());
+            AppendMenuW(
+                menu,
+                checked(COLOR_ENABLED),
+                TOGGLE,
+                utf16("自動着色\tCtrl+Alt+C").as_ptr(),
+            );
+            AppendMenuW(
+                menu,
+                checked(TARGET_SELECTED),
+                GENERIC,
+                utf16("直前のウィンドウを対象にする").as_ptr(),
+            );
+            AppendMenuW(menu, 0x800, 0, null());
+            let devices = CreatePopupMenu();
+            if devices != 0 {
+                for (i, device) in state.devices.iter().enumerate() {
+                    let check = if i == state.selected { MF_CHECKED } else { 0 };
+                    AppendMenuW(
+                        devices,
+                        check,
+                        DEVICE_FIRST + i,
+                        utf16(&device.name.replace('&', "&&")).as_ptr(),
+                    );
+                }
+                AppendMenuW(menu, 0x10, devices as usize, utf16("推論デバイス").as_ptr());
+            }
+            let models = CreatePopupMenu();
+            if models != 0 {
+                for (i, m) in Model::ALL.iter().enumerate() {
+                    let missing = *m == Model::Int8 && !state.has_int8;
+                    let name = if missing {
+                        format!("{}（未導入）", m.name())
+                    } else {
+                        m.name().into()
+                    };
+                    let flags = if missing {
+                        1
+                    } else if *m == state.model {
+                        MF_CHECKED
+                    } else {
+                        0
+                    };
+                    AppendMenuW(models, flags, MODEL_FIRST + i, utf16(&name).as_ptr());
+                }
+                AppendMenuW(menu, 0x10, models as usize, utf16("着色モデル").as_ptr());
+            }
+            let fades = CreatePopupMenu();
+            if fades != 0 {
+                for (i, fade) in FadeTime::ALL.into_iter().enumerate() {
+                    let flags = if state.fade == fade { MF_CHECKED } else { 0 };
+                    AppendMenuW(fades, flags, FADE_FIRST + i, utf16(&fade.label()).as_ptr());
+                }
+                AppendMenuW(menu, 0x10, fades as usize, utf16("フェード時間").as_ptr());
+            }
+            AppendMenuW(
+                menu,
+                if state.web { MF_CHECKED } else { 0 },
+                WEB,
+                utf16("ブラウザの白黒ページを着色").as_ptr(),
+            );
+            AppendMenuW(menu, 0, QUIT, utf16("終了").as_ptr());
+        }
+        menu
+    }
+}
+unsafe extern "system" fn tray_proc(hwnd: Handle, msg: u32, wp: usize, lp: isize) -> Lresult {
+    unsafe {
+        match msg {
+            WM_TRAY if lp as u32 == 0x0202 => {
+                // WM_LBUTTONUP
+                PostMessageW(hwnd, WM_USER_ACTION, TOGGLE, 0);
+                0
+            }
+            WM_TRAY if lp as u32 == 0x0205 => {
+                // WM_RBUTTONUP
+                let mut pt = Point::default();
+                GetCursorPos(&mut pt);
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const TrayState;
+                let Some(state) = ptr.as_ref() else { return 0 };
+                let menu = tray_menu(state);
+                if menu != 0 {
+                    // TrackPopupMenu runs a nested message loop. Hide the topmost
+                    // layer now, before tracking of the foreground reader pauses.
+                    ShowWindow(state.overlay, 0);
+                    SetForegroundWindow(hwnd);
+                    let command =
+                        TrackPopupMenu(menu, 0x0100 | 0x0002, pt.x, pt.y, 0, hwnd, null());
+                    DestroyMenu(menu);
+                    PostMessageW(hwnd, WM_USER_ACTION, MENU_CLOSED, 0);
+                    PostMessageW(hwnd, 0, 0, 0);
+                    if command > 0 {
+                        PostMessageW(hwnd, WM_USER_ACTION, command as usize, 0);
+                    }
+                }
+                0
+            }
+            0x0010 => {
+                PostMessageW(hwnd, WM_USER_ACTION, QUIT, 0);
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+}
+fn class_and_window(
+    name: &str,
+    proc_: WndProc,
+    style: u32,
+    ex_style: u32,
+) -> Result<Handle, String> {
+    let name = utf16(name);
+    unsafe {
+        let instance = GetModuleHandleW(null());
+        let class = WinClass {
+            style: 0,
+            proc_: Some(proc_),
+            class_extra: 0,
+            window_extra: 0,
+            instance,
+            icon: 0,
+            cursor: 0,
+            brush: 0,
+            menu: null(),
+            name: name.as_ptr(),
+        };
+        RegisterClassW(&class);
+        let hwnd = CreateWindowExW(
+            ex_style,
+            name.as_ptr(),
+            name.as_ptr(),
+            style,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            instance,
+            null_mut(),
+        );
+        if hwnd == 0 {
+            Err(std::io::Error::last_os_error().to_string())
+        } else {
+            Ok(hwnd)
+        }
+    }
+}
+
+pub struct Platform {
+    menu: Box<TrayState>,
+    tray: Handle,
+    overlay: Handle,
+    surface: Box<Surface>,
+    taskbar_created: u32,
+    capture_buffer: RefCell<Option<CaptureBitmap>>,
+    generic: Option<(Handle, u32)>,
+    wgc: RefCell<Option<wgc::Source>>,
+    last_external: Handle,
+    identity: RefCell<Option<(u32, ReaderKind)>>,
+}
+impl Platform {
+    pub fn new(
+        compare_display: bool,
+        saved: &str,
+        model: Model,
+        has_int8: bool,
+        web: bool,
+        fade: FadeTime,
+    ) -> Result<Self, String> {
+        unsafe {
+            SetProcessDpiAwarenessContext(-4);
+        } // per-monitor aware v2
+        let tray = class_and_window("ComiColorMate.Tray", tray_proc, 0x80000000, 0x80)?;
+        let overlay = match class_and_window(
+            "ComiColorMate.Color",
+            overlay_proc,
+            0x80000000 | 0x08000000, // WS_POPUP | WS_DISABLED: never an input target
+            0x08000000 | 0x00080000 | 0x80 | 0x20,
+        ) {
+            Ok(hwnd) => hwnd,
+            Err(error) => {
+                unsafe {
+                    DestroyWindow(tray);
+                }
+                return Err(error);
+            }
+        };
+        let devices = crate::gpu::choices();
+        let selected = devices.iter().position(|d| d.key == saved).unwrap_or(0);
+        let mut platform = Self {
+            menu: Box::new(TrayState {
+                fade,
+                model,
+                has_int8,
+                web,
+                overlay,
+                flags: COLOR_ENABLED,
+                devices,
+                selected,
+                status: "待機中（リーダーを前面に）".into(),
+            }),
+            tray,
+            overlay,
+            surface: Box::new(Surface::new()),
+            taskbar_created: unsafe { RegisterWindowMessageW(utf16("TaskbarCreated").as_ptr()) },
+            capture_buffer: RefCell::new(None),
+            wgc: RefCell::new(None),
+            generic: None,
+            last_external: 0,
+            identity: RefCell::new(None),
+        };
+        unsafe {
+            SetWindowLongPtrW(
+                tray,
+                GWLP_USERDATA,
+                (&*platform.menu as *const TrayState) as isize,
+            );
+            SetWindowLongPtrW(
+                overlay,
+                GWLP_USERDATA,
+                (&mut *platform.surface as *mut Surface) as isize,
+            );
+            if !compare_display {
+                SetWindowDisplayAffinity(overlay, 0x11);
+            }
+            SetLayeredWindowAttributes(overlay, 0, 0, 2);
+            RegisterHotKey(tray, TOGGLE as i32, HOTKEY_MODIFIERS, 'C' as u32);
+            RegisterHotKey(tray, GENERIC as i32, HOTKEY_MODIFIERS | 0x0004, 'C' as u32);
+        }
+        platform.add_icon();
+        Ok(platform)
+    }
+    fn icon(&self) -> NotifyIcon {
+        let mut data: NotifyIcon = unsafe { zeroed() };
+        data.size = size_of::<NotifyIcon>() as u32;
+        data.hwnd = self.tray;
+        data.id = 1;
+        data
+    }
+    pub fn web(&self) -> bool {
+        self.menu.web
+    }
+    pub fn set_web(&mut self, on: bool) {
+        self.menu.web = on;
+    }
+    pub fn fade_time(&self) -> FadeTime {
+        self.menu.fade
+    }
+    pub fn set_fade_time(&mut self, fade: FadeTime) {
+        self.menu.fade = fade;
+    }
+    pub fn model(&self) -> Model {
+        self.menu.model
+    }
+    pub fn select_model(&mut self, model: Model) {
+        self.menu.model = model;
+    }
+    pub fn device(&self) -> &crate::gpu::Choice {
+        &self.menu.devices[self.menu.selected]
+    }
+    pub fn select_device(&mut self, key: &str) {
+        if let Some(index) = self.menu.devices.iter().position(|d| d.key == key) {
+            self.menu.selected = index;
+        }
+    }
+    pub fn status(&mut self, text: &str) {
+        if self.menu.status == text {
+            return;
+        }
+        self.menu.status = text.into();
+        let mut icon = self.icon();
+        icon.flags = 4;
+        write_wide(&mut icon.tip, &format!("ComiColorMate ｜ {text}"));
+        unsafe {
+            Shell_NotifyIconW(1, &mut icon);
+        }
+    }
+    fn add_icon(&self) {
+        let mut data = self.icon();
+        data.flags = 1 | 2 | 4;
+        data.callback = WM_TRAY;
+        data.icon = unsafe {
+            // Choose the small icon at the shell's size. LR_SHARED keeps it available
+            // when Explorer restarts and asks applications to register again.
+            let bundled = LoadImageW(
+                GetModuleHandleW(null()),
+                102usize as *const u16,
+                1,
+                GetSystemMetrics(49),
+                GetSystemMetrics(50),
+                0x8000,
+            );
+            if bundled != 0 {
+                bundled
+            } else {
+                LoadIconW(0, 32512usize as *const u16)
+            }
+        };
+        write_wide(
+            &mut data.tip,
+            "ComiColorMate ｜ 左クリックで着色切替・右クリックで設定",
+        );
+        unsafe {
+            Shell_NotifyIconW(0, &mut data);
+        }
+    }
+    pub fn notify(&self, message: &str) {
+        let mut data = self.icon();
+        data.flags = 0x10;
+        data.info_flags = 1;
+        write_wide(&mut data.info_title, "ComiColorMate");
+        write_wide(&mut data.info, message);
+        unsafe {
+            Shell_NotifyIconW(1, &mut data);
+        }
+    }
+    pub fn poll(&mut self, enabled: bool) -> Events {
+        let foreground = unsafe { GetForegroundWindow() };
+        if foreground != 0 && foreground != self.tray && foreground != self.overlay {
+            let mut class = [0u16; 64];
+            let len = unsafe { GetClassNameW(foreground, class.as_mut_ptr(), class.len() as i32) };
+            let class = String::from_utf16_lossy(&class[..len.max(0) as usize]);
+            if !matches!(
+                class.as_str(),
+                "Shell_TrayWnd"
+                    | "Shell_SecondaryTrayWnd"
+                    | "NotifyIconOverflowWindow"
+                    | "TopLevelWindowForOverflowXamlIsland"
+                    | "#32768"
+            ) {
+                self.last_external = foreground;
+            }
+        }
+        let selected = self.generic.is_some_and(|(hwnd, pid)| {
+            let mut current_pid = 0;
+            unsafe { GetWindowThreadProcessId(hwnd, &mut current_pid) };
+            hwnd == self.last_external && current_pid == pid
+        });
+        let flags = isize::from(enabled) * COLOR_ENABLED | isize::from(selected) * TARGET_SELECTED;
+        self.menu.flags = flags;
+        let mut events = Events::default();
+        let mut msg: Message = unsafe { zeroed() };
+        while unsafe { PeekMessageW(&mut msg, 0, 0, 0, 1) } != 0 {
+            if msg.msg == 0x0012 {
+                events.quit = true;
+                continue;
+            }
+            if msg.hwnd == self.tray && (msg.msg == WM_USER_ACTION || msg.msg == 0x0312) {
+                match msg.wparam {
+                    QUIT => events.quit = true,
+                    WEB => events.toggle_web = !events.toggle_web,
+                    MENU_CLOSED => events.menu_closed = true,
+                    id if (FADE_FIRST..FADE_FIRST + FadeTime::ALL.len()).contains(&id) => {
+                        events.fade = Some(FadeTime::ALL[id - FADE_FIRST]);
+                    }
+                    TOGGLE => events.toggle = !events.toggle,
+                    GENERIC => events.generic = !events.generic,
+                    id if (MODEL_FIRST..MODEL_FIRST + Model::ALL.len()).contains(&id) => {
+                        let m = Model::ALL[id - MODEL_FIRST];
+                        if m != Model::Int8 || self.menu.has_int8 {
+                            events.model = Some(m);
+                        }
+                    }
+                    id if id >= DEVICE_FIRST => {
+                        events.device = self.menu.devices.get(id - DEVICE_FIRST).cloned()
+                    }
+                    _ => {}
+                }
+            } else if self.taskbar_created != 0 && msg.msg == self.taskbar_created {
+                self.add_icon();
+            } else {
+                unsafe {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        }
+        events
+    }
+    pub fn select_foreground(&mut self) {
+        let hwnd = self.last_external;
+        if hwnd == 0 {
+            return;
+        }
+        let mut pid = 0;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut pid);
+        }
+        if pid == 0 || pid == unsafe { GetCurrentProcessId() } {
+            return;
+        }
+        let target = (hwnd, pid);
+        self.generic = if self.generic == Some(target) {
+            None
+        } else {
+            Some(target)
+        };
+    }
+    fn reader_kind(&self, pid: u32) -> ReaderKind {
+        if let Some((previous, kind)) = *self.identity.borrow() {
+            if previous == pid {
+                return kind;
+            }
+        }
+        let process = unsafe { OpenProcess(0x1000, 0, pid) };
+        if process == 0 {
+            return ReaderKind::Other;
+        }
+        let mut path = [0u16; 1024];
+        let mut count = path.len() as u32;
+        let success =
+            unsafe { QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut count) };
+        unsafe {
+            CloseHandle(process);
+        }
+        let kind = if success == 0 {
+            ReaderKind::Other
+        } else {
+            String::from_utf16_lossy(&path[..count.min(path.len() as u32) as usize])
+                .rsplit(['\\', '/'])
+                .next()
+                .map(ReaderKind::from_exe)
+                .unwrap_or(ReaderKind::Other)
+        };
+        *self.identity.borrow_mut() = Some((pid, kind));
+        kind
+    }
+    pub fn view(&self) -> Option<View> {
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd == 0
+                || hwnd == self.tray
+                || hwnd == self.overlay
+                || IsWindowVisible(hwnd) == 0
+                || IsIconic(hwnd) != 0
+                || IsHungAppWindow(hwnd) != 0
+                || GetWindow(hwnd, 4) != 0
+            {
+                return None;
+            }
+            let mut pid = 0;
+            let thread = GetWindowThreadProcessId(hwnd, &mut pid);
+            let kind = self.reader_kind(pid);
+            if kind != ReaderKind::NeeView
+                && !(self.menu.web && kind.is_browser())
+                && self.generic != Some((hwnd, pid))
+            {
+                return None;
+            }
+            let mut gui: GuiThreadInfo = zeroed();
+            gui.size = size_of::<GuiThreadInfo>() as u32;
+            if GetGUIThreadInfo(thread, &mut gui) != 0 && gui.flags & 0x1e != 0 {
+                return None;
+            }
+            let mut rect = Rect::default();
+            let mut origin = Point::default();
+            if GetClientRect(hwnd, &mut rect) == 0 || ClientToScreen(hwnd, &mut origin) == 0 {
+                return None;
+            }
+            let w = rect.right - rect.left;
+            let h = rect.bottom - rect.top;
+            if w < 96 || h < 96 || w as i64 * h as i64 > 34_000_000 {
+                return None;
+            }
+            let mut title = [0u16; 1024];
+            let len = GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32);
+            Some(View {
+                hwnd,
+                pid,
+                x: origin.x,
+                y: origin.y,
+                width: w as u32,
+                height: h as u32,
+                title: String::from_utf16_lossy(&title[..len.max(0) as usize]),
+                kind,
+            })
+        }
+    }
+    pub fn tracking_stop_reason(&self, previous: &View) -> String {
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            let mut pid = 0;
+            let thread = GetWindowThreadProcessId(hwnd, &mut pid);
+            if hwnd != previous.hwnd {
+                return format!("foreground changed hwnd={hwnd:#x} pid={pid}");
+            }
+            let mut gui: GuiThreadInfo = zeroed();
+            gui.size = size_of::<GuiThreadInfo>() as u32;
+            GetGUIThreadInfo(thread, &mut gui);
+            format!(
+                "reader unavailable visible={} minimized={} hung={} gui={:#x}",
+                IsWindowVisible(hwnd),
+                IsIconic(hwnd),
+                IsHungAppWindow(hwnd),
+                gui.flags
+            )
+        }
+    }
+    pub fn suspend_capture(&self) {
+        self.wgc.borrow_mut().take();
+        self.capture_buffer.borrow_mut().take();
+    }
+    pub fn capture_name(&self) -> String {
+        self.wgc
+            .borrow()
+            .as_ref()
+            .map_or("none", wgc::Source::name)
+            .to_owned()
+    }
+    pub fn restart_page_capture(&self) {
+        // PrintWindow is synchronous and has no queued frame from the old page.
+        let mut source = self.wgc.borrow_mut();
+        if source.as_ref().is_some_and(wgc::Source::is_live) {
+            source.take();
+        }
+    }
+    pub fn poll_frame(&self, view: &View) -> Result<Option<Frame>, String> {
+        if self.view().as_ref() != Some(view) {
+            return Ok(None);
+        }
+        let mut current = self.wgc.borrow_mut();
+        if !current.as_ref().is_some_and(|source| source.matches(view)) {
+            *current = Some(wgc::Source::start(view));
+        }
+        if let Some(source) = current.as_mut() {
+            if let Some(result) = source.next(view) {
+                return result;
+            }
+        }
+        self.capture_gdi(view).map(Some)
+    }
+    fn capture_gdi(&self, view: &View) -> Result<Frame, String> {
+        if self.view().as_ref() != Some(view) {
+            return Err("対象画面が変わりました".into());
+        }
+        // Use a source-owned paint, not BitBlt from the desktop. Even if the
+        // overlay is opaque this buffer contains only the source application.
+        let mut buffer = self.capture_buffer.borrow_mut();
+        if buffer.as_ref().map(|b| (b.w, b.h)) != Some((view.width, view.height)) {
+            *buffer = unsafe { CaptureBitmap::new(view.hwnd, view.width, view.height) };
+        }
+        let b = buffer.as_mut().ok_or("画面取得用メモリを確保できません")?;
+        let count = (b.w * b.h) as usize;
+        unsafe {
+            // Clear before asking the target. A failed or empty paint cannot
+            // silently carry the previous book's pixels into a new capture.
+            std::ptr::write_bytes(b.bits, 0, count * 4);
+            if PrintWindow(view.hwnd, b.dc, 3) == 0 {
+                return Err("このウィンドウから画像を取得できません".into());
+            }
+            GdiFlush();
+            let raw = std::slice::from_raw_parts(b.bits, count * 4);
+            if !raw
+                .chunks_exact(4)
+                .step_by((count / 8192).max(1))
+                .any(|p| p[0] > 4 || p[1] > 4 || p[2] > 4)
+            {
+                return Err("ウィンドウから空の画像が返りました".into());
+            }
+            let mut rgb = Vec::with_capacity(count * 3);
+            for pixel in raw.chunks_exact(4) {
+                rgb.extend_from_slice(&[pixel[2], pixel[1], pixel[0]]);
+            }
+            Ok(Frame {
+                width: b.w,
+                height: b.h,
+                rgb,
+            })
+        }
+    }
+    pub fn present_region(
+        &mut self,
+        view: &View,
+        left: u32,
+        top: u32,
+        frame: &Frame,
+    ) -> Result<(), String> {
+        if frame.width == 0
+            || frame.height == 0
+            || left.saturating_add(frame.width) > view.width
+            || top.saturating_add(frame.height) > view.height
+            || frame.rgb.len() != frame.width as usize * frame.height as usize * 3
+        {
+            return Err("着色画像と表示範囲のサイズが一致しません".into());
+        }
+        if self.view().as_ref() != Some(view) {
+            self.hide();
+            return Err("対象画面が変わりました".into());
+        }
+        self.surface.info = BitmapInfo::rgb32(frame.width, frame.height);
+        self.surface.bgra.clear();
+        self.surface
+            .bgra
+            .reserve(frame.width as usize * frame.height as usize * 4);
+        for rgb in frame.rgb.chunks_exact(3) {
+            self.surface
+                .bgra
+                .extend_from_slice(&[rgb[2], rgb[1], rgb[0], 255]);
+        }
+        unsafe {
+            // The foreground check above prevents drawing atop an unrelated app.
+            self.set_opacity(0)?;
+            if GetForegroundWindow() != view.hwnd {
+                self.hide();
+                return Err("対象画面が変わりました".into());
+            }
+            if SetWindowPos(
+                self.overlay,
+                HWND_TOPMOST,
+                view.x + left as i32,
+                view.y + top as i32,
+                frame.width as i32,
+                frame.height as i32,
+                0x0010 | 0x0040 | 0x0200,
+            ) == 0
+            {
+                return Err(std::io::Error::last_os_error().to_string());
+            }
+            InvalidateRect(self.overlay, null(), 0);
+            UpdateWindow(self.overlay);
+        }
+        Ok(())
+    }
+    pub fn set_opacity(&self, alpha: u8) -> Result<(), String> {
+        if unsafe { SetLayeredWindowAttributes(self.overlay, 0, alpha, 2) } == 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        Ok(())
+    }
+    pub fn keep_above(&self, view: &View) {
+        unsafe {
+            if IsWindowVisible(self.overlay) == 0 || GetForegroundWindow() != view.hwnd {
+                return;
+            }
+            let mut prev = GetWindow(view.hwnd, 3); // GW_HWNDPREV
+            while prev != 0 {
+                if prev == self.overlay {
+                    return;
+                }
+                prev = GetWindow(prev, 3);
+            }
+            SetWindowPos(
+                self.overlay,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                0x0200 | 0x0010 | 0x0003,
+            );
+        }
+    }
+    pub fn hide(&self) {
+        unsafe {
+            ShowWindow(self.overlay, 0);
+        }
+    }
+}
+impl Drop for Platform {
+    fn drop(&mut self) {
+        unsafe {
+            Shell_NotifyIconW(2, &mut self.icon());
+            UnregisterHotKey(self.tray, TOGGLE as i32);
+            UnregisterHotKey(self.tray, GENERIC as i32);
+            SetWindowLongPtrW(self.overlay, GWLP_USERDATA, 0);
+            DestroyWindow(self.overlay);
+            SetWindowLongPtrW(self.tray, GWLP_USERDATA, 0);
+            DestroyWindow(self.tray);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetMenuState(menu: Handle, id: u32, flags: u32) -> u32;
+        fn GetSubMenu(menu: Handle, pos: i32) -> Handle;
+    }
+
+    #[test]
+    fn menu_shows_both_current_settings_independently() {
+        for state in 0..4 {
+            let menu = tray_menu(&TrayState {
+                fade: FadeTime::Standard,
+                model: Model::ColorUnet,
+                has_int8: true,
+                web: true,
+                overlay: 0,
+                flags: state,
+                devices: crate::gpu::choices(),
+                selected: 0,
+                status: String::new(),
+            });
+            assert_ne!(menu, 0);
+            for (item, bit) in [
+                (TOGGLE, COLOR_ENABLED),
+                (GENERIC, TARGET_SELECTED),
+                (QUIT, 0),
+            ] {
+                let flags = unsafe { GetMenuState(menu, item as u32, 0) };
+                assert_ne!(flags, u32::MAX);
+                assert_eq!(flags & MF_CHECKED != 0, state & bit != 0);
+            }
+            unsafe {
+                DestroyMenu(menu);
+            }
+        }
+    }
+    #[test]
+    fn native_menu_checks_only_the_selected_device() {
+        let keys = ["auto", "cpu", "first-gpu", "second-gpu"];
+        let mut state = TrayState {
+            fade: FadeTime::Standard,
+            model: Model::Int8,
+            has_int8: true,
+            web: true,
+            overlay: 0,
+            flags: COLOR_ENABLED,
+            devices: keys
+                .iter()
+                .map(|k| crate::gpu::Choice {
+                    key: k.to_string(),
+                    name: k.to_string(),
+                })
+                .collect(),
+            selected: 0,
+            status: "待機".into(),
+        };
+        for i in 0..keys.len() {
+            state.selected = i;
+            state.fade = FadeTime::ALL[i % FadeTime::ALL.len()];
+            let menu = tray_menu(&state);
+            let sub = unsafe { GetSubMenu(menu, 4) };
+            assert_ne!(sub, 0);
+            let fades = unsafe { GetSubMenu(menu, 6) };
+            assert_ne!(fades, 0);
+            for (j, fade) in FadeTime::ALL.into_iter().enumerate() {
+                let flags = unsafe { GetMenuState(fades, (FADE_FIRST + j) as u32, 0) };
+                assert_ne!(flags, u32::MAX);
+                assert_eq!(flags & MF_CHECKED != 0, fade == state.fade);
+            }
+            let models = unsafe { GetSubMenu(menu, 5) };
+            for (j, m) in Model::ALL.iter().enumerate() {
+                let flags = unsafe { GetMenuState(models, (MODEL_FIRST + j) as u32, 0) };
+                assert_ne!(flags, u32::MAX);
+                assert_eq!(flags & MF_CHECKED != 0, *m == state.model);
+            }
+            for j in 0..keys.len() {
+                let flags = unsafe { GetMenuState(sub, (DEVICE_FIRST + j) as u32, 0) };
+                assert_ne!(flags, u32::MAX);
+                assert_eq!(flags & MF_CHECKED != 0, i == j);
+            }
+            unsafe {
+                DestroyMenu(menu);
+            }
+        }
+    }
+}
