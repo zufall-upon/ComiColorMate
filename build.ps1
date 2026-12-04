@@ -56,6 +56,7 @@ $hookDir = Join-Path $assets 'neeview'
 [void][IO.Directory]::CreateDirectory($hookDir)
 Copy-Item -LiteralPath (Join-Path $root 'tools/neeview/OnBookLoaded.nvjs') -Destination $hookDir -Force
 Copy-Item -LiteralPath (Join-Path $root 'third-party/Rust-NOTICES.txt') -Destination (Join-Path $assets 'licenses') -Force
+Copy-Item -LiteralPath (Join-Path $root 'LICENSE') -Destination (Join-Path $assets 'licenses/ComiColorMate-MIT.txt') -Force
 
 Push-Location $root
 try {
@@ -70,7 +71,7 @@ try {
         $check = Start-Process -FilePath $testExe -ArgumentList '--prepare-only' -Wait -PassThru
         if ($check.ExitCode -ne 0) { throw "Embedded resource extraction failed ($($check.ExitCode))" }
         $embedded = Join-Path $temp 'ComiColorMate-data/runtime-0.1'
-        foreach ($file in ($required + @('neeview/OnBookLoaded.nvjs','licenses/Rust-NOTICES.txt'))) {
+        foreach ($file in ($required + @('neeview/OnBookLoaded.nvjs','licenses/Rust-NOTICES.txt','licenses/ComiColorMate-MIT.txt'))) {
             if (-not (Test-Path -LiteralPath (Join-Path $embedded $file) -PathType Leaf)) { throw "Missing embedded asset: $file" }
         }
         [void][IO.Directory]::CreateDirectory($dist)

@@ -108,3 +108,9 @@ rustup target add x86_64-pc-windows-msvc
 初回は `tools\models.ps1` がモデル・DLLを取得し、SHA-256を照合します。配布ZIPの `ComiColorMate.exe` を `build.ps1` と同じ場所に置いておけば、そこから同梱資材を展開できます。Cargoの依存パッケージを初めて取得する場合はネット接続が必要です。ロックファイルに固定した依存関係でビルドし、`--prepare-only` で同梱リソースの展開を検査します。完成した単体EXEは `dist\ComiColorMate.exe` にあります。外部資材を再取得・検証するには `.\build.ps1 -RefreshAssets` を使います。
 
 Rustと関連ライブラリの表記は `third-party\Rust-NOTICES.txt` にあります。モデル、ONNX Runtime、DirectML、Visual C++ランタイムを含む全表記は起動後の `ComiColorMate-data\runtime-0.1\licenses\` で確認できます。
+
+## ライセンス
+
+ComiColorMateの自作コードはMITライセンスです。著作権表示とライセンス本文を添えて、利用・改変・再配布できます。[MITライセンス全文](LICENSE)
+
+モデルと外部ライブラリには各配布元の条件が適用されます。SanaのONNXモデルはApache-2.0で、導入先に配布元とグラフの変更内容を記載した `sana-NOTICE.txt` が入ります。作例画像の出典は「着色の例」に記載しています。[Sanaモデルの表記](tools/sana-NOTICE.txt)
