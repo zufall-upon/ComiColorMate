@@ -1,0 +1,37 @@
+# Run build.ps1 first. Package only the standard runtime and reader documentation.
+[CmdletBinding()]
+param([string]$OutputDirectory = (Join-Path $PSScriptRoot '..\dist'))
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$exe = Get-Item -LiteralPath (Join-Path $root 'dist\ComiColorMate.exe')
+$version = $exe.VersionInfo.FileVersion
+$null = [IO.Directory]::CreateDirectory($OutputDirectory)
+$destination = Join-Path $OutputDirectory "ComiColorMate-v$version-windows-x64.zip"
+$temp = "$destination.$([guid]::NewGuid().ToString('N')).tmp"
+$files = [ordered]@{'ComiColorMate.exe' = $exe.FullName}
+foreach ($relative in @('README.md', 'LICENSE', 'tools/install-sana.ps1', 'tools/sana-directml.json', 'tools/sana-NOTICE.txt', 'third-party/Rust-NOTICES.txt')) {
+    $files[$relative] = Join-Path $root $relative
+}
+foreach ($guide in (Get-ChildItem -LiteralPath $root -File -Filter '*.html')) {
+    $files[$guide.Name] = $guide.FullName
+}
+foreach ($image in (Get-ChildItem -LiteralPath (Join-Path $root 'docs') -File)) {
+    if ($image.Extension -in @('.jpg', '.png')) { $files['docs/' + $image.Name] = $image.FullName }
+}
+foreach ($notice in (Get-ChildItem -LiteralPath (Join-Path $root 'portable-assets\licenses') -File)) {
+    $files['licenses/' + $notice.Name] = $notice.FullName
+}
+try {
+    $archive = [IO.Compression.ZipFile]::Open($temp, [IO.Compression.ZipArchiveMode]::Create)
+    try {
+        foreach ($entry in $files.GetEnumerator()) {
+            $null = [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $entry.Value, $entry.Key, [IO.Compression.CompressionLevel]::Optimal)
+        }
+    } finally { $archive.Dispose() }
+    Move-Item -LiteralPath $temp -Destination $destination -Force
+} finally {
+    if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp }
+}
+Get-Item -LiteralPath $destination

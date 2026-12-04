@@ -2,9 +2,9 @@
 
 NeeView・Chrome・Edge・Firefoxで白黒漫画を開くと、元の明るさと線を生かした淡い色がつきます。Windows x64用のポータブルアプリです。着色は手元のPCで実行し、原本への書き込みはありません。
 
-**[Windows x64 ポータブル版 v0.2.0 をダウンロード](https://github.com/zufall-upon/ComiColorMate/releases/download/v0.2.0/ComiColorMate-v0.2.0-windows-x64.zip)**
+**[Windows x64 ポータブル版 v0.2.1 をダウンロード](https://github.com/zufall-upon/ComiColorMate/releases/download/v0.2.1/ComiColorMate-v0.2.1-windows-x64.zip)**
 
-標準のColorUNetとSana Manga Coloringを同梱しています。ZIPをすべて展開すると、どちらのモデルもオフラインで使えます。
+標準のColorUNetを同梱しています。ZIPを展開すればオフラインで読めます。Sana Manga Coloringは希望する場合だけ後から追加できます。
 
 ## 着色の例
 
@@ -23,7 +23,7 @@ NeeView・Chrome・Edge・Firefoxで白黒漫画を開くと、元の明るさ�
 ## 読み始める
 
 1. リリースのZIPを、書き込み可能なフォルダーに展開します。画像付きの操作案内は、同梱の `はじめに.html` で開けます。
-2. `ComiColorMate-data` をEXEの隣に置いたまま、EXEをダブルクリックします。初回に約152 MiBの標準モデルと実行用ファイルを追加で展開し、通知領域に常駐します。
+2. EXEをダブルクリックします。初回にEXEの隣の `ComiColorMate-data` に標準モデルと実行用ファイル（約152 MiB）を展開し、通知領域に常駐します。
 3. NeeViewまたは対応ブラウザを手前にして読みます。白黒ページが静止してから着色を開始します。NeeViewでColorUNetを選んでカラーの表紙や口絵を表示すると、その色を以後のページの参考にします。
 
 推論またはキャッシュの読み出しが終わると、選んだフェード時間（初期設定は0.375秒）をかけて、選んだ濃さまで色が浮かびます。ページをめくると前の色が消えます。トレイの右クリックメニューでは、有効な項目の左にチェックがつきます。
@@ -62,10 +62,10 @@ NeeView 46のイベントスクリプトを一度設定すると、作品の途�
 
 ### Sanaで彩度や配色を選ぶ
 
-Sana Manga Coloringは漫画用の拡散モデルです。ポータブルZIPにはDirectML対応のモデル（展開後約2.7 GB）が入っています。ソースからビルドする場合は、次のコマンドでビルド先にモデルを追加できます。スクリプトが取得したモデルとDirectML用に調整したグラフのSHA-256を照合します。
+Sana Manga Coloringは任意の追加モデルです。使いたい場合だけ、ZIPを展開したフォルダーでPowerShellを開き、次のコマンドを実行します。約2.7 GBをダウンロードし、モデルとDirectML対応グラフのSHA-256を照合します。
 
 ```powershell
-.\tools\install-sana.ps1 -Destination '.\dist\ComiColorMate-data\models\sana-4ce79a1-dml'
+.\tools\install-sana.ps1
 ```
 
 アプリを起動し直し、犬アイコンを右クリックして「着色モデル」→「Sana Manga Coloring」→「このモデルを使う」を選びます。同じメニューで **雰囲気・時間帯・光・彩度・配色** を指定できます。初期値は彩度「鮮やか」、ほかは「おまかせ」です。設定を変えたページはその組み合わせで着色し、以前の設定に戻すと対応するキャッシュを使えます。Sana全体で最近の32画面を保存します。
