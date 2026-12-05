@@ -8,8 +8,9 @@ import sys
 from time import monotonic
 
 
-HOME = Path(__file__).resolve().parent
-sys.path.insert(0, str(HOME))  # Embedded Python runs with an isolated module path.
+SCRIPT_DIR = Path(__file__).resolve().parent
+HOME = Path(os.environ.get("COMICOLORMATE_MOTION_HOME", SCRIPT_DIR))
+sys.path.insert(0, str(SCRIPT_DIR))  # Embedded Python runs with an isolated module path.
 # On Windows, ONNX Runtime writes some native diagnostics as UTF-16 to stderr.
 # Python diagnostics and all IPC messages below use explicit encodings.
 sys.stderr.reconfigure(encoding="utf-8", errors="backslashreplace")
@@ -54,7 +55,7 @@ def read_panel(stream):
         return ("LETTERS",)
     if re.fullmatch(rb"LETTERS\?\r?\n", header):
         return ("LETTERS?",)
-    match = re.fullmatch(rb"(PANEL|PAGE) (\d{1,5}) (\d{1,5})\r?\n", header)
+    match = re.fullmatch(rb"(PANEL|PAGE|PROBE) (\d{1,5}) (\d{1,5})\r?\n", header)
     if not match:
         raise ValueError("Invalid PANEL header")
     mode = match.group(1).decode("ascii")
@@ -68,27 +69,69 @@ def read_panel(stream):
     return mode, width, height, payload
 
 
-class PageLetters:
-    """Lettering detected on the GPU by the foreground thread (the only safe
-    user of the GPU) when the scan asks for it: after every panel has shown
-    its characters, so the reader sees motion at once."""
+def layout_once(device_id):
+    """Detects one page's lettering in layout_worker.py; see there."""
+    def detect(image, check):
+        import pickle
+        import struct
+        import subprocess
+        import threading
+        child = subprocess.Popen(
+            [sys.executable, "-B", "-u", str(SCRIPT_DIR / "layout_worker.py"), str(device_id)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=str(HOME),
+            creationflags=0x08000000)  # CREATE_NO_WINDOW; stderr is shared with this worker
+        box = {}
 
-    def __init__(self, make_detector):
-        self.make_detector = make_detector
-        self.detector = None
+        def talk():
+            try:
+                child.stdin.write(f"{image.width} {image.height}\n".encode("ascii") + image.tobytes())
+                child.stdin.close()
+                size, = struct.unpack("<Q", child.stdout.read(8))
+                box["found"] = pickle.loads(child.stdout.read(size))
+            except Exception as error:
+                box["error"] = error
+        talker = threading.Thread(target=talk, daemon=True)
+        talker.start()
+        try:
+            while talker.is_alive():
+                talker.join(0.1)
+                check()  # A page turn or a closed reader kills the child at once.
+        except BaseException:
+            child.kill()
+            child.wait()
+            raise
+        child.wait()
+        if "error" in box:
+            raise RuntimeError(f"lettering process failed: {box['error']}")
+        return box["found"]
+    return detect
+
+
+class PageLetters:
+    """Lettering detected on the GPU when the scan asks for it, after every
+    panel has shown its characters. One foreground user of the GPU at a time
+    keeps it fast; the detection runs in a child process (layout_once)."""
+
+    def __init__(self, detect):
+        self.detect = detect
         self.page_id, self.result, self.pending = 0, None, None
 
     def submit(self, page_id, image):
         self.page_id, self.result, self.pending = page_id, None, image
 
-    def run(self):
+    def run(self, check):
         if self.pending is None:
             return
         image, self.pending = self.pending, None
         start = monotonic()
-        if self.detector is None:
-            self.detector = self.make_detector()
-        self.result = self.detector.detect(image)
+        try:
+            self.result = self.detect(image, check)
+        except InterruptedError:
+            self.pending = image  # Asked again if the same page returns.
+            raise
+        except Exception as error:  # Lettering is optional; characters still move.
+            log("Letters error: " + " ".join(str(error).split())[:300])
+            self.result = {0: [], 1: [], 2: []}
         log(f"Letters page {self.page_id} {monotonic()-start:.2f}s "
             f"onomatopoeia={len(self.result[1])} bubbles={len(self.result[2])}")
 
@@ -97,7 +140,7 @@ class PageLetters:
 
     def wait(self, page_id, check):
         check()
-        self.run()
+        self.run(check)
         check()
         return self.ready(page_id)
 
@@ -167,7 +210,7 @@ def main():
     args = parser.parse_args()
     dlls = configure_dlls()  # Keep the DLL search locations registered.
     from dxgi import CancelEvent, find_adapter
-    from inference import Reader, Grounder, LayoutDetector, PeopleDetector, Segmenter
+    from inference import Reader, Grounder, LayoutDetector, PeopleDetector, Segmenter, Tagger
     from effects import sfx_cues
     import puppets
     from PIL import Image
@@ -185,12 +228,22 @@ def main():
             if reader is None:
                 reader = Reader(HOME / "qwen", index)
             return reader
+        # Expressions from a tagger trained on anime art (Qwen is the fallback),
+        # loaded with the first page that has faces.
+        tagger = None
+        has_tagger = all((HOME / "wd-tagger" / f).is_file() for f in ("model.onnx", "selected_tags.csv"))
+        def get_tagger():
+            nonlocal tagger
+            if tagger is None:
+                tagger = Tagger(HOME / "wd-tagger", index)
+            return tagger
         # Optional detectors for the first pass (panel scenes).
         folder = HOME / "koharu-layout"
         letters = None
         if (folder / "koharu-layout-highres-dml.onnx").is_file():
-            # Measured: a second process sharing the GPU slowed both to 15 s+.
-            letters = PageLetters(lambda: LayoutDetector(folder, index))
+            # The worker waits for the child, so only one of them uses the GPU at
+            # a time (sharing it concurrently slowed both to 15 s and more).
+            letters = PageLetters(layout_once(index))
         elif (folder / "koharu-layout-highres.onnx").is_file():
             letters = Letters(LayoutDetector(folder))  # CPU, in the background
         people = None
@@ -200,7 +253,8 @@ def main():
             people = PeopleDetector(HOME / "rtdetr")
         segmenter = Segmenter(HOME / "animeseg", index) if (HOME / "animeseg" / "isnetis.onnx").is_file() else None
         log(f"Scene detectors: lettering={'none' if letters is None else 'koharu-layout-highres ' + ('GPU' if isinstance(letters, PageLetters) else 'CPU background')} "
-            f"people={'rtdetr' if people else 'none'} silhouette={'anime-seg' if segmenter else 'none'}")
+            f"people={'rtdetr' if people else 'none'} silhouette={'anime-seg' if segmenter else 'none'} "
+            f"expressions={'wd-tagger' if has_tagger else 'qwen'}")
         emotion_prompt = ("What emotion does this manga character show? Answer with one word: "
                           "happy, angry, surprised, sad, or calm.")
         log(f"Qwen ready: PID={os.getpid()} GPU={adapter_name} LUID={args.luid:#x}")
@@ -229,6 +283,13 @@ def main():
                         rigs.append((kind, *fitted))
             return rigs, decals
 
+        def tagged(image, chars, width, height):
+            """Expressions of every visible face in one tagger batch."""
+            seen = [c for c in chars if c["seen"]]
+            scores = iter(get_tagger().scores([puppets.face_crop(image, c["face"], width, height) for c in seen],
+                                              puppets.TAG_NAMES, cancel.check))
+            return [puppets.expression(next(scores)) if c["seen"] else "calm" for c in chars]
+
         def emotions(image, chars, width, height):
             kinds = []
             for char in chars:
@@ -249,6 +310,16 @@ def main():
             start = monotonic()
             try:
                 cancel.check()
+                if mode == "PROBE":
+                    # Is this unknown program showing manga? Panels or a figure
+                    # with a face; documents and editors show neither.
+                    _, width, height, pixels = frame
+                    found = (people.detect(Image.frombytes("RGB", (width, height), pixels), lambda: None, threshold=.5)
+                             if people else None)
+                    counts = (len(found["frame"]), len(found["face"]), len(found["body"])) if found else (0, 0, 0)
+                    log(f"Probe {width}x{height} {monotonic()-start:.2f}s panels={counts[0]} faces={counts[1]} bodies={counts[2]}")
+                    respond("PROBE {} {} {}".format(*counts))
+                    continue
                 if mode == "PAGE":
                     _, width, height, pixels = frame
                     page = Image.frombytes("RGB", (width, height), pixels)
@@ -316,11 +387,14 @@ def main():
                                                        width, height)
                             if chars:
                                 silhouette = puppets.blur(segmenter.segment(image, cancel.check), 3)
-                                cached = (chars, None, silhouette)
+                                kinds = tagged(image, chars, width, height) if has_tagger else None
+                                cached = (chars, kinds, silhouette)
                         rigs_cache[panel] = cached
                     cached = rigs_cache[panel]
                     if mode == "FINAL":
-                        has_expressions = cached is not None and any(c["seen"] for c in cached[0])
+                        # With the tagger, FACES already carried the expressions.
+                        has_expressions = (cached is not None and cached[1] is None
+                                           and any(c["seen"] for c in cached[0]))
                         if cached is not None and cached[1] is None:
                             cached = rigs_cache[panel] = (cached[0], emotions(image, cached[0], width, height),
                                                           cached[2])

@@ -122,6 +122,39 @@ class SfxDetector:
         return found
 
 
+class Tagger:
+    """SmilingWolf wd-swinv2-tagger-v3 (Apache-2.0): Danbooru tags for anime
+    art, here for a character's expression and sweat. About 60 ms per face
+    on the GPU, batched per panel."""
+    SIZE = 448
+
+    def __init__(self, folder, device_id):
+        import csv
+        self.session = create_session(folder / "model.onnx", device_id)
+        self.name = self.session.get_inputs()[0].name
+        with open(folder / "selected_tags.csv", encoding="utf-8") as f:
+            self.tags = {row["name"]: i for i, row in enumerate(csv.DictReader(f))}
+
+    def _prepare(self, image):
+        width, height = image.size
+        side = max(width, height)
+        canvas = Image.new("RGB", (side, side), (255, 255, 255))
+        canvas.paste(image, ((side - width) // 2, (side - height) // 2))
+        pixels = np.asarray(canvas.resize((self.SIZE, self.SIZE), Image.Resampling.BICUBIC), np.float32)
+        return pixels[:, :, ::-1]  # BGR, 0-255
+
+    def scores(self, images, names, check):
+        """[{tag: probability}] for the given tag names, one dict per image."""
+        if not images:
+            return []
+        batch = np.ascontiguousarray(np.stack([self._prepare(i) for i in images]))
+        check()
+        probs = self.session.run(None, {self.name: batch})[0]
+        check()
+        wanted = [(n, self.tags[n]) for n in names if n in self.tags]
+        return [{n: float(row[i]) for n, i in wanted} for row in probs]
+
+
 class LayoutDetector:
     """Koharu Layout HighRes (RF-DETR Seg 2XL, Apache-2.0; LICENSE and NOTICE
     are next to the graphs): text, onomatopoeia, bubble and panel, with masks.

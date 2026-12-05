@@ -242,6 +242,9 @@ impl Reader {
             self.select_book(&v, now);
         }
         self.view = Some(v.clone());
+        if self.platform.probing(&v) && self.platform.probe_pending(v.hwnd) {
+            return; // The manga detector is looking at this window.
+        }
         if now >= self.next_capture {
             self.next_capture = now
                 + Duration::from_millis(
@@ -255,7 +258,27 @@ impl Reader {
                 Ok(Some(original)) => {
                     let (area, image, illustration) =
                         crate::browser::paper(&v, original, motion_allowed);
-                    if let Some(info) = scene::inspect(image.width, image.height, &image.rgb) {
+                    let info = scene::inspect(image.width, image.height, &image.rgb);
+                    if self.platform.probing(&v) {
+                        // An unknown program: only a page-sized, non-blank picture is
+                        // worth asking the manga detector about.
+                        let page_like = info.as_ref().is_some_and(|i| {
+                            !i.blank
+                                && u64::from(area.w) * u64::from(area.h) * 100
+                                    >= 35 * u64::from(v.width) * u64::from(v.height)
+                        });
+                        if page_like && self.qwen.adapter().is_some() {
+                            self.platform.start_probe(v.hwnd);
+                            self.qwen.probe(v.hwnd as u64, Arc::new(image));
+                        } else {
+                            self.platform.finish_probe(v.hwnd, false);
+                        }
+                        if self.candidate.is_some() {
+                            self.invalidate("probing");
+                        }
+                        return;
+                    }
+                    if let Some(info) = info {
                         let changed = self
                             .candidate
                             .as_ref()
@@ -505,6 +528,16 @@ impl Reader {
                 crate::qwen::Event::Panel(gen, cue) if gen == self.generation => {
                     if let Some(c) = &mut self.candidate {
                         c.waiting_cues.push(cue);
+                    }
+                }
+                crate::qwen::Event::Probe(id, manga) => {
+                    self.platform.finish_probe(id as isize, manga);
+                    crate::record(
+                        &self.log,
+                        &format!("probe hwnd={id:#x} {}", if manga { "manga: following" } else { "not manga" }),
+                    );
+                    if manga {
+                        self.next_capture = Instant::now();
                     }
                 }
                 crate::qwen::Event::Progress(gen, done, total) if gen == self.generation => {
@@ -853,7 +886,11 @@ impl Reader {
                 }
             }
             if events.generic {
-                self.platform.select_foreground();
+                if self.platform.select_foreground() {
+                    if let Err(e) = self.settings.save_setting("viewer_apps", &self.platform.viewer_setting()) {
+                        self.error(e, Instant::now());
+                    }
+                }
                 self.invalidate("manual target");
                 self.next_capture = Instant::now();
             }
@@ -927,6 +964,7 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
             .unwrap_or(crate::panel_motion::DEFAULT_PACE),
     );
     platform.set_packs(crate::installer::Pack::Motion.ready(data),has_sana);
+    platform.load_viewer_setting(&settings.setting("viewer_apps")?.unwrap_or_default());
     let mut profiles = Profiles::new(defaults);
     let initial = match platform.view() {
         Some(view) => profiles.select(&settings, view.kind, &view.title)?.unwrap_or(defaults),

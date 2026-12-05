@@ -9,6 +9,34 @@ from PIL import Image, ImageFilter
 CELL = 4
 EMOTIONS = ("happy", "angry", "surprised", "sad", "calm")
 
+# Danbooru tags read by the expression tagger, grouped by the motion they start.
+EXPRESSION_TAGS = {
+    "angry": ("angry", "anger_vein", "annoyed"),
+    "surprised": ("surprised", ":o", "scared"),
+    "nervous": ("sweatdrop", "sweat", "nervous", "nervous_sweating", "flying_sweatdrops"),
+    "happy": ("smile", ":d", "laughing", "grin"),
+    "sad": ("crying", "tears", "sad", "shaded_face"),
+}
+TAG_NAMES = tuple(t for group in EXPRESSION_TAGS.values() for t in group)
+# First match wins: a sweating smile is an awkward laugh, not plain joy.
+EXPRESSION_ORDER = (("angry", .35), ("surprised", .35), ("nervous", .4), ("happy", .45), ("sad", .45))
+
+
+def expression(scores):
+    """The motion for one face from its tag probabilities; calm when unsure."""
+    for kind, threshold in EXPRESSION_ORDER:
+        if max((scores.get(t, 0.) for t in EXPRESSION_TAGS[kind]), default=0.) >= threshold:
+            return kind
+    return "calm"
+
+
+def face_crop(image, face, width, height):
+    """The face with room for sweat and symbols beside it."""
+    fx0, fy0, fx1, fy1 = face
+    fw, fh = fx1 - fx0, fy1 - fy0
+    return image.crop((max(0, int(fx0 - .8 * fw)), max(0, int(fy0 - .6 * fh)),
+                       min(width, int(fx1 + .8 * fw)), min(height, int(fy1 + .8 * fh))))
+
 
 def _smooth(x):
     x = np.clip(x, 0, 1)

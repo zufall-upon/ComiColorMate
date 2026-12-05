@@ -22,6 +22,8 @@ pub enum Kind {
     Surprised,
     Angry,
     Sad,
+    /// Sweating: a small, quick fidget.
+    Nervous,
     /// A whole panel: characters and lettering animated together.
     Scene,
 }
@@ -36,6 +38,7 @@ impl Kind {
             Kind::Pop | Kind::Shake => 650,
             Kind::Hop => 700,
             Kind::Calm | Kind::Sad => 2800,
+            Kind::Nervous => 1500,
             Kind::Happy => 2000,
             Kind::Surprised | Kind::Angry => 1200,
             Kind::Scene => 0,
@@ -59,6 +62,7 @@ impl Kind {
             "surprised" => Self::Surprised,
             "angry" => Self::Angry,
             "sad" => Self::Sad,
+            "nervous" => Self::Nervous,
             "scene" => Self::Scene,
             _ => return None,
         })
@@ -192,7 +196,7 @@ impl Scene {
             match f.as_slice() {
                 ["P", kind, x, y, w, h, cols, rows, head, body, px, py, scale, delay] => {
                     let kind = Kind::parse(kind)?;
-                    if !matches!(kind, Kind::Calm | Kind::Happy | Kind::Surprised | Kind::Angry | Kind::Sad) {
+                    if !matches!(kind, Kind::Calm | Kind::Happy | Kind::Surprised | Kind::Angry | Kind::Sad | Kind::Nervous) {
                         return None;
                     }
                     scene.puppets.push(Puppet {
@@ -261,6 +265,7 @@ impl Effect {
             Kind::Surprised => "surprised",
             Kind::Angry => "angry",
             Kind::Sad => "sad",
+            Kind::Nervous => "nervous",
             Kind::Scene => "scene",
         }
     }

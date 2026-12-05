@@ -52,6 +52,12 @@ fn puppet_motion(kind: Kind, u: f32, k: f32) -> (f32, f32, f32) {
         ),
         // The head droops and recovers.
         Kind::Sad => (4f32.to_radians() * env, 0., 3. * k * env),
+        // A small, quick fidget with a tiny bob.
+        Kind::Nervous => (
+            1f32.to_radians() * (6. * TAU * u).sin() * env,
+            2. * k * (8. * TAU * u).sin() * env,
+            -1.5 * k * (2. * TAU * u).sin().abs(),
+        ),
         // An unhurried head tilt with a slight sway.
         _ => (3.5f32.to_radians() * wave, 1.5 * k * wave, -1.5 * k * wave.abs()),
     }
@@ -497,7 +503,8 @@ impl Patch {
                     Kind::Shake => (step * (TAU * 3. * t).sin(), 0.),
                     Kind::Nod => (-0.20 * (2. * v - 1.) * step, (1. - v) * step),
                     Kind::Glint => unreachable!(),
-                    Kind::Calm | Kind::Happy | Kind::Surprised | Kind::Angry | Kind::Sad | Kind::Scene => {
+                    Kind::Calm | Kind::Happy | Kind::Surprised | Kind::Angry | Kind::Sad | Kind::Nervous
+                    | Kind::Scene => {
                         (0., -step)
                     }
                 };

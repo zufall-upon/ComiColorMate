@@ -30,6 +30,8 @@ pub enum Event {
     Progress(u64, u32, u32),
     Complete(u64),
     Failed(u64, Option<u64>, String),
+    /// Whether an unknown program's window shows manga (id, verdict).
+    Probe(u64, bool),
 }
 
 struct Page {
@@ -44,6 +46,7 @@ struct State {
     revision: u64,
     generation: u64,
     pending: Option<Page>,
+    probe: Option<(u64, Arc<Frame>)>,
     closed: bool,
 }
 
@@ -63,6 +66,13 @@ impl Control {
     fn current(&self, revision: u64) -> bool {
         let state = self.state.lock().unwrap();
         !state.closed && state.revision == revision
+    }
+    /// Clears a cancellation left by a page turn before a probe; probes are short.
+    fn begin_probe(&self, revision: u64) -> bool {
+        let state = self.state.lock().unwrap();
+        !state.closed
+            && state.revision == revision
+            && unsafe { ResetEvent(HANDLE(self.cancel.as_raw_handle())).is_ok() }
     }
     fn begin_panel(&self, revision: u64, generation: u64) -> bool {
         let state = self.state.lock().unwrap();
@@ -130,6 +140,15 @@ impl Worker {
         }
     }
 
+    /// Asks the worker whether a frame shows manga; answered by Event::Probe.
+    pub fn probe(&self, id: u64, frame: Arc<Frame>) {
+        let mut state = self.control.state.lock().unwrap();
+        if state.adapter.is_some() {
+            state.probe = Some((id, frame));
+            self.control.changed.notify_one();
+        }
+    }
+
     pub fn invalidate(&self, generation: u64) {
         let mut state = self.control.state.lock().unwrap();
         state.generation = generation;
@@ -166,7 +185,7 @@ impl Session {
     fn launch(data: &Path, luid: u64, cancel: &str) -> Result<Self, String> {
         let home = data.join("qwen-motion");
         let exe = home.join("runtime/python.exe");
-        let script = home.join("worker.py");
+        let script = data.join("runtime-0.1/motion-worker/worker.py");
         if !exe.is_file() || !script.is_file() {
             return Err("ComiColorMate-data/qwen-motion にQwen実行ファイルがありません".into());
         }
@@ -202,6 +221,7 @@ impl Session {
             .arg("--cancel-event")
             .arg(cancel)
             .env("PYTHONIOENCODING", "utf-8")
+            .env("COMICOLORMATE_MOTION_HOME", &home)
             .current_dir(home)
             .creation_flags(CREATE_NO_WINDOW.0)
             .stdin(Stdio::piped())
@@ -310,6 +330,12 @@ impl Session {
             "CANCELLED" => Ok(false),
             other => Err(format!("Qwenの文字応答が不正です: {other}")),
         }
+    }
+    fn probe(&mut self, frame: &Frame) -> Result<(), String> {
+        writeln!(self.input, "PROBE {} {}", frame.width, frame.height)
+            .and_then(|_| self.input.write_all(&frame.rgb))
+            .and_then(|_| self.input.flush())
+            .map_err(|e| e.to_string())
     }
     fn page(&mut self, frame: &Frame) -> Result<(), String> {
         writeln!(self.input, "PAGE {} {}", frame.width, frame.height)
@@ -438,7 +464,14 @@ struct Plan {
 }
 
 /// Bump when the reply format or the motion pipeline changes.
-const MOTION_VARIANT: &str = "motion-v1";
+fn motion_variant(data: &Path) -> &'static str {
+    let tagger = data.join("qwen-motion/wd-tagger");
+    if tagger.join("model.onnx").is_file() && tagger.join("selected_tags.csv").is_file() {
+        "motion-v2-wd"
+    } else {
+        "motion-v2-qwen"
+    }
+}
 
 impl Plan {
     fn finished(&self) -> bool {
@@ -763,12 +796,13 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
     let mut revision = 0;
     let mut session = None;
     let mut cache = VecDeque::<Plan>::new();
+    let mut variant = motion_variant(data);
     // Finished plans persist across launches; the cache is optional.
     let database = data.join("ComiColorMate.sqlite3");
     let mut store = None;
     loop {
         let mut state = control.state.lock().unwrap();
-        while !state.closed && state.revision == revision && state.pending.is_none() {
+        while !state.closed && state.revision == revision && state.pending.is_none() && state.probe.is_none() {
             state = control.changed.wait(state).unwrap();
         }
         if state.closed {
@@ -778,8 +812,14 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
         let changed = revision != state.revision;
         revision = state.revision;
         let page = state.pending.take();
+        let probe = state.probe.take();
         drop(state);
-        if changed {
+        let current_variant = motion_variant(data);
+        if current_variant != variant {
+            cache.clear();
+            variant = current_variant;
+            session = None;
+        } else if changed {
             session = None;
         }
         let Some(adapter) = adapter else { continue };
@@ -793,6 +833,29 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                 );
                 Ok(fresh)
             };
+            if let Some((id, frame)) = probe {
+                if session.is_none() {
+                    session = Some(launch()?);
+                }
+                let worker = session.as_mut().unwrap();
+                if !worker.ready {
+                    let Some(reply) = worker.wait_for_reply(&control, revision, Duration::from_secs(180), None)? else {
+                        return Ok(());
+                    };
+                    if reply != "READY" {
+                        return Err("Qwenの起動応答が不正です".into());
+                    }
+                    worker.ready = true;
+                    crate::record(&log, &format!("Qwen 準備完了 luid={adapter:#x}"));
+                }
+                if control.begin_probe(revision) {
+                    worker.probe(&frame)?;
+                    let reply = worker.reply(&control, revision, Duration::from_secs(30))?;
+                    let manga = probe_verdict(&reply);
+                    crate::record(&log, &format!("probe id={id:#x} {reply} manga={manga}"));
+                    let _ = out.send(Event::Probe(id, manga));
+                }
+            }
             let Some(page) = page else {
                 // Warm the GPU while the reader opens a book. Cached pages can
                 // be delivered even before this process signals READY.
@@ -817,7 +880,7 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
             {
                 let mut plan = cache.remove(i).unwrap();
                 if plan.persisted {
-                    plan.persisted = store.as_ref().is_some_and(|s| s.touch_motion(&key, MOTION_VARIANT).unwrap_or(false));
+                    plan.persisted = store.as_ref().is_some_and(|s| s.touch_motion(&key, variant).unwrap_or(false));
                 }
                 crate::record(
                     &log,
@@ -832,7 +895,7 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                 plan
             } else if let Some(plan) = store
                 .as_ref()
-                .and_then(|s| s.motion(&key, MOTION_VARIANT).ok().flatten())
+                .and_then(|s| s.motion(&key, variant).ok().flatten())
                 .and_then(|data| Plan::decode(&String::from_utf8_lossy(&data), key.clone(), adapter,
                                                page.frame.width, page.frame.height))
             {
@@ -896,7 +959,7 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                     Ok(())
                 } else {
                     store.as_ref().ok_or_else(|| "SQLiteを開けません".to_owned())
-                        .and_then(|s| s.put_motion(&plan.page_key, MOTION_VARIANT, plan.encode().as_bytes()))
+                        .and_then(|s| s.put_motion(&plan.page_key, variant, plan.encode().as_bytes()))
                 };
                 match saved {
                     Ok(()) => {
@@ -929,9 +992,28 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
     }
 }
 
+/// "PROBE panels faces bodies": manga shows panels, or a figure with a face.
+fn probe_verdict(reply: &str) -> bool {
+    let counts: Vec<u32> = reply
+        .strip_prefix("PROBE ")
+        .map(|r| r.split_ascii_whitespace().filter_map(|n| n.parse().ok()).collect())
+        .unwrap_or_default();
+    matches!(counts.as_slice(), [panels, faces, bodies] if *panels >= 2 || (*faces >= 1 && *bodies >= 1))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probes_accept_panels_or_a_figure_with_a_face() {
+        assert!(probe_verdict("PROBE 12 20 31"));
+        assert!(probe_verdict("PROBE 0 1 1"));
+        assert!(!probe_verdict("PROBE 1 0 0"));
+        assert!(!probe_verdict("PROBE 0 1 0"));
+        assert!(!probe_verdict("PROBE 0 0 0"));
+        assert!(!probe_verdict("CANCELLED"));
+    }
 
     #[test]
     fn finished_plans_round_trip_through_the_motion_cache() {

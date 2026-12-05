@@ -292,6 +292,37 @@ const OPTION_STRIDE: usize = 32;
 const DEVICE_FIRST: usize = 100;
 const HWND_TOPMOST: Handle = -1;
 
+/// Comic and image viewers followed automatically, like NeeView. Untested
+/// individually; the user can turn any of them off from the tray.
+const KNOWN_VIEWERS: &[&str] = &[
+    "honeyview.exe", "mangameeya.exe", "mangameeyace.exe", "leeyes.exe", "massigra.exe",
+    "cdisplayex.exe", "bandiview.exe", "hamana.exe", "imageglass.exe", "jpegview.exe",
+    "quickviewer.exe", "yacreader.exe", "comicrack.exe", "i_view64.exe", "i_view32.exe",
+    "xnview.exe", "xnviewmp.exe", "picview.exe", "nomacs.exe",
+];
+
+/// A window without manga is checked again after this long.
+const PROBE_RETRY: std::time::Duration = std::time::Duration::from_secs(30);
+/// An unanswered check (for example while the worker starts) is asked again.
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Whether the user turned this program off from the tray.
+fn viewer_turned_off(choices: &[String], exe: &str) -> bool {
+    choices.iter().rev().find(|c| c[1..] == *exe).is_some_and(|c| c.starts_with('-'))
+}
+
+/// Whether windows of this executable are followed: a known viewer unless
+/// turned off, or any program the user turned on.
+fn viewer_followed(choices: &[String], exe: &str) -> bool {
+    if exe.is_empty() {
+        return false;
+    }
+    match choices.iter().rev().find(|c| c[1..] == *exe) {
+        Some(choice) => choice.starts_with('+'),
+        None => KNOWN_VIEWERS.contains(&exe),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct View {
     pub hwnd: isize,
@@ -593,7 +624,7 @@ fn tray_menu(state: &TrayState) -> Handle {
                 let label = if state.installing == Some(crate::installer::Pack::Motion) {
                     "アニメーション用モデルを導入中…"
                 } else {
-                    "アニメーション用モデルをダウンロード（2.59 GB・GPU用）"
+                    "アニメーション用モデルをダウンロード（3.06 GB・GPU用）"
                 };
                 AppendMenuW(menu, u32::from(state.installing.is_some()), INSTALL_MOTION, utf16(label).as_ptr());
             }
@@ -603,7 +634,7 @@ fn tray_menu(state: &TrayState) -> Handle {
                 menu,
                 checked(TARGET_SELECTED),
                 GENERIC,
-                utf16("直前のウィンドウを対象にする").as_ptr(),
+                utf16("直前のウィンドウのアプリを対象にする").as_ptr(),
             );
             AppendMenuW(menu, 0x800, 0, null());
             let devices = CreatePopupMenu();
@@ -846,7 +877,13 @@ pub struct Platform {
     capture: RefCell<capture::Capture>,
     generic: Option<(Handle, u32)>,
     last_external: Handle,
-    identity: RefCell<Option<(u32, ReaderKind)>>,
+    identity: RefCell<Option<(u32, ReaderKind, String)>>,
+    /// Viewer programs turned on ("+name.exe") or off ("-name.exe") by the user.
+    viewer_choices: Vec<String>,
+    /// Unknown programs' windows being checked by the manga detector:
+    /// None while asked, then the verdict, with the time it was set.
+    probes: RefCell<Vec<(Handle, Option<bool>, std::time::Instant)>>,
+
 }
 impl Platform {
     pub fn new(
@@ -912,6 +949,9 @@ impl Platform {
             generic: None,
             last_external: 0,
             identity: RefCell::new(None),
+            viewer_choices: Vec::new(),
+            probes: RefCell::new(Vec::new()),
+
         };
         unsafe {
             SetWindowLongPtrW(
@@ -1089,7 +1129,13 @@ impl Platform {
             let mut current_pid = 0;
             unsafe { GetWindowThreadProcessId(hwnd, &mut current_pid) };
             hwnd == self.last_external && current_pid == pid
-        });
+        }) || {
+            // A followed viewer program shows as selected for any of its windows.
+            let mut pid = 0;
+            unsafe { GetWindowThreadProcessId(self.last_external, &mut pid) };
+            let (kind, exe) = if pid == 0 { (ReaderKind::Other, String::new()) } else { self.reader_identity(pid) };
+            kind == ReaderKind::Other && viewer_followed(&self.viewer_choices, &exe)
+        };
         let flags = isize::from(enabled) * COLOR_ENABLED | isize::from(selected) * TARGET_SELECTED;
         self.menu.flags = flags;
         let mut events = Events::default();
@@ -1156,34 +1202,93 @@ impl Platform {
         }
         events
     }
-    pub fn select_foreground(&mut self) {
+    /// Toggles the last reader window. A viewer program (anything but NeeView
+    /// and browsers) is remembered by its executable and then followed
+    /// automatically; selecting it again stops that. Returns true when the
+    /// remembered programs changed and should be saved.
+    pub fn select_foreground(&mut self) -> bool {
         let hwnd = self.last_external;
         if hwnd == 0 {
-            return;
+            return false;
         }
         let mut pid = 0;
         unsafe {
             GetWindowThreadProcessId(hwnd, &mut pid);
         }
         if pid == 0 || pid == unsafe { GetCurrentProcessId() } {
-            return;
+            return false;
         }
         let target = (hwnd, pid);
+        let (kind, exe) = self.reader_identity(pid);
+        if kind == ReaderKind::Other && !exe.is_empty() {
+            let on = !viewer_followed(&self.viewer_choices, &exe);
+            self.viewer_choices.retain(|c| c[1..] != *exe);
+            self.viewer_choices.push(format!("{}{exe}", if on { '+' } else { '-' }));
+            self.generic = on.then_some(target);
+            return true;
+        }
         self.generic = if self.generic == Some(target) {
             None
         } else {
             Some(target)
         };
+        false
     }
-    fn reader_kind(&self, pid: u32) -> ReaderKind {
-        if let Some((previous, kind)) = *self.identity.borrow() {
-            if previous == pid {
-                return kind;
+    /// An unknown program's window that the manga detector has not confirmed.
+    pub fn probing(&self, view: &View) -> bool {
+        view.kind == ReaderKind::Other
+            && self.generic != Some((view.hwnd, view.pid))
+            && !viewer_followed(&self.viewer_choices, &self.reader_identity(view.pid).1)
+            && self.probe_verdict(view.hwnd) != Some(true)
+    }
+    pub fn probe_pending(&self, hwnd: Handle) -> bool {
+        self.probe_state(hwnd).is_some_and(|v| v.is_none())
+    }
+    pub fn start_probe(&self, hwnd: Handle) {
+        self.set_probe(hwnd, None);
+    }
+    pub fn finish_probe(&self, hwnd: Handle, manga: bool) {
+        self.set_probe(hwnd, Some(manga));
+    }
+    fn set_probe(&self, hwnd: Handle, verdict: Option<bool>) {
+        let mut probes = self.probes.borrow_mut();
+        probes.retain(|(h, _, _)| *h != hwnd);
+        probes.push((hwnd, verdict, std::time::Instant::now()));
+    }
+    /// Confirmed windows stay followed; a rejection or an unanswered
+    /// question expires so the window can be checked again.
+    fn probe_state(&self, hwnd: Handle) -> Option<Option<bool>> {
+        let mut probes = self.probes.borrow_mut();
+        probes.retain(|(_, verdict, at)| match verdict {
+            Some(true) => true,
+            Some(false) => at.elapsed() < PROBE_RETRY,
+            None => at.elapsed() < PROBE_TIMEOUT,
+        });
+        probes.iter().find(|(h, _, _)| *h == hwnd).map(|(_, v, _)| *v)
+    }
+    fn probe_verdict(&self, hwnd: Handle) -> Option<bool> {
+        self.probe_state(hwnd).flatten()
+    }
+    pub fn viewer_setting(&self) -> String {
+        self.viewer_choices.join("\n")
+    }
+    pub fn load_viewer_setting(&mut self, value: &str) {
+        self.viewer_choices = value
+            .lines()
+            .map(|l| l.trim().to_ascii_lowercase())
+            .filter(|l| l.len() > 1 && (l.starts_with('+') || l.starts_with('-')))
+            .collect();
+    }
+    /// The reader kind and lower-case executable name of a process.
+    fn reader_identity(&self, pid: u32) -> (ReaderKind, String) {
+        if let Some((previous, kind, exe)) = &*self.identity.borrow() {
+            if *previous == pid {
+                return (*kind, exe.clone());
             }
         }
         let process = unsafe { OpenProcess(0x1000, 0, pid) };
         if process == 0 {
-            return ReaderKind::Other;
+            return (ReaderKind::Other, String::new());
         }
         let mut path = [0u16; 1024];
         let mut count = path.len() as u32;
@@ -1192,17 +1297,18 @@ impl Platform {
         unsafe {
             CloseHandle(process);
         }
-        let kind = if success == 0 {
-            ReaderKind::Other
+        let exe = if success == 0 {
+            String::new()
         } else {
             String::from_utf16_lossy(&path[..count.min(path.len() as u32) as usize])
                 .rsplit(['\\', '/'])
                 .next()
-                .map(ReaderKind::from_exe)
-                .unwrap_or(ReaderKind::Other)
+                .unwrap_or_default()
+                .to_ascii_lowercase()
         };
-        *self.identity.borrow_mut() = Some((pid, kind));
-        kind
+        let kind = ReaderKind::from_exe(&exe);
+        *self.identity.borrow_mut() = Some((pid, kind, exe.clone()));
+        (kind, exe)
     }
     pub fn view(&self) -> Option<View> {
         unsafe {
@@ -1219,10 +1325,14 @@ impl Platform {
             }
             let mut pid = 0;
             let thread = GetWindowThreadProcessId(hwnd, &mut pid);
-            let kind = self.reader_kind(pid);
-            if kind != ReaderKind::NeeView
-                && !kind.is_browser()
+            let (kind, exe) = self.reader_identity(pid);
+            // Other programs: known viewers, the user's choices, and windows the
+            // manga detector confirmed (see probing). Pixels alone mistook dark
+            // editors for pages.
+            if kind == ReaderKind::Other
                 && self.generic != Some((hwnd, pid))
+                && !viewer_followed(&self.viewer_choices, &exe)
+                && (viewer_turned_off(&self.viewer_choices, &exe) || self.probe_verdict(hwnd) == Some(false))
             {
                 return None;
             }
@@ -1532,6 +1642,18 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn viewers_follow_known_programs_and_the_users_choices() {
+        let choices = vec!["+myviewer.exe".to_string(), "-honeyview.exe".to_string()];
+        assert!(viewer_followed(&[], "mangameeya.exe"));
+        assert!(!viewer_followed(&[], "notepad.exe"));
+        assert!(viewer_followed(&choices, "myviewer.exe"));
+        assert!(!viewer_followed(&choices, "honeyview.exe"));
+        assert!(!viewer_followed(&choices, ""));
+        assert!(viewer_turned_off(&choices, "honeyview.exe"));
+        assert!(!viewer_turned_off(&choices, "photoshop.exe"));
+    }
+
     #[test]
     fn native_menu_checks_only_the_selected_device() {
         let keys = ["auto", "cpu", "first-gpu", "second-gpu"];

@@ -69,6 +69,23 @@ fn main() -> io::Result<()> {
             add_record(&mut res, id, p)?;
             writeln!(index, "({name:?},{id}),")?;
         }
+        // Keep the IPC scripts in step with this executable when reusing an older model pack.
+        let scripts = Path::new("tools/qwen_motion");
+        println!("cargo:rerun-if-changed={}", scripts.display());
+        let mut workers = Vec::new();
+        for entry in fs::read_dir(scripts)? {
+            let p = entry?.path();
+            if p.extension().and_then(|s| s.to_str()) == Some("py") {
+                workers.push(p);
+            }
+        }
+        workers.sort();
+        for (n, p) in workers.iter().enumerate() {
+            let name = format!("motion-worker/{}", p.file_name().unwrap().to_string_lossy());
+            let id = u16::try_from(200 + files.len() + n).unwrap();
+            add_record(&mut res, id, p)?;
+            writeln!(index, "({name:?},{id}),")?;
+        }
         res.flush()?;
         println!("cargo:rustc-link-arg={}", dest.display());
         if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {

@@ -5,7 +5,7 @@ import unittest
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from puppets import CELL, characters, first_row, outside_bubbles, protection, reading_order, rig, scene_line
+from puppets import CELL, characters, expression, first_row, outside_bubbles, protection, reading_order, rig, scene_line
 
 
 class Puppets(unittest.TestCase):
@@ -43,6 +43,17 @@ class Puppets(unittest.TestCase):
         self.assertTrue(line.startswith("SCENE 10 20 38 8 | P calm 0 0 12 8 3 2 ffffffffffff"))
         self.assertIn("| S hop 30 0 8 8 2 2 f 150", line)
         self.assertIsNone(scene_line([], []))
+
+
+class Expressions(unittest.TestCase):
+    def test_tags_choose_the_motion(self):
+        self.assertEqual(expression({"smile": .75, ":d": .43}), "happy")
+        self.assertEqual(expression({"smile": .7, "sweatdrop": .5}), "nervous")  # awkward laugh
+        self.assertEqual(expression({"surprised": .42, "blush": .28}), "surprised")
+        self.assertEqual(expression({"anger_vein": .5, "smile": .8}), "angry")
+        self.assertEqual(expression({"shaded_face": .71}), "sad")
+        self.assertEqual(expression({"smile": .3, "sweatdrop": .2}), "calm")
+        self.assertEqual(expression({}), "calm")
 
 
 class Layout(unittest.TestCase):
