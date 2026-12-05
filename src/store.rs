@@ -1,6 +1,8 @@
 //! Small portable cache. Windows provides the SQLite C API in winsqlite3.dll.
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::path::Path;
+use std::io::{Read, Write};
+use flate2::{read::ZlibDecoder, write::ZlibEncoder, Compression};
 use std::{ptr, slice};
 
 const OK: c_int = 0;
@@ -96,6 +98,7 @@ impl Store {
             CREATE TABLE IF NOT EXISTS settings(name TEXT PRIMARY KEY, value BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS motion_cache(page TEXT NOT NULL, variant TEXT NOT NULL, data BLOB NOT NULL, used INTEGER NOT NULL, UNIQUE(page,variant));")?;
         store.upgrade_cache()?;
+        store.upgrade_motion()?;
         Ok(store)
     }
 
@@ -131,7 +134,11 @@ impl Store {
             self.exec("PRAGMA user_version=1")
         })?;
         // If interrupted after conversion, the next launch retries only compaction.
-        self.exec("VACUUM; PRAGMA user_version=2")
+        self.exec("VACUUM")?;
+        self.transaction(|| {
+            if self.scalar("PRAGMA user_version")? == 1 { self.exec("PRAGMA user_version=2")?; }
+            Ok(())
+        })
     }
     fn check(&self, code: c_int) -> Result<(), String> {
         if code == OK {
@@ -304,38 +311,92 @@ impl Store {
     }
 }
 
-/// Finished panel scenes per screen, a few hundred KB each.
-const MOTION_PAGES: usize = 64;
+// The budget covers compressed motion records across all works and devices.
+const MOTION_BYTES: i64 = 4_000_000_000;
+const MAGIC: &[u8; 5] = b"CCMZ\x01";
+
+fn pack_motion(data: &[u8]) -> Result<Vec<u8>, String> {
+    if data.len() > MAX_ITEM {
+        return Err("Motion record exceeds 64 MiB".into());
+    }
+    let mut header = MAGIC.to_vec();
+    header.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    let mut encoder = ZlibEncoder::new(header, Compression::new(6));
+    encoder.write_all(data).map_err(|e| e.to_string())?;
+    encoder.finish().map_err(|e| e.to_string())
+}
+
+fn unpack_motion(data: &[u8]) -> Option<Vec<u8>> {
+    let payload = data.strip_prefix(MAGIC)?;
+    let len = u32::from_le_bytes(payload.get(..4)?.try_into().ok()?) as usize;
+    if len > MAX_ITEM { return None; }
+    let mut raw = Vec::new();
+    let decoder = ZlibDecoder::new(&payload[4..]);
+    decoder.take(len as u64 + 1).read_to_end(&mut raw).ok()?;
+    (raw.len() == len).then_some(raw)
+}
 
 impl Store {
-    pub fn motion(&self, page: &str, variant: &str) -> Result<Option<Vec<u8>>, String> {
-        let keys = [page, variant];
-        let found = self.get("SELECT data FROM motion_cache WHERE page=?1 AND variant=?2", &keys)?;
-        if found.is_some() {
-            self.stmt(
-                "UPDATE motion_cache SET used=(SELECT MAX(used)+1 FROM motion_cache) WHERE page=?1 AND variant=?2",
-                &keys,
-            )?
-            .step()?;
+    fn upgrade_motion(&self) -> Result<(), String> {
+        if self.scalar("PRAGMA user_version")? >= 3 { return Ok(()); }
+        self.transaction(|| {
+            if self.scalar("PRAGMA user_version")? >= 3 { return Ok(()); }
+            self.exec("CREATE INDEX IF NOT EXISTS motion_lru ON motion_cache(used, length(data))")?;
+            let mut ids = Vec::new();
+            {
+                let stmt = self.stmt("SELECT rowid FROM motion_cache", &[])?;
+                while stmt.step()? { ids.push(unsafe { sqlite3_column_int64(stmt.stmt, 0) }); }
+            }
+            for id in ids {
+                let key = id.to_string();
+                if let Some(raw) = self.get("SELECT data FROM motion_cache WHERE rowid=?1", &[&key])? {
+                    self.insert("UPDATE motion_cache SET data=?2 WHERE rowid=?1", &[&key], &pack_motion(&raw)?)?;
+                }
+            }
+            self.trim_motion(MOTION_BYTES)?;
+            self.exec("PRAGMA user_version=3")
+        })
+    }
+
+    fn trim_motion(&self, limit: i64) -> Result<(), String> {
+        // The index carries both usage order and lengths, so the budget check
+        // doesn't visit the BLOBs. Evict only the oldest prefix that exceeds it.
+        let mut excess = self.scalar("SELECT COALESCE(SUM(length(data)),0) FROM motion_cache INDEXED BY motion_lru")? - limit;
+        if excess <= 0 { return Ok(()); }
+        let mut cutoff = 0;
+        {
+            let stmt = self.stmt("SELECT used,length(data) FROM motion_cache ORDER BY used", &[])?;
+            while excess > 0 && stmt.step()? {
+                cutoff = unsafe { sqlite3_column_int64(stmt.stmt, 0) };
+                excess -= unsafe { sqlite3_column_int64(stmt.stmt, 1) };
+            }
         }
+        self.stmt("DELETE FROM motion_cache WHERE used<=?1", &[&cutoff.to_string()])?.step()?;
+        Ok(())
+    }
+
+    pub fn touch_motion(&self, page: &str, variant: &str) -> Result<bool, String> {
+        self.stmt("UPDATE motion_cache SET used=(SELECT MAX(used)+1 FROM motion_cache)
+                   WHERE page=?1 AND variant=?2", &[page, variant])?.step()?;
+        Ok(self.scalar("SELECT changes()")? > 0)
+    }
+
+    pub fn motion(&self, page: &str, variant: &str) -> Result<Option<Vec<u8>>, String> {
+        let found = self.get("SELECT data FROM motion_cache WHERE page=?1 AND variant=?2", &[page, variant])?
+            .and_then(|data| unpack_motion(&data));
+        if found.is_some() { self.touch_motion(page, variant)?; }
         Ok(found)
     }
+
     pub fn put_motion(&self, page: &str, variant: &str, data: &[u8]) -> Result<(), String> {
+        let packed = pack_motion(data)?;
         self.transaction(|| {
             self.insert(
                 "INSERT OR REPLACE INTO motion_cache(page,variant,data,used)
                 VALUES(?1,?2,?3,(SELECT COALESCE(MAX(used),0)+1 FROM motion_cache))",
-                &[page, variant],
-                data,
+                &[page, variant], &packed,
             )?;
-            let limit = MOTION_PAGES.to_string();
-            self.stmt(
-                "DELETE FROM motion_cache WHERE rowid IN (SELECT rowid FROM motion_cache
-                ORDER BY used DESC LIMIT -1 OFFSET ?1)",
-                &[&limit],
-            )?
-            .step()?;
-            Ok(())
+            self.trim_motion(MOTION_BYTES)
         })
     }
 }
@@ -357,15 +418,24 @@ impl Statement<'_> {
 mod tests {
     use super::*;
     #[test]
-    fn motion_cache_keeps_recent_pages() {
+    fn motion_cache_migrates_and_evicts_by_compressed_bytes() {
         let store = Store::open(Path::new(":memory:")).unwrap();
-        for n in 0..MOTION_PAGES + 3 {
-            store.put_motion(&format!("p{n}"), "v", b"scene").unwrap();
+        let scene = "F 0 NONE\\n".repeat(1000);
+        store.insert("INSERT INTO motion_cache VALUES('legacy','v',?1,0)", &[], scene.as_bytes()).unwrap();
+        store.exec("PRAGMA user_version=2").unwrap();
+        store.upgrade_motion().unwrap();
+        store.upgrade_motion().unwrap();
+        let size = store.scalar("SELECT length(data) FROM motion_cache").unwrap();
+        assert!(size < scene.len() as i64 / 4);
+        for n in 0..70 {
+            store.put_motion(&n.to_string(), "v", scene.as_bytes()).unwrap();
         }
-        assert_eq!(store.scalar("SELECT COUNT(*) FROM motion_cache").unwrap(), MOTION_PAGES as i64);
-        assert!(store.motion("p0", "v").unwrap().is_none());
-        assert_eq!(store.motion(&format!("p{}", MOTION_PAGES + 2), "v").unwrap().as_deref(), Some(&b"scene"[..]));
-        assert!(store.motion(&format!("p{}", MOTION_PAGES + 2), "other").unwrap().is_none());
+        assert_eq!(store.scalar("SELECT COUNT(*) FROM motion_cache").unwrap(), 71);
+        assert_eq!(store.motion("legacy","v").unwrap().as_deref(), Some(scene.as_bytes()));
+        store.trim_motion(2 * size).unwrap();
+        assert!(store.motion("68","v").unwrap().is_none());
+        assert!(store.motion("69","v").unwrap().is_some());
+        assert!(store.motion("legacy","v").unwrap().is_some());
     }
     #[test]
     fn retains_32_recent_screens_for_each_model() {

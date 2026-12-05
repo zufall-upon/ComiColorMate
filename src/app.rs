@@ -44,6 +44,7 @@ impl FadeTime {
 
 pub const STRENGTHS: [u8; 3] = [45, 80, 100];
 struct Candidate {
+    illustration: bool,
     frame: Option<Frame>,
     observed: Instant,
     motion_after: Option<Instant>,
@@ -192,7 +193,9 @@ impl Reader {
     }
     fn track(&mut self, now: Instant) {
         let target = self.platform.view().filter(|v| self.select_profile(v, now));
-        let active = self.color_enabled || self.qwen.adapter().is_some();
+        let color_allowed = self.color_enabled
+            && target.as_ref().is_none_or(|v| self.platform.color_allowed(v));
+        let active = color_allowed || self.qwen.adapter().is_some();
         let target = target.filter(|_| active);
         let Some(v) = target else {
             if let Some(previous) = self.view.take() {
@@ -246,7 +249,8 @@ impl Reader {
                 );
             match self.platform.poll_frame(&v, self.candidate.is_none()) {
                 Ok(Some(original)) => {
-                    let (area, image) = crate::browser::paper(&v, original);
+                    let (area, image, illustration) =
+                        crate::browser::paper(&v, original, self.qwen.adapter().is_some());
                     if let Some(info) = scene::inspect(image.width, image.height, &image.rgb) {
                         let changed = self
                             .candidate
@@ -270,6 +274,7 @@ impl Reader {
                                 ),
                             );
                             self.candidate = Some(Candidate {
+                                illustration,
                                 frame: Some(image),
                                 observed: now,
                                 motion_after: None,
@@ -309,9 +314,9 @@ impl Reader {
                             && (self.platform.motion_repeat() || self.last_motion_scene.is_none());
                         let frame = Arc::new(frame);
                         if motion_enabled {
-                            self.qwen.submit(self.generation, Arc::clone(&frame));
+                            self.qwen.submit(self.generation, Arc::clone(&frame), c.illustration);
                         }
-                        if self.color_enabled {
+                        if color_allowed {
                             self.worker.submit(Job {
                                 model: self.platform.model(),
                                 sana: self.platform.sana_options(),

@@ -562,13 +562,33 @@ fn tray_menu(state: &TrayState) -> Handle {
                     0
                 }
             };
-            AppendMenuW(menu, 1, 0, utf16(&state.status).as_ptr());
             AppendMenuW(
                 menu,
                 checked(COLOR_ENABLED),
                 TOGGLE,
                 utf16("自動着色\tCtrl+Alt+C").as_ptr(),
             );
+            let gpu_selected = state.motion_gpu_selected();
+            let motion_flags = if !gpu_selected {
+                1 // MF_GRAYED
+            } else if state.motion_enabled {
+                MF_CHECKED
+            } else {
+                0
+            };
+            AppendMenuW(
+                menu,
+                motion_flags,
+                MOTION,
+                utf16(if gpu_selected {
+                    "アニメーション（選択したGPU）"
+                } else {
+                    "アニメーション（GPUを選択）"
+                })
+                .as_ptr(),
+            );
+            AppendMenuW(menu, 0x800, 0, null());
+            AppendMenuW(menu, 1, 0, utf16(&state.status).as_ptr());
             AppendMenuW(
                 menu,
                 checked(TARGET_SELECTED),
@@ -687,25 +707,6 @@ fn tray_menu(state: &TrayState) -> Handle {
                 if state.web { MF_CHECKED } else { 0 },
                 WEB,
                 utf16("ブラウザの白黒ページを着色").as_ptr(),
-            );
-            let gpu_selected = state.motion_gpu_selected();
-            let motion_flags = if !gpu_selected {
-                1 // MF_GRAYED
-            } else if state.motion_enabled {
-                MF_CHECKED
-            } else {
-                0
-            };
-            AppendMenuW(
-                menu,
-                motion_flags,
-                MOTION,
-                utf16(if gpu_selected {
-                    "Qwenでコマを動かす（選択したGPU）"
-                } else {
-                    "Qwenでコマを動かす（GPUを選択）"
-                })
-                .as_ptr(),
             );
             AppendMenuW(
                 menu,
@@ -924,6 +925,9 @@ impl Platform {
         data.hwnd = self.tray;
         data.id = 1;
         data
+    }
+    pub fn color_allowed(&self, view: &View) -> bool {
+        !view.kind.is_browser() || self.menu.web || self.generic == Some((view.hwnd,view.pid))
     }
     pub fn web(&self) -> bool {
         self.menu.web
@@ -1193,7 +1197,7 @@ impl Platform {
             let thread = GetWindowThreadProcessId(hwnd, &mut pid);
             let kind = self.reader_kind(pid);
             if kind != ReaderKind::NeeView
-                && !(self.menu.web && kind.is_browser())
+                && !kind.is_browser()
                 && self.generic != Some((hwnd, pid))
             {
                 return None;
@@ -1522,6 +1526,7 @@ mod tests {
     unsafe extern "system" {
         fn GetMenuState(menu: Handle, id: u32, flags: u32) -> u32;
         fn GetSubMenu(menu: Handle, pos: i32) -> Handle;
+        fn GetMenuItemID(menu: Handle, pos: i32) -> u32;
     }
 
     #[test]
@@ -1548,6 +1553,8 @@ mod tests {
                 status: String::new(),
             });
             assert_ne!(menu, 0);
+            assert_eq!(unsafe { GetMenuItemID(menu, 0) }, TOGGLE as u32);
+            assert_eq!(unsafe { GetMenuItemID(menu, 1) }, MOTION as u32);
             for (item, bit) in [
                 (TOGGLE, COLOR_ENABLED),
                 (GENERIC, TARGET_SELECTED),
@@ -1594,17 +1601,17 @@ mod tests {
             state.selected = i;
             state.fade = FadeTime::ALL[i % FadeTime::ALL.len()];
             let menu = tray_menu(&state);
-            let sub = unsafe { GetSubMenu(menu, 4) };
+            let sub = unsafe { GetSubMenu(menu, 6) };
             assert_ne!(sub, 0);
-            let fades = unsafe { GetSubMenu(menu, 6) };
+            let fades = unsafe { GetSubMenu(menu, 8) };
             assert_ne!(fades, 0);
             for (j, fade) in FadeTime::ALL.into_iter().enumerate() {
                 let flags = unsafe { GetMenuState(fades, (FADE_FIRST + j) as u32, 0) };
                 assert_ne!(flags, u32::MAX);
                 assert_eq!(flags & MF_CHECKED != 0, fade == state.fade);
             }
-            let models = unsafe { GetSubMenu(menu, 5) };
-            let strengths = unsafe { GetSubMenu(menu, 7) };
+            let models = unsafe { GetSubMenu(menu, 7) };
+            let strengths = unsafe { GetSubMenu(menu, 9) };
             for (j, v) in crate::app::STRENGTHS.iter().enumerate() {
                 let flags = unsafe { GetMenuState(strengths, (STRENGTH_FIRST + j) as u32, 0) };
                 assert_ne!(flags, u32::MAX);

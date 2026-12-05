@@ -12,6 +12,8 @@ mod gpu;
 #[cfg(windows)]
 mod jobs;
 #[cfg(windows)]
+mod illustration;
+#[cfg(windows)]
 mod layout;
 mod page_cache;
 #[cfg(windows)]

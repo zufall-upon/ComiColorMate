@@ -118,7 +118,7 @@ fn viewport(v: &View) -> Area {
         h: v.height - top,
     }
 }
-pub fn paper(v: &View, f: Frame) -> (Area, Frame) {
+pub fn paper(v: &View, f: Frame, motion: bool) -> (Area, Frame, bool) {
     let viewport = if v.kind.is_browser() {
         viewport(v)
     } else {
@@ -129,7 +129,10 @@ pub fn paper(v: &View, f: Frame) -> (Area, Frame) {
     } else {
         viewport.extract(&f)
     };
-    let local = if v.kind.is_browser() {
+    let illustration = (motion && v.kind.is_browser()).then(|| crate::illustration::locate(&clipped)).flatten();
+    let local = if let Some(area) = illustration {
+        area
+    } else if v.kind.is_browser() {
         layout::embedded_paper(&clipped).unwrap_or_else(|| layout::paper(&clipped, false))
     } else {
         layout::paper(&clipped, v.kind == ReaderKind::NeeView)
@@ -146,6 +149,7 @@ pub fn paper(v: &View, f: Frame) -> (Area, Frame) {
             ..local
         },
         page,
+        illustration.is_some(),
     )
 }
 pub fn cache_scope(title: &str) -> String {

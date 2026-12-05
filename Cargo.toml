@@ -1,6 +1,6 @@
 [package]
 name = "comicolormate"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2021"
 license = "MIT"
 publish = false
@@ -11,6 +11,7 @@ name = "ComiColorMate"
 path = "src/main.rs"
 
 [dependencies]
+flate2 = "=1.1.11"
 image = { version = "=0.24.9", default-features = false, features = ["png","jpeg","webp"] }
 zip = { version = "=0.6.6", default-features = false, features = ["deflate"] }
 

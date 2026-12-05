@@ -33,6 +33,7 @@ pub enum Event {
 }
 
 struct Page {
+    illustration: bool,
     generation: u64,
     frame: Arc<Frame>,
 }
@@ -121,10 +122,10 @@ impl Worker {
         self.control.state.lock().unwrap().adapter
     }
 
-    pub fn submit(&self, generation: u64, frame: Arc<Frame>) {
+    pub fn submit(&self, generation: u64, frame: Arc<Frame>, illustration: bool) {
         let mut state = self.control.state.lock().unwrap();
         if state.adapter.is_some() && state.generation == generation {
-            state.pending = Some(Page { generation, frame });
+            state.pending = Some(Page { generation, frame, illustration });
             self.control.changed.notify_one();
         }
     }
@@ -646,7 +647,9 @@ fn scan(
         if plan.panels.is_empty() {
             // Scanning the full raster for gutters is only needed if the GPU
             // detector could not find panels on this page.
-            plan.panels = if detected.is_empty() { reading_panels(&page.frame) } else { detected };
+            plan.panels = if page.illustration && detected.is_empty() {
+                vec![Area::full(&page.frame)]
+            } else if detected.is_empty() { reading_panels(&page.frame) } else { detected };
             crate::record(
                 log,
                 &format!("Qwen gen={generation} panels={}", plan.panels.len()),
@@ -663,10 +666,17 @@ fn scan(
             return Ok(());
         }
         if i == plan.faces.len() {
-            let Some((hits, line)) = ask(session, control, revision, page, panel, "FACES", i, log)?
+            let Some((mut hits, mut line)) = ask(session, control, revision, page, panel, "FACES", i, log)?
             else {
                 return Ok(());
             };
+            if hits.is_empty() && page.illustration && panel == Area::full(&page.frame) {
+                if let Some(idle) = crate::illustration::idle_scene(&page.frame) {
+                    hits = parse_hits(&idle, panel)?;
+                    line = idle;
+                    crate::record(log, &format!("illustration idle gen={generation}"));
+                }
+            }
             plan.faces.push(hits);
             plan.replies.push(format!("F {i} {line}"));
             progress(plan);
@@ -805,7 +815,10 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                 .iter()
                 .position(|p| p.page_key == key && p.adapter == adapter)
             {
-                let plan = cache.remove(i).unwrap();
+                let mut plan = cache.remove(i).unwrap();
+                if plan.persisted {
+                    plan.persisted = store.as_ref().is_some_and(|s| s.touch_motion(&key, MOTION_VARIANT).unwrap_or(false));
+                }
                 crate::record(
                     &log,
                     &format!(
@@ -840,6 +853,21 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                     persisted: false,
                 }
             };
+            // A negative plan from an earlier version (or another reader) may
+            // have missed a non-human subject. Keep one record per raster.
+            if page.illustration && plan.finished()
+                && plan.faces.iter().chain(&plan.finals).chain(&plan.answers).all(Vec::is_empty)
+            {
+                if let Some(idle) = crate::illustration::idle_scene(&page.frame) {
+                    let panel = Area::full(&page.frame);
+                    plan.faces = vec![parse_hits(&idle, panel)?];
+                    plan.panels = vec![panel];
+                    plan.finals = vec![Vec::new()];
+                    plan.answers = vec![Vec::new()];
+                    plan.replies = vec![format!("F 0 {idle}"), "L 0 NONE".into(), "A 0 NONE".into()];
+                    plan.persisted = false;
+                }
+            }
             let status = if plan.finished() {
                 plan.replay(page.generation, &out);
                 Ok(())
