@@ -194,9 +194,12 @@ impl Reader {
     }
     fn track(&mut self, now: Instant) {
         let target = self.platform.view().filter(|v| self.select_profile(v, now));
-        let color_allowed = self.color_enabled
-            && target.as_ref().is_none_or(|v| self.platform.color_allowed(v));
-        let active = color_allowed || self.qwen.adapter().is_some();
+        // The browser switch covers both features: with it off, ordinary
+        // browser pages are neither captured, colored nor animated.
+        let reader_allowed = target.as_ref().is_none_or(|v| self.platform.color_allowed(v));
+        let color_allowed = self.color_enabled && reader_allowed;
+        let motion_allowed = self.qwen.adapter().is_some() && reader_allowed;
+        let active = color_allowed || motion_allowed;
         let target = target.filter(|_| active);
         let Some(v) = target else {
             if let Some(previous) = self.view.take() {
@@ -251,7 +254,7 @@ impl Reader {
             match self.platform.poll_frame(&v, self.candidate.is_none()) {
                 Ok(Some(original)) => {
                     let (area, image, illustration) =
-                        crate::browser::paper(&v, original, self.qwen.adapter().is_some());
+                        crate::browser::paper(&v, original, motion_allowed);
                     if let Some(info) = scene::inspect(image.width, image.height, &image.rgb) {
                         let changed = self
                             .candidate
@@ -314,7 +317,7 @@ impl Reader {
                         let choice = self.platform.device().clone();
                         self.platform
                             .status(&format!("ページ処理中（{}）", choice.name));
-                        let motion_enabled = self.qwen.adapter().is_some()
+                        let motion_enabled = motion_allowed
                             && (self.platform.motion_repeat() || self.last_motion_scene.is_none());
                         let frame = Arc::new(frame);
                         if motion_enabled {

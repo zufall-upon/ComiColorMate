@@ -67,6 +67,12 @@ impl Profiles {
             return Ok(None);
         }
         let key = profile_key(kind, title);
+        if key.is_none() && self.title.as_ref().is_some_and(|(k, _)| *k == kind) {
+            // The caption does not name the book (e.g. a bare "NeeView 42.5"):
+            // keep what the reader is using rather than reverting to defaults.
+            self.title = Some((kind, title.to_owned()));
+            return Ok(None);
+        }
         let changed = self.title.is_none() || key != self.key;
         let selected = if changed {
             let value = match &key {
@@ -162,6 +168,14 @@ fn reader_title_component(text: &str) -> String {
     part.to_owned()
 }
 
+/// "NeeView" or "NeeView 42.5": the caption names the program, not a book.
+fn is_reader_name(part: &str) -> bool {
+    let Some(rest) = part.get(..7).filter(|p| p.eq_ignore_ascii_case("NeeView")).map(|_| &part[7..]) else {
+        return false;
+    };
+    rest.trim().chars().all(|c| c.is_ascii_digit() || c == '.')
+}
+
 fn profile_key(kind: ReaderKind, title: &str) -> Option<String> {
     let family = if kind == ReaderKind::NeeView {
         "book"
@@ -190,7 +204,7 @@ fn profile_key(kind: ReaderKind, title: &str) -> Option<String> {
                         part.as_str(),
                         "Mozilla Firefox" | "Firefox" | "Google Chrome" | "Microsoft Edge"
                     ))
-                && !(kind == ReaderKind::NeeView && part.eq_ignore_ascii_case("NeeView"))
+                && !(kind == ReaderKind::NeeView && is_reader_name(part))
         })
         .collect();
     (!parts.is_empty()).then(|| format!("reading-modes/{family}/{}", parts.join(" - ")))
@@ -215,6 +229,21 @@ mod tests {
             profile_key(ReaderKind::NeeView, "花屋.zip (4 / 172) - 004.jpg"),
             profile_key(ReaderKind::NeeView, "花屋.zip (5 / 172) - 005.jpg")
         );
+    }
+
+    #[test]
+    fn an_unnamed_reader_window_keeps_the_current_modes() {
+        assert_eq!(profile_key(ReaderKind::NeeView, "NeeView 42.5"), None);
+        assert_eq!(profile_key(ReaderKind::NeeView, "NeeView"), None);
+        assert!(profile_key(ReaderKind::NeeView, "NeeViewer Club").is_some());
+        let db = Store::open(Path::new(":memory:")).unwrap();
+        let defaults = Modes { color: true, motion: true };
+        let only_motion = Modes { color: false, motion: true };
+        let mut profiles = Profiles::new(defaults);
+        assert_eq!(profiles.select(&db, ReaderKind::NeeView, "花屋.zip (1 / 9)").unwrap(), Some(defaults));
+        profiles.save(&db, only_motion).unwrap();
+        assert_eq!(profiles.select(&db, ReaderKind::NeeView, "NeeView 42.5").unwrap(), None);
+        assert_eq!(profiles.select(&db, ReaderKind::NeeView, "花屋.zip (2 / 9)").unwrap(), None);
     }
 
     #[test]

@@ -720,7 +720,7 @@ fn tray_menu(state: &TrayState) -> Handle {
                 menu,
                 if state.web { MF_CHECKED } else { 0 },
                 WEB,
-                utf16("ブラウザの白黒ページを着色").as_ptr(),
+                utf16("ブラウザでも着色・アニメーション").as_ptr(),
             );
             AppendMenuW(
                 menu,

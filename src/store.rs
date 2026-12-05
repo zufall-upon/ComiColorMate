@@ -269,17 +269,30 @@ impl Store {
 
     pub fn cached(&self, book: &str, page: &str, variant: &str) -> Result<Option<Vec<u8>>, String> {
         let keys = [book, page, variant];
-        let result = self
-            .get(
-                "SELECT data FROM page_cache WHERE book=?1 AND page=?2 AND variant=?3",
+        let mut rowid = self.get(
+            "SELECT CAST(rowid AS TEXT) FROM page_cache WHERE book=?1 AND page=?2 AND variant=?3",
+            &keys,
+        )?;
+        if rowid.is_none() {
+            // The page key hashes the exact screen pixels, so the same key is
+            // the same page even when the reader did not name the book this
+            // time (for example a bare "NeeView 42.5" caption).
+            rowid = self.get(
+                "SELECT CAST(rowid AS TEXT) FROM page_cache WHERE page=?2 AND variant=?3
+                AND ?1=?1 ORDER BY used DESC LIMIT 1",
                 &keys,
-            )?
+            )?;
+        }
+        let Some(rowid) = rowid.map(|r| String::from_utf8_lossy(&r).into_owned()) else {
+            return Ok(None);
+        };
+        let result = self
+            .get("SELECT data FROM page_cache WHERE rowid=?1", &[&rowid])?
             .and_then(|data| crate::page_cache::decode(page, &data));
         if result.is_some() {
             self.stmt(
-                "UPDATE page_cache SET used=(SELECT MAX(used)+1 FROM page_cache)
-                WHERE book=?1 AND page=?2 AND variant=?3",
-                &keys,
+                "UPDATE page_cache SET used=(SELECT MAX(used)+1 FROM page_cache) WHERE rowid=?1",
+                &[&rowid],
             )?
             .step()?;
         }
@@ -300,16 +313,20 @@ impl Store {
                 &[book, page, variant],
                 &encoded,
             )?;
+            let limit = COLOR_PAGES.to_string();
             self.stmt(
                 "DELETE FROM page_cache WHERE rowid IN (SELECT rowid FROM page_cache
-                WHERE variant=?1 ORDER BY used DESC LIMIT -1 OFFSET 32)",
-                &[variant],
+                WHERE variant=?1 ORDER BY used DESC LIMIT -1 OFFSET ?2)",
+                &[variant, &limit],
             )?
             .step()?;
             Ok(())
         })
     }
 }
+
+/// Colored screens kept per model, about 1 MB each.
+const COLOR_PAGES: usize = 500;
 
 // The budget covers compressed motion records across all works and devices.
 const MOTION_BYTES: i64 = 4_000_000_000;
@@ -438,11 +455,11 @@ mod tests {
         assert!(store.motion("legacy","v").unwrap().is_some());
     }
     #[test]
-    fn retains_32_recent_screens_for_each_model() {
+    fn retains_recent_screens_for_each_model() {
         let store = Store::open(Path::new(":memory:")).unwrap();
         let rgb = vec![100; 16 * 16 * 3];
         for variant in ["first", "second"] {
-            for n in 0..32 {
+            for n in 0..COLOR_PAGES {
                 store
                     .put_cached("volume", &format!("16x16-{n}"), variant, &rgb)
                     .unwrap();
@@ -453,9 +470,12 @@ mod tests {
             .unwrap()
             .is_some());
         store
-            .put_cached("volume", "16x16-32", "first", &rgb)
+            .put_cached("volume", &format!("16x16-{COLOR_PAGES}"), "first", &rgb)
             .unwrap();
-        assert_eq!(store.scalar("SELECT COUNT(*) FROM page_cache").unwrap(), 64);
+        assert_eq!(
+            store.scalar("SELECT COUNT(*) FROM page_cache").unwrap(),
+            2 * COLOR_PAGES as i64
+        );
         assert!(store
             .cached("volume", "16x16-0", "first")
             .unwrap()
@@ -468,5 +488,15 @@ mod tests {
             .cached("volume", "16x16-1", "second")
             .unwrap()
             .is_some());
+    }
+
+    #[test]
+    fn a_screen_is_found_again_when_the_book_name_is_unknown() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let rgb = vec![90; 16 * 16 * 3];
+        store.put_cached("title:Book.zip", "16x16-a", "m", &rgb).unwrap();
+        assert!(store.cached("session:1:2:3:NeeView 42.5", "16x16-a", "m").unwrap().is_some());
+        assert!(store.cached("session:1:2:3:NeeView 42.5", "16x16-b", "m").unwrap().is_none());
+        assert!(store.cached("title:Book.zip", "16x16-a", "other").unwrap().is_none());
     }
 }
