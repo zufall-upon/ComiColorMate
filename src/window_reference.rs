@@ -61,7 +61,18 @@ fn paint_gradient(width: i32, height: i32, dc: Handle) {
 }
 
 impl Platform {
+    pub(super) fn clear_original_shape(&mut self) -> Result<(), String> {
+        if self.surface.original_only {
+            if unsafe { SetWindowRgn(self.overlay, 0, 0) } == 0 {
+                return Err("原画のアニメ表示範囲を解除できません".into());
+            }
+            self.surface.original_only = false;
+        }
+        Ok(())
+    }
+
     pub fn show_reference_border(&mut self, view: &View) -> Result<(), String> {
+        self.clear_original_shape()?;
         let mut rect = Rect::default();
         unsafe {
             if DwmGetWindowAttribute(view.hwnd, 9, &mut rect, size_of::<Rect>() as u32) < 0 {

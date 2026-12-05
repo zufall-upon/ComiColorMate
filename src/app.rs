@@ -1,6 +1,7 @@
 use crate::{
     jobs::{Job, Worker, WorkerEvent},
     layout::Area,
+    profile::{Modes, Profiles},
     scene,
     window::{Frame, Platform, View},
 };
@@ -46,6 +47,7 @@ struct Candidate {
     frame: Option<Frame>,
     observed: Instant,
     motion_after: Option<Instant>,
+    motion_paper: Option<Arc<Frame>>,
     waiting_cues: Vec<crate::panel_motion::Cue>,
     scan_complete: bool,
     gauge_until: Option<Instant>,
@@ -63,7 +65,8 @@ struct Reader {
     platform: Platform,
     worker: Worker,
     qwen: crate::qwen::Worker,
-    enabled: bool,
+    color_enabled: bool,
+    profiles: Profiles,
     view: Option<View>,
     book: String,
     identity_check: Instant,
@@ -80,6 +83,36 @@ struct Reader {
     last_err: Option<(String, Instant)>,
 }
 impl Reader {
+    fn modes(&self) -> Modes {
+        Modes { color: self.color_enabled, motion: self.platform.motion_enabled() }
+    }
+    fn apply_modes(&mut self, modes: Modes) {
+        if self.modes() == modes {
+            return;
+        }
+        if self.color_enabled && !modes.color {
+            self.worker.stop_color_jobs();
+        }
+        self.color_enabled = modes.color;
+        self.platform.set_motion_enabled(modes.motion);
+        self.qwen.configure(modes.motion, &self.platform.device().key);
+        self.last_motion_scene = None;
+        self.invalidate("reader modes");
+        self.next_capture = Instant::now();
+    }
+    fn select_profile(&mut self, view: &View, now: Instant) -> bool {
+        match self.profiles.select(&self.settings, view.kind, &view.title) {
+            Ok(Some(modes)) => {
+                self.apply_modes(modes);
+                true
+            }
+            Ok(None) => true,
+            Err(e) => {
+                self.error(e, now);
+                false
+            }
+        }
+    }
     fn invalidate(&mut self, reason: &str) {
         if self.candidate.is_some() {
             crate::record(
@@ -92,10 +125,10 @@ impl Reader {
         self.fade_started = None;
         self.reference_fade = None;
         self.playback = None;
-        self.platform.status(if self.enabled {
+        self.platform.status(if self.color_enabled || self.qwen.adapter().is_some() {
             "待機中（ページを確認中）"
         } else {
-            "自動着色はオフ"
+            "着色・アニメーションは停止中"
         });
         self.candidate = None;
         self.worker.discard_unseen(self.generation);
@@ -158,23 +191,21 @@ impl Reader {
         self.identity_check = now;
     }
     fn track(&mut self, now: Instant) {
-        let target = if self.enabled {
-            self.platform.view()
-        } else {
-            None
-        };
+        let target = self.platform.view().filter(|v| self.select_profile(v, now));
+        let active = self.color_enabled || self.qwen.adapter().is_some();
+        let target = target.filter(|_| active);
         let Some(v) = target else {
             if let Some(previous) = self.view.take() {
-                let reason = if self.enabled {
+                let reason = if active {
                     self.platform.tracking_stop_reason(&previous)
                 } else {
                     "disabled".into()
                 };
                 self.invalidate(&reason);
-                self.platform.status(if self.enabled {
+                self.platform.status(if active {
                     "待機中（リーダーを前面に）"
                 } else {
-                    "自動着色はオフ"
+                    "着色・アニメーションは停止中"
                 });
                 self.platform.suspend_capture();
             }
@@ -213,7 +244,7 @@ impl Reader {
                         55
                     },
                 );
-            match self.platform.poll_frame(&v) {
+            match self.platform.poll_frame(&v, self.candidate.is_none()) {
                 Ok(Some(original)) => {
                     let (area, image) = crate::browser::paper(&v, original);
                     if let Some(info) = scene::inspect(image.width, image.height, &image.rgb) {
@@ -242,6 +273,7 @@ impl Reader {
                                 frame: Some(image),
                                 observed: now,
                                 motion_after: None,
+                                motion_paper: None,
                                 waiting_cues: Vec::new(),
                                 scan_complete: false,
                                 gauge_until: None,
@@ -274,22 +306,25 @@ impl Reader {
                         self.platform
                             .status(&format!("ページ処理中（{}）", choice.name));
                         let motion_enabled = self.qwen.adapter().is_some()
-                            && !c.scene.is_color
                             && (self.platform.motion_repeat() || self.last_motion_scene.is_none());
                         let frame = Arc::new(frame);
                         if motion_enabled {
                             self.qwen.submit(self.generation, Arc::clone(&frame));
                         }
-                        self.worker.submit(Job {
-                            model: self.platform.model(),
-                            sana: self.platform.sana_options(),
-                            motion_enabled,
-                            device: choice.key,
-                            generation: self.generation,
-                            book: self.book.clone(),
-                            frame,
-                            scene: c.scene.clone(),
-                        });
+                        if self.color_enabled {
+                            self.worker.submit(Job {
+                                model: self.platform.model(),
+                                sana: self.platform.sana_options(),
+                                motion_enabled,
+                                device: choice.key,
+                                generation: self.generation,
+                                book: self.book.clone(),
+                                frame,
+                                scene: c.scene.clone(),
+                            });
+                        } else if motion_enabled {
+                            c.motion_paper = Some(frame);
+                        }
                     }
                 }
             }
@@ -414,12 +449,36 @@ impl Reader {
                         }
                     }
                 }
-                Ok(None) => self.platform.status(&done.status),
+                Ok(None) => {
+                    if let Some(c) = &mut self.candidate {
+                        c.motion_paper = done.original;
+                    }
+                    self.platform.status(&done.status);
+                }
                 Err(e) => {
                     self.reference_fade = None;
                     self.playback = None;
                     self.platform.hide();
+                    if let Some(c) = &mut self.candidate {
+                        c.motion_paper = done.original;
+                    }
                     self.error(e, now);
+                }
+            }
+        }
+        // Color pages may have just shown the reference-learning border. Let it
+        // finish before installing the surface used for motion on the original ink.
+        if self.reference_fade.is_none() {
+            if let Some(c) = &mut self.candidate {
+                if let Some(frame) = c.motion_paper.take() {
+                    match self.platform.present_original_region(&v, c.area.x, c.area.y, &frame) {
+                        Ok(()) => {
+                            c.motion_after = Some(Instant::now());
+                            self.platform.status("原稿の色でアニメーション");
+                            crate::record(&self.log, &format!("present original gen={} motion", self.generation));
+                        }
+                        Err(e) => self.error(e, now),
+                    }
                 }
             }
         }
@@ -552,7 +611,7 @@ impl Reader {
     }
     fn run(&mut self) {
         loop {
-            let events = self.platform.poll(self.enabled);
+            let events = self.platform.poll(self.color_enabled);
             if events.quit {
                 break;
             }
@@ -566,10 +625,7 @@ impl Reader {
                     match self.settings.save_setting("device", &choice.key) {
                         Ok(()) => {
                             self.platform.select_device(&choice.key);
-                            self.qwen.configure(
-                                self.enabled && self.platform.motion_enabled(),
-                                &choice.key,
-                            );
+                            self.qwen.configure(self.platform.motion_enabled(), &choice.key);
                             self.invalidate("device");
                             self.platform.suspend_capture();
                             self.next_capture = Instant::now();
@@ -611,28 +667,27 @@ impl Reader {
                     Err(e) => self.error(e, Instant::now()),
                 }
             }
-            if events.toggle_motion {
-                let on = !self.platform.motion_enabled();
-                match self
-                    .settings
-                    .save_setting("qwen_motion_enabled", if on { "1" } else { "0" })
-                {
-                    Ok(()) => {
-                        self.platform.set_motion_enabled(on);
-                        self.qwen
-                            .configure(self.enabled && on, &self.platform.device().key);
-                        self.last_motion_scene = None;
-                        self.invalidate("motion setting");
-                        self.next_capture = Instant::now();
-                        crate::record(
-                            &self.log,
-                            &format!(
-                                "Qwenの動き（選択したGPU） {}",
-                                if on { "オン" } else { "オフ" }
-                            ),
-                        );
+            if events.toggle || events.toggle_motion {
+                // Hotkeys can arrive immediately after switching books. A tray
+                // menu may own focus, in which case keep the last reader title.
+                let now = Instant::now();
+                let selected = self.platform.view().is_none_or(|v| self.select_profile(&v, now));
+                if selected {
+                    let modes = Modes {
+                        color: self.color_enabled ^ events.toggle,
+                        motion: self.platform.motion_enabled() ^ events.toggle_motion,
+                    };
+                    match self.profiles.save(&self.settings, modes) {
+                        Ok(()) => {
+                            self.apply_modes(modes);
+                            let status = format!("着色 {} / アニメーション {}",
+                                if modes.color { "オン" } else { "オフ" },
+                                if modes.motion { "オン" } else { "オフ" });
+                            self.platform.notify(&status);
+                            crate::record(&self.log, &status);
+                        }
+                        Err(e) => self.error(e, now),
                     }
-                    Err(e) => self.error(e, Instant::now()),
                 }
             }
             if events.toggle_motion_repeat {
@@ -731,24 +786,8 @@ impl Reader {
                     Err(e) => self.error(e, Instant::now()),
                 }
             }
-            if events.toggle {
-                self.enabled = !self.enabled;
-                self.qwen.configure(
-                    self.enabled && self.platform.motion_enabled(),
-                    &self.platform.device().key,
-                );
-                self.invalidate("toggle");
-                self.platform.notify(if self.enabled {
-                    "自動着色を再開しました"
-                } else {
-                    "自動着色を一時停止しました"
-                });
-            }
             if events.generic {
                 self.platform.select_foreground();
-                self.enabled = true;
-                self.qwen
-                    .configure(self.platform.motion_enabled(), &self.platform.device().key);
                 self.invalidate("manual target");
                 self.next_capture = Instant::now();
             }
@@ -800,6 +839,7 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         .setting("sana_options")?
         .and_then(|v| crate::engine::sana::Options::parse(&v))
         .unwrap_or_default();
+    let defaults = Profiles::load_defaults(&settings)?;
     let mut platform = Platform::new(
         compare_display,
         &key,
@@ -810,7 +850,7 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         strength,
         has_sana,
         sana,
-        settings.setting("qwen_motion_enabled")?.as_deref() == Some("1"),
+        defaults.motion,
         settings.setting("motion_repeat")?.as_deref() != Some("0"),
     )?;
     platform.set_motion_pace(
@@ -820,6 +860,12 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
             .filter(|v| usize::from(*v) < crate::panel_motion::PACES.len())
             .unwrap_or(crate::panel_motion::DEFAULT_PACE),
     );
+    let mut profiles = Profiles::new(defaults);
+    let initial = match platform.view() {
+        Some(view) => profiles.select(&settings, view.kind, &view.title)?.unwrap_or(defaults),
+        None => defaults,
+    };
+    platform.set_motion_enabled(initial.motion);
     let log = data.join("ComiColorMate.log");
     crate::record(
         &log,
@@ -849,7 +895,8 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         platform,
         worker,
         qwen,
-        enabled: true,
+        color_enabled: initial.color,
+        profiles,
         view: None,
         book: String::new(),
         identity_check: now,
@@ -866,7 +913,7 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         last_err: None,
     };
     app.platform
-        .notify("NeeViewや対応ブラウザを前面にすると白黒ページを着色します。");
+        .notify("NeeViewや対応ブラウザを前面にすると、作品ごとの設定で着色やアニメーションを表示します。");
     app.run();
     Ok(())
 }

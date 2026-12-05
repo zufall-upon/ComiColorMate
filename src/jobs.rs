@@ -37,6 +37,7 @@ struct Queue {
 }
 pub struct Worker {
     generation: Arc<AtomicU64>,
+    color_epoch: Arc<AtomicU64>,
     queue: Arc<(Mutex<Queue>, Condvar)>,
     pub completed: mpsc::Receiver<WorkerEvent>,
 }
@@ -53,6 +54,8 @@ impl Worker {
         let input = queue.clone();
         let generation = Arc::new(AtomicU64::new(0));
         let active = generation.clone();
+        let color_epoch = Arc::new(AtomicU64::new(0));
+        let current_epoch = Arc::clone(&color_epoch);
         let (tx, rx) = mpsc::channel();
         let (startup, ready) = mpsc::sync_channel(1);
         thread::Builder::new()
@@ -78,10 +81,12 @@ impl Worker {
                         break;
                     }
                     let job = q.pending.pop_front().unwrap();
+                    let epoch = current_epoch.load(Ordering::Acquire);
                     drop(q);
                     let gen = job.generation;
                     let cancelled = || active.load(Ordering::Relaxed) != gen;
-                    let image = processor.process(&job, &cancelled, &|active| {
+                    let color_active = || current_epoch.load(Ordering::Acquire) == epoch;
+                    let image = processor.process(&job, &cancelled, &color_active, &|active| {
                         let _ = tx.send(WorkerEvent::Reference {
                             generation: gen,
                             active,
@@ -119,6 +124,7 @@ impl Worker {
         ready.recv().map_err(|e| e.to_string())??;
         Ok(Self {
             generation,
+            color_epoch,
             queue,
             completed: rx,
         })
@@ -144,6 +150,12 @@ impl Worker {
             .unwrap()
             .pending
             .retain(|j| j.scene.reference_eligible);
+    }
+
+    pub fn stop_color_jobs(&self) {
+        let mut queue = self.queue.0.lock().unwrap();
+        self.color_epoch.fetch_add(1, Ordering::Release);
+        queue.pending.clear();
     }
 }
 impl Drop for Worker {
@@ -194,7 +206,10 @@ impl Processor {
         }
         Ok(self.engine.as_ref().unwrap())
     }
-    fn learn(&mut self, book: &str, frame: &Frame, learning: &dyn Fn(bool)) -> Result<(), String> {
+    fn learn(&mut self, book: &str, frame: &Frame, color_active: &dyn Fn() -> bool, learning: &dyn Fn(bool)) -> Result<(), String> {
+        if !color_active() {
+            return Ok(());
+        }
         let key = format!(
             "{}:{}",
             MODEL_ID,
@@ -207,16 +222,23 @@ impl Processor {
         let saved = self
             .model()
             .and_then(|engine| engine.reference(frame))
-            .and_then(|data| self.store.put_reference(book, &key, &data));
+            .and_then(|data| if color_active() {
+                self.store.put_reference(book, &key, &data)
+            } else {
+                Ok(())
+            });
         learning(false);
         saved?;
-        crate::record(&self.log, "カラー原稿の参照を保存");
+        if color_active() {
+            crate::record(&self.log, "カラー原稿の参照を保存");
+        }
         Ok(())
     }
     fn process(
         &mut self,
         job: &Job,
         cancelled: &dyn Fn() -> bool,
+        color_active: &dyn Fn() -> bool,
         learning: &dyn Fn(bool),
     ) -> Result<Option<Frame>, String> {
         if self.device != job.device || self.selected != job.model {
@@ -233,7 +255,7 @@ impl Processor {
             ..
         } = job;
         let frame = frame.as_ref();
-        if info.blank {
+        if info.blank || !color_active() {
             return Ok(None);
         }
         let web = book.starts_with("web:");
@@ -242,7 +264,7 @@ impl Processor {
         let mixed = wide && (info.left_color != info.right_color);
         if info.is_color && !mixed {
             if use_reference && info.reference_eligible {
-                self.learn(book, frame, learning)?;
+                self.learn(book, frame, color_active, learning)?;
             }
             return Ok(None);
         }
@@ -252,7 +274,7 @@ impl Processor {
             if scene::inspect(original.width, original.height, &original.rgb)
                 .is_some_and(|s| s.reference_eligible)
             {
-                self.learn(book, &original, learning)?;
+                self.learn(book, &original, color_active, learning)?;
             }
         }
         let model_prefix = format!("{MODEL_ID}:");
@@ -268,15 +290,22 @@ impl Processor {
         {
             self.last_cover_probe = Some(book.clone());
             match crate::cover::candidate(book) {
-                Ok(Some(original)) => match self.learn(book, &original, &|_| {}) {
-                    Ok(()) => current_reference = true,
+                Ok(Some(original)) => match self.learn(book, &original, color_active, &|_| {}) {
+                    Ok(()) => current_reference = color_active(),
                     Err(e) => crate::record(&self.log, &format!("表紙の参照を保存できません: {e}")),
                 },
                 Ok(None) => {}
                 Err(e) => crate::record(&self.log, &format!("表紙を読み出せません: {e}")),
             }
+            if !color_active() {
+                self.last_cover_probe = None;
+                return Ok(None);
+            }
         }
         let mut page = scene::pixel_key(frame.width, frame.height, &frame.rgb);
+        if !color_active() {
+            return Ok(None);
+        }
         if self.selected == Model::Sana {
             page.push_str(&format!("-{}", job.sana.key()));
         }
@@ -356,6 +385,9 @@ impl Processor {
                 start.elapsed().as_secs_f64()
             ),
         );
+        if !color_active() {
+            return Ok(None);
+        }
         if let Err(e) = self
             .store
             .put_cached(book, &page, self.selected.id(), &result.rgb)

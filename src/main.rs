@@ -20,6 +20,8 @@ mod panel_motion;
 mod panels;
 mod portable;
 #[cfg(windows)]
+mod profile;
+#[cfg(windows)]
 mod qwen;
 mod scene;
 mod store;

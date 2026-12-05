@@ -4,6 +4,16 @@ use crate::panel_motion::{Cue, Kind, Scene, Shape};
 use std::f32::consts::{PI, TAU};
 use std::time::Duration;
 
+#[link(name = "gdi32")]
+unsafe extern "system" {
+    fn CreateRectRgn(left: i32, top: i32, right: i32, bottom: i32) -> Handle;
+    fn CombineRgn(result: Handle, first: Handle, second: Handle, mode: i32) -> i32;
+}
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn SetWindowRgn(hwnd: Handle, region: Handle, redraw: Bool) -> i32;
+}
+
 #[derive(Default)]
 pub(super) struct Patches {
     regions: Vec<Patch>,
@@ -685,7 +695,59 @@ impl Surface {
     }
 }
 
+impl Surface {
+    fn original_rects(&self) -> Vec<Rect> {
+        let mut rects = self.gauge.map(|f|
+            gauge_rects(self.info.width, self.info.height.abs(), f)
+        ).unwrap_or_default();
+        for patch in self.motion.regions.iter().filter(|p| p.animated) {
+            if let Some(scene) = &patch.scene {
+                let origin = patch.rect();
+                for (x, y, w, h) in scene.puppets.iter().map(|p| p.rect)
+                    .chain(scene.decals.iter().map(|d| d.rect))
+                {
+                    rects.push(Rect {
+                        left: origin.left + x as i32, top: origin.top + y as i32,
+                        right: origin.left + (x + w) as i32, bottom: origin.top + (y + h) as i32,
+                    });
+                }
+            } else {
+                rects.push(patch.rect());
+            }
+        }
+        rects
+    }
+}
+
 impl Platform {
+    // The original page stays live underneath a motion-only surface. At rest
+    // the region is empty; while playing, expose just the characters, lettering,
+    // grounded cues and progress lines that we actually draw.
+    pub(super) fn update_original_shape(&self) -> Result<(), String> {
+        if !self.surface.original_only {
+            return Ok(());
+        }
+        unsafe {
+            let union = CreateRectRgn(0, 0, 0, 0);
+            if union == 0 {
+                return Err("アニメーションの表示領域を作成できません".into());
+            }
+            for rect in self.surface.original_rects() {
+                let part = CreateRectRgn(rect.left, rect.top, rect.right, rect.bottom);
+                let ok = part != 0 && CombineRgn(union, union, part, 2) != 0; // RGN_OR
+                if part != 0 { DeleteObject(part); }
+                if !ok {
+                    DeleteObject(union);
+                    return Err("アニメーションの表示領域を結合できません".into());
+                }
+            }
+            if SetWindowRgn(self.overlay, union, 0) == 0 {
+                DeleteObject(union);
+                return Err("アニメーションの表示領域を変更できません".into());
+            }
+        }
+        Ok(())
+    }
     /// Cached pages never start a gauge. On a freshly saved plan, briefly
     /// finish the last segment before the reader clears the border.
     pub fn complete_motion_progress(&mut self) -> bool {
@@ -704,6 +766,10 @@ impl Platform {
         }
         let previous = std::mem::replace(&mut self.surface.gauge, rounded);
         if self.color_owner != 0 && !self.surface.reference_border {
+            if self.update_original_shape().is_err() {
+                self.hide();
+                return;
+            }
             let before = previous.unwrap_or(0.);
             let after = rounded.unwrap_or(0.);
             let segments = |f| gauge_rects(self.surface.info.width, self.surface.info.height.abs(), f);
@@ -727,6 +793,10 @@ impl Platform {
         let Some(dirty) = self.surface.update_patches(cues, replaced) else {
             return false;
         };
+        if !dirty.is_empty() && self.update_original_shape().is_err() {
+            self.hide();
+            return false;
+        }
         self.repaint_patches(dirty);
         !self.surface.motion.regions.is_empty()
     }
@@ -738,14 +808,24 @@ impl Platform {
             self.hide();
             return;
         }
+        let mut changed_shape = false;
         let dirty: Vec<_> = self
             .surface
             .motion
             .regions
             .iter_mut()
             .zip(cues)
-            .filter_map(|(p, c)| p.draw(c, elapsed))
+            .filter_map(|(p, c)| {
+                let was_active = p.animated;
+                let rect = p.draw(c, elapsed);
+                changed_shape |= p.animated != was_active;
+                rect
+            })
             .collect();
+        if changed_shape && self.update_original_shape().is_err() {
+            self.hide();
+            return;
+        }
         self.repaint_patches(dirty);
     }
     pub fn finish_motion(&mut self) {
@@ -756,6 +836,10 @@ impl Platform {
             .iter_mut()
             .filter_map(Patch::restore)
             .collect();
+        if !dirty.is_empty() && self.update_original_shape().is_err() {
+            self.hide();
+            return;
+        }
         self.repaint_patches(dirty);
         self.surface.motion = Default::default();
     }
@@ -773,6 +857,24 @@ impl Platform {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn original_page_shows_only_the_active_cue_or_progress_edge() {
+        let mut surface = striped_surface();
+        let area = Area { x: 6, y: 5, w: 30, h: 20 };
+        let cue = Cue::grounded(area, area, "swim").unwrap();
+        surface.update_patches(std::slice::from_ref(&cue), &[]).unwrap();
+        assert!(surface.original_rects().is_empty());
+        surface.motion.regions[0].draw(&cue, cue.end() / 2);
+        let rects = surface.original_rects();
+        assert_eq!(rects.len(), 1);
+        let r = &rects[0];
+        assert_eq!((r.left, r.top, r.right, r.bottom), (6, 5, 36, 25));
+        surface.motion.regions[0].draw(&cue, cue.end());
+        assert!(surface.original_rects().is_empty());
+        surface.gauge = Some(0.2);
+        assert!(surface.original_rects().iter().all(|r| r.top == 0 && r.bottom <= 2));
+    }
 
     fn striped_surface() -> Surface {
         let mut surface = Surface::new();

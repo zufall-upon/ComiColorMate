@@ -167,6 +167,7 @@ unsafe extern "system" {
     fn GetDC(hwnd: Handle) -> Handle;
     fn ReleaseDC(hwnd: Handle, dc: Handle) -> i32;
     fn PrintWindow(hwnd: Handle, dc: Handle, flags: u32) -> Bool;
+    fn GetWindowDisplayAffinity(hwnd: Handle, affinity: *mut u32) -> Bool;
     fn SetWindowDisplayAffinity(hwnd: Handle, affinity: u32) -> Bool;
     fn ShowWindow(hwnd: Handle, how: i32) -> Bool;
     fn SetLayeredWindowAttributes(hwnd: Handle, key: u32, alpha: u8, flags: u32) -> Bool;
@@ -257,6 +258,7 @@ unsafe extern "system" {
     ) -> Bool;
     fn CloseHandle(h: Handle) -> Bool;
     fn GetCurrentProcessId() -> u32;
+    fn SetLastError(code: u32);
 }
 #[link(name = "shell32")]
 unsafe extern "system" {
@@ -320,11 +322,17 @@ pub struct Events {
     pub generic: bool,
 }
 
+enum PageLayer<'a> {
+    Color(Option<&'a Frame>),
+    Original,
+}
+
 struct Surface {
     info: BitmapInfo,
     bgra: Vec<u8>,
     motion: animation::Patches,
     reference_border: bool,
+    original_only: bool,
     precomposed: bool,
     /// Share of the page's motion prepared so far, drawn along the edge.
     gauge: Option<f32>,
@@ -336,6 +344,7 @@ impl Surface {
             bgra: Vec::new(),
             motion: Default::default(),
             reference_border: false,
+            original_only: false,
             precomposed: false,
             gauge: None,
         }
@@ -387,8 +396,43 @@ struct CaptureBitmap {
     bits: *mut u8,
     w: u32,
     h: u32,
+    last_paint: Vec<u8>,
 }
 impl CaptureBitmap {
+    // Only a paint that has touched the DIB may be treated as a fresh frame.
+    const PROBE: [u8; 4] = [0x62, 0xA4, 0x91, 0xD7];
+
+    fn prepare_paint(&mut self) {
+        let count = self.w as usize * self.h as usize;
+        let raw = unsafe { std::slice::from_raw_parts_mut(self.bits, count * 4) };
+        raw.fill(0);
+        raw[count / 2 * 4..][..4].copy_from_slice(&Self::PROBE);
+    }
+
+    fn painted_frame(&mut self, need_frame: bool) -> std::io::Result<Option<Frame>> {
+        let count = self.w as usize * self.h as usize;
+        let raw = unsafe { std::slice::from_raw_parts_mut(self.bits, count * 4) };
+        let probe = &mut raw[count / 2 * 4..][..4];
+        if *probe == Self::PROBE {
+            probe.fill(0);
+            if raw.iter().all(|&byte| byte == 0) {
+                return Err(std::io::Error::other("ウィンドウから空の画像が返りました"));
+            }
+        }
+        // A stable page is polled several times a second. Keep one source
+        // buffer and skip RGB conversion, page detection and hashing on a hit.
+        if !need_frame && raw == self.last_paint {
+            return Ok(None);
+        }
+        self.last_paint.clear();
+        self.last_paint.extend_from_slice(raw);
+        let mut rgb = Vec::with_capacity(count * 3);
+        for p in raw.chunks_exact(4) {
+            rgb.extend_from_slice(&[p[2], p[1], p[0]]);
+        }
+        Ok(Some(Frame { width: self.w, height: self.h, rgb }))
+    }
+
     unsafe fn new(hwnd: Handle, w: u32, h: u32) -> Option<Self> {
         let target = unsafe { GetDC(hwnd) };
         if target == 0 {
@@ -429,6 +473,7 @@ impl CaptureBitmap {
             bits,
             w,
             h,
+            last_paint: Vec::new(),
         })
     }
 }
@@ -1220,7 +1265,7 @@ impl Platform {
             source.take();
         }
     }
-    pub fn poll_frame(&self, view: &View) -> Result<Option<Frame>, String> {
+    pub fn poll_frame(&self, view: &View, need_frame: bool) -> Result<Option<Frame>, String> {
         if self.view().as_ref() != Some(view) {
             return Ok(None);
         }
@@ -1228,16 +1273,38 @@ impl Platform {
         if !current.as_ref().is_some_and(|source| source.matches(view)) {
             *current = Some(wgc::Source::start(view));
         }
-        if let Some(source) = current.as_mut() {
-            if let Some(result) = source.next(view) {
-                return result;
+        let source = current.as_mut().unwrap();
+        if let Some(result) = source.next(view) {
+            return result;
+        }
+        match self.capture_gdi(view, need_frame) {
+            Ok(frame) => Ok(frame),
+            Err(error) => {
+                if error.kind() != std::io::ErrorKind::PermissionDenied
+                    && source.try_wgc_after_paint_failure(view)
+                {
+                    if let Some(result) = source.next(view) {
+                        return result;
+                    }
+                }
+                Err(error.to_string())
             }
         }
-        self.capture_gdi(view).map(Some)
     }
-    fn capture_gdi(&self, view: &View) -> Result<Frame, String> {
+    fn capture_gdi(&self, view: &View, need_frame: bool) -> std::io::Result<Option<Frame>> {
+        use std::io::{Error, ErrorKind};
         if self.view().as_ref() != Some(view) {
-            return Err("対象画面が変わりました".into());
+            return Ok(None);
+        }
+        let mut affinity = 0;
+        if unsafe { GetWindowDisplayAffinity(view.hwnd, &mut affinity) } == 0 {
+            let error = Error::last_os_error();
+            // On older Windows an ordinary, non-layered window may not
+            // support this query. Let WGC handle that case on its own.
+            return Err(error);
+        }
+        if affinity != 0 {
+            return Err(Error::new(ErrorKind::PermissionDenied, "対象ウィンドウはキャプチャを禁止しています"));
         }
         // Use a source-owned paint, not BitBlt from the desktop. Even if the
         // overlay is opaque this buffer contains only the source application.
@@ -1245,34 +1312,21 @@ impl Platform {
         if buffer.as_ref().map(|b| (b.w, b.h)) != Some((view.width, view.height)) {
             *buffer = unsafe { CaptureBitmap::new(view.hwnd, view.width, view.height) };
         }
-        let b = buffer.as_mut().ok_or("画面取得用メモリを確保できません")?;
-        let count = (b.w * b.h) as usize;
+        let b = buffer.as_mut().ok_or_else(|| Error::other("画面取得用メモリを確保できません"))?;
+        b.prepare_paint();
         unsafe {
-            // Clear before asking the target. A failed or empty paint cannot
-            // silently carry the previous book's pixels into a new capture.
-            std::ptr::write_bytes(b.bits, 0, count * 4);
+            SetLastError(0);
             if PrintWindow(view.hwnd, b.dc, 3) == 0 {
-                return Err("このウィンドウから画像を取得できません".into());
+                let error = Error::last_os_error();
+                return Err(if error.raw_os_error() == Some(0) {
+                    Error::other("このウィンドウから画像を取得できません")
+                } else {
+                    error
+                });
             }
             GdiFlush();
-            let raw = std::slice::from_raw_parts(b.bits, count * 4);
-            if !raw
-                .chunks_exact(4)
-                .step_by((count / 8192).max(1))
-                .any(|p| p[0] > 4 || p[1] > 4 || p[2] > 4)
-            {
-                return Err("ウィンドウから空の画像が返りました".into());
-            }
-            let mut rgb = Vec::with_capacity(count * 3);
-            for pixel in raw.chunks_exact(4) {
-                rgb.extend_from_slice(&[pixel[2], pixel[1], pixel[0]]);
-            }
-            Ok(Frame {
-                width: b.w,
-                height: b.h,
-                rgb,
-            })
         }
+        b.painted_frame(need_frame)
     }
     pub fn present_region(
         &mut self,
@@ -1281,6 +1335,16 @@ impl Platform {
         top: u32,
         frame: &Frame,
         paper: Option<&Frame>,
+    ) -> Result<(), String> {
+        self.present_page(view, left, top, frame, PageLayer::Color(paper))
+    }
+    pub fn present_original_region(
+        &mut self, view: &View, left: u32, top: u32, frame: &Frame,
+    ) -> Result<(), String> {
+        self.present_page(view, left, top, frame, PageLayer::Original)
+    }
+    fn present_page(
+        &mut self, view: &View, left: u32, top: u32, frame: &Frame, layer: PageLayer<'_>,
     ) -> Result<(), String> {
         if frame.width == 0
             || frame.height == 0
@@ -1295,12 +1359,23 @@ impl Platform {
             return Err("対象画面が変わりました".into());
         }
         self.clear_reference_shape()?;
-        let alpha = strength_alpha(self.strength());
-        self.surface
-            .load_color(frame, paper.filter(|_| self.menu.motion_enabled), alpha);
+        self.clear_original_shape()?;
+        let initial_opacity = match layer {
+            PageLayer::Color(paper) => {
+                let alpha = strength_alpha(self.strength());
+                self.surface.load_color(frame, paper.filter(|_| self.menu.motion_enabled), alpha);
+                0
+            }
+            PageLayer::Original => {
+                self.surface.load_color(frame, None, 255);
+                self.surface.original_only = true;
+                self.update_original_shape()?;
+                255
+            }
+        };
         unsafe {
             // The foreground check above prevents drawing atop an unrelated app.
-            self.set_opacity(0)?;
+            self.set_opacity(initial_opacity)?;
             if GetForegroundWindow() != view.hwnd {
                 self.hide();
                 return Err("対象画面が変わりました".into());
@@ -1356,6 +1431,7 @@ impl Platform {
         unsafe {
             ShowWindow(self.overlay, 0);
         }
+        let _ = self.clear_original_shape();
         self.surface.motion = Default::default();
         self.surface.gauge = None;
         self.color_owner = 0;
@@ -1379,6 +1455,23 @@ impl Drop for Platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reader_paint_distinguishes_unchanged_blank_and_unavailable_pages() {
+        let mut bitmap = unsafe { CaptureBitmap::new(0, 4, 4) }.unwrap();
+        bitmap.prepare_paint();
+        assert!(bitmap.painted_frame(false).is_err());
+        for shade in [0, 255] {
+            bitmap.prepare_paint();
+            unsafe { std::ptr::write_bytes(bitmap.bits, shade, 64) };
+            let frame = bitmap.painted_frame(false).unwrap().unwrap();
+            assert_eq!(frame.rgb, vec![shade; 48]);
+            assert!(bitmap.painted_frame(false).unwrap().is_none());
+            assert!(bitmap.painted_frame(true).unwrap().is_some());
+        }
+        bitmap.prepare_paint();
+        assert!(bitmap.painted_frame(true).is_err());
+    }
 
     #[test]
     fn motion_surface_contains_the_finished_color_and_original_ink() {
