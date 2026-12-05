@@ -4,6 +4,15 @@ param(
     [string]$AppDirectory,
     [string]$ArchiveDirectory
 )
+function Get-ModelHash([string]$Path) {
+    $stream = [IO.File]::OpenRead($Path)
+    try {
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try { return [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '') }
+        finally { $sha.Dispose() }
+    } finally { $stream.Dispose() }
+}
+
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $ProgressPreference = 'SilentlyContinue'
@@ -43,7 +52,7 @@ try {
                 Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $zip
             }
         }
-        if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $asset.sha256) {
+        if ((Get-ModelHash $zip) -ne $asset.sha256) {
             throw "The SHA-256 does not match: $zip"
         }
         Write-Host "Extracting $($asset.name) ..."

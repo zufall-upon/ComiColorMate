@@ -4,6 +4,15 @@ param(
     [string]$Destination,
     [string]$SourceDirectory
 )
+function Get-ModelHash([string]$Path) {
+    $stream = [IO.File]::OpenRead($Path)
+    try {
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try { return [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '') }
+        finally { $sha.Dispose() }
+    } finally { $stream.Dispose() }
+}
+
 $ErrorActionPreference='Stop'
 if (-not $Destination) { $Destination = Join-Path $PSScriptRoot '..\ComiColorMate-data\models\sana-4ce79a1-dml' }
 $revision='4ce79a17ba0d7d18936c6f444ad072ddb79a51d7'
@@ -25,7 +34,7 @@ foreach ($file in $hashes.Keys) {
     $target=Join-Path $Destination $file
     $entry=$compat.PSObject.Properties[$file]
     $expected=if ($entry) { $entry.Value.sha256 } else { $hashes[$file] }
-    if ((Test-Path -LiteralPath $target) -and (Get-FileHash -LiteralPath $target).Hash -eq $expected) { continue }
+    if ((Test-Path -LiteralPath $target) -and (Get-ModelHash $target) -eq $expected) { continue }
     $temp=$target+'.'+[guid]::NewGuid().ToString('N')+'.part'
     try {
         if ($SourceDirectory) {
@@ -35,7 +44,7 @@ foreach ($file in $hashes.Keys) {
             & curl.exe --fail --location --silent --show-error --retry 3 --output $temp "$base/$file"
             if ($LASTEXITCODE -ne 0) {throw "Download failed for $file"}
         }
-        if ((Get-FileHash -LiteralPath $temp).Hash -ne $hashes[$file]) { throw "Upstream digest mismatch for $file" }
+        if ((Get-ModelHash $temp) -ne $hashes[$file]) { throw "Upstream digest mismatch for $file" }
         if ($entry) {
             # Each offset is the ONNX Reshape allowzero attribute in this exact
             # pinned graph. All page tensors have positive extents. Using the
@@ -49,7 +58,7 @@ foreach ($file in $hashes.Keys) {
                     $stream.WriteByte(0)
                 }
             } finally {$stream.Dispose()}
-            if ((Get-FileHash -LiteralPath $temp).Hash -ne $expected) {throw "DirectML graph digest mismatch for $file"}
+            if ((Get-ModelHash $temp) -ne $expected) {throw "DirectML graph digest mismatch for $file"}
         }
         Move-Item -LiteralPath $temp -Destination $target -Force
     } finally { if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp } }
