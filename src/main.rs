@@ -14,6 +14,8 @@ mod jobs;
 #[cfg(windows)]
 mod illustration;
 #[cfg(windows)]
+mod installer;
+#[cfg(windows)]
 mod layout;
 mod page_cache;
 #[cfg(windows)]

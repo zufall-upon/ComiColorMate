@@ -2,8 +2,8 @@
 102 ICON "app-assets/tray-dog.ico"
 1 24 "app-assets/app.manifest"
 1 VERSIONINFO
-FILEVERSION 0,3,2,0
-PRODUCTVERSION 0,3,2,0
+FILEVERSION 0,3,3,0
+PRODUCTVERSION 0,3,3,0
 FILEOS 0x40004
 FILETYPE 1
 BEGIN
@@ -13,8 +13,8 @@ BEGIN
   BEGIN
    VALUE "FileDescription","ComiColorMate"
    VALUE "ProductName","ComiColorMate"
-   VALUE "FileVersion","0.3.2"
-   VALUE "ProductVersion","0.3.2"
+   VALUE "FileVersion","0.3.3"
+   VALUE "ProductVersion","0.3.3"
    VALUE "OriginalFilename","ComiColorMate.exe"
   END
  END

@@ -5,6 +5,8 @@
 mod animation;
 #[path = "window_reference.rs"]
 mod reference;
+#[path = "window_capture.rs"]
+mod capture;
 #[path = "window_wgc.rs"]
 mod wgc;
 
@@ -274,6 +276,8 @@ const MENU_CLOSED: usize = 4;
 const WEB: usize = 5;
 const MOTION: usize = 6;
 const MOTION_REPEAT: usize = 7;
+const INSTALL_MOTION: usize = 8;
+const INSTALL_SANA: usize = 9;
 const PACE_FIRST: usize = 60;
 const HOTKEY_MODIFIERS: u32 = 0x4000 | 0x0001 | 0x0002;
 const GWLP_USERDATA: i32 = -21;
@@ -307,6 +311,7 @@ pub struct Frame {
 }
 #[derive(Default)]
 pub struct Events {
+    pub install: Option<crate::installer::Pack>,
     pub strength: Option<u8>,
     pub sana_option: Option<(usize, u8)>,
     pub menu_closed: bool,
@@ -522,6 +527,8 @@ unsafe extern "system" fn overlay_proc(hwnd: Handle, msg: u32, wp: usize, lp: is
     }
 }
 struct TrayState {
+    has_motion: bool,
+    installing: Option<crate::installer::Pack>,
     strength: u8,
     has_sana: bool,
     sana: crate::engine::sana::Options,
@@ -576,17 +583,20 @@ fn tray_menu(state: &TrayState) -> Handle {
             } else {
                 0
             };
-            AppendMenuW(
-                menu,
-                motion_flags,
-                MOTION,
-                utf16(if gpu_selected {
+            if state.has_motion {
+                AppendMenuW(menu, motion_flags, MOTION, utf16(if gpu_selected {
                     "アニメーション（選択したGPU）"
                 } else {
                     "アニメーション（GPUを選択）"
-                })
-                .as_ptr(),
-            );
+                }).as_ptr());
+            } else {
+                let label = if state.installing == Some(crate::installer::Pack::Motion) {
+                    "アニメーション用モデルを導入中…"
+                } else {
+                    "アニメーション用モデルをダウンロード（2.59 GB・GPU用）"
+                };
+                AppendMenuW(menu, u32::from(state.installing.is_some()), INSTALL_MOTION, utf16(label).as_ptr());
+            }
             AppendMenuW(menu, 0x800, 0, null());
             AppendMenuW(menu, 1, 0, utf16(&state.status).as_ptr());
             AppendMenuW(
@@ -616,9 +626,13 @@ fn tray_menu(state: &TrayState) -> Handle {
                         if !state.has_sana {
                             AppendMenuW(
                                 models,
-                                1,
-                                MODEL_FIRST + i,
-                                utf16("Sana Manga Coloring（未導入）").as_ptr(),
+                                u32::from(state.installing.is_some()),
+                                INSTALL_SANA,
+                                utf16(if state.installing == Some(crate::installer::Pack::Sana) {
+                                    "Sana Manga Coloring を導入中…"
+                                } else {
+                                    "Sana Manga Coloring をダウンロード（2.7 GB）"
+                                }).as_ptr(),
                             );
                             continue;
                         }
@@ -829,9 +843,8 @@ pub struct Platform {
     color_owner: Handle,
     surface: Box<Surface>,
     taskbar_created: u32,
-    capture_buffer: RefCell<Option<CaptureBitmap>>,
+    capture: RefCell<capture::Capture>,
     generic: Option<(Handle, u32)>,
-    wgc: RefCell<Option<wgc::Source>>,
     last_external: Handle,
     identity: RefCell<Option<(u32, ReaderKind)>>,
 }
@@ -852,6 +865,7 @@ impl Platform {
         unsafe {
             SetProcessDpiAwarenessContext(-4);
         } // per-monitor aware v2
+        let capture = capture::Capture::new()?;
         let tray = class_and_window("ComiColorMate.Tray", tray_proc, 0x80000000, 0x80)?;
         let overlay = match class_and_window(
             "ComiColorMate.Color",
@@ -871,6 +885,8 @@ impl Platform {
         let selected = devices.iter().position(|d| d.key == saved).unwrap_or(0);
         let mut platform = Self {
             menu: Box::new(TrayState {
+                has_motion: true,
+                installing: None,
                 strength,
                 has_sana,
                 sana,
@@ -892,8 +908,7 @@ impl Platform {
             color_owner: 0,
             surface: Box::new(Surface::new()),
             taskbar_created: unsafe { RegisterWindowMessageW(utf16("TaskbarCreated").as_ptr()) },
-            capture_buffer: RefCell::new(None),
-            wgc: RefCell::new(None),
+            capture: RefCell::new(capture),
             generic: None,
             last_external: 0,
             identity: RefCell::new(None),
@@ -935,8 +950,15 @@ impl Platform {
     pub fn set_web(&mut self, on: bool) {
         self.menu.web = on;
     }
+    pub fn set_installing(&mut self, pack: Option<crate::installer::Pack>) {
+        self.menu.installing = pack;
+    }
+    pub fn set_packs(&mut self, motion: bool, sana: bool) {
+        self.menu.has_motion = motion;
+        self.menu.has_sana = sana;
+    }
     pub fn motion_enabled(&self) -> bool {
-        self.menu.motion_enabled
+        self.menu.has_motion && self.menu.motion_enabled
     }
     pub fn motion_repeat(&self) -> bool {
         self.menu.motion_repeat
@@ -1086,6 +1108,8 @@ impl Platform {
                     id if (PACE_FIRST..PACE_FIRST + crate::panel_motion::PACES.len()).contains(&id) => {
                         events.pace = Some((id - PACE_FIRST) as u8);
                     }
+                    INSTALL_MOTION => events.install = Some(crate::installer::Pack::Motion),
+                    INSTALL_SANA => events.install = Some(crate::installer::Pack::Sana),
                     MENU_CLOSED => events.menu_closed = true,
                     id if (STRENGTH_FIRST..STRENGTH_FIRST + crate::app::STRENGTHS.len())
                         .contains(&id) =>
@@ -1252,85 +1276,19 @@ impl Platform {
         }
     }
     pub fn suspend_capture(&self) {
-        self.wgc.borrow_mut().take();
-        self.capture_buffer.borrow_mut().take();
+        self.capture.borrow_mut().reset();
     }
     pub fn capture_name(&self) -> String {
-        self.wgc
-            .borrow()
-            .as_ref()
-            .map_or("none", wgc::Source::name)
-            .to_owned()
+        self.capture.borrow().name.clone()
+    }
+    pub fn capture_pending(&self) -> bool {
+        self.capture.borrow().pending()
     }
     pub fn restart_page_capture(&self) {
-        // PrintWindow is synchronous and has no queued frame from the old page.
-        let mut source = self.wgc.borrow_mut();
-        if source.as_ref().is_some_and(wgc::Source::is_live) {
-            source.take();
-        }
+        self.suspend_capture();
     }
     pub fn poll_frame(&self, view: &View, need_frame: bool) -> Result<Option<Frame>, String> {
-        if self.view().as_ref() != Some(view) {
-            return Ok(None);
-        }
-        let mut current = self.wgc.borrow_mut();
-        if !current.as_ref().is_some_and(|source| source.matches(view)) {
-            *current = Some(wgc::Source::start(view));
-        }
-        let source = current.as_mut().unwrap();
-        if let Some(result) = source.next(view) {
-            return result;
-        }
-        match self.capture_gdi(view, need_frame) {
-            Ok(frame) => Ok(frame),
-            Err(error) => {
-                if error.kind() != std::io::ErrorKind::PermissionDenied
-                    && source.try_wgc_after_paint_failure(view)
-                {
-                    if let Some(result) = source.next(view) {
-                        return result;
-                    }
-                }
-                Err(error.to_string())
-            }
-        }
-    }
-    fn capture_gdi(&self, view: &View, need_frame: bool) -> std::io::Result<Option<Frame>> {
-        use std::io::{Error, ErrorKind};
-        if self.view().as_ref() != Some(view) {
-            return Ok(None);
-        }
-        let mut affinity = 0;
-        if unsafe { GetWindowDisplayAffinity(view.hwnd, &mut affinity) } == 0 {
-            let error = Error::last_os_error();
-            // On older Windows an ordinary, non-layered window may not
-            // support this query. Let WGC handle that case on its own.
-            return Err(error);
-        }
-        if affinity != 0 {
-            return Err(Error::new(ErrorKind::PermissionDenied, "対象ウィンドウはキャプチャを禁止しています"));
-        }
-        // Use a source-owned paint, not BitBlt from the desktop. Even if the
-        // overlay is opaque this buffer contains only the source application.
-        let mut buffer = self.capture_buffer.borrow_mut();
-        if buffer.as_ref().map(|b| (b.w, b.h)) != Some((view.width, view.height)) {
-            *buffer = unsafe { CaptureBitmap::new(view.hwnd, view.width, view.height) };
-        }
-        let b = buffer.as_mut().ok_or_else(|| Error::other("画面取得用メモリを確保できません"))?;
-        b.prepare_paint();
-        unsafe {
-            SetLastError(0);
-            if PrintWindow(view.hwnd, b.dc, 3) == 0 {
-                let error = Error::last_os_error();
-                return Err(if error.raw_os_error() == Some(0) {
-                    Error::other("このウィンドウから画像を取得できません")
-                } else {
-                    error
-                });
-            }
-            GdiFlush();
-        }
-        b.painted_frame(need_frame)
+        self.capture.borrow_mut().poll(view, need_frame)
     }
     pub fn present_region(
         &mut self,
@@ -1414,7 +1372,8 @@ impl Platform {
                 return;
             }
             let mut prev = GetWindow(view.hwnd, 3); // GW_HWNDPREV
-            while prev != 0 {
+            for _ in 0..256 {
+                if prev == 0 { break; }
                 if prev == self.overlay {
                     return;
                 }
@@ -1533,6 +1492,8 @@ mod tests {
     fn menu_shows_current_settings_independently() {
         for state in 0..16 {
             let menu = tray_menu(&TrayState {
+                has_motion: true,
+                installing: None,
                 strength: 45,
                 has_sana: true,
                 sana: Default::default(),
@@ -1575,6 +1536,8 @@ mod tests {
     fn native_menu_checks_only_the_selected_device() {
         let keys = ["auto", "cpu", "first-gpu", "second-gpu"];
         let mut state = TrayState {
+            has_motion: true,
+            installing: None,
             strength: 80,
             has_sana: true,
             sana: Default::default(),

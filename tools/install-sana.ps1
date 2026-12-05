@@ -1,10 +1,11 @@
 # Optional Sana weights for the portable ComiColorMate executable.
 [CmdletBinding()]
 param(
-    [string]$Destination = (Join-Path $PSScriptRoot '..\ComiColorMate-data\models\sana-4ce79a1-dml'),
+    [string]$Destination,
     [string]$SourceDirectory
 )
 $ErrorActionPreference='Stop'
+if (-not $Destination) { $Destination = Join-Path $PSScriptRoot '..\ComiColorMate-data\models\sana-4ce79a1-dml' }
 $revision='4ce79a17ba0d7d18936c6f444ad072ddb79a51d7'
 $base="https://huggingface.co/masterofaudio2077/sana-manga-coloring-onnx-int8/resolve/$revision"
 $hashes=[ordered]@{
@@ -17,6 +18,8 @@ $hashes=[ordered]@{
     'blocks.onnx'='a8d97706ad9dfdb57e3f3b72f31cad64fa2fa303faaa5682a848105c6ae2477a'
 }
 $null=New-Item -ItemType Directory -Force -Path $Destination
+$lock=[IO.File]::Open((Join-Path $Destination 'install.lock'),'OpenOrCreate','ReadWrite','None')
+try {
 $compat=Get-Content -LiteralPath (Join-Path $PSScriptRoot 'sana-directml.json') -Raw | ConvertFrom-Json
 foreach ($file in $hashes.Keys) {
     $target=Join-Path $Destination $file
@@ -53,3 +56,5 @@ foreach ($file in $hashes.Keys) {
 }
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'sana-NOTICE.txt') -Destination $Destination -Force
 Write-Output "Sana Manga Coloring is ready in $Destination"
+
+} finally { $lock.Dispose() }

@@ -60,9 +60,6 @@ enum Mode {
     Denied,
 }
 impl Source {
-    pub(super) fn is_live(&self) -> bool {
-        matches!(self.mode, Mode::Live(_))
-    }
     pub(super) fn name(&self) -> &str {
         match &self.mode {
             Mode::Live(_) => "WGC",

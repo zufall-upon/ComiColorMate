@@ -880,7 +880,7 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                     let Some(reply) = worker.wait_for_reply(&control, revision, Duration::from_secs(180),
                                                             Some(page.generation))? else {
                         cache.push_front(plan);
-                        cache.truncate(32);
+                        cache.truncate(4);
                         return Ok(());
                     };
                     if reply != "READY" {
@@ -910,8 +910,13 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                     }
                 }
             }
+            // Finished plans already live in SQLite. Keep the latest one hot,
+            // alongside a few interrupted scans for quick page-back navigation.
+            if plan.persisted {
+                cache.retain(|p| !p.persisted);
+            }
             cache.push_front(plan);
-            cache.truncate(32);
+            cache.truncate(4);
             status
         })();
         if let Err(error) = result {

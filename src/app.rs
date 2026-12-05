@@ -62,6 +62,7 @@ struct Playback {
     has_played: bool,
 }
 struct Reader {
+    installer: Option<(crate::installer::Pack, std::process::Child)>,
     settings: crate::store::Store,
     platform: Platform,
     worker: Worker,
@@ -96,7 +97,7 @@ impl Reader {
         }
         self.color_enabled = modes.color;
         self.platform.set_motion_enabled(modes.motion);
-        self.qwen.configure(modes.motion, &self.platform.device().key);
+        self.qwen.configure(self.platform.motion_enabled(), &self.platform.device().key);
         self.last_motion_scene = None;
         self.invalidate("reader modes");
         self.next_capture = Instant::now();
@@ -242,7 +243,7 @@ impl Reader {
             self.next_capture = now
                 + Duration::from_millis(
                     if self.candidate.as_ref().is_some_and(|c| c.frame.is_none()) {
-                        155
+                        225
                     } else {
                         55
                     },
@@ -295,6 +296,9 @@ impl Reader {
                     self.error(e, now);
                 }
             }
+        }
+        if self.platform.capture_pending() {
+            self.next_capture = self.next_capture.min(now + Duration::from_millis(25));
         }
         self.platform.keep_above(&v);
         if let Some(c) = self.candidate.as_mut() {
@@ -614,12 +618,66 @@ impl Reader {
             }
         }
     }
+    fn poll_install(&mut self, requested: Option<crate::installer::Pack>) {
+        use crate::installer::Pack;
+        let data = self.log.parent().unwrap();
+        if let Some((pack, child)) = &mut self.installer {
+            let ended = match child.try_wait() {
+                Ok(Some(status)) => status.success(),
+                Ok(None) => return,
+                Err(_) => false,
+            };
+            let pack = *pack;
+            self.installer = None;
+            self.platform.set_installing(None);
+            let motion = Pack::Motion.ready(data);
+            let sana = Pack::Sana.ready(data);
+            let ready = match pack {
+                Pack::Motion => motion,
+                Pack::Sana => sana,
+            };
+            self.platform.set_packs(motion, sana);
+            if ended && pack == Pack::Motion && motion && self.platform.motion_enabled() {
+                self.qwen.configure(true, &self.platform.device().key);
+                self.invalidate("motion pack installed");
+                self.next_capture = Instant::now();
+            }
+            let info = if ended && ready {
+                match pack {
+                    Pack::Motion => "導入完了。「推論デバイス」でGPUを選び、「アニメーション」をオンにしてください。",
+                    Pack::Sana => "導入完了。「着色モデル」→「Sana Manga Coloring」→「このモデルを使う」で選べます。",
+                }
+            } else {
+                "導入できませんでした。空き容量と通信を確認して再度お試しください。詳細は ComiColorMate-data/model-install.log にあります。"
+            };
+            self.platform.notify(info);
+            self.platform.status(info);
+            crate::record(&self.log, info);
+            return;
+        }
+        if let Some(pack) = requested {
+            match pack.start(data) {
+                Ok(child) => {
+                    self.installer = Some((pack, child));
+                    self.platform.set_installing(Some(pack));
+                    let info = format!(
+                        "{}を取得・展開中です。完了するとお知らせします。",
+                        pack.label()
+                    );
+                    self.platform.notify(&info);
+                    self.platform.status(&info);
+                }
+                Err(e) => self.error(format!("{}の導入：{e}", pack.label()), Instant::now()),
+            }
+        }
+    }
     fn run(&mut self) {
         loop {
             let events = self.platform.poll(self.color_enabled);
             if events.quit {
                 break;
             }
+            self.poll_install(events.install);
             if events.menu_closed {
                 self.invalidate("tray menu");
                 self.platform.suspend_capture();
@@ -805,7 +863,7 @@ impl Reader {
                     .as_ref()
                     .is_some_and(|p| Instant::now() >= p.start)
                 {
-                    24
+                    if self.view.as_ref().is_some_and(|v| u64::from(v.width) * u64::from(v.height) > 2_000_000) { 40 } else { 24 }
                 } else if self.view.is_some() {
                     35
                 } else {
@@ -865,6 +923,7 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
             .filter(|v| usize::from(*v) < crate::panel_motion::PACES.len())
             .unwrap_or(crate::panel_motion::DEFAULT_PACE),
     );
+    platform.set_packs(crate::installer::Pack::Motion.ready(data),has_sana);
     let mut profiles = Profiles::new(defaults);
     let initial = match platform.view() {
         Some(view) => profiles.select(&settings, view.kind, &view.title)?.unwrap_or(defaults),
@@ -896,6 +955,7 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
             .as_secs()
     );
     let mut app = Reader {
+        installer: None,
         settings,
         platform,
         worker,

@@ -1,14 +1,16 @@
 # Installs the pinned official release packs alongside ComiColorMate.exe.
 [CmdletBinding()]
 param(
-    [string]$AppDirectory = (Split-Path -Parent $PSScriptRoot),
-    [string]$ArchiveDirectory = $AppDirectory
+    [string]$AppDirectory,
+    [string]$ArchiveDirectory
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
+if (-not $AppDirectory) { $AppDirectory = Split-Path -Parent $PSScriptRoot }
+if (-not $ArchiveDirectory) { $ArchiveDirectory = $AppDirectory }
 $app = (Resolve-Path -LiteralPath $AppDirectory).Path
 $dataDir = [IO.Directory]::CreateDirectory((Join-Path $app 'ComiColorMate-data')).FullName
 $destination = Join-Path $dataDir 'qwen-motion'
