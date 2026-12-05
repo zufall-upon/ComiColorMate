@@ -2,21 +2,24 @@
 <html lang="ja">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>ComiColorMate v0.2.1 の使い方</title>
+<title>ComiColorMate 0.3.0 の使い方</title>
 <style>
 *{box-sizing:border-box}body{max-width:58rem;margin:auto;padding:clamp(1rem,4vw,3.5rem);background:#f6f4ef;color:#262824;font:1rem/1.8 "Yu Gothic UI",Meiryo,sans-serif}h1,h2{line-height:1.35}h1{font-size:clamp(2.2rem,7vw,4rem);letter-spacing:-.04em;margin:.3em 0}h2{font-size:1.38rem;margin:1.8em 0 .5em}p{margin:.55em 0}figure{margin:1.5rem 0}img{display:block;width:100%;height:auto}figcaption{font-size:.88rem;color:#484e48}a{color:#135e57}ol{padding-left:1.5em}li{margin:.5em 0}kbd,code{font-family:Consolas,monospace;background:#eae7df;padding:.1em .3em;border-radius:.2em}footer{margin-top:2.4em;padding-top:1em;border-top:1px solid #ccc8be;font-size:.9em}
 </style>
 <main>
 <h1>ComiColorMate</h1>
-<p>Windows x64 ポータブル版 v0.2.1</p>
+<p>Windows x64 ポータブル版 0.3.0</p>
 <p>NeeViewやブラウザで白黒漫画を読むと、線や網点を残したまま淡い色が浮かびます。</p>
 <figure><img src="docs/hokusai-comparison.jpg" alt="北斎が描いた笠姿の旅人と馬。左が着色オフ、右が着色オンの実画面"><figcaption>同じページで着色を切り替えた例。右は標準モデルの推定色を45%重ねた状態です。</figcaption></figure>
 <h2>読み始める</h2>
 <ol><li>ZIPを展開して、<code>ComiColorMate.exe</code> をダブルクリックします。初回は隣にモデルと実行用ファイルが展開されます。</li><li>NeeView、Chrome、Edge、Firefoxのどれかで白黒漫画を開き、そのウィンドウを手前にします。表紙を開かずに読み始められます。</li><li>ページを止めると推論が始まり、結果ができてから色が浮かびます。ページをめくると前の色が消え、戻ったページはキャッシュから復元されます。</li></ol>
+<h2>GPUでコマを動かす</h2>
+<ol><li>EXEと同じフォルダーの <code>Install-Motion.cmd</code> を実行します。初回に計約2.59 GBをダウンロードします。導入先には約6 GBの空きが必要です。オフラインで導入する場合は、<a href="https://github.com/zufall-upon/ComiColorMate/releases/tag/v0.3.0">リリースの追加パック</a>のうち <code>ComiColorMate-v0.3.0-motion-scenes.zip</code> と <code>ComiColorMate-v0.3.0-motion-qwen.zip</code> を両方ともEXEの隣に置いてから、同じ <code>Install-Motion.cmd</code> を実行します。</li><li>本体を起動し直し、トレイの「推論デバイス」でGPUを選び、「Qwenでコマを動かす（選択したGPU）」をオンにします。</li><li>漫画を開くと人物や表情、擬音などがコマごとに動きます。グレーの枠ゲージが時計回りに進む間は解析中です。完成したページは次回から保存済みの動きを再生します。「繰り返し頻度」で再生間隔を変えられます。</li></ol>
+<figure><img src="docs/animation-demo.gif" alt="花屋の漫画をNeeViewで動かした画面"><figcaption>オリジナル漫画『鉢植えの新入り』の再生例。</figcaption></figure>
 <h2>読みながら調整する</h2>
 <p><b>着色の濃さ</b>は45%・80%・100%から選べます。下は同じ原稿をChromeで開いた実画面です。</p>
 <figure><img src="docs/flower-shop-80.jpg" alt="花屋に子猫が現れる漫画。左は白黒、右は標準モデルで80%の着色"><figcaption>オリジナル作例『鉢植えの新入り』。葉や人物の肌にColorUNetが推定した色が浮かびます。</figcaption></figure>
-<p>ColorUNetがNeeViewのカラー原稿から配色を取り込んでいる間は、ウィンドウの縁がミント、薄紫、杏色のグラデーションになります。保存後は自然に消えます。</p>
+<p>ColorUNetがNeeViewのカラー原稿から配色を取り込んでいる間は、ウィンドウの縁がグレーの明暗による細いグラデーションになります。保存後は自然に消えます。</p>
 <p>標準モデルはオフラインで使えます。追加モデルのSanaを使いたい場合だけ、展開先のPowerShellで <code>.\tools\install-sana.ps1</code> を実行してください（約2.7 GB）。アプリを再起動し、<b>着色モデル → Sana Manga Coloring → このモデルを使う</b>を選ぶと、彩度や配色も調整できます。<a href="docs/flower-shop-sana-80.jpg">Sanaで「明るい原色」を選んだ実画面</a></p>
 <p>通知領域の犬アイコンを右クリックします。<b>フェード時間</b>では0.375秒と0.188秒を選べます。左のチェックが現在の設定です。</p>
 <p><b>推論デバイス</b>でCPUやGPUを選べます。「自動」はRadeon 780Mを優先し、使用できないときはCPUを使います。着色の一時停止・再開は <kbd>Ctrl + Alt + C</kbd> です。</p>

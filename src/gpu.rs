@@ -14,6 +14,7 @@ pub struct Choice {
 
 struct Adapter {
     index: i32,
+    luid: u64,
     choice: Choice,
     handle: IDXGIAdapter,
     preferred: bool,
@@ -69,6 +70,8 @@ fn adapters() -> Vec<Adapter> {
         };
         result.push(Adapter {
             index: i as i32,
+            luid: (u64::from(d.AdapterLuid.HighPart as u32) << 32)
+                | u64::from(d.AdapterLuid.LowPart),
             choice,
             handle,
             preferred,
@@ -97,20 +100,25 @@ pub fn choices() -> Vec<Choice> {
     choices
 }
 
-pub fn inference_adapter(key: &str) -> Option<(i32, String)> {
+fn selected_adapter(key: &str) -> Option<Adapter> {
     if key == CPU || std::env::var_os("COMICOLORMATE_CPU_ONLY").is_some() {
         return None;
     }
-    adapters()
-        .into_iter()
-        .find(|a| {
-            if key == AUTO {
-                a.preferred
-            } else {
-                a.choice.key == key
-            }
-        })
-        .map(|a| (a.index, a.choice.name))
+    adapters().into_iter().find(|a| {
+        if key == AUTO {
+            a.preferred
+        } else {
+            a.choice.key == key
+        }
+    })
+}
+
+pub fn inference_adapter(key: &str) -> Option<(i32, String)> {
+    selected_adapter(key).map(|a| (a.index, a.choice.name))
+}
+
+pub fn inference_luid(key: &str) -> Option<u64> {
+    selected_adapter(key).map(|a| a.luid)
 }
 
 pub fn physical_integrated_adapter() -> Option<(i32, IDXGIAdapter)> {

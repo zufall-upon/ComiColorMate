@@ -1,0 +1,205 @@
+"""Assemble a panel scene: character rigs and lifted lettering.
+
+Inputs are detections in panel pixels; the output is one SCENE line for
+the renderer (src/panel_motion.rs, Scene::parse). No model runs here.
+"""
+import numpy as np
+from PIL import Image, ImageFilter
+
+CELL = 4
+EMOTIONS = ("happy", "angry", "surprised", "sad", "calm")
+
+
+def _smooth(x):
+    x = np.clip(x, 0, 1)
+    return x * x * (3 - 2 * x)
+
+
+def blur(a, radius):
+    image = Image.fromarray((np.clip(a, 0, 1) * 255).astype(np.uint8))
+    return np.asarray(image.filter(ImageFilter.GaussianBlur(radius)), np.float32) / 255
+
+
+def head_from_body(body):
+    """A head estimate for a figure whose face was not found (back views,
+    small or turned figures): the top of the body box."""
+    x0, y0, x1, y1 = body
+    w, h = x1 - x0, y1 - y0
+    side = max(8, min(0.45 * w, 0.28 * h))
+    cx = (x0 + x1) / 2
+    return cx - side / 2, y0, cx + side / 2, y0 + side
+
+
+def characters(faces, bodies, width, height, face_score=.35, body_score=.5, limit=10):
+    """Pair faces with bodies; bodies without a face get an estimated head.
+    Boxes are (x0, y0, x1, y1) in panel pixels. Returns reading-ordered
+    dicts with face, body and whether the face was detected."""
+    chars = []
+    used = set()
+    for score, face in sorted(faces, key=lambda f: -f[0]):
+        if score < face_score:
+            continue
+        fx0, fy0, fx1, fy1 = face
+        if fx1 - fx0 < 6 or fy1 - fy0 < 6:
+            continue
+        cx, cy = (fx0 + fx1) / 2, (fy0 + fy1) / 2
+        own = [(i, b) for i, (_, b) in enumerate(bodies)
+               if b[0] <= cx <= b[2] and b[1] <= cy <= b[3]]
+        if own:
+            i, body = min(own, key=lambda ib: (ib[1][2] - ib[1][0]) * (ib[1][3] - ib[1][1]))
+            used.add(i)
+        else:
+            fw, fh = fx1 - fx0, fy1 - fy0
+            body = (fx0 - fw, fy0, fx1 + fw, fy1 + 2.5 * fh)
+        chars.append({"face": face, "body": body, "seen": True})
+    for i, (score, body) in enumerate(bodies):
+        if i in used or score < body_score:
+            continue
+        if any(c["body"] == body for c in chars):
+            continue
+        chars.append({"face": head_from_body(body), "body": body, "seen": False})
+    chars.sort(key=lambda c: (round(c["face"][1] / max(1, .25 * height)), -c["face"][0]))
+    return chars[:limit]
+
+
+def rig(char, width, height, silhouette, protect):
+    """Head and body weights for one character, in a window of whole cells.
+    Returns ((x, y, w, h), head, body, pivot, scale) in panel pixels, or None."""
+    fx0, fy0, fx1, fy1 = char["face"]
+    bx0, by0, bx1, by1 = char["body"]
+    fw, fh = fx1 - fx0, fy1 - fy0
+    cx, cy = (fx0 + fx1) / 2, (fy0 + fy1) / 2
+    x0 = int(max(0, min(bx0, cx - 1.3 * fw) - 10))
+    y0 = int(max(0, min(by0, fy0 - .6 * fh) - 10))
+    x1 = int(min(width, max(bx1, cx + 1.3 * fw) + 10))
+    y1 = int(min(height, by1 + 10))
+    w, h = (x1 - x0) // CELL * CELL, (y1 - y0) // CELL * CELL
+    if w < 4 * CELL or h < 4 * CELL:
+        return None
+    xs = np.arange(x0, x0 + w, dtype=np.float32)[None, :]
+    ys = np.arange(y0, y0 + h, dtype=np.float32)[:, None]
+    edge = np.minimum(np.minimum(xs, width - 1 - xs), np.minimum(ys, height - 1 - ys))
+    keep = (1 - protect[y0:y0 + h, x0:x0 + w]) * _smooth(edge / 14)
+    shape = silhouette[y0:y0 + h, x0:x0 + w]
+    d = ((xs - cx) / (.95 * fw)) ** 2 + ((ys - (cy - .1 * fh)) / (.95 * fh)) ** 2
+    core = ((xs >= fx0) & (xs < fx1) & (ys >= fy0) & (ys < fy1)).astype(np.float32)
+    head = _smooth((1.25 - d) / .6) * np.maximum(shape, core) * keep
+    bw = max(1., bx1 - bx0)
+    body = (_smooth((xs - bx0) / (.15 * bw + 1)) * _smooth((bx1 - xs) / (.15 * bw + 1))
+            * _smooth((ys - (fy1 - .2 * fh)) / (.3 * fh))
+            * _smooth((by0 + .85 * (by1 - by0) - ys) / (.25 * (by1 - by0) + 1)))
+    body = np.maximum(body * shape * keep, head)
+    if head.max() < .2 and body.max() < .2:
+        return None  # Lettering or the panel border covers the figure.
+    pool = lambda a: np.round(a.reshape(h // CELL, CELL, w // CELL, CELL).mean(axis=(1, 3)) * 255).astype(np.uint8)
+    pivot = (round(cx - x0), round(fy1 + .15 * fh - y0))
+    scale = int(np.clip(fh / 70, .6, 1.6) * 100)
+    return (x0, y0, w, h), pool(head), pool(body), pivot, scale
+
+
+def protection(instances, panel, size):
+    """Soft mask of lettering and balloons over the panel, from page-level
+    (score, (x, y, w, h), mask) instances."""
+    px, py = panel[:2]
+    width, height = size
+    out = np.zeros((height, width), np.float32)
+    for _, (x, y, w, h), mask in instances:
+        ax0, ay0 = max(x, px), max(y, py)
+        ax1, ay1 = min(x + w, px + width), min(y + h, py + height)
+        if ax1 <= ax0 or ay1 <= ay0:
+            continue
+        sub = mask[ay0 - y:ay1 - y, ax0 - x:ax1 - x]
+        region = out[ay0 - py:ay1 - py, ax0 - px:ax1 - px]
+        np.maximum(region, sub, out=region)
+    return np.clip(blur(out, 4) * 3, 0, 1)
+
+
+def scene_line(rigs, decals):
+    """rigs: [(kind, rect, head, body, pivot, scale)]; decals: effects.sfx_cues
+    output. Rectangles in panel pixels. Returns the SCENE reply or None."""
+    rects = [r[1] for r in rigs] + [d[1] for d in decals]
+    if not rects:
+        return None
+    ux0 = min(r[0] for r in rects)
+    uy0 = min(r[1] for r in rects)
+    ux1 = max(r[0] + r[2] for r in rects)
+    uy1 = max(r[1] + r[3] for r in rects)
+    parts = [f"SCENE {ux0} {uy0} {ux1 - ux0} {uy1 - uy0}"]
+    for i, (kind, (x, y, w, h), head, body, (pvx, pvy), scale) in enumerate(rigs):
+        rows, cols = head.shape
+        parts.append(f"P {kind} {x - ux0} {y - uy0} {w} {h} {cols} {rows} "
+                     f"{head.tobytes().hex()} {body.tobytes().hex()} {pvx} {pvy} {scale} {i * 250}")
+    for j, (kind, (x, y, w, h), cols, rows, bits) in enumerate(decals):
+        parts.append(f"S {kind} {x - ux0} {y - uy0} {w} {h} {cols} {rows} {bits} {150 + j * 200}")
+    return " | ".join(parts)
+
+
+def reading_order(boxes, width, height, smallest=.01):
+    """Panels (x0, y0, x1, y1) in manga reading order: the right page of a
+    spread first, rows from the top, right to left within a row. Tiny boxes
+    and boxes that contain another panel are dropped."""
+    page = width * height
+    boxes = [b for b in boxes if (b[2] - b[0]) * (b[3] - b[1]) >= smallest * page]
+
+    def inside(a, b):  # a mostly inside b
+        ix = max(0, min(a[2], b[2]) - max(a[0], b[0]))
+        iy = max(0, min(a[3], b[3]) - max(a[1], b[1]))
+        return ix * iy >= .9 * (a[2] - a[0]) * (a[3] - a[1])
+
+    boxes = [b for b in boxes if not any(o is not b and inside(o, b) and o != b for o in boxes)]
+    unique = []
+    for b in boxes:
+        if b not in unique:
+            unique.append(b)
+    spread = width > 1.25 * height
+    out = []
+    for side in (0, 1):
+        group = sorted((b for b in unique
+                        if (0 if not spread or (b[0] + b[2]) / 2 >= width / 2 else 1) == side),
+                       key=lambda b: b[1])
+        rows = []
+        for b in group:
+            for row in rows:
+                ref = row[0]
+                overlap = min(b[3], ref[3]) - max(b[1], ref[1])
+                if overlap > .5 * min(b[3] - b[1], ref[3] - ref[1]):
+                    row.append(b)
+                    break
+            else:
+                rows.append([b])
+        for row in rows:
+            out += sorted(row, key=lambda b: -b[2])
+    return out
+
+
+def outside_bubbles(sounds, bubbles):
+    """Onomatopoeia whose center is not inside a speech balloon; '!' and
+    lettering inside balloons belong to the dialogue."""
+    kept = []
+    for score, (x, y, w, h), mask in sounds:
+        cx, cy = round(x + w / 2), round(y + h / 2)
+        inside = False
+        for _, (bx, by, bw, bh), bmask in bubbles:
+            if bx <= cx < bx + bw and by <= cy < by + bh and bmask[cy - by, cx - bx]:
+                inside = True
+                break
+        if not inside:
+            kept.append((score, (x, y, w, h), mask))
+    return kept
+
+
+def first_row(ordered, width, height):
+    """How many panels, in reading order, share the first panel's row on its
+    page. At least one."""
+    if not ordered:
+        return 1
+    spread = width > 1.25 * height
+    side = lambda b: 0 if not spread or (b[0] + b[2]) / 2 >= width / 2 else 1
+    first = ordered[0]
+    count = 0
+    for b in ordered:
+        overlap = min(b[3], first[3]) - max(b[1], first[1])
+        if side(b) != side(first) or overlap <= .5 * min(b[3] - b[1], first[3] - first[1]):
+            break
+        count += 1
+    return max(1, count)

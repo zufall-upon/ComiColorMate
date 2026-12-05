@@ -4,3 +4,4 @@
 /ComiColorMate-data/
 /ComiColorMate.exe
 *.pdb
+__pycache__/

@@ -13,17 +13,19 @@ use std::thread;
 
 pub struct Job {
     pub model: Model,
+    pub motion_enabled: bool,
     pub sana: crate::engine::sana::Options,
     pub device: String,
     pub generation: u64,
     pub book: String,
-    pub frame: Frame,
+    pub frame: Arc<Frame>,
     pub scene: scene::Scene,
 }
 pub struct Finished {
     pub status: String,
     pub generation: u64,
     pub image: Result<Option<Frame>, String>,
+    pub original: Option<Arc<Frame>>,
 }
 pub enum WorkerEvent {
     Reference { generation: u64, active: bool },
@@ -78,16 +80,13 @@ impl Worker {
                     let job = q.pending.pop_front().unwrap();
                     drop(q);
                     let gen = job.generation;
-                    let image = processor.process(
-                        job,
-                        &|| active.load(Ordering::Relaxed) != gen,
-                        &|active| {
-                            let _ = tx.send(WorkerEvent::Reference {
-                                generation: gen,
-                                active,
-                            });
-                        },
-                    );
+                    let cancelled = || active.load(Ordering::Relaxed) != gen;
+                    let image = processor.process(&job, &cancelled, &|active| {
+                        let _ = tx.send(WorkerEvent::Reference {
+                            generation: gen,
+                            active,
+                        });
+                    });
                     if image
                         .as_ref()
                         .err()
@@ -102,11 +101,13 @@ impl Worker {
                     if let Err(ref e) = image {
                         crate::record(&log, &format!("処理エラー: {e}"));
                     }
+                    let original = job.motion_enabled.then_some(job.frame);
                     if tx
                         .send(WorkerEvent::Finished(Finished {
                             status: processor.status.clone(),
                             generation: gen,
                             image,
+                            original,
                         }))
                         .is_err()
                     {
@@ -214,7 +215,7 @@ impl Processor {
     }
     fn process(
         &mut self,
-        job: Job,
+        job: &Job,
         cancelled: &dyn Fn() -> bool,
         learning: &dyn Fn(bool),
     ) -> Result<Option<Frame>, String> {
@@ -231,6 +232,7 @@ impl Processor {
             scene: info,
             ..
         } = job;
+        let frame = frame.as_ref();
         if info.blank {
             return Ok(None);
         }
@@ -240,24 +242,24 @@ impl Processor {
         let mixed = wide && (info.left_color != info.right_color);
         if info.is_color && !mixed {
             if use_reference && info.reference_eligible {
-                self.learn(&book, &frame, learning)?;
+                self.learn(book, frame, learning)?;
             }
             return Ok(None);
         }
-        let side = layout::halves(&frame);
+        let side = layout::halves(frame);
         if use_reference && mixed {
-            let original = side[if info.left_color { 0 } else { 1 }].extract(&frame);
+            let original = side[if info.left_color { 0 } else { 1 }].extract(frame);
             if scene::inspect(original.width, original.height, &original.rgb)
                 .is_some_and(|s| s.reference_eligible)
             {
-                self.learn(&book, &original, learning)?;
+                self.learn(book, &original, learning)?;
             }
         }
         let model_prefix = format!("{MODEL_ID}:");
         let mut current_reference = use_reference
             && self
                 .store
-                .reference_key(&book)?
+                .reference_key(book)?
                 .is_some_and(|key| key.starts_with(&model_prefix));
         if use_reference
             && !current_reference
@@ -265,8 +267,8 @@ impl Processor {
             && self.last_cover_probe.as_deref() != Some(book.as_str())
         {
             self.last_cover_probe = Some(book.clone());
-            match crate::cover::candidate(&book) {
-                Ok(Some(original)) => match self.learn(&book, &original, &|_| {}) {
+            match crate::cover::candidate(book) {
+                Ok(Some(original)) => match self.learn(book, &original, &|_| {}) {
                     Ok(()) => current_reference = true,
                     Err(e) => crate::record(&self.log, &format!("表紙の参照を保存できません: {e}")),
                 },
@@ -278,7 +280,7 @@ impl Processor {
         if self.selected == Model::Sana {
             page.push_str(&format!("-{}", job.sana.key()));
         }
-        if let Some(mut bytes) = self.store.cached(&book, &page, self.selected.id())? {
+        if let Some(mut bytes) = self.store.cached(book, &page, self.selected.id())? {
             if bytes.len() == frame.rgb.len() {
                 if web {
                     preserve_web_pixels(&frame.rgb, &mut bytes);
@@ -300,7 +302,7 @@ impl Processor {
             }
         }
         let ref_data = if current_reference {
-            self.store.reference(&book)?
+            self.store.reference(book)?
         } else {
             None
         };
@@ -316,23 +318,23 @@ impl Processor {
         };
         let mut result = if mixed {
             let area = side[if info.left_color { 1 } else { 0 }];
-            let colored = paint(&area.extract(&frame))?;
+            let colored = paint(&area.extract(frame))?;
             let mut out = frame.clone();
             area.write(&mut out, &colored);
             out
         } else {
             // A full-width illustration should keep one shared composition.
             // Split only if there is a neutral vertical gutter in the middle.
-            let wants_split = wide && has_gutter(&frame);
+            let wants_split = wide && has_gutter(frame);
             if wants_split {
                 let mut out = frame.clone();
                 for a in side {
-                    let c = paint(&a.extract(&frame))?;
+                    let c = paint(&a.extract(frame))?;
                     a.write(&mut out, &c);
                 }
                 out
             } else {
-                paint(&frame)?
+                paint(frame)?
             }
         };
         if web {
@@ -356,7 +358,7 @@ impl Processor {
         );
         if let Err(e) = self
             .store
-            .put_cached(&book, &page, self.selected.id(), &result.rgb)
+            .put_cached(book, &page, self.selected.id(), &result.rgb)
         {
             crate::record(&self.log, &format!("ページキャッシュを保存できません: {e}"));
         }

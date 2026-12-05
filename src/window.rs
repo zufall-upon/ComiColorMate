@@ -1,6 +1,8 @@
 //! Windows shell, source-window capture, and click-through color presentation.
 //! The source is painted by its own process. No desktop fallback is used: a
 //! composite that includes this window must never be used as a color reference.
+#[path = "window_motion.rs"]
+mod animation;
 #[path = "window_reference.rs"]
 mod reference;
 #[path = "window_wgc.rs"]
@@ -13,6 +15,7 @@ use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 
 type Handle = isize;
+pub(crate) const REFERENCE_ALPHA: u8 = 160;
 type Bool = i32;
 type Lresult = isize;
 type WndProc = unsafe extern "system" fn(Handle, u32, usize, isize) -> Lresult;
@@ -181,6 +184,7 @@ unsafe extern "system" {
     fn BeginPaint(hwnd: Handle, paint: *mut Paint) -> Handle;
     fn EndPaint(hwnd: Handle, paint: *const Paint) -> Bool;
     fn InvalidateRect(hwnd: Handle, rect: *const Rect, erase: Bool) -> Bool;
+    fn FillRect(dc: Handle, rect: *const Rect, brush: Handle) -> i32;
     fn UpdateWindow(hwnd: Handle) -> Bool;
     fn LoadImageW(
         instance: Handle,
@@ -209,6 +213,11 @@ unsafe extern "system" {
 #[link(name = "gdi32")]
 unsafe extern "system" {
     fn CreateCompatibleDC(dc: Handle) -> Handle;
+    fn GetStockObject(index: i32) -> Handle;
+    fn SetDCBrushColor(dc: Handle, color: u32) -> u32;
+    fn SaveDC(dc: Handle) -> i32;
+    fn RestoreDC(dc: Handle, saved: i32) -> Bool;
+    fn ExcludeClipRect(dc: Handle, left: i32, top: i32, right: i32, bottom: i32) -> i32;
     fn DeleteDC(dc: Handle) -> Bool;
     fn CreateDIBSection(
         dc: Handle,
@@ -261,6 +270,9 @@ const GENERIC: usize = 2;
 const QUIT: usize = 3;
 const MENU_CLOSED: usize = 4;
 const WEB: usize = 5;
+const MOTION: usize = 6;
+const MOTION_REPEAT: usize = 7;
+const PACE_FIRST: usize = 60;
 const HOTKEY_MODIFIERS: u32 = 0x4000 | 0x0001 | 0x0002;
 const GWLP_USERDATA: i32 = -21;
 const MF_CHECKED: u32 = 0x0008;
@@ -297,6 +309,9 @@ pub struct Events {
     pub sana_option: Option<(usize, u8)>,
     pub menu_closed: bool,
     pub toggle_web: bool,
+    pub toggle_motion: bool,
+    pub toggle_motion_repeat: bool,
+    pub pace: Option<u8>,
     pub model: Option<Model>,
     pub fade: Option<FadeTime>,
     pub device: Option<crate::gpu::Choice>,
@@ -308,16 +323,62 @@ pub struct Events {
 struct Surface {
     info: BitmapInfo,
     bgra: Vec<u8>,
+    motion: animation::Patches,
     reference_border: bool,
+    precomposed: bool,
+    /// Share of the page's motion prepared so far, drawn along the edge.
+    gauge: Option<f32>,
 }
 impl Surface {
     fn new() -> Self {
         Self {
             info: BitmapInfo::default(),
             bgra: Vec::new(),
+            motion: Default::default(),
             reference_border: false,
+            precomposed: false,
+            gauge: None,
         }
     }
+
+    fn load_color(&mut self, color: &Frame, paper: Option<&Frame>, alpha: u8) {
+        self.info = BitmapInfo::rgb32(color.width, color.height);
+        self.motion = Default::default();
+        self.bgra.clear();
+        self.bgra
+            .reserve(color.width as usize * color.height as usize * 4);
+        let paper = paper.filter(|p| {
+            alpha < 255
+                && p.width == color.width
+                && p.height == color.height
+                && p.rgb.len() == color.rgb.len()
+        });
+        self.precomposed = paper.is_some();
+        if let Some(original) = paper {
+            // Stable surface pixels already include the user's color strength.
+            // A moving ink line can then entirely replace its resting position.
+            let opacity = u16::from(alpha);
+            let mix = |c: u8, p: u8| {
+                ((u16::from(c) * opacity + u16::from(p) * (255 - opacity) + 127) / 255) as u8
+            };
+            for (c, p) in color.rgb.chunks_exact(3).zip(original.rgb.chunks_exact(3)) {
+                self.bgra.extend_from_slice(&[
+                    mix(c[2], p[2]),
+                    mix(c[1], p[1]),
+                    mix(c[0], p[0]),
+                    255,
+                ]);
+            }
+        } else {
+            for rgb in color.rgb.chunks_exact(3) {
+                self.bgra.extend_from_slice(&[rgb[2], rgb[1], rgb[0], 255]);
+            }
+        }
+    }
+}
+
+fn strength_alpha(strength: u8) -> u8 {
+    ((u16::from(strength) * 255 + 50) / 100) as u8
 }
 struct CaptureBitmap {
     dc: Handle,
@@ -402,25 +463,10 @@ unsafe extern "system" fn overlay_proc(hwnd: Handle, msg: u32, wp: usize, lp: is
                 let dc = BeginPaint(hwnd, &mut paint);
                 let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Surface;
                 if let Some(surface) = ptr.as_ref() {
-                    let info = &surface.info;
-                    let h = info.height.unsigned_abs();
                     if surface.reference_border {
                         reference::paint(hwnd, dc);
-                    } else if !surface.bgra.is_empty() {
-                        SetDIBitsToDevice(
-                            dc,
-                            0,
-                            0,
-                            info.width as u32,
-                            h,
-                            0,
-                            0,
-                            0,
-                            h,
-                            surface.bgra.as_ptr(),
-                            info,
-                            0,
-                        );
+                    } else {
+                        surface.paint(dc, &paint.rect);
                     }
                 }
                 EndPaint(hwnd, &paint);
@@ -436,6 +482,9 @@ struct TrayState {
     sana: crate::engine::sana::Options,
     fade: FadeTime,
     web: bool,
+    motion_enabled: bool,
+    motion_repeat: bool,
+    motion_pace: u8,
     model: Model,
     has_int8: bool,
     overlay: Handle,
@@ -444,6 +493,19 @@ struct TrayState {
     selected: usize,
     status: String,
 }
+
+impl TrayState {
+    fn motion_gpu_selected(&self) -> bool {
+        self.devices
+            .get(self.selected)
+            .is_some_and(|device| match device.key.as_str() {
+                crate::gpu::CPU => false,
+                crate::gpu::AUTO => crate::gpu::inference_adapter(crate::gpu::AUTO).is_some(),
+                _ => true,
+            })
+    }
+}
+
 fn tray_menu(state: &TrayState) -> Handle {
     unsafe {
         let menu = CreatePopupMenu();
@@ -581,6 +643,51 @@ fn tray_menu(state: &TrayState) -> Handle {
                 WEB,
                 utf16("ブラウザの白黒ページを着色").as_ptr(),
             );
+            let gpu_selected = state.motion_gpu_selected();
+            let motion_flags = if !gpu_selected {
+                1 // MF_GRAYED
+            } else if state.motion_enabled {
+                MF_CHECKED
+            } else {
+                0
+            };
+            AppendMenuW(
+                menu,
+                motion_flags,
+                MOTION,
+                utf16(if gpu_selected {
+                    "Qwenでコマを動かす（選択したGPU）"
+                } else {
+                    "Qwenでコマを動かす（GPUを選択）"
+                })
+                .as_ptr(),
+            );
+            AppendMenuW(
+                menu,
+                (if state.motion_repeat { MF_CHECKED } else { 0 })
+                    | (if gpu_selected && state.motion_enabled {
+                        0
+                    } else {
+                        1
+                    }),
+                MOTION_REPEAT,
+                utf16("Qwenの動きをリピート").as_ptr(),
+            );
+            let paces = CreatePopupMenu();
+            for (i, (label, ..)) in crate::panel_motion::PACES.iter().enumerate() {
+                let flags = if usize::from(state.motion_pace) == i { MF_CHECKED } else { 0 };
+                AppendMenuW(paces, flags, PACE_FIRST + i, utf16(label).as_ptr());
+            }
+            AppendMenuW(
+                menu,
+                0x10 | (if gpu_selected && state.motion_enabled && state.motion_repeat {
+                    0
+                } else {
+                    1
+                }),
+                paces as usize,
+                utf16("繰り返し頻度").as_ptr(),
+            );
             AppendMenuW(menu, 0, QUIT, utf16("終了").as_ptr());
         }
         menu
@@ -673,6 +780,7 @@ pub struct Platform {
     menu: Box<TrayState>,
     tray: Handle,
     overlay: Handle,
+    color_owner: Handle,
     surface: Box<Surface>,
     taskbar_created: u32,
     capture_buffer: RefCell<Option<CaptureBitmap>>,
@@ -692,6 +800,8 @@ impl Platform {
         strength: u8,
         has_sana: bool,
         sana: crate::engine::sana::Options,
+        motion_enabled: bool,
+        motion_repeat: bool,
     ) -> Result<Self, String> {
         unsafe {
             SetProcessDpiAwarenessContext(-4);
@@ -722,6 +832,9 @@ impl Platform {
                 model,
                 has_int8,
                 web,
+                motion_enabled,
+                motion_repeat,
+                motion_pace: crate::panel_motion::DEFAULT_PACE,
                 overlay,
                 flags: COLOR_ENABLED,
                 devices,
@@ -730,6 +843,7 @@ impl Platform {
             }),
             tray,
             overlay,
+            color_owner: 0,
             surface: Box::new(Surface::new()),
             taskbar_created: unsafe { RegisterWindowMessageW(utf16("TaskbarCreated").as_ptr()) },
             capture_buffer: RefCell::new(None),
@@ -772,11 +886,39 @@ impl Platform {
     pub fn set_web(&mut self, on: bool) {
         self.menu.web = on;
     }
+    pub fn motion_enabled(&self) -> bool {
+        self.menu.motion_enabled
+    }
+    pub fn motion_repeat(&self) -> bool {
+        self.menu.motion_repeat
+    }
+    pub fn set_motion_repeat(&mut self, on: bool) {
+        self.menu.motion_repeat = on;
+    }
+    pub fn motion_pace(&self) -> u8 {
+        self.menu.motion_pace
+    }
+    pub fn set_motion_pace(&mut self, pace: u8) {
+        self.menu.motion_pace = pace.min(crate::panel_motion::PACES.len() as u8 - 1);
+    }
+    pub fn set_motion_enabled(&mut self, on: bool) {
+        self.menu.motion_enabled = on;
+        if !on {
+            self.finish_motion();
+        }
+    }
     pub fn fade_time(&self) -> FadeTime {
         self.menu.fade
     }
     pub fn strength(&self) -> u8 {
         self.menu.strength
+    }
+    pub fn color_fade_target(&self) -> u8 {
+        if self.surface.precomposed && !self.surface.reference_border {
+            255
+        } else {
+            strength_alpha(self.strength())
+        }
     }
     pub fn set_strength(&mut self, v: u8) {
         self.menu.strength = v;
@@ -890,6 +1032,11 @@ impl Platform {
                 match msg.wparam {
                     QUIT => events.quit = true,
                     WEB => events.toggle_web = !events.toggle_web,
+                    MOTION => events.toggle_motion = !events.toggle_motion,
+                    MOTION_REPEAT => events.toggle_motion_repeat = !events.toggle_motion_repeat,
+                    id if (PACE_FIRST..PACE_FIRST + crate::panel_motion::PACES.len()).contains(&id) => {
+                        events.pace = Some((id - PACE_FIRST) as u8);
+                    }
                     MENU_CLOSED => events.menu_closed = true,
                     id if (STRENGTH_FIRST..STRENGTH_FIRST + crate::app::STRENGTHS.len())
                         .contains(&id) =>
@@ -1133,6 +1280,7 @@ impl Platform {
         left: u32,
         top: u32,
         frame: &Frame,
+        paper: Option<&Frame>,
     ) -> Result<(), String> {
         if frame.width == 0
             || frame.height == 0
@@ -1147,16 +1295,9 @@ impl Platform {
             return Err("対象画面が変わりました".into());
         }
         self.clear_reference_shape()?;
-        self.surface.info = BitmapInfo::rgb32(frame.width, frame.height);
-        self.surface.bgra.clear();
+        let alpha = strength_alpha(self.strength());
         self.surface
-            .bgra
-            .reserve(frame.width as usize * frame.height as usize * 4);
-        for rgb in frame.rgb.chunks_exact(3) {
-            self.surface
-                .bgra
-                .extend_from_slice(&[rgb[2], rgb[1], rgb[0], 255]);
-        }
+            .load_color(frame, paper.filter(|_| self.menu.motion_enabled), alpha);
         unsafe {
             // The foreground check above prevents drawing atop an unrelated app.
             self.set_opacity(0)?;
@@ -1179,6 +1320,7 @@ impl Platform {
             InvalidateRect(self.overlay, null(), 0);
             UpdateWindow(self.overlay);
         }
+        self.color_owner = view.hwnd;
         Ok(())
     }
     pub fn set_opacity(&self, alpha: u8) -> Result<(), String> {
@@ -1210,10 +1352,14 @@ impl Platform {
             );
         }
     }
-    pub fn hide(&self) {
+    pub fn hide(&mut self) {
         unsafe {
             ShowWindow(self.overlay, 0);
         }
+        self.surface.motion = Default::default();
+        self.surface.gauge = None;
+        self.color_owner = 0;
+        self.surface.precomposed = false;
     }
 }
 impl Drop for Platform {
@@ -1234,6 +1380,51 @@ impl Drop for Platform {
 mod tests {
     use super::*;
 
+    #[test]
+    fn motion_surface_contains_the_finished_color_and_original_ink() {
+        let paper = Frame {
+            width: 3,
+            height: 1,
+            rgb: vec![0, 0, 0, 255, 255, 255, 210, 180, 160],
+        };
+        let color = Frame {
+            width: 3,
+            height: 1,
+            rgb: vec![0, 0, 0, 255, 255, 255, 30, 70, 200],
+        };
+        let mut surface = Surface::new();
+        for (strength, expected) in [(45, [178, 130, 129]), (80, [192, 92, 66])] {
+            surface.load_color(&color, Some(&paper), strength_alpha(strength));
+            assert!(surface.precomposed);
+            // At full window opacity the resting ink can change from black to
+            // the complete neighboring white pixel without leaving a ghost.
+            assert_eq!(&surface.bgra[..8], &[0, 0, 0, 255, 255, 255, 255, 255]);
+            assert_eq!(&surface.bgra[8..11], &expected);
+        }
+        assert_eq!(paper.rgb, [0, 0, 0, 255, 255, 255, 210, 180, 160]);
+        assert_eq!(color.rgb, [0, 0, 0, 255, 255, 255, 30, 70, 200]);
+        let wrong_shape = Frame {
+            width: 1,
+            height: 3,
+            rgb: paper.rgb.clone(),
+        };
+        let truncated = Frame {
+            width: 3,
+            height: 1,
+            rgb: vec![0; 6],
+        };
+        for (input, strength) in [
+            (None, 45),
+            (Some(&wrong_shape), 80),
+            (Some(&truncated), 80),
+            (Some(&paper), 100),
+        ] {
+            surface.load_color(&color, input, strength_alpha(strength));
+            assert!(!surface.precomposed);
+            assert_eq!(&surface.bgra[8..12], &[200, 70, 30, 255]);
+        }
+    }
+
     #[link(name = "user32")]
     unsafe extern "system" {
         fn GetMenuState(menu: Handle, id: u32, flags: u32) -> u32;
@@ -1241,8 +1432,8 @@ mod tests {
     }
 
     #[test]
-    fn menu_shows_both_current_settings_independently() {
-        for state in 0..4 {
+    fn menu_shows_current_settings_independently() {
+        for state in 0..16 {
             let menu = tray_menu(&TrayState {
                 strength: 45,
                 has_sana: true,
@@ -1251,9 +1442,15 @@ mod tests {
                 model: Model::ColorUnet,
                 has_int8: true,
                 web: true,
+                motion_enabled: state & 4 != 0,
+                motion_repeat: state & 8 != 0,
+                motion_pace: 1,
                 overlay: 0,
                 flags: state,
-                devices: crate::gpu::choices(),
+                devices: vec![crate::gpu::Choice {
+                    key: "gpu1".into(),
+                    name: "GPU".into(),
+                }],
                 selected: 0,
                 status: String::new(),
             });
@@ -1261,6 +1458,8 @@ mod tests {
             for (item, bit) in [
                 (TOGGLE, COLOR_ENABLED),
                 (GENERIC, TARGET_SELECTED),
+                (MOTION, 4),
+                (MOTION_REPEAT, 8),
                 (QUIT, 0),
             ] {
                 let flags = unsafe { GetMenuState(menu, item as u32, 0) };
@@ -1283,6 +1482,9 @@ mod tests {
             model: Model::Int8,
             has_int8: true,
             web: true,
+            motion_enabled: false,
+            motion_repeat: true,
+            motion_pace: 2,
             overlay: 0,
             flags: COLOR_ENABLED,
             devices: keys

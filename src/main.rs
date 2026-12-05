@@ -14,7 +14,13 @@ mod jobs;
 #[cfg(windows)]
 mod layout;
 mod page_cache;
+#[cfg(windows)]
+mod panel_motion;
+#[cfg(windows)]
+mod panels;
 mod portable;
+#[cfg(windows)]
+mod qwen;
 mod scene;
 mod store;
 #[cfg(windows)]

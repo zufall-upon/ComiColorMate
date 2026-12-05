@@ -5,6 +5,7 @@ use crate::{
     window::{Frame, Platform, View},
 };
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const ONE: Duration = Duration::from_secs(1);
@@ -44,13 +45,24 @@ pub const STRENGTHS: [u8; 3] = [45, 80, 100];
 struct Candidate {
     frame: Option<Frame>,
     observed: Instant,
+    motion_after: Option<Instant>,
+    waiting_cues: Vec<crate::panel_motion::Cue>,
+    scan_complete: bool,
+    gauge_until: Option<Instant>,
     area: Area,
     scene: scene::Scene,
+}
+struct Playback {
+    cues: Vec<crate::panel_motion::Cue>,
+    duration: Duration,
+    start: Instant,
+    has_played: bool,
 }
 struct Reader {
     settings: crate::store::Store,
     platform: Platform,
     worker: Worker,
+    qwen: crate::qwen::Worker,
     enabled: bool,
     view: Option<View>,
     book: String,
@@ -61,6 +73,8 @@ struct Reader {
     generation: u64,
     fade_started: Option<Instant>,
     reference_fade: Option<Instant>,
+    playback: Option<Playback>,
+    last_motion_scene: Option<(String, scene::Scene)>,
     log: PathBuf,
     next_capture: Instant,
     last_err: Option<(String, Instant)>,
@@ -77,6 +91,7 @@ impl Reader {
         self.platform.hide();
         self.fade_started = None;
         self.reference_fade = None;
+        self.playback = None;
         self.platform.status(if self.enabled {
             "待機中（ページを確認中）"
         } else {
@@ -84,6 +99,7 @@ impl Reader {
         });
         self.candidate = None;
         self.worker.discard_unseen(self.generation);
+        self.qwen.invalidate(self.generation);
     }
     fn error(&mut self, msg: String, now: Instant) {
         if self.last_err.as_ref().is_some_and(|(last, at)| {
@@ -225,6 +241,10 @@ impl Reader {
                             self.candidate = Some(Candidate {
                                 frame: Some(image),
                                 observed: now,
+                                motion_after: None,
+                                waiting_cues: Vec::new(),
+                                scan_complete: false,
+                                gauge_until: None,
                                 area,
                                 scene: info,
                             });
@@ -244,13 +264,26 @@ impl Reader {
             if now.duration_since(c.observed) >= SETTLE {
                 if let Some(frame) = c.frame.take() {
                     if !c.scene.blank {
+                        if self.last_motion_scene.as_ref().is_some_and(|(book, page)| {
+                            *book != self.book || !page.same_view(&c.scene)
+                        }) {
+                            self.last_motion_scene = None;
+                        }
                         crate::record(&self.log, &format!("submit gen={}", self.generation));
                         let choice = self.platform.device().clone();
                         self.platform
                             .status(&format!("ページ処理中（{}）", choice.name));
+                        let motion_enabled = self.qwen.adapter().is_some()
+                            && !c.scene.is_color
+                            && (self.platform.motion_repeat() || self.last_motion_scene.is_none());
+                        let frame = Arc::new(frame);
+                        if motion_enabled {
+                            self.qwen.submit(self.generation, Arc::clone(&frame));
+                        }
                         self.worker.submit(Job {
                             model: self.platform.model(),
                             sana: self.platform.sana_options(),
+                            motion_enabled,
                             device: choice.key,
                             generation: self.generation,
                             book: self.book.clone(),
@@ -265,7 +298,7 @@ impl Reader {
             let elapsed = started.elapsed();
             let duration = Duration::from_millis(self.platform.fade_time().millis());
             let progress = (elapsed.as_secs_f64() / duration.as_secs_f64()).min(1.0);
-            let maximum = (u16::from(self.platform.strength()) * 255 + 50) / 100;
+            let maximum = self.platform.color_fade_target();
             let alpha = (f64::from(maximum) * progress) as u8;
             match self.platform.set_opacity(alpha) {
                 Ok(()) if elapsed >= duration => {
@@ -273,10 +306,11 @@ impl Reader {
                     crate::record(
                         &self.log,
                         &format!(
-                            "fade gen={} alpha={alpha} elapsed={}ms target={}ms",
+                            "fade gen={} alpha={alpha} elapsed={}ms target={}ms strength={}%",
                             self.generation,
                             elapsed.as_millis(),
-                            duration.as_millis()
+                            duration.as_millis(),
+                            self.platform.strength()
                         ),
                     );
                 }
@@ -293,7 +327,33 @@ impl Reader {
                 self.platform.hide();
                 self.reference_fade = None;
             } else {
-                let _ = self.platform.set_opacity((208.0 * remaining) as u8);
+                let _ = self.platform.set_opacity((f64::from(crate::window::REFERENCE_ALPHA) * remaining) as u8);
+            }
+        }
+        if let Some(play) = &mut self.playback {
+            let now = Instant::now();
+            if let Some(elapsed) = now.checked_duration_since(play.start) {
+                self.platform.draw_motion(&play.cues, elapsed);
+                if elapsed >= play.duration
+                    && (self.platform.motion_repeat()
+                        || self.candidate.as_ref().is_some_and(|c| c.scan_complete))
+                {
+                    if !play.has_played {
+                        crate::record(&self.log, &format!("motion end gen={}", self.generation));
+                    }
+                    if self.platform.motion_repeat() {
+                        // On the first pass new results appear as soon as Qwen
+                        // grounds them. Subsequent cycles use normal reading pace.
+                        let (gap, rest) = crate::panel_motion::pace(self.platform.motion_pace());
+                        crate::panel_motion::schedule(&mut play.cues, gap);
+                        play.duration = play.cues.iter().map(|c| c.end()).max().unwrap_or_default();
+                        play.has_played = true;
+                        play.start = now + rest;
+                    } else {
+                        self.platform.finish_motion();
+                        self.playback = None;
+                    }
+                }
             }
         }
         while let Ok(event) = self.worker.completed.try_recv() {
@@ -323,18 +383,30 @@ impl Reader {
             }
             match done.image {
                 Ok(Some(image)) => {
-                    if let Some(c) = &self.candidate {
-                        match self.platform.present_region(&v, c.area.x, c.area.y, &image) {
+                    if let Some(c) = &mut self.candidate {
+                        match self.platform.present_region(
+                            &v,
+                            c.area.x,
+                            c.area.y,
+                            &image,
+                            done.original.as_deref(),
+                        ) {
                             Ok(()) => {
                                 self.reference_fade = None;
-                                self.fade_started = Some(Instant::now());
+                                let presented = Instant::now();
+                                self.fade_started = Some(presented);
+                                let delay =
+                                    Duration::from_millis(self.platform.fade_time().millis());
+                                c.motion_after = Some(presented + delay);
                                 self.platform.status(&done.status);
                                 crate::record(
                                     &self.log,
                                     &format!(
-                                        "present gen={} alpha=0 elapsed={}ms",
+                                        "present gen={} alpha=0 elapsed={}ms strength={}% target_alpha={}",
                                         self.generation,
-                                        c.observed.elapsed().as_millis()
+                                        c.observed.elapsed().as_millis(),
+                                        self.platform.strength(),
+                                        self.platform.color_fade_target()
                                     ),
                                 );
                             }
@@ -345,9 +417,136 @@ impl Reader {
                 Ok(None) => self.platform.status(&done.status),
                 Err(e) => {
                     self.reference_fade = None;
+                    self.playback = None;
                     self.platform.hide();
                     self.error(e, now);
                 }
+            }
+        }
+        if let Some(c) = &mut self.candidate {
+            if c.gauge_until.is_some_and(|end| now >= end) {
+                c.gauge_until = None;
+                self.platform.set_motion_progress(None);
+            }
+        }
+        while let Ok(event) = self.qwen.events.try_recv() {
+            match event {
+                crate::qwen::Event::Panel(gen, cue) if gen == self.generation => {
+                    if let Some(c) = &mut self.candidate {
+                        c.waiting_cues.push(cue);
+                    }
+                }
+                crate::qwen::Event::Progress(gen, done, total) if gen == self.generation => {
+                    self.platform
+                        .set_motion_progress(Some(done as f32 / total.max(1) as f32));
+                }
+                crate::qwen::Event::Complete(gen) if gen == self.generation => {
+                    if let Some(c) = &mut self.candidate {
+                        c.scan_complete = true;
+                        if self.platform.complete_motion_progress() {
+                            c.gauge_until = Some(Instant::now() + Duration::from_millis(110));
+                        }
+                    }
+                }
+                crate::qwen::Event::Failed(adapter, generation, error)
+                    if self.qwen.adapter() == Some(adapter) =>
+                {
+                    if generation.is_some_and(|gen| gen != self.generation) {
+                        continue;
+                    }
+                    self.platform.set_motion_progress(None);
+                    if let Some(c) = &mut self.candidate {
+                        c.scan_complete = true;
+                    }
+                    self.error(format!("Qwen：{error}"), now);
+                }
+                _ => {}
+            }
+        }
+        self.arm_motion();
+    }
+    fn arm_motion(&mut self) {
+        let Some(c) = &mut self.candidate else {
+            return;
+        };
+        let Some(earliest_start) = c.motion_after else {
+            return;
+        };
+        if c.waiting_cues.is_empty() {
+            return;
+        }
+        let play = self.playback.get_or_insert_with(|| Playback {
+            cues: Vec::new(),
+            duration: Duration::ZERO,
+            start: earliest_start.max(Instant::now()),
+            has_played: false,
+        });
+        let mut added = false;
+        let mut replaced = Vec::new();
+        let (gap, _) = crate::panel_motion::pace(self.platform.motion_pace());
+        for mut cue in c.waiting_cues.drain(..) {
+            use crate::panel_motion::Kind;
+            // A later, fuller scene of the same panel (with its lettering) replaces the first.
+            if cue.effect.movement == Kind::Scene {
+                if let Some(index) = play
+                    .cues
+                    .iter()
+                    .position(|p| p.panel == cue.panel && p.effect.movement == Kind::Scene)
+                {
+                    let prev = &mut play.cues[index];
+                    if prev.effect == cue.effect {
+                        continue;
+                    }
+                    cue.delay = prev.delay;
+                    *prev = cue;
+                    replaced.push(index);
+                    continue;
+                }
+            }
+            if play
+                .cues
+                .iter()
+                .any(|prev| crate::panel_motion::overlaps(prev.effect.area(), cue.effect.area()))
+            {
+                continue;
+            }
+            if let Some(prev) = play.cues.last() {
+                cue.delay = (prev.delay + gap).max(play.start.elapsed());
+            }
+            crate::record(
+                &self.log,
+                &format!(
+                    "motion cue gen={} kind={} panel={:?} area={:?} delay={}ms duration={}ms",
+                    self.generation,
+                    cue.effect.kind(),
+                    cue.panel,
+                    cue.effect.area(),
+                    cue.delay.as_millis(),
+                    cue.effect.duration().as_millis()
+                ),
+            );
+            play.duration = play.duration.max(cue.end());
+            play.cues.push(cue);
+            added = true;
+        }
+        if !replaced.is_empty() {
+            play.duration = play.cues.iter().map(|c| c.end()).max().unwrap_or_default();
+            added = true;
+        }
+        if added {
+            if self.platform.prepare_motion(&play.cues, &replaced) {
+                self.last_motion_scene = Some((self.book.clone(), c.scene.clone()));
+                crate::record(
+                    &self.log,
+                    &format!(
+                        "motion ready gen={} Qwen cues={}",
+                        self.generation,
+                        play.cues.len()
+                    ),
+                );
+            } else {
+                self.platform.finish_motion();
+                self.playback = None;
             }
         }
     }
@@ -367,6 +566,10 @@ impl Reader {
                     match self.settings.save_setting("device", &choice.key) {
                         Ok(()) => {
                             self.platform.select_device(&choice.key);
+                            self.qwen.configure(
+                                self.enabled && self.platform.motion_enabled(),
+                                &choice.key,
+                            );
                             self.invalidate("device");
                             self.platform.suspend_capture();
                             self.next_capture = Instant::now();
@@ -408,13 +611,89 @@ impl Reader {
                     Err(e) => self.error(e, Instant::now()),
                 }
             }
-            if let Some(strength) = events.strength {
+            if events.toggle_motion {
+                let on = !self.platform.motion_enabled();
+                match self
+                    .settings
+                    .save_setting("qwen_motion_enabled", if on { "1" } else { "0" })
+                {
+                    Ok(()) => {
+                        self.platform.set_motion_enabled(on);
+                        self.qwen
+                            .configure(self.enabled && on, &self.platform.device().key);
+                        self.last_motion_scene = None;
+                        self.invalidate("motion setting");
+                        self.next_capture = Instant::now();
+                        crate::record(
+                            &self.log,
+                            &format!(
+                                "Qwenの動き（選択したGPU） {}",
+                                if on { "オン" } else { "オフ" }
+                            ),
+                        );
+                    }
+                    Err(e) => self.error(e, Instant::now()),
+                }
+            }
+            if events.toggle_motion_repeat {
+                let repeat = !self.platform.motion_repeat();
+                match self
+                    .settings
+                    .save_setting("motion_repeat", if repeat { "1" } else { "0" })
+                {
+                    Ok(()) => {
+                        self.platform.set_motion_repeat(repeat);
+                        if repeat && self.platform.motion_enabled() && self.playback.is_none() {
+                            self.invalidate("motion repeat on");
+                            self.next_capture = Instant::now();
+                        } else if !repeat
+                            && self
+                                .playback
+                                .as_ref()
+                                .is_some_and(|p| p.has_played && Instant::now() < p.start)
+                        {
+                            self.platform.finish_motion();
+                            self.playback = None;
+                        }
+                        crate::record(
+                            &self.log,
+                            &format!(
+                                "コマの動きをリピート {}",
+                                if repeat { "オン" } else { "オフ" }
+                            ),
+                        );
+                    }
+                    Err(e) => self.error(e, Instant::now()),
+                }
+            }
+            if let Some(pace) = events.pace.filter(|p| *p != self.platform.motion_pace()) {
+                match self.settings.save_setting("motion_pace", &pace.to_string()) {
+                    Ok(()) => {
+                        self.platform.set_motion_pace(pace);
+                        crate::record(
+                            &self.log,
+                            &format!(
+                                "繰り返し頻度 {}",
+                                crate::panel_motion::PACES[usize::from(pace)].0
+                            ),
+                        );
+                    }
+                    Err(e) => self.error(e, Instant::now()),
+                }
+            }
+            if let Some(strength) = events.strength.filter(|s| *s != self.platform.strength()) {
                 match self
                     .settings
                     .save_setting("strength_percent", &strength.to_string())
                 {
                     Ok(()) => {
                         self.platform.set_strength(strength);
+                        // Preblended surfaces bake strength into their pixels.
+                        // Re-present the cached page even for a direct menu command.
+                        if !events.menu_closed {
+                            self.invalidate("color strength");
+                            self.next_capture = Instant::now();
+                        }
                         crate::record(&self.log, &format!("着色の濃さ {strength}%"));
                     }
                     Err(e) => self.error(e, Instant::now()),
@@ -454,6 +733,10 @@ impl Reader {
             }
             if events.toggle {
                 self.enabled = !self.enabled;
+                self.qwen.configure(
+                    self.enabled && self.platform.motion_enabled(),
+                    &self.platform.device().key,
+                );
                 self.invalidate("toggle");
                 self.platform.notify(if self.enabled {
                     "自動着色を再開しました"
@@ -464,6 +747,8 @@ impl Reader {
             if events.generic {
                 self.platform.select_foreground();
                 self.enabled = true;
+                self.qwen
+                    .configure(self.platform.motion_enabled(), &self.platform.device().key);
                 self.invalidate("manual target");
                 self.next_capture = Instant::now();
             }
@@ -471,6 +756,12 @@ impl Reader {
             std::thread::sleep(Duration::from_millis(
                 if self.fade_started.is_some() || self.reference_fade.is_some() {
                     15
+                } else if self
+                    .playback
+                    .as_ref()
+                    .is_some_and(|p| Instant::now() >= p.start)
+                {
+                    24
                 } else if self.view.is_some() {
                     35
                 } else {
@@ -509,7 +800,7 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         .setting("sana_options")?
         .and_then(|v| crate::engine::sana::Options::parse(&v))
         .unwrap_or_default();
-    let platform = Platform::new(
+    let mut platform = Platform::new(
         compare_display,
         &key,
         model,
@@ -519,18 +810,31 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         strength,
         has_sana,
         sana,
+        settings.setting("qwen_motion_enabled")?.as_deref() == Some("1"),
+        settings.setting("motion_repeat")?.as_deref() != Some("0"),
     )?;
+    platform.set_motion_pace(
+        settings
+            .setting("motion_pace")?
+            .and_then(|v| v.parse::<u8>().ok())
+            .filter(|v| usize::from(*v) < crate::panel_motion::PACES.len())
+            .unwrap_or(crate::panel_motion::DEFAULT_PACE),
+    );
     let log = data.join("ComiColorMate.log");
     crate::record(
         &log,
         &format!(
-            "起動 / 推論設定: {} / {} / フェード {} / 濃さ {strength}%",
+            "起動 / 推論設定: {} / {} / フェード {} / 濃さ {strength}% / コマの動き {} / リピート {}",
             platform.device().name,
             model.name(),
-            fade.label()
+            fade.label(),
+            if platform.motion_enabled() { "オン" } else { "オフ" },
+            if platform.motion_repeat() { "オン" } else { "オフ" }
         ),
     );
     let worker = Worker::start(runtime, data.join("ComiColorMate.sqlite3"), log.clone())?;
+    let qwen = crate::qwen::Worker::new(data)?;
+    qwen.configure(platform.motion_enabled(), &platform.device().key);
     let now = Instant::now();
     let session_tag = format!(
         "{}-{}",
@@ -544,6 +848,7 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         settings,
         platform,
         worker,
+        qwen,
         enabled: true,
         view: None,
         book: String::new(),
@@ -554,6 +859,8 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         generation: 0,
         fade_started: None,
         reference_fade: None,
+        playback: None,
+        last_motion_scene: None,
         log,
         next_capture: now,
         last_err: None,

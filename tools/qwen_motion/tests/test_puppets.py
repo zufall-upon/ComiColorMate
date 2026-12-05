@@ -1,0 +1,71 @@
+from pathlib import Path
+import sys
+import unittest
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from puppets import CELL, characters, first_row, outside_bubbles, protection, reading_order, rig, scene_line
+
+
+class Puppets(unittest.TestCase):
+    W, H = 300, 400
+
+    def test_faces_pair_with_bodies_and_faceless_bodies_still_move(self):
+        faces = [(.9, (100, 50, 140, 90))]
+        bodies = [(.8, (80, 40, 170, 300)), (.7, (200, 60, 260, 330))]
+        chars = characters(faces, bodies, self.W, self.H)
+        self.assertEqual(len(chars), 2)
+        self.assertEqual(sum(c["seen"] for c in chars), 1)
+        back = next(c for c in chars if not c["seen"])
+        self.assertEqual(back["body"], (200, 60, 260, 330))
+        self.assertLess(back["face"][3], 120)  # Head at the top of the body.
+
+    def test_rig_avoids_lettering_and_fits_whole_cells(self):
+        char = {"face": (100, 50, 140, 90), "body": (80, 40, 170, 300), "seen": True}
+        silhouette = np.ones((self.H, self.W), np.float32)
+        free = rig(char, self.W, self.H, silhouette, np.zeros((self.H, self.W), np.float32))
+        (x, y, w, h), head, body, pivot, scale = free
+        self.assertEqual((w % CELL, h % CELL), (0, 0))
+        self.assertEqual(head.shape, (h // CELL, w // CELL))
+        self.assertGreater(head.max(), 200)
+        covered = rig(char, self.W, self.H, silhouette, np.ones((self.H, self.W), np.float32))
+        self.assertIsNone(covered)
+
+    def test_protection_and_scene_line(self):
+        mask = np.ones((20, 30), bool)
+        p = protection([(.9, (110, 210, 30, 20), mask)], (100, 200), (60, 60))
+        self.assertGreater(p[15, 20], .9)
+        self.assertEqual(p[55, 55], 0)
+        head = np.full((2, 3), 255, np.uint8)
+        line = scene_line([("calm", (10, 20, 12, 8), head, head, (6, 4), 100)],
+                          [("hop", (40, 20, 8, 8), 2, 2, "f")])
+        self.assertTrue(line.startswith("SCENE 10 20 38 8 | P calm 0 0 12 8 3 2 ffffffffffff"))
+        self.assertIn("| S hop 30 0 8 8 2 2 f 150", line)
+        self.assertIsNone(scene_line([], []))
+
+
+class Layout(unittest.TestCase):
+    def test_reading_order_right_page_first_rows_right_to_left(self):
+        W, H = 2000, 1400
+        panels = [(1050, 50, 1500, 400), (1550, 50, 1950, 400), (1050, 450, 1950, 900),
+                  (50, 50, 950, 600), (60, 60, 500, 300)]  # last one is nested in a larger panel? no: contained
+        order = reading_order(panels, W, H)
+        self.assertEqual(order[:3], [(1550, 50, 1950, 400), (1050, 50, 1500, 400), (1050, 450, 1950, 900)])
+        self.assertNotIn((50, 50, 950, 600), order)  # contains another panel
+        self.assertIn((60, 60, 500, 300), order)
+
+    def test_first_row_of_the_right_page(self):
+        order = [(1550, 50, 1950, 400), (1050, 50, 1500, 400), (1050, 450, 1950, 900), (500, 50, 950, 400)]
+        self.assertEqual(first_row(order, 2000, 1400), 2)
+        self.assertEqual(first_row([], 2000, 1400), 1)
+
+    def test_sounds_inside_balloons_are_dialogue(self):
+        balloon = (.9, (0, 0, 50, 50), np.ones((50, 50), bool))
+        sounds = [(.8, (10, 10, 10, 10), np.ones((10, 10), bool)), (.8, (60, 10, 10, 10), np.ones((10, 10), bool))]
+        kept = outside_bubbles(sounds, [balloon])
+        self.assertEqual([k[1][0] for k in kept], [60])
+
+
+if __name__ == "__main__":
+    unittest.main()

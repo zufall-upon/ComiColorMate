@@ -554,7 +554,8 @@ impl Engine {
     ) -> Result<T, String> {
         let run = |op: &mut dyn FnMut(&Sessions) -> Result<T, String>| {
             let sessions = self.sessions.borrow();
-            op(sessions.as_ref().ok_or("推論セッションが未準備です")?)
+            let session = sessions.as_ref().ok_or("推論セッションが未準備です")?;
+            op(session)
         };
         let result = run(&mut operation);
         if let Err(error) = &result {

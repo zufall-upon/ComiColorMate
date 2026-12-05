@@ -1,0 +1,941 @@
+//! One resident GPU worker. Each request contains a single original comic panel.
+use crate::{
+    layout::Area,
+    panel_motion::{Cue, Scene, Shape},
+    panels, scene,
+    window::Frame,
+};
+use std::collections::VecDeque;
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::process::CommandExt;
+use std::path::Path;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+use windows::core::HSTRING;
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+    SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+};
+use windows::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent, CREATE_NO_WINDOW};
+
+pub enum Event {
+    Panel(u64, Cue),
+    /// Steps done and total while the page's motion is being prepared.
+    Progress(u64, u32, u32),
+    Complete(u64),
+    Failed(u64, Option<u64>, String),
+}
+
+struct Page {
+    generation: u64,
+    frame: Arc<Frame>,
+}
+
+#[derive(Default)]
+struct State {
+    adapter: Option<u64>,
+    revision: u64,
+    generation: u64,
+    pending: Option<Page>,
+    closed: bool,
+}
+
+struct Control {
+    state: Mutex<State>,
+    changed: Condvar,
+    cancel_name: String,
+    cancel: OwnedHandle,
+}
+
+impl Control {
+    fn signal_cancel(&self) {
+        unsafe {
+            let _ = SetEvent(HANDLE(self.cancel.as_raw_handle()));
+        }
+    }
+    fn current(&self, revision: u64) -> bool {
+        let state = self.state.lock().unwrap();
+        !state.closed && state.revision == revision
+    }
+    fn begin_panel(&self, revision: u64, generation: u64) -> bool {
+        let state = self.state.lock().unwrap();
+        if state.closed || state.revision != revision || state.generation != generation {
+            return false;
+        }
+        // Hold the same mutex as invalidate so a page turn cannot be lost
+        // between checking the generation and clearing cancellation.
+        unsafe { ResetEvent(HANDLE(self.cancel.as_raw_handle())).is_ok() }
+    }
+}
+
+pub struct Worker {
+    control: Arc<Control>,
+    thread: Option<thread::JoinHandle<()>>,
+    pub events: mpsc::Receiver<Event>,
+}
+
+impl Worker {
+    pub fn new(data: &Path) -> Result<Self, String> {
+        let cancel_name = format!("Local\\ComiColorMate.QwenCancel.{}", std::process::id());
+        let event = unsafe { CreateEventW(None, true, false, &HSTRING::from(&cancel_name)) }
+            .map_err(|e| e.to_string())?;
+        let control = Arc::new(Control {
+            state: Mutex::new(State::default()),
+            changed: Condvar::new(),
+            cancel_name,
+            cancel: unsafe { OwnedHandle::from_raw_handle(event.0) },
+        });
+        let worker_control = Arc::clone(&control);
+        let (output, events) = mpsc::channel();
+        let data = data.to_owned();
+        let thread = thread::Builder::new()
+            .name("qwen-panel-reader".into())
+            .spawn(move || supervise(&data, worker_control, output))
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            control,
+            thread: Some(thread),
+            events,
+        })
+    }
+
+    pub fn configure(&self, enabled: bool, key: &str) {
+        let adapter = enabled.then(|| crate::gpu::inference_luid(key)).flatten();
+        let mut state = self.control.state.lock().unwrap();
+        if state.adapter != adapter {
+            state.adapter = adapter;
+            state.revision = state.revision.wrapping_add(1);
+            state.pending = None;
+            self.control.signal_cancel();
+            self.control.changed.notify_one();
+        }
+    }
+
+    pub fn adapter(&self) -> Option<u64> {
+        self.control.state.lock().unwrap().adapter
+    }
+
+    pub fn submit(&self, generation: u64, frame: Arc<Frame>) {
+        let mut state = self.control.state.lock().unwrap();
+        if state.adapter.is_some() && state.generation == generation {
+            state.pending = Some(Page { generation, frame });
+            self.control.changed.notify_one();
+        }
+    }
+
+    pub fn invalidate(&self, generation: u64) {
+        let mut state = self.control.state.lock().unwrap();
+        state.generation = generation;
+        state.pending = None;
+        self.control.signal_cancel();
+        self.control.changed.notify_one();
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        {
+            let mut state = self.control.state.lock().unwrap();
+            state.closed = true;
+            state.pending = None;
+            self.control.signal_cancel();
+            self.control.changed.notify_one();
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+struct Session {
+    child: Child,
+    _job: OwnedHandle,
+    input: ChildStdin,
+    lines: mpsc::Receiver<String>,
+    ready: bool,
+}
+
+impl Session {
+    fn launch(data: &Path, luid: u64, cancel: &str) -> Result<Self, String> {
+        let home = data.join("qwen-motion");
+        let exe = home.join("runtime/python.exe");
+        let script = home.join("worker.py");
+        if !exe.is_file() || !script.is_file() {
+            return Err("ComiColorMate-data/qwen-motion にQwen実行ファイルがありません".into());
+        }
+        let stderr = data.join("Qwen.log");
+        if fs::metadata(&stderr).is_ok_and(|m| m.len() > 1024 * 1024) {
+            let _ = fs::rename(&stderr, stderr.with_extension("previous.log"));
+        }
+        let stderr = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(stderr)
+            .map_err(|e| e.to_string())?;
+        // Windows closes this handle even if the desktop app exits abruptly.
+        let job = unsafe {
+            let raw = CreateJobObjectW(None, None).map_err(|e| e.to_string())?;
+            let job = OwnedHandle::from_raw_handle(raw.0);
+            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            SetInformationJobObject(
+                raw,
+                JobObjectExtendedLimitInformation,
+                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of_val(&limits) as _,
+            )
+            .map_err(|e| e.to_string())?;
+            job
+        };
+        let mut child = Command::new(exe)
+            .args(["-B", "-u"])
+            .arg(script)
+            .arg("--luid")
+            .arg(format!("{luid:#x}"))
+            .arg("--cancel-event")
+            .arg(cancel)
+            .env("PYTHONIOENCODING", "utf-8")
+            .current_dir(home)
+            .creation_flags(CREATE_NO_WINDOW.0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(stderr)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        if let Err(e) = unsafe {
+            AssignProcessToJobObject(HANDLE(job.as_raw_handle()), HANDLE(child.as_raw_handle()))
+        } {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e.to_string());
+        }
+        let input = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (write, lines) = mpsc::channel();
+        thread::Builder::new()
+            .name("qwen-replies".into())
+            .spawn(move || {
+                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    if write.send(line).is_err() {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            child,
+            _job: job,
+            input,
+            lines,
+            ready: false,
+        })
+    }
+
+    fn reply(&self, control: &Control, revision: u64, timeout: Duration) -> Result<String, String> {
+        self.wait_for_reply(control, revision, timeout, None)?
+            .ok_or_else(|| "Qwen応答待ちが中断されました".into())
+    }
+
+    // Only startup can be preempted without consuming the pending reply:
+    // READY belongs to the process, whereas normal replies belong to a request.
+    fn wait_for_reply(&self, control: &Control, revision: u64, timeout: Duration,
+                      startup_generation: Option<u64>) -> Result<Option<String>, String> {
+        let until = Instant::now() + timeout;
+        loop {
+            {
+                let state = control.state.lock().unwrap();
+                if state.closed || state.revision != revision {
+                    return Err("Qwen設定変更".into());
+                }
+                if startup_generation.is_some_and(|generation| generation != state.generation) {
+                    return Ok(None);
+                }
+            }
+            match self.lines.recv_timeout(Duration::from_millis(60)) {
+                Ok(line) if line.starts_with("ERROR ") => return Err(line[6..].to_owned()),
+                Ok(line) => return Ok(Some(line)),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("Qwen終了。Qwen.log を確認してください".into())
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() >= until => {
+                    return Err("Qwenの応答がタイムアウトしました".into())
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    /// PANEL sends the crop to the reader. FACES only names the panel of the
+    /// page sent before with `page`; the breathing pass detects on the page.
+    fn request(&mut self, frame: &Frame, panel: Area, mode: &str) -> Result<(), String> {
+        if mode == "FACES" || mode == "FINAL" {
+            return writeln!(self.input, "{mode} {} {} {} {}", panel.x, panel.y, panel.w, panel.h)
+                .and_then(|_| self.input.flush())
+                .map_err(|e| e.to_string());
+        }
+        let crop = panel.extract(frame);
+        writeln!(self.input, "{mode} {} {}", crop.width, crop.height)
+            .and_then(|_| self.input.write_all(&crop.rgb))
+            .and_then(|_| self.input.flush())
+            .map_err(|e| e.to_string())
+    }
+}
+
+impl Session {
+    /// Whether the page's lettering is already known, without waiting.
+    fn letters_ready(&mut self, control: &Control, revision: u64) -> Result<bool, String> {
+        writeln!(self.input, "LETTERS?")
+            .and_then(|_| self.input.flush())
+            .map_err(|e| e.to_string())?;
+        match self.reply(control, revision, Duration::from_secs(30))?.as_str() {
+            "LETTERS" => Ok(true),
+            "PENDING" | "CANCELLED" => Ok(false),
+            other => Err(format!("Qwenの文字応答が不正です: {other}")),
+        }
+    }
+    /// Waits until the page's lettering has been detected in the background.
+    fn letters(&mut self, control: &Control, revision: u64) -> Result<bool, String> {
+        writeln!(self.input, "LETTERS")
+            .and_then(|_| self.input.flush())
+            .map_err(|e| e.to_string())?;
+        match self.reply(control, revision, Duration::from_secs(180))?.as_str() {
+            "LETTERS" => Ok(true),
+            "CANCELLED" => Ok(false),
+            other => Err(format!("Qwenの文字応答が不正です: {other}")),
+        }
+    }
+    fn page(&mut self, frame: &Frame) -> Result<(), String> {
+        writeln!(self.input, "PAGE {} {}", frame.width, frame.height)
+            .and_then(|_| self.input.write_all(&frame.rgb))
+            .and_then(|_| self.input.flush())
+            .map_err(|e| e.to_string())
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[derive(Clone)]
+struct Hit {
+    area: Area,
+    kind: String,
+    shape: Option<Arc<Shape>>,
+    scene: Option<Arc<Scene>>,
+}
+
+fn parse_hit(line: &str, panel: Area) -> Result<Option<Hit>, String> {
+    let bad = || "Qwenの応答または領域が不正です".to_owned();
+    if line == "NONE" {
+        return Ok(None);
+    }
+    let fields: Vec<_> = line.split_ascii_whitespace().collect();
+    // Onomatopoeia cues append the lettering's coverage: cols rows hex.
+    let (kind, x, y, w, h, shape) = match fields.as_slice() {
+        ["CUE", kind, x, y, w, h] => (*kind, *x, *y, *w, *h, None),
+        ["CUE", kind, x, y, w, h, cols, rows, hex] => {
+            let shape = Shape::parse(cols, rows, hex).ok_or_else(bad)?;
+            (*kind, *x, *y, *w, *h, Some(Arc::new(shape)))
+        }
+        _ => return Err(bad()),
+    };
+    let n = |s: &str| s.parse::<u32>().map_err(|_| bad());
+    let (x, y, w, h) = (n(x)?, n(y)?, n(w)?, n(h)?);
+    if w == 0
+        || h == 0
+        || x.checked_add(w).is_none_or(|r| r > panel.w)
+        || y.checked_add(h).is_none_or(|b| b > panel.h)
+    {
+        return Err(bad());
+    }
+    let area = Area {
+        x: panel.x + x,
+        y: panel.y + y,
+        w,
+        h,
+    };
+    if Cue::grounded(panel, area, kind).is_none() {
+        return Err(bad());
+    }
+    Ok(Some(Hit {
+        area,
+        kind: kind.to_string(),
+        shape,
+        scene: None,
+    }))
+}
+
+/// The worker may ground several disjoint areas of one panel, separated by ';'.
+fn parse_hits(line: &str, panel: Area) -> Result<Vec<Hit>, String> {
+    if line == "NONE" {
+        return Ok(Vec::new());
+    }
+    if let Some(rest) = line.strip_prefix("SCENE ") {
+        return parse_scene(rest, panel).map(|hit| vec![hit]);
+    }
+    line.split(';')
+        .map(|part| {
+            parse_hit(part.trim(), panel)?.ok_or_else(|| "Qwenの応答または領域が不正です".to_owned())
+        })
+        .collect()
+}
+
+/// `x y w h | part | part ...`, the area relative to the panel.
+fn parse_scene(rest: &str, panel: Area) -> Result<Hit, String> {
+    let bad = || "Qwenのシーン応答が不正です".to_owned();
+    let (head, spec) = rest.split_once('|').ok_or_else(bad)?;
+    let fields: Vec<_> = head.split_ascii_whitespace().collect();
+    let [x, y, w, h] = fields.as_slice() else {
+        return Err(bad());
+    };
+    let n = |s: &str| s.parse::<u32>().map_err(|_| bad());
+    let (x, y, w, h) = (n(x)?, n(y)?, n(w)?, n(h)?);
+    if w < 3
+        || h < 3
+        || x.checked_add(w).is_none_or(|r| r > panel.w)
+        || y.checked_add(h).is_none_or(|b| b > panel.h)
+    {
+        return Err(bad());
+    }
+    let scene = Scene::parse(spec, w, h).ok_or_else(bad)?;
+    Ok(Hit {
+        area: Area {
+            x: panel.x + x,
+            y: panel.y + y,
+            w,
+            h,
+        },
+        kind: "scene".into(),
+        shape: None,
+        scene: Some(Arc::new(scene)),
+    })
+}
+
+struct Plan {
+    page_key: String,
+    adapter: u64,
+    panels: Vec<Area>,
+    // Prefixes, including explicit negative answers. Returning to a partially
+    // read page resumes at the first unfinished panel of the unfinished pass.
+    faces: Vec<Vec<Hit>>,
+    /// Panel scenes again once the page's lettering is known.
+    finals: Vec<Vec<Hit>>,
+    answers: Vec<Vec<Hit>>,
+    /// The worker's replies, "<pass> <panel> <line>", to save finished plans.
+    replies: Vec<String>,
+    /// Kept false after a failed write so the in-memory result can be saved on the next visit.
+    persisted: bool,
+}
+
+/// Bump when the reply format or the motion pipeline changes.
+const MOTION_VARIANT: &str = "motion-v1";
+
+impl Plan {
+    fn finished(&self) -> bool {
+        !self.panels.is_empty()
+            && self.faces.len() == self.panels.len()
+            && self.finals.len() == self.panels.len()
+            && self.answers.len() == self.panels.len()
+    }
+
+    fn visible_scene(&self, index: usize) -> &[Hit] {
+        self.finals.get(index).filter(|hits| !hits.is_empty())
+            .unwrap_or(&self.faces[index])
+    }
+
+    fn replay(&self, generation: u64, out: &mpsc::Sender<Event>) {
+        for (i, &panel) in self.panels.iter().enumerate() {
+            emit(out, generation, i, panel, self.visible_scene(i));
+            emit(out, generation, i, panel, &self.answers[i]);
+        }
+    }
+
+    fn encode(&self) -> String {
+        let panels: Vec<_> = self
+            .panels
+            .iter()
+            .map(|p| format!("{} {} {} {}", p.x, p.y, p.w, p.h))
+            .collect();
+        let mut out = format!("PANELS {}\n", panels.join(";"));
+        for reply in &self.replies {
+            out += reply;
+            out.push('\n');
+        }
+        out
+    }
+
+    /// A finished plan saved by `encode`; None if anything does not parse.
+    fn decode(text: &str, page_key: String, adapter: u64, width: u32, height: u32) -> Option<Self> {
+        let mut lines = text.lines();
+        let panels = parse_panels(lines.next()?.strip_prefix("PANELS ")?, width, height)?;
+        let mut plan = Plan {
+            page_key,
+            adapter,
+            faces: Vec::new(),
+            finals: Vec::new(),
+            answers: Vec::new(),
+            replies: Vec::new(),
+            persisted: true,
+            panels,
+        };
+        for line in lines {
+            let mut parts = line.splitn(3, ' ');
+            let (pass, index, reply) = (parts.next()?, parts.next()?, parts.next()?);
+            let index: usize = index.parse().ok()?;
+            let hits = parse_hits(reply, *plan.panels.get(index)?).ok()?;
+            let list = match pass {
+                "F" => &mut plan.faces,
+                "L" => &mut plan.finals,
+                "A" => &mut plan.answers,
+                _ => return None,
+            };
+            if list.len() != index {
+                return None;
+            }
+            list.push(hits);
+            plan.replies.push(line.to_owned());
+        }
+        plan.finished().then_some(plan)
+    }
+}
+
+/// Panels from the worker's page detector: `x y w h; x y w h ...` in reading order.
+fn page_panels(reply: &str, frame: &Frame) -> Option<Vec<Area>> {
+    let list = reply.strip_prefix("PAGE")?.trim();
+    parse_panels(list, frame.width, frame.height)
+        .filter(|panels| panels.iter().all(|p| p.w >= 16 && p.h >= 16))
+}
+
+fn parse_panels(list: &str, width: u32, height: u32) -> Option<Vec<Area>> {
+    if list.is_empty() {
+        return Some(Vec::new());
+    }
+    list.split(';')
+        .map(|part| {
+            let v: Vec<u32> = part
+                .split_ascii_whitespace()
+                .map(|n| n.parse().ok())
+                .collect::<Option<_>>()?;
+            let [x, y, w, h] = v.as_slice() else {
+                return None;
+            };
+            (*w > 0 && *h > 0 && x.checked_add(*w)? <= width && y.checked_add(*h)? <= height).then_some(Area {
+                x: *x,
+                y: *y,
+                w: *w,
+                h: *h,
+            })
+        })
+        .collect()
+}
+
+fn reading_panels(frame: &Frame) -> Vec<Area> {
+    let boxes = panels::detect(frame);
+    let size = |a: &Area| u64::from(a.w) * u64::from(a.h);
+    // Gutter detection can return a containing page as well as its actual panels.
+    // Keep the individual panels in the detector's established reading order.
+    let mut out: Vec<_> = boxes
+        .iter()
+        .filter(|parent| {
+            !boxes.iter().any(|child| {
+                let w = (parent.x + parent.w)
+                    .min(child.x + child.w)
+                    .saturating_sub(parent.x.max(child.x));
+                let h = (parent.y + parent.h)
+                    .min(child.y + child.h)
+                    .saturating_sub(parent.y.max(child.y));
+                size(child) < size(parent) && u64::from(w) * u64::from(h) * 100 >= size(child) * 96
+            })
+        })
+        .copied()
+        .collect();
+    if out.is_empty() {
+        out.push(Area::full(frame));
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ask(
+    session: &mut Session,
+    control: &Control,
+    revision: u64,
+    page: &Page,
+    panel: Area,
+    mode: &str,
+    index: usize,
+    log: &Path,
+) -> Result<Option<(Vec<Hit>, String)>, String> {
+    session.request(&page.frame, panel, mode)?;
+    let line = session.reply(control, revision, Duration::from_secs(120))?;
+    if line == "CANCELLED" {
+        return Ok(None);
+    }
+    let hits = parse_hits(&line, panel)?;
+    crate::record(
+        log,
+        &format!(
+            "Qwen gen={} {mode} panel={} rect={panel:?} {}",
+            page.generation,
+            index + 1,
+            // Scene replies carry rig weights; log only their outline.
+            if line.len() > 160 {
+                format!(
+                    "{}... ({} bytes, {} parts)",
+                    line.chars().take(120).collect::<String>(),
+                    line.len(),
+                    line.matches('|').count()
+                )
+            } else {
+                line.clone()
+            }
+        ),
+    );
+    Ok(Some((hits, line)))
+}
+
+fn emit(out: &mpsc::Sender<Event>, generation: u64, index: usize, panel: Area, hits: &[Hit]) {
+    for hit in hits {
+        if let Some(cue) = Cue::grounded(panel, hit.area, &hit.kind) {
+            let mut cue = cue.with_shape(hit.shape.clone()).with_scene(hit.scene.clone());
+            cue.panel_index = index;
+            let _ = out.send(Event::Panel(generation, cue));
+        }
+    }
+}
+
+fn scan(
+    page: &Page,
+    plan: &mut Plan,
+    session: &mut Session,
+    control: &Control,
+    revision: u64,
+    out: &mpsc::Sender<Event>,
+    log: &Path,
+) -> Result<(), String> {
+    let generation = page.generation;
+    let progress = |plan: &Plan| {
+        let total = 3 * plan.panels.len();
+        let done = plan.faces.len() + plan.finals.len() + plan.answers.len();
+        if done < total {
+            let _ = out.send(Event::Progress(generation, done as u32, total as u32));
+        }
+    };
+    progress(plan);
+    if plan.panels.is_empty() || plan.faces.len() < plan.panels.len() || plan.finals.len() < plan.panels.len() {
+        if !control.begin_panel(revision, generation) {
+            return Ok(());
+        }
+        session.page(&page.frame)?;
+        let reply = session.reply(control, revision, Duration::from_secs(120))?;
+        if reply == "CANCELLED" {
+            return Ok(());
+        }
+        let detected = page_panels(&reply, &page.frame)
+            .ok_or_else(|| format!("Qwenのページ応答が不正です: {reply}"))?;
+        // The page detector finds panels that gutter analysis of the screen misses.
+        if plan.panels.is_empty() {
+            // Scanning the full raster for gutters is only needed if the GPU
+            // detector could not find panels on this page.
+            plan.panels = if detected.is_empty() { reading_panels(&page.frame) } else { detected };
+            crate::record(
+                log,
+                &format!("Qwen gen={generation} panels={}", plan.panels.len()),
+            );
+            progress(plan);
+        }
+    }
+    // Pass 1: the characters of each panel, as early as possible. Once the
+    // slower lettering detector finishes, the panels already shown get their
+    // onomatopoeia at once instead of after the last panel.
+    let mut letters = false;
+    for (i, &panel) in plan.panels.iter().enumerate() {
+        if !control.begin_panel(revision, generation) {
+            return Ok(());
+        }
+        if i == plan.faces.len() {
+            let Some((hits, line)) = ask(session, control, revision, page, panel, "FACES", i, log)?
+            else {
+                return Ok(());
+            };
+            plan.faces.push(hits);
+            plan.replies.push(format!("F {i} {line}"));
+            progress(plan);
+        }
+        emit(out, generation, i, panel, plan.visible_scene(i));
+        if !letters && plan.finals.len() <= i {
+            letters = session.letters_ready(control, revision)?;
+            if letters {
+                for (j, &done) in plan.panels[..=i].iter().enumerate().skip(plan.finals.len()) {
+                    if !control.begin_panel(revision, generation) {
+                        return Ok(());
+                    }
+                    let Some((hits, line)) =
+                        ask(session, control, revision, page, done, "FINAL", j, log)?
+                    else {
+                        return Ok(());
+                    };
+                    emit(out, generation, j, done, &hits);
+                    plan.finals.push(hits);
+                    plan.replies.push(format!("L {j} {line}"));
+                    progress(plan);
+                }
+            }
+        }
+    }
+    // Pass 1b: the remaining panels' onomatopoeia.
+    if plan.finals.len() < plan.panels.len() && !letters {
+        if !control.begin_panel(revision, generation) || !session.letters(control, revision)? {
+            return Ok(());
+        }
+    }
+    for (i, &panel) in plan.panels.iter().enumerate() {
+        if !control.begin_panel(revision, generation) {
+            return Ok(());
+        }
+        if i == plan.finals.len() {
+            let Some((hits, line)) = ask(session, control, revision, page, panel, "FINAL", i, log)?
+            else {
+                return Ok(());
+            };
+            emit(out, generation, i, panel, &hits);
+            plan.finals.push(hits);
+            plan.replies.push(format!("L {i} {line}"));
+            progress(plan);
+        }
+    }
+    // Pass 2: the reader only looks at panels with nothing else moving.
+    for (i, &panel) in plan.panels.iter().enumerate() {
+        if !control.begin_panel(revision, generation) {
+            return Ok(());
+        }
+        if i == plan.answers.len() {
+            let hits = if plan.faces[i].is_empty() && plan.finals[i].is_empty() {
+                let Some((hits, line)) =
+                    ask(session, control, revision, page, panel, "PANEL", i, log)?
+                else {
+                    return Ok(());
+                };
+                plan.replies.push(format!("A {i} {line}"));
+                hits
+            } else {
+                plan.replies.push(format!("A {i} NONE"));
+                Vec::new()
+            };
+            plan.answers.push(hits);
+            progress(plan);
+        }
+        emit(out, generation, i, panel, &plan.answers[i]);
+    }
+    crate::record(
+        log,
+        &format!(
+            "Qwen complete gen={generation} panels={} breathe={} hits={}",
+            plan.panels.len(),
+            plan.faces.iter().map(Vec::len).sum::<usize>(),
+            plan.answers.iter().map(Vec::len).sum::<usize>()
+        ),
+    );
+    Ok(())
+}
+
+fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
+    let log = data.join("ComiColorMate.log");
+    let mut revision = 0;
+    let mut session = None;
+    let mut cache = VecDeque::<Plan>::new();
+    // Finished plans persist across launches; the cache is optional.
+    let database = data.join("ComiColorMate.sqlite3");
+    let mut store = None;
+    loop {
+        let mut state = control.state.lock().unwrap();
+        while !state.closed && state.revision == revision && state.pending.is_none() {
+            state = control.changed.wait(state).unwrap();
+        }
+        if state.closed {
+            break;
+        }
+        let adapter = state.adapter;
+        let changed = revision != state.revision;
+        revision = state.revision;
+        let page = state.pending.take();
+        drop(state);
+        if changed {
+            session = None;
+        }
+        let Some(adapter) = adapter else { continue };
+        let request_generation = page.as_ref().map(|p| p.generation);
+        let result = (|| -> Result<(), String> {
+            let launch = || -> Result<Session, String> {
+                let fresh = Session::launch(data, adapter, &control.cancel_name)?;
+                crate::record(
+                    &log,
+                    &format!("Qwen 起動 pid={} luid={adapter:#x}", fresh.child.id()),
+                );
+                Ok(fresh)
+            };
+            let Some(page) = page else {
+                // Warm the GPU while the reader opens a book. Cached pages can
+                // be delivered even before this process signals READY.
+                if session.is_none() {
+                    session = Some(launch()?);
+                }
+                return Ok(());
+            };
+            if !control.begin_panel(revision, page.generation) {
+                return Ok(());
+            }
+            let key = scene::pixel_key(page.frame.width, page.frame.height, &page.frame.rgb);
+            if store.is_none() {
+                match crate::store::Store::open(&database) {
+                    Ok(opened) => store = Some(opened),
+                    Err(error) => crate::record(&log, &format!("動きキャッシュを開けません: {error}")),
+                }
+            }
+            let mut plan = if let Some(i) = cache
+                .iter()
+                .position(|p| p.page_key == key && p.adapter == adapter)
+            {
+                let plan = cache.remove(i).unwrap();
+                crate::record(
+                    &log,
+                    &format!(
+                        "Qwen cache hit gen={} panels={}+{}/{}",
+                        page.generation,
+                        plan.faces.len(),
+                        plan.answers.len(),
+                        plan.panels.len()
+                    ),
+                );
+                plan
+            } else if let Some(plan) = store
+                .as_ref()
+                .and_then(|s| s.motion(&key, MOTION_VARIANT).ok().flatten())
+                .and_then(|data| Plan::decode(&String::from_utf8_lossy(&data), key.clone(), adapter,
+                                               page.frame.width, page.frame.height))
+            {
+                crate::record(
+                    &log,
+                    &format!("Qwen motion restored gen={} panels={}", page.generation, plan.panels.len()),
+                );
+                plan
+            } else {
+                Plan {
+                    page_key: key,
+                    adapter,
+                    panels: Vec::new(),
+                    faces: Vec::new(),
+                    finals: Vec::new(),
+                    answers: Vec::new(),
+                    replies: Vec::new(),
+                    persisted: false,
+                }
+            };
+            let status = if plan.finished() {
+                plan.replay(page.generation, &out);
+                Ok(())
+            } else {
+                if session.is_none() {
+                    session = Some(launch()?);
+                }
+                let worker = session.as_mut().unwrap();
+                if !worker.ready {
+                    let Some(reply) = worker.wait_for_reply(&control, revision, Duration::from_secs(180),
+                                                            Some(page.generation))? else {
+                        cache.push_front(plan);
+                        cache.truncate(32);
+                        return Ok(());
+                    };
+                    if reply != "READY" {
+                        return Err("Qwenの起動応答が不正です".into());
+                    }
+                    worker.ready = true;
+                    crate::record(&log, &format!("Qwen 準備完了 luid={adapter:#x}"));
+                }
+                scan(&page, &mut plan, worker, &control, revision, &out, &log)
+            };
+            if status.is_ok() && plan.finished() {
+                let saved = if plan.persisted {
+                    Ok(())
+                } else {
+                    store.as_ref().ok_or_else(|| "SQLiteを開けません".to_owned())
+                        .and_then(|s| s.put_motion(&plan.page_key, MOTION_VARIANT, plan.encode().as_bytes()))
+                };
+                match saved {
+                    Ok(()) => {
+                        plan.persisted = true;
+                        let _ = out.send(Event::Complete(page.generation));
+                    }
+                    Err(error) => {
+                        let detail = format!("動きの保存に失敗しました。再表示時に保存を再試行します：{error}");
+                        crate::record(&log, &detail);
+                        let _ = out.send(Event::Failed(adapter, Some(page.generation), detail));
+                    }
+                }
+            }
+            cache.push_front(plan);
+            cache.truncate(32);
+            status
+        })();
+        if let Err(error) = result {
+            session = None;
+            if control.current(revision) {
+                crate::record(&log, &format!("Qwen エラー: {error}"));
+                let _ = out.send(Event::Failed(adapter, request_generation, error));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finished_plans_round_trip_through_the_motion_cache() {
+        let panel = Area { x: 10, y: 20, w: 100, h: 80 };
+        let scene = "SCENE 0 0 8 4 | S hop 0 0 8 4 2 1 c 150";
+        let plan = Plan {
+            page_key: "k".into(),
+            adapter: 1,
+            panels: vec![panel],
+            faces: vec![Vec::new()],
+            finals: vec![parse_hits(scene, panel).unwrap()],
+            answers: vec![Vec::new()],
+            replies: vec!["F 0 NONE".into(), format!("L 0 {scene}"), "A 0 NONE".into()],
+            persisted: false,
+        };
+        let decode = |data: &str| Plan::decode(data, "k".into(), 1, 128, 128);
+        let back = decode(&plan.encode()).unwrap();
+        assert_eq!(back.panels, vec![panel]);
+        assert_eq!(back.finals[0].len(), 1);
+        assert!(back.finished());
+        // Unfinished or malformed records are ignored.
+        assert!(decode("PANELS 1 2 30 40\nF 0 NONE\n").is_none());
+        assert!(decode("PANELS 1 2 30 40\nF 1 NONE\n").is_none());
+        assert!(decode("PANELS 1 2 30 40\nL 0 NONE\nA 0 NONE\n").is_none());
+        assert!(decode("PANELS 4294967290 2 30 40\nF 0 NONE\nL 0 NONE\nA 0 NONE\n").is_none());
+    }
+
+    #[test]
+    fn completed_page_replays_only_its_final_cues_in_reading_order() {
+        let data = "PANELS 0 0 100 80;0 80 100 80\nF 0 CUE sway 0 0 10 10\nF 1 CUE bob 2 3 10 10\nL 0 CUE hop 0 0 10 10\nL 1 NONE\nA 0 NONE\nA 1 NONE\n";
+        let plan = Plan::decode(data, "k".into(), 1, 100, 160).unwrap();
+        let (out, input) = mpsc::channel();
+        plan.replay(7, &out);
+        let cues: Vec<_> = input.try_iter().map(|event| match event {
+            Event::Panel(7, cue) => (cue.panel.y, cue.effect.kind()),
+            _ => panic!("cached plans must never show progress or stale generations"),
+        }).collect();
+        assert_eq!(cues, [(0, "hop"), (80, "bob")]);
+    }
+}

@@ -1,0 +1,80 @@
+[
+  {
+    "file": "python-3.10.11-embed-amd64.zip",
+    "url": "https://www.python.org/ftp/python/3.10.11/python-3.10.11-embed-amd64.zip",
+    "sha256": "608619f8619075629c9c69f361352a0da6ed7e62f83a0e19c63e0ea32eb7629d",
+    "mode": "runtime"
+  },
+  {
+    "file": "onnxruntime_directml-1.23.0-cp310-cp310-win_amd64.whl",
+    "url": "https://files.pythonhosted.org/packages/5b/f8/c9282f935b978764bdf13869cccc174267c936efd150ca070e56e23f5d05/onnxruntime_directml-1.23.0-cp310-cp310-win_amd64.whl",
+    "sha256": "184fb5255b544edc2a14e95051f91864ab4dd868425472b54c3f26d2c3b1f456",
+    "mode": "wheel"
+  },
+  {
+    "file": "tokenizers-0.23.1-cp310-abi3-win_amd64.whl",
+    "url": "https://files.pythonhosted.org/packages/97/c9/2553f72aaf65a2797d4229e37fa7fbe38ffbf3e32912d31bdd78b3323e59/tokenizers-0.23.1-cp310-abi3-win_amd64.whl",
+    "sha256": "e7bfaf995c1bdbbd21d13539decb6650967013759318627d85daeb7881af16b7",
+    "mode": "wheel"
+  },
+  {
+    "file": "pillow-11.3.0-cp310-cp310-win_amd64.whl",
+    "url": "https://files.pythonhosted.org/packages/a9/d3/60c781c83a785d6afbd6a326ed4d759d141de43aa7365725cbcd65ce5e54/pillow-11.3.0-cp310-cp310-win_amd64.whl",
+    "sha256": "19d2ff547c75b8e3ff46f4d9ef969a06c30ab2d4263a9e287733aa8b2429ce8f",
+    "mode": "wheel"
+  },
+  {
+    "file": "numpy-1.26.4-cp310-cp310-win_amd64.whl",
+    "url": "https://files.pythonhosted.org/packages/19/77/538f202862b9183f54108557bfda67e17603fc560c384559e769321c9d92/numpy-1.26.4-cp310-cp310-win_amd64.whl",
+    "sha256": "b97fe8060236edf3662adfc2c633f56a08ae30560c56310562cb4f95500022d5",
+    "mode": "wheel"
+  },
+  {
+    "file": "packaging-24.2-py3-none-any.whl",
+    "url": "https://files.pythonhosted.org/packages/88/ef/eb23f262cca3c0c4eb7ab1933c3b1f03d021f2c48f54763065b6f0e321be/packaging-24.2-py3-none-any.whl",
+    "sha256": "09abb1bccd265c01f4a3aa3f7a7db064b36514d2cba19a2f694fe6150451a759",
+    "mode": "wheel"
+  },
+  {
+    "file": "qwen/tokenizer.json",
+    "url": "https://huggingface.co/onnx-community/Qwen3-VL-2B-Instruct-ONNX/resolve/5dc9194ba42fa62c2f1440d98a71f7cd5280afe2/tokenizer.json",
+    "sha256": "40ae5d1ee027b985684a3bbeef4ee16b2b5697d1d90658bec5bc5d2a73018bd7",
+    "mode": "model"
+  },
+  {
+    "file": "qwen/onnx/embed_tokens_q4.onnx",
+    "url": "https://huggingface.co/onnx-community/Qwen3-VL-2B-Instruct-ONNX/resolve/5dc9194ba42fa62c2f1440d98a71f7cd5280afe2/onnx/embed_tokens_q4.onnx",
+    "sha256": "9499fcdba2e1cbbc172913fb2fb950d9b53de54b6a9338997b0956feb035bbad",
+    "mode": "model"
+  },
+  {
+    "file": "qwen/onnx/vision_encoder_q4.onnx_data",
+    "url": "https://huggingface.co/onnx-community/Qwen3-VL-2B-Instruct-ONNX/resolve/5dc9194ba42fa62c2f1440d98a71f7cd5280afe2/onnx/vision_encoder_q4.onnx_data",
+    "sha256": "4582e91d7221675fb1593ab2f13115aa8403f601be2d9826bb0a84619e62af5a",
+    "mode": "model"
+  },
+  {
+    "file": "qwen/onnx/embed_tokens_q4.onnx_data",
+    "url": "https://huggingface.co/onnx-community/Qwen3-VL-2B-Instruct-ONNX/resolve/5dc9194ba42fa62c2f1440d98a71f7cd5280afe2/onnx/embed_tokens_q4.onnx_data",
+    "sha256": "6c3b078ca20e4233f27de203812ba74c6b29d5ae4208932857886582ec6aa50d",
+    "mode": "model"
+  },
+  {
+    "file": "qwen/onnx/decoder_model_merged_q4.onnx_data",
+    "url": "https://huggingface.co/onnx-community/Qwen3-VL-2B-Instruct-ONNX/resolve/5dc9194ba42fa62c2f1440d98a71f7cd5280afe2/onnx/decoder_model_merged_q4.onnx_data",
+    "sha256": "35b8960257384ebe1eb293646f52fdec8d5d25177f37edfb116d63a90f92756c",
+    "mode": "model"
+  },
+  {
+    "file": "ground/tokenizer.json",
+    "url": "https://huggingface.co/onnx-community/grounding-dino-tiny-ONNX/resolve/ff690b0a8050566c290287545bd059350f3e9096/tokenizer.json",
+    "sha256": "d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9e5c66",
+    "mode": "model"
+  },
+  {
+    "file": "ground/model.onnx",
+    "url": "https://huggingface.co/onnx-community/grounding-dino-tiny-ONNX/resolve/ff690b0a8050566c290287545bd059350f3e9096/onnx/model.onnx",
+    "sha256": "267c8b00d269dc2dda0d8592812d3027abd5fb59f1cabf8e3d56f8fdf07f68ec",
+    "mode": "model"
+  }
+]

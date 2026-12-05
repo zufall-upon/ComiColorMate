@@ -93,7 +93,8 @@ impl Store {
         store.check(unsafe { sqlite3_busy_timeout(raw, 1800) })?;
         store.exec("CREATE TABLE IF NOT EXISTS book_references(book TEXT PRIMARY KEY, source TEXT NOT NULL, data BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS page_cache(book TEXT NOT NULL, page TEXT NOT NULL, variant TEXT NOT NULL, data BLOB NOT NULL, UNIQUE(book,page,variant));
-            CREATE TABLE IF NOT EXISTS settings(name TEXT PRIMARY KEY, value BLOB NOT NULL);")?;
+            CREATE TABLE IF NOT EXISTS settings(name TEXT PRIMARY KEY, value BLOB NOT NULL);
+            CREATE TABLE IF NOT EXISTS motion_cache(page TEXT NOT NULL, variant TEXT NOT NULL, data BLOB NOT NULL, used INTEGER NOT NULL, UNIQUE(page,variant));")?;
         store.upgrade_cache()?;
         Ok(store)
     }
@@ -303,6 +304,42 @@ impl Store {
     }
 }
 
+/// Finished panel scenes per screen, a few hundred KB each.
+const MOTION_PAGES: usize = 64;
+
+impl Store {
+    pub fn motion(&self, page: &str, variant: &str) -> Result<Option<Vec<u8>>, String> {
+        let keys = [page, variant];
+        let found = self.get("SELECT data FROM motion_cache WHERE page=?1 AND variant=?2", &keys)?;
+        if found.is_some() {
+            self.stmt(
+                "UPDATE motion_cache SET used=(SELECT MAX(used)+1 FROM motion_cache) WHERE page=?1 AND variant=?2",
+                &keys,
+            )?
+            .step()?;
+        }
+        Ok(found)
+    }
+    pub fn put_motion(&self, page: &str, variant: &str, data: &[u8]) -> Result<(), String> {
+        self.transaction(|| {
+            self.insert(
+                "INSERT OR REPLACE INTO motion_cache(page,variant,data,used)
+                VALUES(?1,?2,?3,(SELECT COALESCE(MAX(used),0)+1 FROM motion_cache))",
+                &[page, variant],
+                data,
+            )?;
+            let limit = MOTION_PAGES.to_string();
+            self.stmt(
+                "DELETE FROM motion_cache WHERE rowid IN (SELECT rowid FROM motion_cache
+                ORDER BY used DESC LIMIT -1 OFFSET ?1)",
+                &[&limit],
+            )?
+            .step()?;
+            Ok(())
+        })
+    }
+}
+
 impl Statement<'_> {
     fn step(&self) -> Result<bool, String> {
         match unsafe { sqlite3_step(self.stmt) } {
@@ -319,6 +356,17 @@ impl Statement<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn motion_cache_keeps_recent_pages() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        for n in 0..MOTION_PAGES + 3 {
+            store.put_motion(&format!("p{n}"), "v", b"scene").unwrap();
+        }
+        assert_eq!(store.scalar("SELECT COUNT(*) FROM motion_cache").unwrap(), MOTION_PAGES as i64);
+        assert!(store.motion("p0", "v").unwrap().is_none());
+        assert_eq!(store.motion(&format!("p{}", MOTION_PAGES + 2), "v").unwrap().as_deref(), Some(&b"scene"[..]));
+        assert!(store.motion(&format!("p{}", MOTION_PAGES + 2), "other").unwrap().is_none());
+    }
     #[test]
     fn retains_32_recent_screens_for_each_model() {
         let store = Store::open(Path::new(":memory:")).unwrap();

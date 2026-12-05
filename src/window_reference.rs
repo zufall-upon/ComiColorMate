@@ -39,23 +39,25 @@ unsafe extern "system" {
 pub(super) fn paint(hwnd: Handle, dc: Handle) {
     let mut rect = Rect::default();
     unsafe { GetClientRect(hwnd, &mut rect) };
-    let vertex = |x, y, [r, g, b]: [u8; 3]| Vertex {
+    paint_gradient(rect.right, rect.bottom, dc);
+}
+
+fn paint_gradient(width: i32, height: i32, dc: Handle) {
+    let vertex = |x, y, gray: u8| Vertex {
         x,
         y,
-        r: u16::from(r) << 8,
-        g: u16::from(g) << 8,
-        b: u16::from(b) << 8,
+        r: u16::from(gray) << 8,
+        g: u16::from(gray) << 8,
+        b: u16::from(gray) << 8,
         a: 0,
     };
-    let mid = rect.right / 2;
-    let lavender = [190, 169, 219];
+    let corner = (width / 8).clamp(1, 160);
     let vertices = [
-        vertex(0, 0, [126, 205, 192]),
-        vertex(mid, rect.bottom, lavender),
-        vertex(mid, 0, lavender),
-        vertex(rect.right, rect.bottom, [245, 194, 155]),
+        vertex(0, 0, 146), vertex(corner, height, 130),
+        vertex(corner, 0, 130), vertex(width - corner, height, 130),
+        vertex(width - corner, 0, 130), vertex(width, height, 146),
     ];
-    unsafe { GradientFill(dc, vertices.as_ptr(), 4, [[0, 1], [2, 3]].as_ptr(), 2, 0) };
+    unsafe { GradientFill(dc, vertices.as_ptr(), 6, [[0, 1], [2, 3], [4, 5]].as_ptr(), 3, 0) };
 }
 
 impl Platform {
@@ -72,7 +74,7 @@ impl Platform {
             }
             let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
             let dpi = GetDpiForWindow(view.hwnd).max(96) as i32;
-            let line = (2 * dpi + 48) / 96;
+            let line = ((dpi + 48) / 96).clamp(1, 3);
             if w <= 2 * line || h <= 2 * line || GetForegroundWindow() != view.hwnd {
                 return Ok(());
             }
@@ -103,8 +105,10 @@ impl Platform {
             }
             // Windows owns the ring after SetWindowRgn succeeds. The hole also
             // excludes the entire reader interior from painting and hit testing.
+            self.surface.motion = Default::default();
+            self.color_owner = 0;
             self.surface.reference_border = true;
-            self.set_opacity(208)?;
+            self.set_opacity(REFERENCE_ALPHA)?;
             if SetWindowPos(
                 self.overlay,
                 HWND_TOPMOST,
@@ -132,5 +136,28 @@ impl Platform {
             self.surface.reference_border = false;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reference_border_has_neutral_gray_edges_and_a_quiet_center() {
+        let bitmap = unsafe { CaptureBitmap::new(0, 160, 40) }.expect("memory DIB");
+        paint_gradient(160, 40, bitmap.dc);
+        unsafe { GdiFlush() };
+        let pixel = |x: usize| unsafe {
+            let b = bitmap.bits.add(4 * x);
+            [*b, *b.add(1), *b.add(2)]
+        };
+        for x in [1, 10, 80, 150, 158] {
+            let [r, g, b] = pixel(x);
+            assert_eq!((r, g), (g, b));
+            assert!((129..=146).contains(&r));
+        }
+        assert!(pixel(1)[0] > pixel(80)[0]);
+        assert!(pixel(158)[0] > pixel(80)[0]);
     }
 }
