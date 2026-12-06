@@ -1,10 +1,37 @@
 # ComiColorMate
 
-NeeView・Chrome・Edge・Firefoxで白黒漫画を開くと、元の明るさと線を生かした淡い色がつきます。Windows x64用のポータブルアプリです。着色は手元のPCで実行し、原本への書き込みはありません。
+NeeViewで漫画を読みながら、好きなキーひとつで着色とアニメーションを一時停止・再開できます。白黒のままアニメだけ楽しむ設定も、作品ごとに覚えます。Chrome・Edge・Firefoxにも対応したWindows x64用のポータブルアプリです。着色は手元のPCで実行し、元の明るさと線を生かした色を画面に重ねます。
 
 **[Windows x64 ポータブル版 v0.3.10 をダウンロード](https://github.com/zufall-upon/ComiColorMate/releases/download/v0.3.10/ComiColorMate-v0.3.10-windows-x64.zip)** · **[GPUアニメ同梱版をダウンロード](https://github.com/zufall-upon/ComiColorMate/releases/download/v0.3.10/ComiColorMate-v0.3.10-windows-x64-motion.zip)**
 
 標準のColorUNetを同梱しています。ZIPを展開すればオフラインで読めます。Sana Manga Coloringは希望する場合だけ後から追加できます。
+
+## NeeViewから一時停止・再開する
+
+漫画を一瞬だけ原画に戻したいときは、NeeViewの**「ComiColorMate 一時停止／再開」**を使います。もう一度押すと、その作品で使っていた着色・アニメに戻ります。たとえば「着色オフ・アニメオン」の作品なら、再開するのはアニメだけです。
+
+1. ポータブルZIPを展開し、NeeViewの設定でスクリプトを有効にします。
+2. NeeViewの「スクリプト フォルダーを開く」で開いた場所に、ZIP内の `neeview-scripts` から4本の `.nvjs` をコピーします。
+3. コピーした各ファイルの `var exe` に、展開したexeの場所を書きます。例は `var exe = "C:/Tools/ComiColorMate/ComiColorMate.exe"` です。
+4. NeeViewのコマンド一覧で「ComiColorMate 一時停止／再開」をキー、右クリックメニュー、またはマウスジェスチャーに割り当てます。「再開」「一時停止」「終了」も個別に割り当てられます。[右クリックメニューの設定手順](neeview-scripts/README.txt)
+
+ComiColorMateを先に起動しておく必要はありません。未起動の状態でNeeViewから「再開」または「一時停止／再開」を実行すると、**NeeView専用モード**で起動します。その回は別のウィンドウにフォーカスを移してもNeeViewを対象にし、呼び出したNeeViewを閉じると一緒に終了します。すでに起動中なら、そのアプリに操作が届きます。
+
+<details>
+<summary>コマンドで操作する</summary>
+
+たとえば `ComiColorMate.exe --command=color-toggle` で、表示中の作品の着色だけを切り替えられます。
+
+| `--command=` に続ける値 | 起動中の動作 | 未起動のとき |
+| --- | --- | --- |
+| `on` / `off` / `toggle` | 全体を再開／一時停止／その切り替え。作品ごとの設定は保持 | `on` と `toggle` は起動して再開。`off` は終了コード `2` |
+| `color-on` / `color-off` / `color-toggle` | その作品の着色だけをオン／オフ／切り替えて保存 | `color-on` と `color-toggle` は起動して着色をオン。`color-off` は `2` |
+| `motion-on` / `motion-off` / `motion-toggle` | その作品のアニメだけをオン／オフ／切り替えて保存 | `motion-on` と `motion-toggle` は起動してアニメをオン。`motion-off` は `2` |
+| `quit` | ComiColorMateを終了 | 起動せず `2` |
+
+終了コードは `0` がコマンド送信成功、`2` が送信先なし、または起動・送信失敗、`3` が未知のコマンドです。アニメの再生にはGPUアニメパックとGPUの選択が必要です。
+
+</details>
 
 ## 初めて使うとき
 
@@ -19,12 +46,6 @@ NeeView・Chrome・Edge・Firefoxで白黒漫画を開くと、元の明るさ�
 着色とアニメのチェックは、NeeViewでは作品名ごと、ブラウザではページ番号を除いたタイトルごとに保存します。着色だけ・アニメだけ・両方オン・両方オフを選べます。ページをめくるたびに設定する必要はなく、再起動後も同じ作品を開くと復元します。同じ表示タイトルの作品は設定を共有します。[白黒のまま動く実画面を見る（GIF）](docs/animation-original.gif)
 
 ほかのビューアでも、GPUアニメーションが有効なときは前面のウィンドウにある大きな画像をローカルで調べ、コマや人物を検出すると対象にします。トレイの「直前のウィンドウのアプリを対象にする」から、対象にするアプリを記憶できます。
-
-## NeeViewのショートカットから操作する
-
-ZIPの `neeview-scripts` に、再開・一時停止・切り替え・終了の4本が入っています。NeeViewの設定でスクリプトを有効にし、4本の `.nvjs` をNeeViewのスクリプトフォルダーへコピーしてください。各ファイルの `var exe` を自分の `ComiColorMate.exe` の場所に合わせると、NeeViewのキーや右クリックメニューに割り当てられます。[設定手順とコマンド一覧](neeview-scripts/README.txt)
-
-NeeViewから再開してアプリを初めて起動した場合、その回はNeeView専用になります。別のウィンドウにフォーカスを移しても処理を続け、NeeViewを閉じると一緒に終了します。一時停止と再開では作品別の着色・アニメ設定を保持します。
 
 ## GPUでコマを動かす
 
