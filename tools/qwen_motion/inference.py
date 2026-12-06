@@ -206,11 +206,16 @@ class LayoutDetector:
     """Koharu Layout HighRes (RF-DETR Seg 2XL, Apache-2.0; LICENSE and NOTICE
     are next to the graphs): text, onomatopoeia, bubble and panel, with masks.
 
-    With `device_id`, runs koharu-layout-highres-dml.onnx (attention rebuilt by
+    With `device_id`, runs koharu-layout-highres-dml.onnx (exported at 1296
+    pixels by graphs/export_layout.py, attention rebuilt by
     graphs/rebuild_layout.py, then graphs/downgrade_opset.py so no node falls
-    back to the CPU; the upstream FP16 attention is invalid on DirectML) in its
-    own process, about 3.6 s per page. Otherwise the upstream
-    graph runs on half of the CPU cores, about 12-15 s per page.
+    back to the CPU; the upstream FP16 attention is invalid on DirectML) in
+    its own process: about 0.7 s and 3.8 GB per page, against 9.2 s and
+    9.1 GB at the trained 1920 pixels (opset 23, CPU fallbacks), finding 97%
+    of the text, 84% of the onomatopoeia and 95% of the balloons. The
+    all-GPU graph at 1920 pixels once grew to 27 GB; at 1296 it stays small. Otherwise the upstream graph
+    runs on half of the CPU cores, about 12-15 s per page. The input size is
+    read from the graph.
     """
     SIZE = 1920
     TEXT, SOUND, BUBBLE, PANEL = range(4)
@@ -225,6 +230,7 @@ class LayoutDetector:
             # alive crashed the mask head and the worker's other sessions.
             self.net = create_session(folder / "koharu-layout-highres-dml.onnx", device_id, disable_fusion=True)
             self.head = create_session(folder / "koharu-layout-highres-mask-head.onnx", device_id)
+            self.SIZE = int(self.net.get_inputs()[0].shape[-1])
             return
         options = ort.SessionOptions()
         options.log_severity_level = 3
@@ -233,6 +239,7 @@ class LayoutDetector:
         self.net = ort.InferenceSession(str(folder / "koharu-layout-highres.onnx"), options, providers=cpu)
         self.head = ort.InferenceSession(str(folder / "koharu-layout-highres-mask-head.onnx"), options,
                                          providers=cpu)
+        self.SIZE = int(self.net.get_inputs()[0].shape[-1])
 
     def detect(self, image, threshold=.35):
         """{TEXT|SOUND|BUBBLE: [(score, (x, y, w, h), mask)]} in image pixels.
@@ -249,8 +256,19 @@ class LayoutDetector:
                 if scores[i] >= threshold and labels[i] != self.PANEL and np.isfinite(boxes[0, i]).all()]
         found = {self.TEXT: [], self.SOUND: [], self.BUBBLE: []}
         traced = [i for i in keep if labels[i] == self.SOUND]
-        masks = head.run(None, {"spatial_features": spatial,
-                                "query_features": np.ascontiguousarray(query[:, traced])})[0][0] if traced else None
+        masks = None
+        if traced:
+            # DirectML prepares the head again for every new query count; padding
+            # to a power of two keeps a kept lettering process to a few shapes.
+            queries = query[:, traced]
+            bucket = 8
+            while bucket < len(traced):
+                bucket *= 2
+            if bucket > len(traced):
+                queries = np.concatenate([queries, np.zeros((1, bucket - len(traced), queries.shape[2]),
+                                                            queries.dtype)], axis=1)
+            masks = head.run(None, {"spatial_features": spatial,
+                                    "query_features": np.ascontiguousarray(queries)})[0][0][:len(traced)]
         side = 480 if masks is None else masks.shape[-1]
         for i in keep:
             cx, cy, bw, bh = boxes[0, i]

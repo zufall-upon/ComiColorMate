@@ -149,58 +149,121 @@ class MemoryJob:
             self.handle = None
 
 
-def layout_once(device_id):
-    """Detects one page's lettering in layout_worker.py; see there."""
-    def detect(image, check):
-        import pickle
-        import struct
-        import subprocess
+# A lettering process with nothing to do for this long ends and frees its memory.
+LAYOUT_IDLE_SECONDS = 120
+
+
+class LayoutChild:
+    """layout_worker.py kept running between pages: loading its graphs took
+    about 2.7 s of the 3.4 s a page took with one process per page. A page
+    turn does not kill it (a page takes under a second); the late answer is
+    read and dropped before the next request. It ends after
+    LAYOUT_IDLE_SECONDS without requests, and a failed process is replaced
+    on the next page. Its memory is capped by a MemoryJob."""
+
+    def __init__(self, device_id):
         import threading
+        self.device_id = device_id
+        self.child = self.job = None
+        self.talker = None  # Reads the answer to the last request.
+        self.lock = threading.Lock()
+        self.last_used = monotonic()
+        self.timer = None
+
+    def _start(self):
+        import subprocess
         child = subprocess.Popen(
-            [sys.executable, "-B", "-u", str(SCRIPT_DIR / "layout_worker.py"), str(device_id)],
+            [sys.executable, "-B", "-u", str(SCRIPT_DIR / "layout_worker.py"), str(self.device_id)],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=str(HOME),
             creationflags=0x08000000)  # CREATE_NO_WINDOW; stderr is shared with this worker
-        job = None
         try:
             # Assigned before the child loads its graphs (that takes about a second).
             job = MemoryJob(LAYOUT_MEMORY_LIMIT)
-            job.assign(child)
+            try:
+                job.assign(child)
+            except OSError:
+                job.close()
+                raise
         except OSError as error:
             child.kill()
             child.wait()
-            if job:
-                job.close()
             raise RuntimeError(f"lettering memory limit unavailable: {error}")
-        box = {}
+        self.child, self.job = child, job
 
-        def talk():
+    def _close(self):
+        if self.child is not None:
             try:
-                child.stdin.write(f"{image.width} {image.height}\n".encode("ascii") + image.tobytes())
-                child.stdin.close()
-                size, = struct.unpack("<Q", child.stdout.read(8))
-                box["found"] = pickle.loads(child.stdout.read(size))
-            except Exception as error:
-                box["error"] = error
-        talker = threading.Thread(target=talk, daemon=True)
-        talker.start()
+                self.child.stdin.close()
+            except OSError:
+                pass
+            try:
+                self.child.wait(2)
+            except Exception:
+                self.child.kill()
+                self.child.wait()
+            log(f"Letters process ended, peak memory {self.job.peak() >> 20} MB")
+            self.job.close()
+        self.child = self.job = self.talker = None
+
+    def _close_if_idle(self):
+        with self.lock:
+            if self.talker is None and monotonic() - self.last_used >= LAYOUT_IDLE_SECONDS - 1:
+                self._close()
+
+    def detect(self, image, check):
+        import pickle
+        import struct
+        import threading
+        with self.lock:
+            if self.timer is not None:
+                self.timer.cancel()
+            if self.talker is not None:
+                # A request cancelled by a page turn is still finishing; drop its answer.
+                self.talker.join(10)
+                if self.talker.is_alive():
+                    self._close()
+                self.talker = None
+            if self.child is not None and self.child.poll() is not None:
+                self._close()
+            if self.child is None:
+                self._start()
+            child, job, box = self.child, self.job, {}
+
+            def talk():
+                try:
+                    child.stdin.write(f"{image.width} {image.height}\n".encode("ascii") + image.tobytes())
+                    child.stdin.flush()
+                    size, = struct.unpack("<Q", child.stdout.read(8))
+                    box["found"] = pickle.loads(child.stdout.read(size))
+                except Exception as error:
+                    box["error"] = error
+            talker = self.talker = threading.Thread(target=talk, daemon=True)
+            talker.start()
         try:
             while talker.is_alive():
                 talker.join(0.1)
-                check()  # A page turn or a closed reader kills the child at once.
-        except BaseException:
-            child.kill()
-            child.wait()
-            job.close()
-            raise
-        child.wait()
-        peak = job.peak()
-        job.close()
-        log(f"Letters child peak memory {peak >> 20} MB "
+                check()  # A page turn leaves the answer to be dropped later.
+        finally:
+            with self.lock:
+                self.last_used = monotonic()
+                self.timer = threading.Timer(LAYOUT_IDLE_SECONDS, self._close_if_idle)
+                self.timer.daemon = True
+                self.timer.start()
+        with self.lock:
+            if self.talker is talker:
+                self.talker = None
+            if "error" in box:
+                code = child.poll()
+                self._close()
+                raise RuntimeError(f"lettering process failed (exit {code}): {box['error']}")
+        log(f"Letters process peak memory {job.peak() >> 20} MB "
             f"(limit {LAYOUT_MEMORY_LIMIT >> 20} MB, {LAYOUT_MEMORY_PERCENT}% of physical memory)")
-        if "error" in box:
-            raise RuntimeError(f"lettering process failed (exit {child.returncode}): {box['error']}")
         return box["found"]
-    return detect
+
+
+def layout_once(device_id):
+    """Lettering detection in a kept child process; see LayoutChild."""
+    return LayoutChild(device_id).detect
 
 
 class PageLetters:
@@ -311,7 +374,7 @@ def main():
     args = parser.parse_args()
     dlls = configure_dlls()  # Keep the DLL search locations registered.
     from dxgi import CancelEvent, find_adapter
-    from inference import HeadDetector, Reader, Grounder, LayoutDetector, PeopleDetector, Segmenter, Tagger
+    from inference import LayoutDetector, PeopleDetector, Segmenter, Tagger
     from effects import sfx_cues
     import puppets
     from PIL import Image
@@ -320,47 +383,8 @@ def main():
     cancel = CancelEvent(args.cancel_event)
     try:
         log(f"Qwen starting: GPU={adapter_name} LUID={args.luid:#x} DirectML device_id={index}")
-        # Keep the expensive sessions alive after their first real request.
-        # The initial character pass only needs the person and silhouette models.
-        reader = None
-        grounder = None
-        def get_reader():
-            nonlocal reader
-            if reader is None:
-                reader = Reader(HOME / "qwen", index)
-            return reader
-        # Expressions from a tagger trained on anime art (Qwen is the fallback),
-        # loaded with the first page that has faces.
         tagger = None
         has_tagger = all((HOME / "wd-tagger" / f).is_file() for f in ("model.onnx", "selected_tags.csv"))
-        # ToriiGate captions give characters the tagger left calm a mood
-        # (torii.py); loaded with the first such panel.
-        captioner = None
-        has_captioner = (HOME / "torii" / "decoder_static_q4.onnx").is_file()
-
-        def get_captioner():
-            nonlocal captioner
-            if captioner is None:
-                from torii import Captioner
-                captioner = Captioner(HOME / "torii", index)
-            return captioner
-        moods = {}
-
-        def merged_faces(image, faces):
-            """Head boxes stand in for faces: the rig turns the whole head. Faces
-            the manga detector is sure of stay when no head covers them (tilted or
-            cropped close-ups score low as heads)."""
-            if not heads:
-                return faces
-            found_heads = heads.detect(image, cancel.check)
-
-            def covered(f):
-                # A quarter of the face inside a head box is the same person.
-                area = max(1., (f[2] - f[0]) * (f[3] - f[1]))
-                return any(max(0., min(f[2], h[2]) - max(f[0], h[0]))
-                           * max(0., min(f[3], h[3]) - max(f[1], h[1])) >= .25 * area
-                           for _, h in found_heads)
-            return found_heads + [f for f in faces if f[0] >= FACE_SCORE and not covered(f[1])]
         def get_tagger():
             nonlocal tagger
             if tagger is None:
@@ -381,14 +405,9 @@ def main():
         elif (HOME / "rtdetr" / "model.onnx").is_file():
             people = PeopleDetector(HOME / "rtdetr")
         segmenter = Segmenter(HOME / "animeseg", index) if (HOME / "animeseg" / "isnetis.onnx").is_file() else None
-        # Optional, local only (see HeadDetector): heads replace the manga
-        # detector's faces when the graph is present.
-        heads = HeadDetector(HOME / "anime-head" / "model.onnx", index) if (HOME / "anime-head" / "model.onnx").is_file() else None
         log(f"Scene detectors: lettering={'none' if letters is None else 'koharu-layout-highres ' + ('GPU' if isinstance(letters, PageLetters) else 'CPU background')} "
-            f"people={'rtdetr' if people else 'none'} faces={'anime-head' if heads else 'rtdetr'} silhouette={'anime-seg' if segmenter else 'none'} "
-            f"expressions={'wd-tagger' if has_tagger else 'qwen'}")
-        emotion_prompt = ("What emotion does this manga character show? Answer with one word: "
-                          "happy, angry, surprised, sad, or calm.")
+            f"people={'rtdetr' if people else 'none'} faces=rtdetr silhouette={'anime-seg' if segmenter else 'none'} "
+            f"expressions={'wd-tagger' if has_tagger else 'neutral'}")
         log(f"Qwen ready: PID={os.getpid()} GPU={adapter_name} LUID={args.luid:#x}")
         respond("READY")
         page, page_id, page_people, rigs_cache = None, 0, None, {}
@@ -422,21 +441,6 @@ def main():
                                               puppets.TAG_NAMES, cancel.check))
             return [puppets.expression(next(scores)) if c["seen"] else "calm" for c in chars]
 
-        def emotions(image, chars, width, height):
-            kinds = []
-            for char in chars:
-                kind = "calm"
-                if char["seen"]:
-                    fx0, fy0, fx1, fy1 = char["face"]
-                    fw, fh = fx1 - fx0, fy1 - fy0
-                    face = image.crop((max(0, int(fx0 - .4 * fw)), max(0, int(fy0 - .4 * fh)),
-                                       min(width, int(fx1 + .4 * fw)), min(height, int(fy1 + .6 * fh))))
-                    probs = get_reader().choose(face, emotion_prompt, puppets.EMOTIONS, cancel.check)
-                    best = max(probs, key=probs.get)
-                    kind = best if probs[best] >= .5 else "calm"
-                kinds.append(kind)
-            return kinds
-
         while (frame := read_panel(sys.stdin.buffer)) is not None:
             mode = frame[0]
             start = monotonic()
@@ -457,7 +461,6 @@ def main():
                     page = Image.frombytes("RGB", (width, height), pixels)
                     page_id += 1
                     rigs_cache = {}
-                    moods = {}
                     # The detectors were trained on whole pages. The lettering
                     # waits until the first row of panels has been answered.
                     page_people = people.detect(page, cancel.check, threshold=FACE_SCORE) if people else None
@@ -465,7 +468,6 @@ def main():
                         # Only faces use the lower threshold; the rest keep the default.
                         page_people = {name: boxes if name == "face" else [b for b in boxes if b[0] >= .35]
                                        for name, boxes in page_people.items()}
-                        page_people["face"] = merged_faces(page, page_people["face"])
                     text_guards = []
                     if page_people:
                         for _, (x0, y0, x1, y1) in page_people["text"]:
@@ -533,7 +535,7 @@ def main():
                                 # A close-up filling a large panel scores higher on its own
                                 # than at page scale.
                                 near = people.detect(image, cancel.check)
-                                chars = puppets.characters(merged_faces(image, near["face"]),
+                                chars = puppets.characters(near["face"],
                                                            [b for b in near["body"] if b[0] >= .35],
                                                            width, height, face_score=FACE_SCORE)
                             if chars:
@@ -543,23 +545,8 @@ def main():
                         rigs_cache[panel] = cached
                     cached = rigs_cache[panel]
                     if mode == "FINAL":
-                        # With the tagger, FACES already carried the expressions.
-                        has_expressions = (cached is not None and cached[1] is None
-                                           and any(c["seen"] for c in cached[0]))
-                        if cached is not None and cached[1] is None:
-                            cached = rigs_cache[panel] = (cached[0], emotions(image, cached[0], width, height),
-                                                          cached[2])
-                        if has_captioner and cached is not None and "calm" in cached[1] and panel not in moods:
-                            text = get_captioner().caption(image, cancel.check)
-                            moods[panel] = puppets.caption_mood(text)
-                            log(f"Torii panel {width}x{height} {monotonic()-start:.2f}s {text[:160]!r} "
-                                f"-> {moods[panel] or 'none'}")
-                        mood = moods.get(panel)
-                        if mood and cached is not None:
-                            cached = rigs_cache[panel] = (cached[0], [mood if k == "calm" else k for k in cached[1]],
-                                                          cached[2])
                         rigs, decals = panel_scene(panel, found, cached)
-                        if not decals and not has_expressions and not mood and not (cached and found):
+                        if not decals and not (cached and found):
                             respond("NONE")  # Same as the first reply.
                             continue
                     else:
@@ -571,21 +558,7 @@ def main():
                         + f" ({len(reply)} bytes)")
                     respond(reply)
                     continue
-                answer, motion = get_reader().read(image, cancel.check)
-                if motion and grounder is None:
-                    grounder = Grounder(HOME / "ground", index)
-                location = grounder.locate(image, motion, cancel.check) if motion else None
-                cancel.check()
-                if location is None:
-                    reply = "NONE"
-                else:
-                    score, box = location
-                    reply = f"CUE {motion.kind} " + " ".join(map(str, box))
-                # Keep the ASCII framing independent of any text the model generates.
-                log(f"Qwen panel {width}x{height} {monotonic()-start:.2f}s "
-                    f"{answer[:180]!r} -> {reply}"
-                    + (f" ({motion.noun}, {score:.2f})" if location else ""))
-                respond(reply)
+                respond("NONE")  # Legacy PANEL requests have no free-form reader in this pack.
             except InterruptedError:
                 respond("CANCELLED")
     finally:

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 const ONE: Duration = Duration::from_secs(1);
 // A NeeView turn often yields a transition frame before the final spread.
 // Starting CPU inference on that frame delays even an already cached spread.
-const SETTLE: Duration = Duration::from_millis(240);
+const SETTLE: Duration = Duration::from_millis(150);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FadeTime {
     Standard,
@@ -409,9 +409,21 @@ impl Reader {
         }
         if let Some(play) = &mut self.playback {
             let now = Instant::now();
+            let continuous = self.platform.motion_repeat()
+                && self.platform.motion_pace() == crate::panel_motion::CONTINUOUS_PACE;
+            for cue in &mut play.cues {
+                cue.repeat = continuous.then(|| cue.loop_period());
+            }
             if let Some(elapsed) = now.checked_duration_since(play.start) {
+                let drawn = Instant::now();
                 self.platform.draw_motion(&play.cues, elapsed);
-                if elapsed >= play.duration
+                if drawn.elapsed() >= Duration::from_millis(40) {
+                    crate::record(
+                        &self.log,
+                        &format!("slow motion frame {}ms cues={}", drawn.elapsed().as_millis(), play.cues.len()),
+                    );
+                }
+                if !continuous && elapsed >= play.duration
                     && (self.platform.motion_repeat()
                         || self.candidate.as_ref().is_some_and(|c| c.scan_complete))
                 {
@@ -472,9 +484,8 @@ impl Reader {
                                 self.reference_fade = None;
                                 let presented = Instant::now();
                                 self.fade_started = Some(presented);
-                                let delay =
-                                    Duration::from_millis(self.platform.fade_time().millis());
-                                c.motion_after = Some(presented + delay);
+                                // Motion runs while the color fades in.
+                                c.motion_after = Some(presented);
                                 self.platform.status(&done.status);
                                 crate::record(
                                     &self.log,
@@ -486,6 +497,20 @@ impl Reader {
                                         self.platform.color_fade_target()
                                     ),
                                 );
+                                // Motion that started on the original ink continues on the
+                                // color: loading it cleared the patches, so rebuild them all.
+                                if let Some(play) = &self.playback {
+                                    let prepared = Instant::now();
+                                    let ok = self.platform.prepare_motion(&play.cues, &[]);
+                                    crate::record(
+                                        &self.log,
+                                        &format!("motion moved onto the color in {}ms", prepared.elapsed().as_millis()),
+                                    );
+                                    if !ok {
+                                        self.platform.finish_motion();
+                                        self.playback = None;
+                                    }
+                                }
                             }
                             Err(e) => self.error(e, now),
                         }
@@ -569,7 +594,7 @@ impl Reader {
                     if let Some(c) = &mut self.candidate {
                         c.scan_complete = true;
                     }
-                    self.error(format!("Qwen：{error}"), now);
+                    self.error(format!("アニメーション：{error}"), now);
                 }
                 _ => {}
             }
@@ -625,7 +650,12 @@ impl Reader {
             {
                 continue;
             }
-            if let Some(prev) = play.cues.last() {
+            if self.platform.motion_repeat()
+                && self.platform.motion_pace() == crate::panel_motion::CONTINUOUS_PACE
+            {
+                // Reading order: each panel starts one gap after the previous one.
+                cue.delay = (gap * cue.panel_index as u32).max(play.start.elapsed());
+            } else if let Some(prev) = play.cues.last() {
                 cue.delay = (prev.delay + gap).max(play.start.elapsed());
             }
             crate::record(
@@ -649,7 +679,12 @@ impl Reader {
             added = true;
         }
         if added {
-            if self.platform.prepare_motion(&play.cues, &replaced) {
+            let prepared = Instant::now();
+            let ok = self.platform.prepare_motion(&play.cues, &replaced);
+            if prepared.elapsed() >= Duration::from_millis(40) {
+                crate::record(&self.log, &format!("slow prepare_motion {}ms", prepared.elapsed().as_millis()));
+            }
+            if ok {
                 self.last_motion_scene = Some((self.book.clone(), c.scene.clone()));
                 crate::record(
                     &self.log,

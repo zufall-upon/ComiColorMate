@@ -293,6 +293,8 @@ pub struct Cue {
     /// Position in the detector's right-to-left reading order.
     pub panel_index: usize,
     pub delay: Duration,
+    /// With the continuous pace each cue loops on its own with this period.
+    pub repeat: Option<Duration>,
 }
 
 impl Cue {
@@ -317,6 +319,7 @@ impl Cue {
             panel,
             panel_index: 0,
             delay: Duration::ZERO,
+            repeat: None,
         })
     }
     pub fn with_shape(mut self, shape: Option<Arc<Shape>>) -> Self {
@@ -329,6 +332,11 @@ impl Cue {
     }
     pub fn end(&self) -> Duration {
         self.delay + self.effect.duration()
+    }
+    /// The loop period with the continuous pace: the motion and a rest that
+    /// differs per panel, so the panels drift apart instead of pausing together.
+    pub fn loop_period(&self) -> Duration {
+        self.effect.duration() + Duration::from_millis(350 + (self.panel_index as u64 * 173) % 650)
     }
 }
 
@@ -350,12 +358,15 @@ pub fn overlaps(a: Area, b: Area) -> bool {
 
 /// Repeat frequency choices: label, start offset between panels and rest
 /// between cycles, in milliseconds.
-pub const PACES: [(&str, u64, u64); 4] = [
+pub const PACES: [(&str, u64, u64); 5] = [
     ("控えめ", 350, 4000),
     ("ふつう", 350, 1500),
     ("多め", 180, 400),
     ("たくさん", 60, 0),
+    // Every panel loops on its own (Cue::loop_period), started in reading order.
+    ("常に", 250, 0),
 ];
+pub const CONTINUOUS_PACE: u8 = 4;
 pub const DEFAULT_PACE: u8 = 2;
 
 /// Motion size choices: label and the largest character scale in percent.

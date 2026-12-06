@@ -627,7 +627,7 @@ fn tray_menu(state: &TrayState) -> Handle {
                 let label = if state.installing == Some(crate::installer::Pack::Motion) {
                     "アニメーション用モデルを導入中…"
                 } else {
-                    "アニメーション用モデルをダウンロード（3.06 GB・GPU用）"
+                    "アニメーション用モデルをダウンロード（GPU用）"
                 };
                 AppendMenuW(menu, u32::from(state.installing.is_some()), INSTALL_MOTION, utf16(label).as_ptr());
             }
@@ -765,7 +765,7 @@ fn tray_menu(state: &TrayState) -> Handle {
                         1
                     }),
                 MOTION_REPEAT,
-                utf16("Qwenの動きをリピート").as_ptr(),
+                utf16("動きをリピート").as_ptr(),
             );
             let paces = CreatePopupMenu();
             for (i, (label, ..)) in crate::panel_motion::PACES.iter().enumerate() {

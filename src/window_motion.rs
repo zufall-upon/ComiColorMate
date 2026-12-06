@@ -173,6 +173,9 @@ impl SceneRender {
                 self.dy[s..s + pw].fill(0.);
             }
         }
+        // Both passes work row by row on several cores: a panel-sized close-up
+        // is about a million pixels, which took 40-46 ms per frame on one core
+        // and stalled the whole tray app.
         for p in &self.puppets {
             let length = p.kind.length().as_secs_f32();
             let local = seconds - p.delay;
@@ -183,29 +186,31 @@ impl SceneRender {
             let (angle, mx, my) = puppet_motion(p.kind, local / length, scale);
             let (sin, cos) = angle.sin_cos();
             let (x, y, pw, ph) = p.rect;
-            for ry in 0..ph {
+            let (head, body, pivot) = (&p.head, &p.body, p.pivot);
+            rows_in_parallel2(&mut self.dx, &mut self.dy, width, y, y + ph, |row, dx_row, dy_row| {
+                let ry = row - y;
                 for rx in 0..pw {
                     let i = ry * pw + rx;
-                    let (hw, bw) = (p.head[i], p.body[i]);
+                    let (hw, bw) = (head[i], body[i]);
                     if hw + bw < 0.002 {
                         continue;
                     }
-                    let (ox, oy) = (rx as f32 - p.pivot.0, ry as f32 - p.pivot.1);
-                    let g = (y + ry) * width + x + rx;
-                    self.dx[g] += hw * ((cos - 1.) * ox - sin * oy) + bw * mx;
-                    self.dy[g] += hw * (sin * ox + (cos - 1.) * oy) + bw * my;
+                    let (ox, oy) = (rx as f32 - pivot.0, ry as f32 - pivot.1);
+                    dx_row[x + rx] += hw * ((cos - 1.) * ox - sin * oy) + bw * mx;
+                    dy_row[x + rx] += hw * (sin * ox + (cos - 1.) * oy) + bw * my;
                 }
-            }
+            });
         }
+        let (dxs, dys) = (&self.dx, &self.dy);
         for p in &self.puppets {
-            let (x, y, pw, ph) = p.rect;
-            for gy in y..y + ph {
+            let (x, y, pw, _) = p.rect;
+            rows_in_parallel(pixels, 4 * width, y, y + p.rect.3, |gy, row| {
                 for gx in x..x + pw {
                     let g = gy * width + gx;
-                    let (dx, dy) = (self.dx[g], self.dy[g]);
-                    let o = 4 * g;
+                    let (dx, dy) = (dxs[g], dys[g]);
+                    let o = 4 * gx;
                     if dx.abs() < 0.01 && dy.abs() < 0.01 {
-                        pixels[o..o + 3].copy_from_slice(&clean[o..o + 3]);
+                        row[o..o + 3].copy_from_slice(&clean[4 * g..4 * g + 3]);
                         continue;
                     }
                     let sx = (gx as f32 - dx).clamp(0., w);
@@ -217,10 +222,10 @@ impl SceneRender {
                         let at = |xx: usize, yy: usize| clean[4 * (yy * width + xx) + c] as f32;
                         let top = at(x0, y0) + fx * (at(x1, y0) - at(x0, y0));
                         let bottom = at(x0, y1) + fx * (at(x1, y1) - at(x0, y1));
-                        pixels[o + c] = (top + fy * (bottom - top)).round() as u8;
+                        row[o + c] = (top + fy * (bottom - top)).round() as u8;
                     }
                 }
-            }
+            });
         }
         for d in &mut self.decals {
             let length = d.kind.length().as_secs_f32();
@@ -236,6 +241,54 @@ impl SceneRender {
             }
         }
     }
+}
+
+/// Worker threads for one frame: enough to split a close-up, few enough to
+/// leave cores to the reader and the GPU driver.
+fn frame_threads(rows: usize) -> (usize, usize) {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 8);
+    let per = rows.div_ceil(threads).max(32);
+    (rows.div_ceil(per), per)
+}
+
+/// Calls `f(row, row_slice)` for rows `y0..y1` of a row-major buffer, on several threads.
+fn rows_in_parallel<T: Send>(buf: &mut [T], stride: usize, y0: usize, y1: usize,
+                             f: impl Fn(usize, &mut [T]) + Sync) {
+    if y1 <= y0 {
+        return;
+    }
+    let (_, per) = frame_threads(y1 - y0);
+    let part = &mut buf[y0 * stride..y1 * stride];
+    std::thread::scope(|s| {
+        for (k, chunk) in part.chunks_mut(per * stride).enumerate() {
+            let f = &f;
+            s.spawn(move || {
+                for (r, row) in chunk.chunks_mut(stride).enumerate() {
+                    f(y0 + k * per + r, row);
+                }
+            });
+        }
+    });
+}
+
+/// Like `rows_in_parallel` for two buffers of the same layout.
+fn rows_in_parallel2(a: &mut [f32], b: &mut [f32], stride: usize, y0: usize, y1: usize,
+                     f: impl Fn(usize, &mut [f32], &mut [f32]) + Sync) {
+    if y1 <= y0 {
+        return;
+    }
+    let (_, per) = frame_threads(y1 - y0);
+    let (pa, pb) = (&mut a[y0 * stride..y1 * stride], &mut b[y0 * stride..y1 * stride]);
+    std::thread::scope(|s| {
+        for (k, (ca, cb)) in pa.chunks_mut(per * stride).zip(pb.chunks_mut(per * stride)).enumerate() {
+            let f = &f;
+            s.spawn(move || {
+                for (r, (ra, rb)) in ca.chunks_mut(stride).zip(cb.chunks_mut(stride)).enumerate() {
+                    f(y0 + k * per + r, ra, rb);
+                }
+            });
+        }
+    });
 }
 
 /// Lettering lifted off the page: the page with the lettering filled in from
@@ -439,6 +492,14 @@ impl Patch {
     }
 
     fn draw(&mut self, cue: &Cue, elapsed: Duration) -> Option<Rect> {
+        // A looping cue (continuous pace) replays its own motion from its delay on.
+        let elapsed = match cue.repeat {
+            Some(period) if elapsed > cue.delay && !period.is_zero() => {
+                let into = (elapsed - cue.delay).as_nanos() % period.as_nanos();
+                cue.delay + Duration::from_nanos(into as u64)
+            }
+            _ => elapsed,
+        };
         let Some(time) = elapsed.checked_sub(cue.delay) else {
             return self.restore();
         };

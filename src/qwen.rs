@@ -466,11 +466,10 @@ struct Plan {
 /// Bump when the reply format or the motion pipeline changes.
 fn motion_variant(data: &Path) -> String {
     let home = data.join("qwen-motion");
-    let tagger = home.join("wd-tagger");
-    let wd = tagger.join("model.onnx").is_file() && tagger.join("selected_tags.csv").is_file();
-    let heads = home.join("anime-head/model.onnx").is_file();
-    let caption = home.join("torii/decoder_static_q4.onnx").is_file();
-    format!("motion-v12-wd{wd}-heads{heads}-caption{caption}")
+    let installed = home.join("installed-motion.txt");
+    let current = std::fs::read_to_string(installed).is_ok_and(|s| s.trim() == crate::installer::MOTION_VERSION);
+    let wd = home.join("wd-tagger/model.onnx").is_file() && home.join("wd-tagger/selected_tags.csv").is_file();
+    format!("motion-v14-current{current}-wd{wd}")
 }
 
 impl Plan {

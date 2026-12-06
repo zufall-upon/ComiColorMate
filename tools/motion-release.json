@@ -1,13 +1,6 @@
 {
-  "tag": "v0.3.0",
-  "assets": [
-    {
-      "name": "ComiColorMate-v0.3.0-motion-scenes.zip",
-      "sha256": "8acf0e59f28c4d00a28035d1e80e3660203125256329d08fe8180fc1ced4e98c"
-    },
-    {
-      "name": "ComiColorMate-v0.3.0-motion-qwen.zip",
-      "sha256": "7f46e0e846e558512fe593b6ac44a53bddb608d529f6160caa5bc78aff152f2a"
-    }
-  ]
+  "tag": "v0.3.7",
+  "name": "ComiColorMate-v0.3.7-windows-x64-motion.zip",
+  "manifest_sha256": "89b15eb2c73869697156f761e43644c5afda4a877731bdc797dc07496497982a",
+  "payload_bytes": 1218160012
 }

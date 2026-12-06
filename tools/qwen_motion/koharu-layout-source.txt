@@ -1,0 +1,6 @@
+Koharu Layout HighRes by Mayo Takanashi, Apache-2.0. See LICENSE and NOTICE.
+Weights: https://huggingface.co/mayocream/koharu-layout-highres/tree/68077eb09401a46e548190ff2786bd405113ea8b
+Source checkpoint SHA-256: 03de2f77281974f5084cdd8652ace2b55dc15ac0378aed66654e62537cdda255
+Re-exported for DirectML at 1296 x 1296; network and mask head use opset 19.
+Network SHA-256: 9c3c714d0a0419c2854bffdec3c72ded7ea9e27ed3c93c8a171588b8fa24877a
+Mask head SHA-256: 5a409979dbe1167f58a178f3bae77f9fac195c64b956938409161a59fd2b63ea

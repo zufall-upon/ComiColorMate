@@ -1,18 +1,4 @@
-ComiColorMate optional Qwen motion assets
-
-Qwen3-VL-2B-Instruct, Qwen team
-https://huggingface.co/Qwen/Qwen3-VL-2B-Instruct
-Q4 ONNX export: https://huggingface.co/onnx-community/Qwen3-VL-2B-Instruct-ONNX
-Upstream revision 5dc9194ba42fa62c2f1440d98a71f7cd5280afe2.
-ComiColorMate expresses the exported vision and decoder attention using
-standard ONNX operators for DirectML. The external weights are unchanged.
-
-Grounding DINO Tiny, IDEA Research
-https://huggingface.co/IDEA-Research/grounding-dino-tiny
-ONNX export: https://huggingface.co/onnx-community/grounding-dino-tiny-ONNX
-Upstream revision ff690b0a8050566c290287545bd059350f3e9096.
-The upstream models identify Apache License 2.0 in their model cards.
-See Apache-2.0.txt.
+ComiColorMate GPU motion pack
 
 RT-DETRv4-X Manga109-s v2 by tori29umai, Apache License 2.0
 https://huggingface.co/tori29umai/rtdetrv4-x-manga109s_v2/tree/864c3bfb837a03ecc62557d5152a5ade5566489b
@@ -29,9 +15,12 @@ https://huggingface.co/skytnt/anime-seg/tree/493cb60893f47441b26ec4fb9a306bce9e3
 
 Koharu Layout HighRes, Mayo Takanashi, Apache License 2.0
 https://huggingface.co/mayocream/koharu-layout-highres/tree/68077eb09401a46e548190ff2786bd405113ea8b
-ONNX conversion: https://huggingface.co/8q0sb/koharu-onnx/tree/3653b2e969f4238fdd1275ceb3b2d8340f1bc792/koharu-layout-highres
-ComiColorMate replaces FP16 attention with chunked FP32 operations for
-DirectML. The mask head is unchanged. See koharu-layout/LICENSE and NOTICE.
+ComiColorMate re-exports the network at 1296 x 1296 and adapts both the network
+and the mask head for DirectML. See koharu-layout/LICENSE, NOTICE and SOURCE.txt.
+
+WD SwinV2 Tagger v3 by SmilingWolf, Apache License 2.0.
+https://huggingface.co/SmilingWolf/wd-swinv2-tagger-v3/tree/627aef95638667ddcaa3ac8ae625e88ea5b02f51
+See wd-tagger/SOURCE.txt and Apache-2.0.txt.
 
 Python license: runtime/LICENSE.txt. Hugging Face Tokenizers is Apache-2.0
 (https://github.com/huggingface/tokenizers); see Apache-2.0.txt.

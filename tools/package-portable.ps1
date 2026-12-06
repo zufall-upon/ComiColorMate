@@ -11,15 +11,8 @@ $null = [IO.Directory]::CreateDirectory($OutputDirectory)
 $destination = Join-Path $OutputDirectory "ComiColorMate-v$version-windows-x64.zip"
 $temp = "$destination.$([guid]::NewGuid().ToString('N')).tmp"
 $files = [ordered]@{'ComiColorMate.exe' = $exe.FullName}
-foreach ($relative in @('README.md', 'LICENSE', 'Install-Motion.cmd', 'tools/install-motion.ps1', 'tools/motion-release.json', 'tools/install-sana.ps1', 'tools/sana-directml.json', 'tools/sana-NOTICE.txt', 'third-party/Rust-NOTICES.txt','tools/prepare-qwen.py')) {
+foreach ($relative in @('README.md', 'LICENSE', 'Install-Motion.cmd', 'tools/install-motion.ps1', 'tools/motion-release.json', 'tools/install-sana.ps1', 'tools/sana-directml.json', 'tools/sana-NOTICE.txt', 'third-party/Rust-NOTICES.txt')) {
     $files[$relative] = Join-Path $root $relative
-}
-$motionSources = Join-Path $root 'tools/qwen_motion'
-foreach ($source in Get-ChildItem -LiteralPath $motionSources -Recurse -File) {
-    if ($source.Extension -in @('.py','.json','.onnx','.txt') -and $source.Name -notlike 'test_*') {
-        $rel = $source.FullName.Substring($root.Length + 1).Replace('\','/')
-        $files[$rel] = $source.FullName
-    }
 }
 foreach ($guide in (Get-ChildItem -LiteralPath $root -File -Filter '*.html')) {
     $files[$guide.Name] = $guide.FullName
