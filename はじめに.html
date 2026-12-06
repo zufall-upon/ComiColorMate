@@ -2,19 +2,19 @@
 <html lang="ja">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>ComiColorMate 0.3.5 の使い方</title>
+<title>ComiColorMate 0.3.6 の使い方</title>
 <style>
 *{box-sizing:border-box}body{max-width:58rem;margin:auto;padding:clamp(1rem,4vw,3.5rem);background:#f6f4ef;color:#262824;font:1rem/1.8 "Yu Gothic UI",Meiryo,sans-serif}h1,h2{line-height:1.35}h1{font-size:clamp(2.2rem,7vw,4rem);letter-spacing:-.04em;margin:.3em 0}h2{font-size:1.38rem;margin:1.8em 0 .5em}p{margin:.55em 0}figure{margin:1.5rem 0}img{display:block;width:100%;height:auto}figcaption{font-size:.88rem;color:#484e48}a{color:#135e57}ol{padding-left:1.5em}li{margin:.5em 0}kbd,code{font-family:Consolas,monospace;background:#eae7df;padding:.1em .3em;border-radius:.2em}footer{margin-top:2.4em;padding-top:1em;border-top:1px solid #ccc8be;font-size:.9em}
 </style>
 <main>
 <h1>ComiColorMate</h1>
-<p>Windows x64 ポータブル版 0.3.5</p>
+<p>Windows x64 ポータブル版 0.3.6</p>
 <p>NeeViewやブラウザで白黒漫画を読むと、線や網点を残したまま淡い色が浮かびます。</p>
 <figure><img src="docs/hokusai-comparison.jpg" alt="北斎が描いた笠姿の旅人と馬。左が着色オフ、右が着色オンの実画面"><figcaption>同じページで着色を切り替えた例。右は標準モデルの推定色を45%重ねた状態です。</figcaption></figure>
 <h2>読み始める</h2>
 <ol><li>ZIPを展開して、<code>ComiColorMate.exe</code> をダブルクリックします。初回は隣にモデルと実行用ファイルが展開されます。</li><li>NeeView、Chrome、Edge、Firefoxのどれかで白黒漫画を開き、そのウィンドウを手前にします。表紙を開かずに読み始められます。</li><li>ページを止めると推論が始まり、結果ができてから色が浮かびます。ページをめくると前の色が消え、戻ったページはキャッシュから復元されます。</li></ol>
 <h2>GPUでコマを動かす</h2>
-<ol><li>時計の横（隠れている場合は「∧」の中）の犬アイコンを右クリックし、上から2番目の「アニメーション用モデルをダウンロード」を押します。初回は約3.06 GBを取得します。空き容量は約7 GB必要です。</li><li>完了通知が出たら、同じメニューの「推論デバイス」でGPUを選び、「アニメーション」をオンにします。</li><li>漫画を開くと検出した人物や擬音が動きます。グレーの枠ゲージが一周すると保存完了です。「繰り返し頻度」で再生間隔を変えられます。</li></ol>
+<ol><li>時計の横（隠れている場合は「∧」の中）の犬アイコンを右クリックし、上から2番目の「アニメーション用モデルをダウンロード」を押します。初回は約3.06 GBを取得します。空き容量は約7 GB必要です。</li><li>完了通知が出たら、同じメニューの「推論デバイス」でGPUを選び、「アニメーション」をオンにします。</li><li>漫画を開くと検出した人物や擬音が動きます。グレーの枠ゲージが一周すると保存完了です。「動きの大きさ」は控えめ・ふつう・大きめの3段階です。「繰り返し頻度」で再生間隔も変えられます。</li></ol>
 <figure><img src="docs/animation-demo.gif" alt="花屋の漫画をNeeViewで動かした画面"><figcaption>オリジナル漫画『鉢植えの新入り』の再生例。</figcaption></figure>
 <h2>白黒のまま動かす</h2>
 <p>作品を前面にして、トレイの「推論デバイス」でGPUを選びます。「アニメーション（選択したGPU）」をオン、「自動着色」をオフにすると、原画の線と色のままでアニメーションを楽しめます。ブラウザで使うときは「ブラウザでも着色・アニメーション」もオンにしてください。掲示板の単色背景に大きく表示されたカラーイラストにも対応します。動きは全作品合計4 GBまで圧縮保存します。導入済みのアニメモデルを再利用します。新しい表情モデル（約468 MB）を追加する場合は、アプリを終了して付属の Install-Motion.cmd を実行してください。</p>

@@ -69,6 +69,86 @@ def read_panel(stream):
     return mode, width, height, payload
 
 
+# The lettering child may commit this share of the physical memory (DirectML
+# spills into system memory when VRAM runs out). A rebuilt graph once grew a
+# child to 27 GB and took the whole PC down; beyond the limit only the child
+# fails and the page goes on without lettering. The current graph peaks at
+# about 8.9 GB, so it needs a PC with about 45 GB or more.
+LAYOUT_MEMORY_PERCENT = 20
+
+
+def physical_memory():
+    """Installed physical memory in bytes (GlobalMemoryStatusEx)."""
+    import ctypes
+
+    class Status(ctypes.Structure):
+        _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong)] + [
+            (name, ctypes.c_ulonglong) for name in ("ullTotalPhys", "ullAvailPhys", "ullTotalPageFile",
+                                                     "ullAvailPageFile", "ullTotalVirtual", "ullAvailVirtual",
+                                                     "ullAvailExtendedVirtual")]
+    status = Status()
+    status.dwLength = ctypes.sizeof(status)
+    if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+        raise OSError("GlobalMemoryStatusEx failed")
+    return status.ullTotalPhys
+
+
+LAYOUT_MEMORY_LIMIT = physical_memory() * LAYOUT_MEMORY_PERCENT // 100
+
+
+class MemoryJob:
+    """A Windows job object that caps each assigned process's committed
+    memory and kills it when the job handle closes."""
+
+    def __init__(self, limit):
+        import ctypes
+        from ctypes import wintypes as wt
+
+        class Basic(ctypes.Structure):
+            _fields_ = [("PerProcessUserTimeLimit", ctypes.c_longlong), ("PerJobUserTimeLimit", ctypes.c_longlong),
+                        ("LimitFlags", wt.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                        ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wt.DWORD),
+                        ("Affinity", ctypes.c_size_t), ("PriorityClass", wt.DWORD), ("SchedulingClass", wt.DWORD)]
+
+        class Extended(ctypes.Structure):
+            _fields_ = [("BasicLimitInformation", Basic), ("IoInfo", ctypes.c_ulonglong * 6),
+                        ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
+                        ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t)]
+        self.ctypes, self.Extended = ctypes, Extended
+        self.kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.kernel32.CreateJobObjectW.restype = wt.HANDLE
+        self.kernel32.SetInformationJobObject.argtypes = (wt.HANDLE, ctypes.c_int, ctypes.c_void_p, wt.DWORD)
+        self.kernel32.QueryInformationJobObject.argtypes = (wt.HANDLE, ctypes.c_int, ctypes.c_void_p, wt.DWORD,
+                                                            ctypes.c_void_p)
+        self.kernel32.AssignProcessToJobObject.argtypes = (wt.HANDLE, wt.HANDLE)
+        self.kernel32.CloseHandle.argtypes = (wt.HANDLE,)
+        self.handle = self.kernel32.CreateJobObjectW(None, None)
+        if not self.handle:
+            raise OSError(ctypes.get_last_error(), "CreateJobObject failed")
+        info = Extended()
+        # JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        info.BasicLimitInformation.LimitFlags = 0x100 | 0x2000
+        info.ProcessMemoryLimit = limit
+        if not self.kernel32.SetInformationJobObject(self.handle, 9, ctypes.byref(info), ctypes.sizeof(info)):
+            self.close()
+            raise OSError(ctypes.get_last_error(), "SetInformationJobObject failed")
+
+    def assign(self, process):
+        if not self.kernel32.AssignProcessToJobObject(self.handle, int(process._handle)):
+            raise OSError(self.ctypes.get_last_error(), "AssignProcessToJobObject failed")
+
+    def peak(self):
+        info = self.Extended()
+        ok = self.kernel32.QueryInformationJobObject(self.handle, 9, self.ctypes.byref(info),
+                                                     self.ctypes.sizeof(info), None)
+        return info.PeakProcessMemoryUsed if ok else 0
+
+    def close(self):
+        if self.handle:
+            self.kernel32.CloseHandle(self.handle)
+            self.handle = None
+
+
 def layout_once(device_id):
     """Detects one page's lettering in layout_worker.py; see there."""
     def detect(image, check):
@@ -80,6 +160,17 @@ def layout_once(device_id):
             [sys.executable, "-B", "-u", str(SCRIPT_DIR / "layout_worker.py"), str(device_id)],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=str(HOME),
             creationflags=0x08000000)  # CREATE_NO_WINDOW; stderr is shared with this worker
+        job = None
+        try:
+            # Assigned before the child loads its graphs (that takes about a second).
+            job = MemoryJob(LAYOUT_MEMORY_LIMIT)
+            job.assign(child)
+        except OSError as error:
+            child.kill()
+            child.wait()
+            if job:
+                job.close()
+            raise RuntimeError(f"lettering memory limit unavailable: {error}")
         box = {}
 
         def talk():
@@ -99,10 +190,15 @@ def layout_once(device_id):
         except BaseException:
             child.kill()
             child.wait()
+            job.close()
             raise
         child.wait()
+        peak = job.peak()
+        job.close()
+        log(f"Letters child peak memory {peak >> 20} MB "
+            f"(limit {LAYOUT_MEMORY_LIMIT >> 20} MB, {LAYOUT_MEMORY_PERCENT}% of physical memory)")
         if "error" in box:
-            raise RuntimeError(f"lettering process failed: {box['error']}")
+            raise RuntimeError(f"lettering process failed (exit {child.returncode}): {box['error']}")
         return box["found"]
     return detect
 
@@ -203,6 +299,11 @@ class Letters:
             check()
 
 
+# With the manga detector alone, faces below .35 were more often body parts
+# than heads on adult pages (22 of 40 had no head around them).
+FACE_SCORE = .35
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--luid", required=True, type=lambda n: int(n, 16))
@@ -210,7 +311,7 @@ def main():
     args = parser.parse_args()
     dlls = configure_dlls()  # Keep the DLL search locations registered.
     from dxgi import CancelEvent, find_adapter
-    from inference import Reader, Grounder, LayoutDetector, PeopleDetector, Segmenter, Tagger
+    from inference import HeadDetector, Reader, Grounder, LayoutDetector, PeopleDetector, Segmenter, Tagger
     from effects import sfx_cues
     import puppets
     from PIL import Image
@@ -232,6 +333,34 @@ def main():
         # loaded with the first page that has faces.
         tagger = None
         has_tagger = all((HOME / "wd-tagger" / f).is_file() for f in ("model.onnx", "selected_tags.csv"))
+        # ToriiGate captions give characters the tagger left calm a mood
+        # (torii.py); loaded with the first such panel.
+        captioner = None
+        has_captioner = (HOME / "torii" / "decoder_static_q4.onnx").is_file()
+
+        def get_captioner():
+            nonlocal captioner
+            if captioner is None:
+                from torii import Captioner
+                captioner = Captioner(HOME / "torii", index)
+            return captioner
+        moods = {}
+
+        def merged_faces(image, faces):
+            """Head boxes stand in for faces: the rig turns the whole head. Faces
+            the manga detector is sure of stay when no head covers them (tilted or
+            cropped close-ups score low as heads)."""
+            if not heads:
+                return faces
+            found_heads = heads.detect(image, cancel.check)
+
+            def covered(f):
+                # A quarter of the face inside a head box is the same person.
+                area = max(1., (f[2] - f[0]) * (f[3] - f[1]))
+                return any(max(0., min(f[2], h[2]) - max(f[0], h[0]))
+                           * max(0., min(f[3], h[3]) - max(f[1], h[1])) >= .25 * area
+                           for _, h in found_heads)
+            return found_heads + [f for f in faces if f[0] >= FACE_SCORE and not covered(f[1])]
         def get_tagger():
             nonlocal tagger
             if tagger is None:
@@ -252,8 +381,11 @@ def main():
         elif (HOME / "rtdetr" / "model.onnx").is_file():
             people = PeopleDetector(HOME / "rtdetr")
         segmenter = Segmenter(HOME / "animeseg", index) if (HOME / "animeseg" / "isnetis.onnx").is_file() else None
+        # Optional, local only (see HeadDetector): heads replace the manga
+        # detector's faces when the graph is present.
+        heads = HeadDetector(HOME / "anime-head" / "model.onnx", index) if (HOME / "anime-head" / "model.onnx").is_file() else None
         log(f"Scene detectors: lettering={'none' if letters is None else 'koharu-layout-highres ' + ('GPU' if isinstance(letters, PageLetters) else 'CPU background')} "
-            f"people={'rtdetr' if people else 'none'} silhouette={'anime-seg' if segmenter else 'none'} "
+            f"people={'rtdetr' if people else 'none'} faces={'anime-head' if heads else 'rtdetr'} silhouette={'anime-seg' if segmenter else 'none'} "
             f"expressions={'wd-tagger' if has_tagger else 'qwen'}")
         emotion_prompt = ("What emotion does this manga character show? Answer with one word: "
                           "happy, angry, surprised, sad, or calm.")
@@ -325,9 +457,15 @@ def main():
                     page = Image.frombytes("RGB", (width, height), pixels)
                     page_id += 1
                     rigs_cache = {}
+                    moods = {}
                     # The detectors were trained on whole pages. The lettering
                     # waits until the first row of panels has been answered.
-                    page_people = people.detect(page, cancel.check) if people else None
+                    page_people = people.detect(page, cancel.check, threshold=FACE_SCORE) if people else None
+                    if page_people:
+                        # Only faces use the lower threshold; the rest keep the default.
+                        page_people = {name: boxes if name == "face" else [b for b in boxes if b[0] >= .35]
+                                       for name, boxes in page_people.items()}
+                        page_people["face"] = merged_faces(page, page_people["face"])
                     text_guards = []
                     if page_people:
                         for _, (x0, y0, x1, y1) in page_people["text"]:
@@ -339,7 +477,13 @@ def main():
                     panels = []
                     if page_people:
                         boxes = [tuple(round(v) for v in b) for _, b in page_people["frame"]]
-                        for x0, y0, x1, y1 in puppets.reading_order(boxes, width, height):
+                        ordered = puppets.reading_order(boxes, width, height)
+                        # A big panel holding an inset panel is dropped as a container;
+                        # figures left outside every panel get a box of their own.
+                        loose = puppets.loose_figures(ordered, page_people["face"], page_people["body"], width, height)
+                        if loose:
+                            ordered = puppets.reading_order(ordered + loose, width, height)
+                        for x0, y0, x1, y1 in ordered:
                             x0, y0, x1, y1 = max(0, x0), max(0, y0), min(width, x1), min(height, y1)
                             if x1 - x0 >= 24 and y1 - y0 >= 24:
                                 panels.append(f"{x0} {y0} {x1 - x0} {y1 - y0}")
@@ -384,7 +528,14 @@ def main():
                                 return [(s, (x0 - px, y0 - py, x1 - px, y1 - py)) for s, (x0, y0, x1, y1) in boxes
                                         if px <= (x0 + x1) / 2 < px + width and py <= (y0 + y1) / 2 < py + height]
                             chars = puppets.characters(local(page_people["face"]), local(page_people["body"]),
-                                                       width, height)
+                                                       width, height, face_score=FACE_SCORE)
+                            if not chars and people and width * height >= .05 * page.width * page.height:
+                                # A close-up filling a large panel scores higher on its own
+                                # than at page scale.
+                                near = people.detect(image, cancel.check)
+                                chars = puppets.characters(merged_faces(image, near["face"]),
+                                                           [b for b in near["body"] if b[0] >= .35],
+                                                           width, height, face_score=FACE_SCORE)
                             if chars:
                                 silhouette = puppets.blur(segmenter.segment(image, cancel.check), 3)
                                 kinds = tagged(image, chars, width, height) if has_tagger else None
@@ -398,8 +549,17 @@ def main():
                         if cached is not None and cached[1] is None:
                             cached = rigs_cache[panel] = (cached[0], emotions(image, cached[0], width, height),
                                                           cached[2])
+                        if has_captioner and cached is not None and "calm" in cached[1] and panel not in moods:
+                            text = get_captioner().caption(image, cancel.check)
+                            moods[panel] = puppets.caption_mood(text)
+                            log(f"Torii panel {width}x{height} {monotonic()-start:.2f}s {text[:160]!r} "
+                                f"-> {moods[panel] or 'none'}")
+                        mood = moods.get(panel)
+                        if mood and cached is not None:
+                            cached = rigs_cache[panel] = (cached[0], [mood if k == "calm" else k for k in cached[1]],
+                                                          cached[2])
                         rigs, decals = panel_scene(panel, found, cached)
-                        if not decals and not has_expressions and not (cached and found):
+                        if not decals and not has_expressions and not mood and not (cached and found):
                             respond("NONE")  # Same as the first reply.
                             continue
                     else:

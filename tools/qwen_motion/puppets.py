@@ -3,6 +3,8 @@
 Inputs are detections in panel pixels; the output is one SCENE line for
 the renderer (src/panel_motion.rs, Scene::parse). No model runs here.
 """
+import re
+
 import numpy as np
 from PIL import Image, ImageFilter
 
@@ -16,10 +18,42 @@ EXPRESSION_TAGS = {
     "nervous": ("sweatdrop", "sweat", "nervous", "nervous_sweating", "flying_sweatdrops"),
     "happy": ("smile", ":d", "laughing", "grin"),
     "sad": ("crying", "tears", "sad", "shaded_face"),
+    # Rendered as quick, shallow breaths (Kind::Flushed).
+    "flushed": ("blush", "full-face_blush", "heavy_breathing", "ahegao", "heart-shaped_pupils", "drooling",
+                "saliva", "tongue_out"),
 }
 TAG_NAMES = tuple(t for group in EXPRESSION_TAGS.values() for t in group)
 # First match wins: a sweating smile is an awkward laugh, not plain joy.
-EXPRESSION_ORDER = (("angry", .35), ("surprised", .35), ("nervous", .4), ("happy", .45), ("sad", .45))
+# Lowered 2026-12-06: on three test spreads, smiles at .35-.39, open-mouthed
+# surprise at .32-.34 and sadness at .40 were left calm (25 of 49 faces).
+# A strong blush: 88 of 134 heads on adult pages, 3 of 180 on others.
+EXPRESSION_ORDER = (("angry", .35), ("surprised", .3), ("flushed", .5), ("nervous", .4), ("happy", .33),
+                    ("sad", .35))
+
+
+# Mood words in a ToriiGate caption (torii.py), for characters the tagger left calm.
+MOOD_WORDS = {
+    "angry": r"angry|angrily|anger|furious|enraged|rage|glar(?:e|es|ing)|annoyed|irritated|scowl(?:s|ing)?",
+    "sad": (r"sad|sadly|sadness|cr(?:y|ies|ying)|tears?|tearful|weep(?:s|ing)?|sob(?:s|bing)?|distress(?:ed)?"
+            r"|downcast|upset|gloomy|depressed"),
+    "surprised": r"surprised?|shock(?:ed)?|startled|astonished|stunned|wide-eyed|gasp(?:s|ing)?",
+    "nervous": r"nervous(?:ly)?|worried|anxious(?:ly)?|sweat(?:s|ing|y)?|embarrassed|flustered|uneasy|panick(?:ed|ing)",
+    "happy": r"smil(?:e|es|ed|ing)|laugh(?:s|ed|ing)?|grin(?:s|ning)?|cheerful(?:ly)?|happ(?:y|ily)|joyful(?:ly)?|giggl(?:e|es|ed|ing)",
+}
+MOOD_PATTERNS = {kind: re.compile(r"\b(?:" + words + r")\b") for kind, words in MOOD_WORDS.items()}
+NEGATED = re.compile(r"(?:\bno|\bnot|\bwithout|\bnever|n't)\W+(?:\w+\W+)?$")
+
+
+def caption_mood(text):
+    """The one mood a caption gives a panel's characters, or None when it
+    names none or several (one character crying while another smiles)."""
+    text = text.lower().replace("’", "'")
+    found = set()
+    for kind, pattern in MOOD_PATTERNS.items():
+        for match in pattern.finditer(text):
+            if not NEGATED.search(text[max(0, match.start() - 30):match.start()]):
+                found.add(kind)
+    return found.pop() if len(found) == 1 else None
 
 
 def expression(scores):
@@ -90,6 +124,48 @@ def characters(faces, bodies, width, height, face_score=.35, body_score=.5, limi
     return chars[:limit]
 
 
+def _overlap(a, b):
+    """Intersection area of two (x, y, w, h) boxes."""
+    ax, ay, aw, ah = a
+    bx, by, bw, bh = b
+    return max(0, min(ax + aw, bx + bw) - max(ax, bx)) * max(0, min(ay + ah, by + bh) - max(ay, by))
+
+
+def loose_figures(panels, faces, bodies, width, height, min_area=.01):
+    """Boxes for figures outside every detected panel, so they get a scene of
+    their own. Borderless close-ups and panels that bleed off the page are
+    often missed by the panel detector while their heads score .85 and more.
+    panels, faces and bodies are (x0, y0, x1, y1); faces and bodies scored."""
+    def inside(box, area):
+        cx, cy = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+        return area[0] <= cx < area[2] and area[1] <= cy < area[3]
+    loose = [f for s, f in faces if s >= .35 and not any(inside(f, p) for p in panels)]
+    boxes = []
+    for score, body in sorted(bodies, key=lambda b: -b[0]):
+        if score < .5 or any(inside(body, p) for p in panels):
+            continue
+        box = list(body)
+        for f in loose:
+            if inside(f, body):  # The head often sticks out above the body box.
+                box = [min(box[0], f[0]), min(box[1], f[1]), max(box[2], f[2]), max(box[3], f[3])]
+        boxes.append(box)
+    for f in loose:
+        if not any(inside(f, b) for b in boxes):
+            fw, fh = f[2] - f[0], f[3] - f[1]
+            boxes.append([f[0] - .5 * fw, f[1] - .2 * fh, f[2] + .5 * fw, f[3] + 1.5 * fh])
+    out = []
+    for b in boxes:
+        b = (max(0, round(b[0])), max(0, round(b[1])), min(width, round(b[2])), min(height, round(b[3])))
+        area = (b[2] - b[0]) * (b[3] - b[1])
+        if b[2] <= b[0] or b[3] <= b[1] or area < min_area * width * height:
+            continue
+        if any(_overlap((b[0], b[1], b[2] - b[0], b[3] - b[1]), (o[0], o[1], o[2] - o[0], o[3] - o[1])) > .5 * area
+               for o in out):
+            continue
+        out.append(b)
+    return out
+
+
 def rig(char, width, height, silhouette, protect):
     """Head and body weights for one character, in a window of whole cells.
     Returns ((x, y, w, h), head, body, pivot, scale) in panel pixels, or None."""
@@ -121,7 +197,9 @@ def rig(char, width, height, silhouette, protect):
         return None  # Lettering or the panel border covers the figure.
     pool = lambda a: np.round(a.reshape(h // CELL, CELL, w // CELL, CELL).mean(axis=(1, 3)) * 255).astype(np.uint8)
     pivot = (round(cx - x0), round(fy1 + .15 * fh - y0))
-    scale = int(np.clip(fh / 70, .6, 1.6) * 100)
+    # Motion grows with the face; close-ups need up to 4x (the renderer's limit)
+    # or a face filling the panel moves a few pixels only.
+    scale = int(np.clip(fh / 70, .6, 4.) * 100)
     return (x0, y0, w, h), pool(head), pool(body), pivot, scale
 
 

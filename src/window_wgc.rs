@@ -71,9 +71,10 @@ impl Source {
     pub(super) fn start(view: &View) -> Self {
         Self {
             window: (view.hwnd, view.pid, view.width, view.height),
-            mode: if view.kind == crate::browser::ReaderKind::NeeView || view.kind.is_browser() {
-                // Supported readers can paint their client directly. No WGC
-                // session is needed while reading or turning pages.
+            mode: if view.kind.is_browser() {
+                // Browsers paint their client directly. NeeView uses WGC: frames
+                // arrive only when the page changes, whereas PrintWindow made it
+                // re-render its whole client on every poll (about 18 times a second).
                 Mode::ReaderPaint
             } else {
                 Self::start_wgc(view)

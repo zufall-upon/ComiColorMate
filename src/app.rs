@@ -283,6 +283,13 @@ impl Reader {
                             .candidate
                             .as_ref()
                             .is_none_or(|c| c.area != area || !c.scene.same_view(&info));
+                        if changed && self.candidate.is_some() && self.platform.followed_by_probe(&v) {
+                            // An unknown program confirmed once (a chat showing a manga
+                            // picture) may show something else now: check each new page.
+                            self.platform.forget_probe(v.hwnd);
+                            self.invalidate("recheck");
+                            return;
+                        }
                         if changed {
                             self.invalidate("frame");
                             if info.blank {
@@ -607,10 +614,14 @@ impl Reader {
                     continue;
                 }
             }
-            if play
-                .cues
-                .iter()
-                .any(|prev| crate::panel_motion::overlaps(prev.effect.area(), cue.effect.area()))
+            // Panel scenes always play: detected panel boxes of a page often
+            // overlap (L-shaped or full-height boxes), and dropping one froze
+            // a whole close-up. Where two scenes overlap the later one draws on top.
+            if cue.effect.movement != Kind::Scene
+                && play.cues.iter().any(|prev| {
+                    prev.effect.movement != Kind::Scene
+                        && crate::panel_motion::mostly_overlaps(prev.effect.area(), cue.effect.area())
+                })
             {
                 continue;
             }
@@ -835,6 +846,18 @@ impl Reader {
                     Err(e) => self.error(e, Instant::now()),
                 }
             }
+            if let Some(size) = events.size.filter(|s| *s != self.platform.motion_size()) {
+                match self.settings.save_setting("motion_size", &size.to_string()) {
+                    Ok(()) => {
+                        self.platform.set_motion_size(size);
+                        crate::record(
+                            &self.log,
+                            &format!("動きの大きさ {}", crate::panel_motion::SIZES[usize::from(size)].0),
+                        );
+                    }
+                    Err(e) => self.error(e, Instant::now()),
+                }
+            }
             if let Some(strength) = events.strength.filter(|s| *s != self.platform.strength()) {
                 match self
                     .settings
@@ -962,6 +985,13 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
             .and_then(|v| v.parse::<u8>().ok())
             .filter(|v| usize::from(*v) < crate::panel_motion::PACES.len())
             .unwrap_or(crate::panel_motion::DEFAULT_PACE),
+    );
+    platform.set_motion_size(
+        settings
+            .setting("motion_size")?
+            .and_then(|v| v.parse::<u8>().ok())
+            .filter(|v| usize::from(*v) < crate::panel_motion::SIZES.len())
+            .unwrap_or(crate::panel_motion::DEFAULT_SIZE),
     );
     platform.set_packs(crate::installer::Pack::Motion.ready(data),has_sana);
     platform.load_viewer_setting(&settings.setting("viewer_apps")?.unwrap_or_default());

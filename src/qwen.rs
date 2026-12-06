@@ -464,13 +464,13 @@ struct Plan {
 }
 
 /// Bump when the reply format or the motion pipeline changes.
-fn motion_variant(data: &Path) -> &'static str {
-    let tagger = data.join("qwen-motion/wd-tagger");
-    if tagger.join("model.onnx").is_file() && tagger.join("selected_tags.csv").is_file() {
-        "motion-v2-wd"
-    } else {
-        "motion-v2-qwen"
-    }
+fn motion_variant(data: &Path) -> String {
+    let home = data.join("qwen-motion");
+    let tagger = home.join("wd-tagger");
+    let wd = tagger.join("model.onnx").is_file() && tagger.join("selected_tags.csv").is_file();
+    let heads = home.join("anime-head/model.onnx").is_file();
+    let caption = home.join("torii/decoder_static_q4.onnx").is_file();
+    format!("motion-v12-wd{wd}-heads{heads}-caption{caption}")
 }
 
 impl Plan {
@@ -762,7 +762,7 @@ fn scan(
             return Ok(());
         }
         if i == plan.answers.len() {
-            let hits = if plan.faces[i].is_empty() && plan.finals[i].is_empty() {
+            let hits = if READ_PANELS && plan.faces[i].is_empty() && plan.finals[i].is_empty() {
                 let Some((hits, line)) =
                     ask(session, control, revision, page, panel, "PANEL", i, log)?
                 else {
@@ -790,6 +790,9 @@ fn scan(
     );
     Ok(())
 }
+
+/// Skip the expensive caption pass for panels with no detected motion.
+const READ_PANELS: bool = false;
 
 fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
     let log = data.join("ComiColorMate.log");
@@ -880,7 +883,7 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
             {
                 let mut plan = cache.remove(i).unwrap();
                 if plan.persisted {
-                    plan.persisted = store.as_ref().is_some_and(|s| s.touch_motion(&key, variant).unwrap_or(false));
+                    plan.persisted = store.as_ref().is_some_and(|s| s.touch_motion(&key, &variant).unwrap_or(false));
                 }
                 crate::record(
                     &log,
@@ -895,7 +898,7 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                 plan
             } else if let Some(plan) = store
                 .as_ref()
-                .and_then(|s| s.motion(&key, variant).ok().flatten())
+                .and_then(|s| s.motion(&key, &variant).ok().flatten())
                 .and_then(|data| Plan::decode(&String::from_utf8_lossy(&data), key.clone(), adapter,
                                                page.frame.width, page.frame.height))
             {
@@ -959,7 +962,7 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                     Ok(())
                 } else {
                     store.as_ref().ok_or_else(|| "SQLiteを開けません".to_owned())
-                        .and_then(|s| s.put_motion(&plan.page_key, variant, plan.encode().as_bytes()))
+                        .and_then(|s| s.put_motion(&plan.page_key, &variant, plan.encode().as_bytes()))
                 };
                 match saved {
                     Ok(()) => {

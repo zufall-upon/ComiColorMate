@@ -23,7 +23,7 @@ def _iou(a, b):
     return inter / max(1, aw * ah + bw * bh - inter)
 
 
-def create_session(path, device_id, *, disable_fusion=False):
+def create_session(path, device_id, *, disable_fusion=False, dims=None):
     if "DmlExecutionProvider" not in ort.get_available_providers():
         raise RuntimeError("DirectML is unavailable")
     options = ort.SessionOptions()
@@ -33,6 +33,10 @@ def create_session(path, device_id, *, disable_fusion=False):
     options.log_severity_level = 3
     if disable_fusion:
         options.add_session_config_entry("ep.dml.disable_graph_fusion", "1")
+    for name, value in (dims or {}).items():
+        # Fixed shapes let DirectML compile the whole graph instead of
+        # dispatching each small operator separately.
+        options.add_free_dimension_override_by_name(name, value)
     providers = [("DmlExecutionProvider", {"device_id": str(device_id)})]
     session = ort.InferenceSession(str(path), options, providers=providers)
     session.disable_fallback()
@@ -155,13 +159,57 @@ class Tagger:
         return [{n: float(row[i]) for n, i in wanted} for row in probs]
 
 
+class HeadDetector:
+    """deepghs anime_head_detection head_detect_v2.0_s_yv11: heads in anime
+    art, including back views, beasts and adult scenes, where the manga
+    detector misses faces or fires on bodies. The model card says MIT but the
+    ONNX metadata names AGPL-3.0 (Ultralytics YOLO11), so it is a local option
+    and not part of the release. About 0.2 s per spread."""
+    SIZE = 1024
+
+    def __init__(self, path, device_id):
+        self.session = create_session(path, device_id)
+
+    def _run(self, image, check, threshold):
+        width, height = image.size
+        scale = self.SIZE / max(width, height)
+        canvas = Image.new("RGB", (self.SIZE, self.SIZE), (114, 114, 114))
+        canvas.paste(image.resize((round(width * scale), round(height * scale)), Image.Resampling.BILINEAR))
+        pixels = np.asarray(canvas, np.float32).transpose(2, 0, 1)[None] / 255
+        check()
+        out, = self.session.run(None, {"images": np.ascontiguousarray(pixels)})
+        check()
+        cx, cy, w, h, score = out[0][:, out[0][4] >= threshold]
+        found = []
+        for i in np.argsort(-score):
+            box = ((cx[i] - w[i] / 2) / scale, (cy[i] - h[i] / 2) / scale, w[i] / scale, h[i] / scale)
+            if np.isfinite(box).all() and all(_iou(box, other) < .5 for _, other in found):
+                found.append((float(score[i]), tuple(float(v) for v in box)))
+        return found
+
+    def detect(self, image, check, threshold=.35):
+        """[(score, (x0, y0, x1, y1))]; a spread is read one page at a time."""
+        width, height = image.size
+        halves = [(0, width)]
+        if width > 1.25 * height:
+            halves = [(0, width // 2 + width // 20), (width // 2 - width // 20, width)]
+        found = []
+        for x0, x1 in halves:
+            for score, (x, y, w, h) in self._run(image.crop((x0, 0, x1, height)), check, threshold):
+                box = (x + x0, y, w, h)
+                if all(_iou(box, other) < .5 for _, other in found):
+                    found.append((score, box))
+        return [(s, (x, y, x + w, y + h)) for s, (x, y, w, h) in found]
+
+
 class LayoutDetector:
     """Koharu Layout HighRes (RF-DETR Seg 2XL, Apache-2.0; LICENSE and NOTICE
     are next to the graphs): text, onomatopoeia, bubble and panel, with masks.
 
     With `device_id`, runs koharu-layout-highres-dml.onnx (attention rebuilt by
-    graphs/rebuild_layout.py; the upstream FP16 attention is invalid on
-    DirectML) in its own process, about 6.6 s per page. Otherwise the upstream
+    graphs/rebuild_layout.py, then graphs/downgrade_opset.py so no node falls
+    back to the CPU; the upstream FP16 attention is invalid on DirectML) in its
+    own process, about 3.6 s per page. Otherwise the upstream
     graph runs on half of the CPU cores, about 12-15 s per page.
     """
     SIZE = 1920
@@ -308,6 +356,9 @@ class Segmenter:
         return np.asarray(scaled, np.float32) / 255
 
 
+STEP_CACHE = 512  # cache length of the fixed-shape decoding graph
+
+
 class Reader:
     def __init__(self, folder, device_id):
         self.tokenizer = Tokenizer.from_file(str(folder / "tokenizer.json"))
@@ -322,6 +373,59 @@ class Reader:
             raise ValueError("Unexpected Qwen decoder cache format")
         self.image_id = self.tokenizer.token_to_id("<|image_pad|>")
         self.stop_ids = {self.tokenizer.token_to_id(t) for t in ("<|im_end|>", "<|endoftext|>")}
+        # Optional: decoder_static_q4_dml.onnx (graphs/static_decoder.py) decodes
+        # with a fixed-length cache that stays on the GPU, about 25x faster per
+        # token than sending the growing cache through the host every step.
+        self.device_id = device_id
+        self.step = None
+        static = graphs / "decoder_static_q4_dml.onnx"
+        if static.is_file():
+            self.step = create_session(static, device_id, dims={
+                "batch_size": 1, "sequence_length": 1,
+                "past_sequence_length": STEP_CACHE, "total_sequence_length": STEP_CACHE + 1})
+            self.present = [value.name for value in self.step.get_outputs()[1:]]
+            if [n.partition(".")[2] for n in self.past] != [n.partition(".")[2] for n in self.present]:
+                raise ValueError("Unexpected Qwen step decoder cache format")
+
+    def _stepper(self, cache, length):
+        """A function (embeds, position) -> logits for each further token."""
+        state = {"cache": cache, "length": length}
+        if self.step is not None and length + 32 < STEP_CACHE:
+            io = self.step.io_binding()
+            values = []
+            for value in cache:
+                # Left-pad to the fixed length; masked slots are ignored.
+                padded = np.zeros((1, value.shape[1], STEP_CACHE, value.shape[3]), np.float32)
+                padded[:, :, STEP_CACHE - length:] = value
+                values.append(ort.OrtValue.ortvalue_from_numpy(padded, "dml", self.device_id))
+            mask = np.zeros((1, STEP_CACHE + 1), np.int64)
+            mask[0, STEP_CACHE - length:] = 1
+            state.update(values=values, mask=mask)
+
+            def fast(embeds, position):
+                io.bind_cpu_input("inputs_embeds", embeds)
+                io.bind_cpu_input("attention_mask", state["mask"])
+                io.bind_cpu_input("position_ids", position)
+                for name, value in zip(self.past, state["values"]):
+                    io.bind_ortvalue_input(name, value)
+                io.bind_output("logits", "cpu")
+                for name in self.present:
+                    io.bind_output(name, "dml")  # fresh buffers; never write into the inputs
+                self.step.run_with_iobinding(io)
+                outputs = io.get_outputs()
+                state["values"] = list(outputs[1:])
+                state["mask"] = np.concatenate([state["mask"][:, 1:], np.ones((1, 1), np.int64)], axis=1)
+                return outputs[0].numpy()
+            return fast
+
+        def slow(embeds, position):
+            state["length"] += 1
+            inputs = dict(zip(self.past, state["cache"]))
+            inputs.update(inputs_embeds=embeds, attention_mask=np.ones((1, state["length"]), np.int64),
+                          position_ids=position)
+            logits, *state["cache"] = self.decoder.run(None, inputs)
+            return logits
+        return slow
 
     def choose(self, image, prompt, choices, check, budget=64):
         """Probabilities over one-word answers from a single prefill. A small
@@ -383,16 +487,14 @@ class Reader:
         check()
         embeds, = self.embed.run(None, {"input_ids": ids})
         embeds[0, first:end] = visual
-        cache = [np.empty((1, 8, 0, 128), np.float32)] * len(self.past)
-        length = ids.size
+        inputs = dict(zip(self.past, [np.empty((1, 8, 0, 128), np.float32)] * len(self.past)))
+        inputs.update(inputs_embeds=embeds, attention_mask=np.ones((1, ids.size), np.int64),
+                      position_ids=pos)
+        logits, *cache = self.decoder.run(None, inputs)
+        step = self._stepper(cache, ids.size)
         tokens = []
         answer = ""
         for _ in range(24):
-            check()
-            inputs = dict(zip(self.past, cache))
-            inputs.update(inputs_embeds=embeds, attention_mask=np.ones((1, length), np.int64),
-                          position_ids=pos)
-            logits, *cache = self.decoder.run(None, inputs)
             check()
             last = logits[0, -1]
             if not np.isfinite(last).all():
@@ -410,7 +512,7 @@ class Reader:
             embeds, = self.embed.run(None, {"input_ids": np.array([[token]], dtype=np.int64)})
             pos = np.full((3, 1, 1), next_pos, dtype=np.int64)
             next_pos += 1
-            length += 1
+            logits = step(embeds, pos)
         return answer, None
 
 

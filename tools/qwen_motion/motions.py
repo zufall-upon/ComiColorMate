@@ -18,8 +18,12 @@ class Motion:
 # Only verbs for which the renderer has a corresponding visible motion.
 VERBS = {
     "swim": r"swim(?:s|ming)?",
-    "sway": r"sway(?:s|ing)?|flutter(?:s|ing)?|flap(?:s|ping)?|wag(?:s|ging)?|wav(?:e|es|ing)",
-    "bob": r"bob(?:s|bing)?|bounc(?:e|es|ing)|hop(?:s|ping)?|jump(?:s|ing)?",
+    "sway": (r"sway(?:s|ing)?|flutter(?:s|ing)?|flap(?:s|ping)?|wag(?:s|ging)?|wav(?:e|es|ing)"
+             r"|float(?:s|ing)?|drift(?:s|ing)?|swing(?:s|ing)?|billow(?:s|ing)?"),
+    "bob": (r"bob(?:s|bing)?|bounc(?:e|es|ing)|hop(?:s|ping)?|jump(?:s|ing)?"
+            r"|run(?:s|ning)?|walk(?:s|ing)?|charg(?:e|es|ing)|dash(?:es|ing)?"
+            r"|leap(?:s|ing)?|march(?:es|ing)?|rush(?:es|ing)?"),
+    "shake": r"shak(?:e|es|ing)|trembl(?:e|es|ing)|shiver(?:s|ing)?|quiver(?:s|ing)?|vibrat(?:e|es|ing)",
     "ripple": r"rippl(?:e|es|ing)",
     "glint": r"glint(?:s|ing)?|sparkl(?:e|es|ing)|gleam(?:s|ing)?|twinkl(?:e|es|ing)|shimmer(?:s|ing)?",
     "nod": r"nod(?:s|ding)?",

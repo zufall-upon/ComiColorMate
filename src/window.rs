@@ -279,6 +279,7 @@ const MOTION_REPEAT: usize = 7;
 const INSTALL_MOTION: usize = 8;
 const INSTALL_SANA: usize = 9;
 const PACE_FIRST: usize = 60;
+const SIZE_FIRST: usize = 70;
 const HOTKEY_MODIFIERS: u32 = 0x4000 | 0x0001 | 0x0002;
 const GWLP_USERDATA: i32 = -21;
 const MF_CHECKED: u32 = 0x0008;
@@ -350,6 +351,7 @@ pub struct Events {
     pub toggle_motion: bool,
     pub toggle_motion_repeat: bool,
     pub pace: Option<u8>,
+    pub size: Option<u8>,
     pub model: Option<Model>,
     pub fade: Option<FadeTime>,
     pub device: Option<crate::gpu::Choice>,
@@ -568,6 +570,7 @@ struct TrayState {
     motion_enabled: bool,
     motion_repeat: bool,
     motion_pace: u8,
+    motion_size: u8,
     model: Model,
     has_int8: bool,
     overlay: Handle,
@@ -779,6 +782,17 @@ fn tray_menu(state: &TrayState) -> Handle {
                 paces as usize,
                 utf16("繰り返し頻度").as_ptr(),
             );
+            let sizes = CreatePopupMenu();
+            for (i, (label, _)) in crate::panel_motion::SIZES.iter().enumerate() {
+                let flags = if usize::from(state.motion_size) == i { MF_CHECKED } else { 0 };
+                AppendMenuW(sizes, flags, SIZE_FIRST + i, utf16(label).as_ptr());
+            }
+            AppendMenuW(
+                menu,
+                0x10 | (if gpu_selected && state.motion_enabled { 0 } else { 1 }),
+                sizes as usize,
+                utf16("動きの大きさ").as_ptr(),
+            );
             AppendMenuW(menu, 0, QUIT, utf16("終了").as_ptr());
         }
         menu
@@ -934,6 +948,7 @@ impl Platform {
                 motion_enabled,
                 motion_repeat,
                 motion_pace: crate::panel_motion::DEFAULT_PACE,
+                motion_size: crate::panel_motion::DEFAULT_SIZE,
                 overlay,
                 flags: COLOR_ENABLED,
                 devices,
@@ -1011,6 +1026,13 @@ impl Platform {
     }
     pub fn set_motion_pace(&mut self, pace: u8) {
         self.menu.motion_pace = pace.min(crate::panel_motion::PACES.len() as u8 - 1);
+    }
+    pub fn motion_size(&self) -> u8 {
+        self.menu.motion_size
+    }
+    pub fn set_motion_size(&mut self, size: u8) {
+        self.menu.motion_size = size.min(crate::panel_motion::SIZES.len() as u8 - 1);
+        crate::panel_motion::set_size(self.menu.motion_size);
     }
     pub fn set_motion_enabled(&mut self, on: bool) {
         self.menu.motion_enabled = on;
@@ -1154,6 +1176,9 @@ impl Platform {
                     id if (PACE_FIRST..PACE_FIRST + crate::panel_motion::PACES.len()).contains(&id) => {
                         events.pace = Some((id - PACE_FIRST) as u8);
                     }
+                    id if (SIZE_FIRST..SIZE_FIRST + crate::panel_motion::SIZES.len()).contains(&id) => {
+                        events.size = Some((id - SIZE_FIRST) as u8);
+                    }
                     INSTALL_MOTION => events.install = Some(crate::installer::Pack::Motion),
                     INSTALL_SANA => events.install = Some(crate::installer::Pack::Sana),
                     MENU_CLOSED => events.menu_closed = true,
@@ -1240,6 +1265,17 @@ impl Platform {
             && self.generic != Some((view.hwnd, view.pid))
             && !viewer_followed(&self.viewer_choices, &self.reader_identity(view.pid).1)
             && self.probe_verdict(view.hwnd) != Some(true)
+    }
+    /// A window followed only because the manga detector confirmed an earlier
+    /// frame; its next page is checked again (see App).
+    pub fn followed_by_probe(&self, view: &View) -> bool {
+        view.kind == ReaderKind::Other
+            && self.generic != Some((view.hwnd, view.pid))
+            && !viewer_followed(&self.viewer_choices, &self.reader_identity(view.pid).1)
+            && self.probe_verdict(view.hwnd) == Some(true)
+    }
+    pub fn forget_probe(&self, hwnd: Handle) {
+        self.probes.borrow_mut().retain(|(h, _, _)| *h != hwnd);
     }
     pub fn probe_pending(&self, hwnd: Handle) -> bool {
         self.probe_state(hwnd).is_some_and(|v| v.is_none())
@@ -1614,6 +1650,7 @@ mod tests {
                 motion_enabled: state & 4 != 0,
                 motion_repeat: state & 8 != 0,
                 motion_pace: 1,
+                motion_size: crate::panel_motion::DEFAULT_SIZE,
                 overlay: 0,
                 flags: state,
                 devices: vec![crate::gpu::Choice {
@@ -1670,6 +1707,7 @@ mod tests {
             motion_enabled: false,
             motion_repeat: true,
             motion_pace: 2,
+            motion_size: crate::panel_motion::DEFAULT_SIZE,
             overlay: 0,
             flags: COLOR_ENABLED,
             devices: keys

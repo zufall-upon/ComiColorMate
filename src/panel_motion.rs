@@ -1,5 +1,6 @@
 //! Page-relative regions grounded from the visual model's answers.
 use crate::layout::Area;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,6 +25,8 @@ pub enum Kind {
     Sad,
     /// Sweating: a small, quick fidget.
     Nervous,
+    /// Blushing and breathing hard: quick, shallow breaths.
+    Flushed,
     /// A whole panel: characters and lettering animated together.
     Scene,
 }
@@ -39,6 +42,7 @@ impl Kind {
             Kind::Hop => 700,
             Kind::Calm | Kind::Sad => 2800,
             Kind::Nervous => 1500,
+            Kind::Flushed => 2400,
             Kind::Happy => 2000,
             Kind::Surprised | Kind::Angry => 1200,
             Kind::Scene => 0,
@@ -63,6 +67,7 @@ impl Kind {
             "angry" => Self::Angry,
             "sad" => Self::Sad,
             "nervous" => Self::Nervous,
+            "flushed" => Self::Flushed,
             "scene" => Self::Scene,
             _ => return None,
         })
@@ -196,7 +201,10 @@ impl Scene {
             match f.as_slice() {
                 ["P", kind, x, y, w, h, cols, rows, head, body, px, py, scale, delay] => {
                     let kind = Kind::parse(kind)?;
-                    if !matches!(kind, Kind::Calm | Kind::Happy | Kind::Surprised | Kind::Angry | Kind::Sad | Kind::Nervous) {
+                    if !matches!(
+                        kind,
+                        Kind::Calm | Kind::Happy | Kind::Surprised | Kind::Angry | Kind::Sad | Kind::Nervous | Kind::Flushed
+                    ) {
                         return None;
                     }
                     scene.puppets.push(Puppet {
@@ -266,6 +274,7 @@ impl Effect {
             Kind::Angry => "angry",
             Kind::Sad => "sad",
             Kind::Nervous => "nervous",
+            Kind::Flushed => "flushed",
             Kind::Scene => "scene",
         }
     }
@@ -323,6 +332,15 @@ impl Cue {
     }
 }
 
+/// Whether two effects share more than a sliver: neighboring panel boxes
+/// often overlap by a few pixels, which must not cancel a whole panel.
+pub fn mostly_overlaps(a: Area, b: Area) -> bool {
+    let w = (a.x + a.w).min(b.x + b.w).saturating_sub(a.x.max(b.x));
+    let h = (a.y + a.h).min(b.y + b.h).saturating_sub(a.y.max(b.y));
+    let smaller = (u64::from(a.w) * u64::from(a.h)).min(u64::from(b.w) * u64::from(b.h));
+    u64::from(w) * u64::from(h) * 100 > smaller * 15
+}
+
 pub fn overlaps(a: Area, b: Area) -> bool {
     a.x < b.x.saturating_add(b.w)
         && b.x < a.x.saturating_add(a.w)
@@ -339,6 +357,22 @@ pub const PACES: [(&str, u64, u64); 4] = [
     ("たくさん", 60, 0),
 ];
 pub const DEFAULT_PACE: u8 = 2;
+
+/// Motion size choices: label and the largest character scale in percent.
+/// Motion grows with the face (100% for a 70-pixel face); close-ups reach
+/// the limit, so it sets how far a panel-filling face moves.
+pub const SIZES: [(&str, u32); 3] = [("控えめ", 160), ("ふつう", 250), ("大きめ", 400)];
+pub const DEFAULT_SIZE: u8 = 1;
+static SIZE_LIMIT: AtomicU32 = AtomicU32::new(250);
+
+pub fn set_size(index: u8) {
+    SIZE_LIMIT.store(SIZES[usize::from(index).min(SIZES.len() - 1)].1, Ordering::Relaxed);
+}
+
+/// The largest character scale, read on every frame so a change applies at once.
+pub fn size_limit() -> f32 {
+    SIZE_LIMIT.load(Ordering::Relaxed) as f32 / 100.
+}
 
 pub fn pace(index: u8) -> (Duration, Duration) {
     let (_, gap, rest) = PACES[usize::from(index).min(PACES.len() - 1)];

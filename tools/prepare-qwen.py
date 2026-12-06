@@ -17,7 +17,7 @@ HERE = Path(__file__).resolve().parent
 SOURCE = HERE / "qwen_motion"
 VC_FILES = ("msvcp140.dll", "msvcp140_1.dll", "msvcp140_atomic_wait.dll",
             "vcruntime140.dll", "vcruntime140_1.dll")
-SCRIPTS = ("worker.py", "dxgi.py", "inference.py", "motions.py", "puppets.py", "effects.py")
+SCRIPTS = ("worker.py", "dxgi.py", "inference.py", "motions.py", "puppets.py", "effects.py", "layout_worker.py", "torii.py")
 
 
 def digest(path):

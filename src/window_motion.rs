@@ -58,6 +58,11 @@ fn puppet_motion(kind: Kind, u: f32, k: f32) -> (f32, f32, f32) {
             2. * k * (8. * TAU * u).sin() * env,
             -1.5 * k * (2. * TAU * u).sin().abs(),
         ),
+        // Breathing hard: four quick, shallow breaths and a small head sway.
+        Kind::Flushed => {
+            let breath = 0.5 - 0.5 * (4. * TAU * u).cos();
+            (1.5f32.to_radians() * (2. * TAU * u).sin() * env, 0., -4. * k * breath)
+        }
         // An unhurried head tilt with a slight sway.
         _ => (3.5f32.to_radians() * wave, 1.5 * k * wave, -1.5 * k * wave.abs()),
     }
@@ -174,7 +179,8 @@ impl SceneRender {
             if !(0. ..length).contains(&local) {
                 continue;
             }
-            let (angle, mx, my) = puppet_motion(p.kind, local / length, p.scale);
+            let scale = p.scale.min(crate::panel_motion::size_limit());
+            let (angle, mx, my) = puppet_motion(p.kind, local / length, scale);
             let (sin, cos) = angle.sin_cos();
             let (x, y, pw, ph) = p.rect;
             for ry in 0..ph {
@@ -504,7 +510,7 @@ impl Patch {
                     Kind::Nod => (-0.20 * (2. * v - 1.) * step, (1. - v) * step),
                     Kind::Glint => unreachable!(),
                     Kind::Calm | Kind::Happy | Kind::Surprised | Kind::Angry | Kind::Sad | Kind::Nervous
-                    | Kind::Scene => {
+                    | Kind::Flushed | Kind::Scene => {
                         (0., -step)
                     }
                 };
