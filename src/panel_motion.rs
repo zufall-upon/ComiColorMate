@@ -356,7 +356,7 @@ pub const PACES: [(&str, u64, u64); 5] = [
     ("ふつう", 350, 1500),
     ("多め", 180, 400),
     ("たくさん", 60, 0),
-    // Every panel loops on its own (Cue::loop_period), started in reading order.
+    // Every panel loops on its own (Cue::loop_period); all start together.
     ("常に", 250, 0),
 ];
 pub const CONTINUOUS_PACE: u8 = 4;

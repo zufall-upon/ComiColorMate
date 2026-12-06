@@ -5,8 +5,6 @@ use std::{
     process::{Child, Command, Stdio},
 };
 
-pub const MOTION_VERSION: &str = "v0.3.9";
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Pack {
     Motion,
@@ -24,19 +22,14 @@ impl Pack {
         match self {
             Self::Motion => {
                 let dir = data.join("qwen-motion");
-                std::fs::read_to_string(dir.join("installed-motion.txt")).is_ok_and(|s| s.trim() == MOTION_VERSION) && [
+                [
                     "runtime/python.exe",
                     "worker.py",
-                    "inference.py",
-                    "puppets.py",
-                    "effects.py",
-                    "dxgi.py",
                     "rtdetr/model-dml.onnx",
                     "animeseg/isnetis.onnx",
                     "koharu-layout/koharu-layout-highres-dml.onnx",
                     "koharu-layout/koharu-layout-highres-mask-head.onnx",
                     "wd-tagger/model.onnx",
-                    "wd-tagger/selected_tags.csv",
                     "layout_worker.py",
                 ]
                 .iter()

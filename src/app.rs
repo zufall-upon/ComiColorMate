@@ -12,7 +12,14 @@ use std::time::{Duration, Instant};
 const ONE: Duration = Duration::from_secs(1);
 // A NeeView turn often yields a transition frame before the final spread.
 // Starting CPU inference on that frame delays even an already cached spread.
-const SETTLE: Duration = Duration::from_millis(150);
+const SETTLE: Duration = Duration::from_millis(240);
+/// NeeView draws a page quickly and repaints it with its resize filter a moment
+/// later; the sparse change test sees the same view. Exact pixels decide:
+/// before processing, a repaint within this time replaces the frame and restarts
+/// SETTLE; after processing, one repaint within REPAINT_REDO redoes the page
+/// (an overlay of the first draw showed as mismatched rectangles).
+const REPAINT_WAIT: Duration = Duration::from_millis(1000);
+const REPAINT_REDO: Duration = Duration::from_millis(1500);
 /// While pages keep changing (a scrolled or animated browser page), wait for
 /// this much stillness before processing again. Without it a browser whose page
 /// area flipped between two sizes was resubmitted every 0.3-0.5 s, keeping the
@@ -53,6 +60,11 @@ struct Candidate {
     illustration: bool,
     frame: Option<Frame>,
     observed: Instant,
+    /// When this view first appeared, its exact pixels, and whether a late
+    /// repaint already caused a redo.
+    first_seen: Instant,
+    exact: String,
+    redone: bool,
     motion_after: Option<Instant>,
     motion_paper: Option<Arc<Frame>>,
     waiting_cues: Vec<crate::panel_motion::Cue>,
@@ -66,6 +78,23 @@ struct Playback {
     duration: Duration,
     start: Instant,
     has_played: bool,
+    /// Fuller scenes waiting for their panel to come to rest: swapping a
+    /// scene mid-movement made the panel jump.
+    pending: Vec<(usize, crate::panel_motion::Cue)>,
+}
+
+/// Whether a cue is at rest at `elapsed`: not started, finished, or between loops.
+fn at_rest(cue: &crate::panel_motion::Cue, elapsed: Duration) -> bool {
+    let Some(local) = elapsed.checked_sub(cue.delay) else {
+        return true;
+    };
+    let duration = cue.effect.duration();
+    match cue.repeat {
+        Some(period) if !period.is_zero() => {
+            Duration::from_nanos((local.as_nanos() % period.as_nanos()) as u64) >= duration
+        }
+        _ => local >= duration,
+    }
 }
 struct Reader {
     installer: Option<(crate::installer::Pack, std::process::Child)>,
@@ -86,6 +115,9 @@ struct Reader {
     reference_fade: Option<Instant>,
     playback: Option<Playback>,
     last_motion_scene: Option<(String, scene::Scene)>,
+    /// Paused by `--command=off` / `toggle`: nothing is captured or shown,
+    /// and every book keeps its modes. Not saved.
+    paused: bool,
     /// When recent pages were submitted, to slow down while pages churn.
     recent_submits: std::collections::VecDeque<Instant>,
     log: PathBuf,
@@ -207,7 +239,7 @@ impl Reader {
         let reader_allowed = target.as_ref().is_none_or(|v| self.platform.color_allowed(v));
         let color_allowed = self.color_enabled && reader_allowed;
         let motion_allowed = self.qwen.adapter().is_some() && reader_allowed;
-        let active = color_allowed || motion_allowed;
+        let active = (color_allowed || motion_allowed) && !self.paused;
         let target = target.filter(|_| active);
         let Some(v) = target else {
             if let Some(previous) = self.view.take() {
@@ -219,6 +251,8 @@ impl Reader {
                 self.invalidate(&reason);
                 self.platform.status(if active {
                     "待機中（リーダーを前面に）"
+                } else if self.paused {
+                    "一時停止中"
                 } else {
                     "着色・アニメーションは停止中"
                 });
@@ -287,10 +321,30 @@ impl Reader {
                         return;
                     }
                     if let Some(info) = info {
-                        let changed = self
+                        let mut changed = self
                             .candidate
                             .as_ref()
                             .is_none_or(|c| c.area != area || !c.scene.same_view(&info));
+                        let exact = scene::pixel_key(image.width, image.height, &image.rgb);
+                        let mut redone = false;
+                        if !changed {
+                            if let Some(c) = self.candidate.as_mut() {
+                                if c.exact != exact {
+                                    if c.frame.is_some() && now.duration_since(c.first_seen) < REPAINT_WAIT {
+                                        c.frame = Some(image);
+                                        c.observed = now;
+                                        c.exact = exact;
+                                        return;
+                                    }
+                                    if c.frame.is_none() && !c.redone
+                                        && now.duration_since(c.first_seen) < REPAINT_REDO
+                                    {
+                                        changed = true;
+                                        redone = true;
+                                    }
+                                }
+                            }
+                        }
                         if changed && self.candidate.is_some() && self.platform.followed_by_probe(&v) {
                             // An unknown program confirmed once (a chat showing a manga
                             // picture) may show something else now: check each new page.
@@ -299,7 +353,7 @@ impl Reader {
                             return;
                         }
                         if changed {
-                            self.invalidate("frame");
+                            self.invalidate(if redone { "repaint" } else { "frame" });
                             if info.blank {
                                 self.platform.status("待機中（白紙）");
                             }
@@ -319,6 +373,9 @@ impl Reader {
                                 illustration,
                                 frame: Some(image),
                                 observed: now,
+                                first_seen: now,
+                                exact,
+                                redone,
                                 motion_after: None,
                                 motion_paper: None,
                                 waiting_cues: Vec::new(),
@@ -431,6 +488,25 @@ impl Reader {
                 cue.repeat = continuous.then(|| cue.loop_period());
             }
             if let Some(elapsed) = now.checked_duration_since(play.start) {
+                // Swap in fuller scenes whose panel has come to rest.
+                let mut swapped = Vec::new();
+                let pending = std::mem::take(&mut play.pending);
+                for (index, mut cue) in pending {
+                    if index < play.cues.len() && at_rest(&play.cues[index], elapsed) {
+                        cue.delay = elapsed;
+                        cue.repeat = continuous.then(|| cue.loop_period());
+                        play.cues[index] = cue;
+                        swapped.push(index);
+                    } else {
+                        play.pending.push((index, cue));
+                    }
+                }
+                if !swapped.is_empty() {
+                    play.duration = play.cues.iter().map(|c| c.end()).max().unwrap_or_default();
+                    if !self.platform.prepare_motion(&play.cues, &swapped) {
+                        crate::record(&self.log, "motion swap failed");
+                    }
+                }
                 let drawn = Instant::now();
                 self.platform.draw_motion(&play.cues, elapsed);
                 if drawn.elapsed() >= Duration::from_millis(40) {
@@ -610,7 +686,7 @@ impl Reader {
                     if let Some(c) = &mut self.candidate {
                         c.scan_complete = true;
                     }
-                    self.error(format!("アニメーション：{error}"), now);
+                    self.error(format!("Qwen：{error}"), now);
                 }
                 _ => {}
             }
@@ -632,11 +708,26 @@ impl Reader {
             duration: Duration::ZERO,
             start: earliest_start.max(Instant::now()),
             has_played: false,
+            pending: Vec::new(),
         });
         let mut added = false;
         let mut replaced = Vec::new();
         let (gap, _) = crate::panel_motion::pace(self.platform.motion_pace());
-        for mut cue in c.waiting_cues.drain(..) {
+        // Building a scene's patch takes time per pixel. A whole cached page at
+        // once stalled the app for 40-73 ms, so each frame takes about this many
+        // pixels of new scenes (at least one) and leaves the rest for the next.
+        const PATCH_PIXELS_PER_FRAME: u64 = 1_200_000;
+        let mut budget = 0u64;
+        let mut take = 0;
+        for cue in &c.waiting_cues {
+            if take > 0 && budget >= PATCH_PIXELS_PER_FRAME {
+                break;
+            }
+            let area = cue.effect.area();
+            budget += u64::from(area.w) * u64::from(area.h);
+            take += 1;
+        }
+        for mut cue in c.waiting_cues.drain(..take) {
             use crate::panel_motion::Kind;
             // A later, fuller scene of the same panel (with its lettering) replaces the first.
             if cue.effect.movement == Kind::Scene {
@@ -649,9 +740,17 @@ impl Reader {
                     if prev.effect == cue.effect {
                         continue;
                     }
-                    cue.delay = prev.delay;
-                    *prev = cue;
-                    replaced.push(index);
+                    let elapsed = play.start.elapsed();
+                    if at_rest(prev, elapsed) {
+                        // Not started yet keeps its slot; otherwise it starts now (fading in).
+                        cue.delay = if elapsed < prev.delay { prev.delay } else { elapsed };
+                        *prev = cue;
+                        replaced.push(index);
+                        play.pending.retain(|(i, _)| *i != index);
+                    } else {
+                        play.pending.retain(|(i, _)| *i != index);
+                        play.pending.push((index, cue));
+                    }
                     continue;
                 }
             }
@@ -669,8 +768,9 @@ impl Reader {
             if self.platform.motion_repeat()
                 && self.platform.motion_pace() == crate::panel_motion::CONTINUOUS_PACE
             {
-                // Reading order: each panel starts one gap after the previous one.
-                cue.delay = (gap * cue.panel_index as u32).max(play.start.elapsed());
+                // Every panel starts at once (a later one when it arrives); their
+                // different rests (Cue::loop_period) spread them apart afterwards.
+                cue.delay = play.start.elapsed();
             } else if let Some(prev) = play.cues.last() {
                 cue.delay = (prev.delay + gap).max(play.start.elapsed());
             }
@@ -775,6 +875,10 @@ impl Reader {
             if events.quit {
                 break;
             }
+            if self.platform.caller_exited() {
+                crate::record(&self.log, "呼び出し元のアプリが終了したので終了");
+                break;
+            }
             self.poll_install(events.install);
             if events.menu_closed {
                 self.invalidate("tray menu");
@@ -828,16 +932,28 @@ impl Reader {
                     Err(e) => self.error(e, Instant::now()),
                 }
             }
-            if events.toggle || events.toggle_motion {
+            // `--command=on|off|toggle`: pause or resume the whole app.
+            let paused = events.set_paused.unwrap_or(self.paused ^ events.toggle_paused);
+            if paused != self.paused {
+                self.paused = paused;
+                crate::record(&self.log, if paused { "一時停止" } else { "再開" });
+                if paused {
+                    self.platform.status("一時停止中");
+                } else {
+                    self.next_capture = Instant::now();
+                }
+            }
+            // Menu, hotkey and `--command` (absolute or toggled) settings per book.
+            let (color_now, motion_now) = (self.color_enabled, self.platform.motion_enabled());
+            let color = events.set_color.unwrap_or(color_now ^ events.toggle);
+            let motion = events.set_motion.unwrap_or(motion_now ^ events.toggle_motion);
+            if color != color_now || motion != motion_now {
                 // Hotkeys can arrive immediately after switching books. A tray
                 // menu may own focus, in which case keep the last reader title.
                 let now = Instant::now();
                 let selected = self.platform.view().is_none_or(|v| self.select_profile(&v, now));
                 if selected {
-                    let modes = Modes {
-                        color: self.color_enabled ^ events.toggle,
-                        motion: self.platform.motion_enabled() ^ events.toggle_motion,
-                    };
+                    let modes = Modes { color, motion };
                     match self.profiles.save(&self.settings, modes) {
                         Ok(()) => {
                             self.apply_modes(modes);
@@ -1046,6 +1162,14 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
     );
     platform.set_packs(crate::installer::Pack::Motion.ready(data),has_sana);
     platform.load_viewer_setting(&settings.setting("viewer_apps")?.unwrap_or_default());
+    if let Some(only) = std::env::args().find_map(|a| a.strip_prefix("--only=").map(str::to_owned)) {
+        // Started from another program's script (main.rs start_with); not saved.
+        crate::record(&data.join("ComiColorMate.log"), &format!("{only} だけを対象に起動（--only）"));
+        platform.set_only_exe(Some(only));
+        if let Some(pid) = std::env::args().find_map(|a| a.strip_prefix("--caller-pid=").and_then(|p| p.parse().ok())) {
+            platform.watch_caller(pid);
+        }
+    }
     let mut profiles = Profiles::new(defaults);
     let initial = match platform.view() {
         Some(view) => profiles.select(&settings, view.kind, &view.title)?.unwrap_or(defaults),
@@ -1095,6 +1219,7 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         reference_fade: None,
         playback: None,
         last_motion_scene: None,
+        paused: false,
         recent_submits: std::collections::VecDeque::new(),
         log,
         next_capture: now,

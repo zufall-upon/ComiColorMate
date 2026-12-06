@@ -1,0 +1,7 @@
+// @name ComiColorMate 再開
+// @description 一時停止した ComiColorMate を再開します（止まっていれば起動します）
+//
+// ComiColorMate.exe の場所に合わせて、下の exe を書き換えてください。
+// フォルダーの区切りは / で書きます（\ を使うときは \\ と2つ重ねます）。
+var exe = "C:/Tools/ComiColorMate/ComiColorMate.exe"
+system(exe, "--command=on")

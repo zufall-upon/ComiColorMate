@@ -460,16 +460,13 @@ struct Plan {
     replies: Vec<String>,
     /// Kept false after a failed write so the in-memory result can be saved on the next visit.
     persisted: bool,
+    /// The characters of every panel are saved (a page left before its
+    /// lettering came back still shows them at once and resumes the rest).
+    saved_faces: bool,
 }
 
 /// Bump when the reply format or the motion pipeline changes.
-fn motion_variant(data: &Path) -> String {
-    let home = data.join("qwen-motion");
-    let installed = home.join("installed-motion.txt");
-    let current = std::fs::read_to_string(installed).is_ok_and(|s| s.trim() == crate::installer::MOTION_VERSION);
-    let wd = home.join("wd-tagger/model.onnx").is_file() && home.join("wd-tagger/selected_tags.csv").is_file();
-    format!("motion-v14-current{current}-wd{wd}")
-}
+const MOTION_VARIANT: &str = "motion-v14"; // v14: lettering at 1296 pixels, all on the GPU
 
 impl Plan {
     fn finished(&self) -> bool {
@@ -505,7 +502,8 @@ impl Plan {
         out
     }
 
-    /// A finished plan saved by `encode`; None if anything does not parse.
+    /// A plan saved by `encode`, finished or with every panel's characters;
+    /// None if anything does not parse.
     fn decode(text: &str, page_key: String, adapter: u64, width: u32, height: u32) -> Option<Self> {
         let mut lines = text.lines();
         let panels = parse_panels(lines.next()?.strip_prefix("PANELS ")?, width, height)?;
@@ -517,6 +515,7 @@ impl Plan {
             answers: Vec::new(),
             replies: Vec::new(),
             persisted: true,
+            saved_faces: true,
             panels,
         };
         for line in lines {
@@ -536,7 +535,9 @@ impl Plan {
             list.push(hits);
             plan.replies.push(line.to_owned());
         }
-        plan.finished().then_some(plan)
+        // A partial record is resumed by scan() and saved again when finished.
+        plan.persisted = plan.finished();
+        (plan.persisted || (!plan.panels.is_empty() && plan.faces.len() == plan.panels.len())).then_some(plan)
     }
 }
 
@@ -789,7 +790,10 @@ fn scan(
     Ok(())
 }
 
-/// Skip the expensive caption pass for panels with no detected motion.
+/// Whether pass 2 asks the reader about panels with nothing else moving.
+/// Off: it found a motion in 3 of 56 distinct answers ("Still.", "A cup of
+/// coffee sits on a saucer."), and with it off the worker never loads Qwen
+/// (about 10 GB of committed memory and 1.5-2 s of GPU time per panel).
 const READ_PANELS: bool = false;
 
 fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
@@ -797,7 +801,6 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
     let mut revision = 0;
     let mut session = None;
     let mut cache = VecDeque::<Plan>::new();
-    let mut variant = motion_variant(data);
     // Finished plans persist across launches; the cache is optional.
     let database = data.join("ComiColorMate.sqlite3");
     let mut store = None;
@@ -815,12 +818,7 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
         let page = state.pending.take();
         let probe = state.probe.take();
         drop(state);
-        let current_variant = motion_variant(data);
-        if current_variant != variant {
-            cache.clear();
-            variant = current_variant;
-            session = None;
-        } else if changed {
+        if changed {
             session = None;
         }
         let Some(adapter) = adapter else { continue };
@@ -875,13 +873,16 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                     Err(error) => crate::record(&log, &format!("動きキャッシュを開けません: {error}")),
                 }
             }
+            // A page read before is shown once, complete, rather than panel by
+            // panel with later scenes replacing earlier ones.
+            let mut from_cache = true;
             let mut plan = if let Some(i) = cache
                 .iter()
                 .position(|p| p.page_key == key && p.adapter == adapter)
             {
                 let mut plan = cache.remove(i).unwrap();
                 if plan.persisted {
-                    plan.persisted = store.as_ref().is_some_and(|s| s.touch_motion(&key, &variant).unwrap_or(false));
+                    plan.persisted = store.as_ref().is_some_and(|s| s.touch_motion(&key, MOTION_VARIANT).unwrap_or(false));
                 }
                 crate::record(
                     &log,
@@ -896,7 +897,7 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                 plan
             } else if let Some(plan) = store
                 .as_ref()
-                .and_then(|s| s.motion(&key, &variant).ok().flatten())
+                .and_then(|s| s.motion(&key, MOTION_VARIANT).ok().flatten())
                 .and_then(|data| Plan::decode(&String::from_utf8_lossy(&data), key.clone(), adapter,
                                                page.frame.width, page.frame.height))
             {
@@ -906,6 +907,7 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                 );
                 plan
             } else {
+                from_cache = false;
                 Plan {
                     page_key: key,
                     adapter,
@@ -915,6 +917,7 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                     answers: Vec::new(),
                     replies: Vec::new(),
                     persisted: false,
+                    saved_faces: false,
                 }
             };
             // A negative plan from an earlier version (or another reader) may
@@ -953,14 +956,34 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                     worker.ready = true;
                     crate::record(&log, &format!("Qwen 準備完了 luid={adapter:#x}"));
                 }
-                scan(&page, &mut plan, worker, &control, revision, &out, &log)
+                if from_cache {
+                    let (quiet, _unused) = mpsc::channel();
+                    let scanned = scan(&page, &mut plan, worker, &control, revision, &quiet, &log);
+                    if scanned.is_ok() && plan.finished() {
+                        plan.replay(page.generation, &out);
+                    }
+                    scanned
+                } else {
+                    scan(&page, &mut plan, worker, &control, revision, &out, &log)
+                }
             };
+            // Left before the lettering finished: keep the characters already found.
+            if status.is_ok() && !plan.finished() && !plan.saved_faces
+                && !plan.panels.is_empty() && plan.faces.len() == plan.panels.len()
+            {
+                if let Some(s) = store.as_ref() {
+                    if s.put_motion(&plan.page_key, MOTION_VARIANT, plan.encode().as_bytes()).is_ok() {
+                        plan.saved_faces = true;
+                        crate::record(&log, &format!("動きを途中まで保存 gen={} panels={}", page.generation, plan.panels.len()));
+                    }
+                }
+            }
             if status.is_ok() && plan.finished() {
                 let saved = if plan.persisted {
                     Ok(())
                 } else {
                     store.as_ref().ok_or_else(|| "SQLiteを開けません".to_owned())
-                        .and_then(|s| s.put_motion(&plan.page_key, &variant, plan.encode().as_bytes()))
+                        .and_then(|s| s.put_motion(&plan.page_key, MOTION_VARIANT, plan.encode().as_bytes()))
                 };
                 match saved {
                     Ok(()) => {
@@ -1029,14 +1052,18 @@ mod tests {
             answers: vec![Vec::new()],
             replies: vec!["F 0 NONE".into(), format!("L 0 {scene}"), "A 0 NONE".into()],
             persisted: false,
+            saved_faces: false,
         };
         let decode = |data: &str| Plan::decode(data, "k".into(), 1, 128, 128);
         let back = decode(&plan.encode()).unwrap();
         assert_eq!(back.panels, vec![panel]);
         assert_eq!(back.finals[0].len(), 1);
         assert!(back.finished());
-        // Unfinished or malformed records are ignored.
-        assert!(decode("PANELS 1 2 30 40\nF 0 NONE\n").is_none());
+        // A record with every panel's characters resumes; it is not finished.
+        let partial = decode("PANELS 1 2 30 40\nF 0 NONE\n").unwrap();
+        assert!(!partial.finished() && !partial.persisted && partial.saved_faces);
+        // Records missing characters, or malformed, are ignored.
+        assert!(decode("PANELS 1 2 30 40;50 2 30 40\nF 0 NONE\n").is_none());
         assert!(decode("PANELS 1 2 30 40\nF 1 NONE\n").is_none());
         assert!(decode("PANELS 1 2 30 40\nL 0 NONE\nA 0 NONE\n").is_none());
         assert!(decode("PANELS 4294967290 2 30 40\nF 0 NONE\nL 0 NONE\nA 0 NONE\n").is_none());

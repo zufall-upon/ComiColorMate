@@ -29,6 +29,29 @@ use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTIT
 unsafe extern "system" {
     fn GetWindowRect(hwnd: isize, rect: *mut RECT) -> i32;
 }
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn LoadLibraryW(name: *const u16) -> isize;
+    fn GetModuleHandleExW(flags: u32, name: *const u16, module: *mut isize) -> i32;
+}
+
+/// Keeps GraphicsCapture.dll loaded until the process ends. The OS unloaded it
+/// while one of its own threads was still running after a capture session
+/// closed (access violations in "GraphicsCapture.dll_unloaded" at 10:08,
+/// 18:43 and 18:45 on 2026-12-06, after turning modes off and on).
+fn pin_capture_library() {
+    static PIN: std::sync::Once = std::sync::Once::new();
+    PIN.call_once(|| {
+        let name: Vec<u16> = "GraphicsCapture.dll".encode_utf16().chain([0]).collect();
+        let mut module = 0isize;
+        unsafe {
+            if LoadLibraryW(name.as_ptr()) != 0 {
+                // GET_MODULE_HANDLE_EX_FLAG_PIN: never unloaded, whatever the reference count.
+                GetModuleHandleExW(0x1, name.as_ptr(), &mut module);
+            }
+        }
+    });
+}
 
 struct Apartment(bool, bool);
 impl Apartment {
@@ -116,6 +139,7 @@ struct Stream {
 }
 impl Stream {
     fn start(view: &View) -> WinResult<Self> {
+        pin_capture_library();
         if !APARTMENT.with(|a| a.0) || !GraphicsCaptureSession::IsSupported()? {
             return Err(Error::new(E_FAIL, "WinRT/WGC unavailable"));
         }

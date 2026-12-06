@@ -151,6 +151,7 @@ unsafe extern "system" {
     fn TranslateMessage(msg: *const Message) -> Bool;
     fn DispatchMessageW(msg: *const Message) -> Lresult;
     fn PostMessageW(hwnd: Handle, msg: u32, wp: usize, lp: isize) -> Bool;
+    fn FindWindowW(class: *const u16, name: *const u16) -> Handle;
     fn RegisterHotKey(hwnd: Handle, id: i32, modifiers: u32, key: u32) -> Bool;
     fn UnregisterHotKey(hwnd: Handle, id: i32) -> Bool;
     fn RegisterWindowMessageW(name: *const u16) -> u32;
@@ -280,6 +281,16 @@ const INSTALL_MOTION: usize = 8;
 const INSTALL_SANA: usize = 9;
 const PACE_FIRST: usize = 60;
 const SIZE_FIRST: usize = 70;
+// Commands from `ComiColorMate.exe --command=...` (see send_command). ALL_*
+// pause or resume the whole app; each book keeps its own color and motion.
+const COLOR_ON: usize = 10;
+const COLOR_OFF: usize = 11;
+const MOTION_ON: usize = 12;
+const MOTION_OFF: usize = 13;
+const ALL_ON: usize = 14;
+const ALL_OFF: usize = 15;
+const ALL_TOGGLE: usize = 16;
+const TRAY_CLASS: &str = "ComiColorMate.Tray";
 const HOTKEY_MODIFIERS: u32 = 0x4000 | 0x0001 | 0x0002;
 const GWLP_USERDATA: i32 = -21;
 const MF_CHECKED: u32 = 0x0008;
@@ -292,6 +303,25 @@ const SANA_FIRST: usize = 1000;
 const OPTION_STRIDE: usize = 32;
 const DEVICE_FIRST: usize = 100;
 const HWND_TOPMOST: Handle = -1;
+const HWND_NOTOPMOST: Handle = -2;
+
+/// The calling program's window that the caller's mode (`--only`) keeps
+/// following after it loses the focus; 0 otherwise.
+static FOLLOWED: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// The window is in front for capture, presentation and motion: the
+/// foreground window, or in the caller's mode its followed window while it is
+/// visible and not minimized. Other windows may then cover it; the overlay
+/// stays directly above it in the z-order (Platform::place_above).
+fn is_front(hwnd: Handle) -> bool {
+    unsafe {
+        GetForegroundWindow() == hwnd
+            || (hwnd != 0
+                && FOLLOWED.load(std::sync::atomic::Ordering::Relaxed) == hwnd
+                && IsWindowVisible(hwnd) != 0
+                && IsIconic(hwnd) == 0)
+    }
+}
 
 /// Comic and image viewers followed automatically, like NeeView. Untested
 /// individually; the user can turn any of them off from the tray.
@@ -341,6 +371,87 @@ pub struct Frame {
     pub height: u32,
     pub rgb: Vec<u8>,
 }
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> Handle;
+    fn Process32FirstW(snapshot: Handle, entry: *mut ProcessEntry) -> Bool;
+    fn Process32NextW(snapshot: Handle, entry: *mut ProcessEntry) -> Bool;
+    fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
+}
+#[repr(C)]
+struct ProcessEntry {
+    size: u32,
+    usage: u32,
+    pid: u32,
+    heap: usize,
+    module: u32,
+    threads: u32,
+    parent: u32,
+    priority: i32,
+    flags: u32,
+    exe: [u16; 260],
+}
+
+/// The program that started this process: its process id and lowercase file
+/// name, unless it is a shell or the desktop (a command typed by hand follows
+/// every reader).
+pub fn caller() -> Option<(u32, String)> {
+    let entries = unsafe {
+        let snapshot = CreateToolhelp32Snapshot(0x2, 0); // TH32CS_SNAPPROCESS
+        if snapshot == -1 {
+            return None;
+        }
+        let mut list = Vec::new();
+        let mut entry: ProcessEntry = zeroed();
+        entry.size = size_of::<ProcessEntry>() as u32;
+        let mut ok = Process32FirstW(snapshot, &mut entry);
+        while ok != 0 {
+            let len = entry.exe.iter().position(|&c| c == 0).unwrap_or(entry.exe.len());
+            list.push((entry.pid, entry.parent, String::from_utf16_lossy(&entry.exe[..len]).to_ascii_lowercase()));
+            ok = Process32NextW(snapshot, &mut entry);
+        }
+        CloseHandle(snapshot);
+        list
+    };
+    let own = std::process::id();
+    let parent = entries.iter().find(|(pid, ..)| *pid == own)?.1;
+    let exe = entries.iter().find(|(pid, ..)| *pid == parent)?.2.clone();
+    let parent_pid = parent;
+    const SHELLS: [&str; 9] = ["cmd.exe", "powershell.exe", "pwsh.exe", "explorer.exe", "windowsterminal.exe",
+                               "wt.exe", "conhost.exe", "openconsole.exe", "bash.exe"];
+    (!exe.is_empty() && !SHELLS.contains(&exe.as_str())).then_some((parent_pid, exe))
+}
+
+/// Whether an instance's tray window exists.
+pub fn instance_running() -> bool {
+    let class = utf16(TRAY_CLASS);
+    unsafe { FindWindowW(class.as_ptr(), class.as_ptr()) != 0 }
+}
+
+/// `ComiColorMate.exe --command=NAME`: passes NAME to the running instance
+/// as a tray action, like its menu and hotkey. Ok(false) when none is running.
+/// NeeView scripts call this (neeview-scripts/), so it never shows a dialog.
+pub fn send_command(name: &str) -> Result<bool, String> {
+    let action = match name {
+        "on" => ALL_ON,
+        "off" => ALL_OFF,
+        "toggle" => ALL_TOGGLE,
+        "color-on" => COLOR_ON,
+        "color-off" => COLOR_OFF,
+        "color-toggle" => TOGGLE,
+        "motion-on" => MOTION_ON,
+        "motion-off" => MOTION_OFF,
+        "motion-toggle" => MOTION,
+        "quit" => QUIT,
+        _ => return Err(format!("unknown command: {name}")),
+    };
+    let class = utf16(TRAY_CLASS);
+    unsafe {
+        let tray = FindWindowW(class.as_ptr(), class.as_ptr());
+        Ok(tray != 0 && PostMessageW(tray, WM_USER_ACTION, action, 0) != 0)
+    }
+}
+
 #[derive(Default)]
 pub struct Events {
     pub install: Option<crate::installer::Pack>,
@@ -358,6 +469,12 @@ pub struct Events {
     pub quit: bool,
     pub toggle: bool,
     pub generic: bool,
+    /// Absolute settings from the command line; None leaves the mode as is.
+    pub set_color: Option<bool>,
+    pub set_motion: Option<bool>,
+    /// Pause (true) or resume the whole app without touching any book's modes.
+    pub set_paused: Option<bool>,
+    pub toggle_paused: bool,
 }
 
 enum PageLayer<'a> {
@@ -627,7 +744,7 @@ fn tray_menu(state: &TrayState) -> Handle {
                 let label = if state.installing == Some(crate::installer::Pack::Motion) {
                     "アニメーション用モデルを導入中…"
                 } else {
-                    "アニメーション用モデルをダウンロード（GPU用）"
+                    "アニメーション用モデルをダウンロード（2.59 GB・GPU用）"
                 };
                 AppendMenuW(menu, u32::from(state.installing.is_some()), INSTALL_MOTION, utf16(label).as_ptr());
             }
@@ -765,7 +882,7 @@ fn tray_menu(state: &TrayState) -> Handle {
                         1
                     }),
                 MOTION_REPEAT,
-                utf16("動きをリピート").as_ptr(),
+                utf16("Qwenの動きをリピート").as_ptr(),
             );
             let paces = CreatePopupMenu();
             for (i, (label, ..)) in crate::panel_motion::PACES.iter().enumerate() {
@@ -894,6 +1011,13 @@ pub struct Platform {
     identity: RefCell<Option<(u32, ReaderKind, String)>>,
     /// Viewer programs turned on ("+name.exe") or off ("-name.exe") by the user.
     viewer_choices: Vec<String>,
+    /// Started by another program's script (`--only=name.exe`): only that
+    /// program's windows are followed; browsers, other viewers and the manga
+    /// detector's guesses are left alone.
+    only_exe: Option<String>,
+    /// The calling program's process (SYNCHRONIZE handle) in that mode; the
+    /// app ends when it ends. 0 when not watched.
+    caller: Handle,
     /// Unknown programs' windows being checked by the manga detector:
     /// None while asked, then the verdict, with the time it was set.
     probes: RefCell<Vec<(Handle, Option<bool>, std::time::Instant)>>,
@@ -917,7 +1041,7 @@ impl Platform {
             SetProcessDpiAwarenessContext(-4);
         } // per-monitor aware v2
         let capture = capture::Capture::new()?;
-        let tray = class_and_window("ComiColorMate.Tray", tray_proc, 0x80000000, 0x80)?;
+        let tray = class_and_window(TRAY_CLASS, tray_proc, 0x80000000, 0x80)?;
         let overlay = match class_and_window(
             "ComiColorMate.Color",
             overlay_proc,
@@ -965,6 +1089,8 @@ impl Platform {
             last_external: 0,
             identity: RefCell::new(None),
             viewer_choices: Vec::new(),
+            only_exe: None,
+            caller: 0,
             probes: RefCell::new(Vec::new()),
 
         };
@@ -1027,6 +1153,52 @@ impl Platform {
     pub fn set_motion_pace(&mut self, pace: u8) {
         self.menu.motion_pace = pace.min(crate::panel_motion::PACES.len() as u8 - 1);
     }
+    /// The calling program's mode: only its windows, no notifications, the
+    /// application icon in the tray instead of the dog, and its name in the tip.
+    pub fn set_only_exe(&mut self, exe: Option<String>) {
+        self.only_exe = exe.map(|e| e.to_ascii_lowercase());
+        let mut data = self.icon();
+        data.flags = 2 | 4; // NIF_ICON | NIF_TIP
+        data.icon = self.tray_image();
+        write_wide(&mut data.tip, &format!("{} ｜ 左クリックで着色切替・右クリックで設定", self.tray_name()));
+        unsafe {
+            Shell_NotifyIconW(1, &mut data);
+        }
+    }
+    /// Ends the app together with this process (see caller_exited).
+    pub fn watch_caller(&mut self, pid: u32) {
+        self.caller = unsafe { OpenProcess(0x0010_0000, 0, pid) }; // SYNCHRONIZE
+    }
+    pub fn caller_exited(&self) -> bool {
+        self.caller != 0 && unsafe { WaitForSingleObject(self.caller, 0) } == 0
+    }
+    fn tray_name(&self) -> String {
+        match &self.only_exe {
+            Some(exe) => format!("ComiColorMate（{exe} 専用）"),
+            None => "ComiColorMate".into(),
+        }
+    }
+    fn tray_image(&self) -> Handle {
+        // 102 is the tray dog; the caller's mode shows the application icon (101).
+        let id = if self.only_exe.is_some() { 101usize } else { 102 };
+        unsafe {
+            // Choose the small icon at the shell's size. LR_SHARED keeps it available
+            // when Explorer restarts and asks applications to register again.
+            let bundled = LoadImageW(
+                GetModuleHandleW(null()),
+                id as *const u16,
+                1,
+                GetSystemMetrics(49),
+                GetSystemMetrics(50),
+                0x8000,
+            );
+            if bundled != 0 {
+                bundled
+            } else {
+                LoadIconW(0, 32512usize as *const u16)
+            }
+        }
+    }
     pub fn motion_size(&self) -> u8 {
         self.menu.motion_size
     }
@@ -1086,7 +1258,7 @@ impl Platform {
         self.menu.status = text.into();
         let mut icon = self.icon();
         icon.flags = 4;
-        write_wide(&mut icon.tip, &format!("ComiColorMate ｜ {text}"));
+        write_wide(&mut icon.tip, &format!("{} ｜ {text}", self.tray_name()));
         unsafe {
             Shell_NotifyIconW(1, &mut icon);
         }
@@ -1095,32 +1267,16 @@ impl Platform {
         let mut data = self.icon();
         data.flags = 1 | 2 | 4;
         data.callback = WM_TRAY;
-        data.icon = unsafe {
-            // Choose the small icon at the shell's size. LR_SHARED keeps it available
-            // when Explorer restarts and asks applications to register again.
-            let bundled = LoadImageW(
-                GetModuleHandleW(null()),
-                102usize as *const u16,
-                1,
-                GetSystemMetrics(49),
-                GetSystemMetrics(50),
-                0x8000,
-            );
-            if bundled != 0 {
-                bundled
-            } else {
-                LoadIconW(0, 32512usize as *const u16)
-            }
-        };
-        write_wide(
-            &mut data.tip,
-            "ComiColorMate ｜ 左クリックで着色切替・右クリックで設定",
-        );
+        data.icon = self.tray_image();
+        write_wide(&mut data.tip, &format!("{} ｜ 左クリックで着色切替・右クリックで設定", self.tray_name()));
         unsafe {
             Shell_NotifyIconW(0, &mut data);
         }
     }
     pub fn notify(&self, message: &str) {
+        if self.only_exe.is_some() {
+            return; // The caller's mode works in the background (the log keeps the text).
+        }
         let mut data = self.icon();
         data.flags = 0x10;
         data.info_flags = 1;
@@ -1172,6 +1328,10 @@ impl Platform {
                     QUIT => events.quit = true,
                     WEB => events.toggle_web = !events.toggle_web,
                     MOTION => events.toggle_motion = !events.toggle_motion,
+                    COLOR_ON | COLOR_OFF => events.set_color = Some(msg.wparam == COLOR_ON),
+                    MOTION_ON | MOTION_OFF => events.set_motion = Some(msg.wparam == MOTION_ON),
+                    ALL_ON | ALL_OFF => events.set_paused = Some(msg.wparam == ALL_OFF),
+                    ALL_TOGGLE => events.toggle_paused = !events.toggle_paused,
                     MOTION_REPEAT => events.toggle_motion_repeat = !events.toggle_motion_repeat,
                     id if (PACE_FIRST..PACE_FIRST + crate::panel_motion::PACES.len()).contains(&id) => {
                         events.pace = Some((id - PACE_FIRST) as u8);
@@ -1347,8 +1507,24 @@ impl Platform {
         (kind, exe)
     }
     pub fn view(&self) -> Option<View> {
+        let view = self.front_view();
+        if self.only_exe.is_some() {
+            FOLLOWED.store(view.as_ref().map_or(0, |v| v.hwnd), std::sync::atomic::Ordering::Relaxed);
+        }
+        view
+    }
+    fn front_view(&self) -> Option<View> {
         unsafe {
-            let hwnd = GetForegroundWindow();
+            let mut hwnd = GetForegroundWindow();
+            if let Some(only) = &self.only_exe {
+                // The caller's mode keeps its window after the focus moves elsewhere.
+                let mut pid = 0;
+                GetWindowThreadProcessId(hwnd, &mut pid);
+                let followed = FOLLOWED.load(std::sync::atomic::Ordering::Relaxed);
+                if self.reader_identity(pid).1 != *only && followed != 0 {
+                    hwnd = followed;
+                }
+            }
             if hwnd == 0
                 || hwnd == self.tray
                 || hwnd == self.overlay
@@ -1362,6 +1538,9 @@ impl Platform {
             let mut pid = 0;
             let thread = GetWindowThreadProcessId(hwnd, &mut pid);
             let (kind, exe) = self.reader_identity(pid);
+            if self.only_exe.as_ref().is_some_and(|only| *only != exe) {
+                return None;
+            }
             // Other programs: known viewers, the user's choices, and windows the
             // manga detector confirmed (see probing). Pixels alone mistook dark
             // editors for pages.
@@ -1467,14 +1646,19 @@ impl Platform {
             return Err("対象画面が変わりました".into());
         }
         self.clear_reference_shape()?;
-        self.clear_original_shape()?;
+        // Never show the whole window before its new content is painted: a
+        // cleared shape exposed the unpainted area outside the old patches as
+        // black for a moment (or for good if a step failed) on every page.
         let initial_opacity = match layer {
             PageLayer::Color(paper) => {
+                self.set_opacity(0)?;
+                self.clear_original_shape()?;
                 let alpha = strength_alpha(self.strength());
                 self.surface.load_color(frame, paper.filter(|_| self.menu.motion_enabled), alpha);
                 0
             }
             PageLayer::Original => {
+                // Straight to the new (empty) shape; no full-window moment.
                 self.surface.load_color(frame, None, 255);
                 self.surface.original_only = true;
                 self.update_original_shape()?;
@@ -1484,10 +1668,11 @@ impl Platform {
         unsafe {
             // The foreground check above prevents drawing atop an unrelated app.
             self.set_opacity(initial_opacity)?;
-            if GetForegroundWindow() != view.hwnd {
+            if !is_front(view.hwnd) {
                 self.hide();
                 return Err("対象画面が変わりました".into());
             }
+            let caller_mode = self.only_exe.is_some();
             if SetWindowPos(
                 self.overlay,
                 HWND_TOPMOST,
@@ -1495,10 +1680,14 @@ impl Platform {
                 view.y + top as i32,
                 frame.width as i32,
                 frame.height as i32,
-                0x0010 | 0x0040 | 0x0200,
+                // The caller's mode places it in the z-order below (place_above).
+                0x0010 | 0x0040 | 0x0200 | if caller_mode { 0x0004 } else { 0 },
             ) == 0
             {
                 return Err(std::io::Error::last_os_error().to_string());
+            }
+            if caller_mode {
+                self.place_above(view.hwnd);
             }
             InvalidateRect(self.overlay, null(), 0);
             UpdateWindow(self.overlay);
@@ -1512,9 +1701,28 @@ impl Platform {
         }
         Ok(())
     }
+    /// The caller's mode: the overlay directly above the followed window, not
+    /// topmost, so windows moved over the reader also cover the overlay.
+    fn place_above(&self, target: Handle) {
+        unsafe {
+            let mut after = GetWindow(target, 3); // GW_HWNDPREV
+            if after == self.overlay {
+                after = GetWindow(after, 3);
+            }
+            let flags = 0x0010 | 0x0003 | 0x0200; // NOACTIVATE | NOSIZE | NOMOVE | NOOWNERZORDER
+            SetWindowPos(self.overlay, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+            SetWindowPos(self.overlay, after, 0, 0, 0, 0, flags); // 0 is HWND_TOP
+        }
+    }
     pub fn keep_above(&self, view: &View) {
         unsafe {
-            if IsWindowVisible(self.overlay) == 0 || GetForegroundWindow() != view.hwnd {
+            if IsWindowVisible(self.overlay) == 0 || !is_front(view.hwnd) {
+                return;
+            }
+            if self.only_exe.is_some() {
+                if GetWindow(view.hwnd, 3) != self.overlay {
+                    self.place_above(view.hwnd);
+                }
                 return;
             }
             let mut prev = GetWindow(view.hwnd, 3); // GW_HWNDPREV

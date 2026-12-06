@@ -1,0 +1,7 @@
+// @name ComiColorMate 終了
+// @description ComiColorMate を終了します
+//
+// ComiColorMate.exe の場所に合わせて、下の exe を書き換えてください。
+// フォルダーの区切りは / で書きます（\ を使うときは \\ と2つ重ねます）。
+var exe = "C:/Tools/ComiColorMate/ComiColorMate.exe"
+system(exe, "--command=quit")

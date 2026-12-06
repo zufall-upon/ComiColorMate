@@ -1,17 +1,28 @@
 # Run build.ps1 first. Package only the standard runtime and reader documentation.
 [CmdletBinding()]
-param([string]$OutputDirectory = (Join-Path $PSScriptRoot '..\dist'))
+param(
+    [string]$OutputDirectory = (Join-Path $PSScriptRoot '..\dist'),
+    [string]$ReleaseVersion
+)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $exe = Get-Item -LiteralPath (Join-Path $root 'dist\ComiColorMate.exe')
-$version = $exe.VersionInfo.FileVersion
+if (!$ReleaseVersion) { $ReleaseVersion = $exe.VersionInfo.FileVersion }
+$motionRelease = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'motion-release.json') -Raw | ConvertFrom-Json
+if ($ReleaseVersion -notmatch '^\d+\.\d+\.\d+$' -or $motionRelease.tag -ne "v$ReleaseVersion") {
+    throw 'The portable release version must match the prepared motion pack.'
+}
 $null = [IO.Directory]::CreateDirectory($OutputDirectory)
-$destination = Join-Path $OutputDirectory "ComiColorMate-v$version-windows-x64.zip"
+$destination = Join-Path $OutputDirectory "ComiColorMate-v$ReleaseVersion-windows-x64.zip"
 $temp = "$destination.$([guid]::NewGuid().ToString('N')).tmp"
 $files = [ordered]@{'ComiColorMate.exe' = $exe.FullName}
 foreach ($relative in @('README.md', 'LICENSE', 'Install-Motion.cmd', 'tools/install-motion.ps1', 'tools/motion-release.json', 'tools/install-sana.ps1', 'tools/sana-directml.json', 'tools/sana-NOTICE.txt', 'third-party/Rust-NOTICES.txt')) {
+    $files[$relative] = Join-Path $root $relative
+}
+foreach ($name in @('ComiColorMate-On.nvjs', 'ComiColorMate-Off.nvjs', 'ComiColorMate-Toggle.nvjs', 'ComiColorMate-Quit.nvjs', 'README.txt')) {
+    $relative = "neeview-scripts/$name"
     $files[$relative] = Join-Path $root $relative
 }
 foreach ($guide in (Get-ChildItem -LiteralPath $root -File -Filter '*.html')) {

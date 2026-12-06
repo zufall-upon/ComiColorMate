@@ -1,0 +1,43 @@
+NeeView から ComiColorMate を操作するスクリプト
+
+ComiColorMate.exe は、起動中の ComiColorMate を次のコマンドで操作できます。
+画面には何も表示せず、すぐに終わります。
+
+  ComiColorMate.exe --command=on             再開（一時停止していたら元に戻す）
+  ComiColorMate.exe --command=off            一時停止（表示を消し、処理も止める）
+  ComiColorMate.exe --command=toggle         一時停止と再開を切り替え
+  ComiColorMate.exe --command=color-on       着色だけオン（color-off / color-toggle も使えます）
+  ComiColorMate.exe --command=motion-on      アニメーションだけオン（motion-off / motion-toggle も使えます）
+  ComiColorMate.exe --command=quit           ComiColorMate を終了
+
+on / off / toggle は作品ごとの設定を変えません。白黒指定でアニメーションだけの作品は、再開後もそのままです。
+一時停止は保存されず、ComiColorMate を起動し直すと有効な状態から始まります。
+color-* / motion-* は、トレイのメニューやホットキー（Ctrl+Alt+Shift+C）と同じく、表示中の作品の設定を変えて保存します。
+ComiColorMate が起動していないときは、on / toggle / color-on / color-toggle / motion-on / motion-toggle で
+ComiColorMate を起動します（このとき toggle は再開として扱います）。color-on などは起動後にその作品の設定を変えます。off 系と quit は何もしません。
+この方法で起動した ComiColorMate は、コマンドを呼び出したアプリ（NeeView から呼べば NeeView）だけを対象にし、
+ブラウザやほかのアプリには反応しません。コマンドプロンプトなどから手で打ったときは絞り込みません。
+（設定は変わりません。普通に起動したときは、これまでどおりです。）
+終了コード: 0 = 送信した、2 = ComiColorMate が起動していない、3 = 知らないコマンド
+
+NeeView での使い方
+1. NeeView の設定で、スクリプトを有効にします。
+2. NeeView のメニュー「スクリプト フォルダーを開く」で開いたフォルダーに、このフォルダーの .nvjs をコピーします。
+3. コピーした .nvjs をメモ帳で開き、exe の行を ComiColorMate.exe の場所に書き換えます。
+   フォルダーの区切りは / で書きます。例: var exe = "M:/_work/ComiColorMate/ComiColorMate.exe"
+   \ を1つだけで書くと消えてしまい、「指定されたファイルが見つかりません」になります（使うときは \\ と2つ重ねます）。
+4. NeeView のコマンド一覧にスクリプトが追加されるので、ショートカットキーやメニュー、マウスジェスチャーに割り当てます。
+
+右クリックメニューから使う
+1. 上の 1〜3 を済ませます（スクリプトは初期状態では無効です）。
+2. NeeView の設定の「コンテキストメニュー」ページを開き、
+   「ComiColorMate 着色とアニメーションを切り替え」などのスクリプトのコマンドを項目に追加します。
+3. 右クリックでメニューを開くには、設定の「コマンド設定」ページで
+   「コンテキストメニューを開く」コマンドにマウスの右クリックを割り当てます。
+   （初期状態では、画像の上でアプリケーションキーを押したときだけ開きます。）
+
+NeeView のエフェクトパネルについて
+エフェクトパネルの項目は NeeView に組み込まれたものだけで、スクリプトから項目を追加することはできません。
+ショートカットキー、マウスジェスチャー、右クリックメニューのいずれかで操作してください。
+
+スクリプトは NeeView のスクリプト関数 system(実行ファイル, 引数) で ComiColorMate.exe を起動しています。

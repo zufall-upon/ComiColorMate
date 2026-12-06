@@ -86,7 +86,7 @@ impl Platform {
             let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
             let dpi = GetDpiForWindow(view.hwnd).max(96) as i32;
             let line = ((dpi + 48) / 96).clamp(1, 3);
-            if w <= 2 * line || h <= 2 * line || GetForegroundWindow() != view.hwnd {
+            if w <= 2 * line || h <= 2 * line || !is_front(view.hwnd) {
                 return Ok(());
             }
             let diameter = if IsZoomed(view.hwnd) == 0 {

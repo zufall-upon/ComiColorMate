@@ -112,13 +112,16 @@ fn copy_rect(src: &[u8], stride: usize, rect: (usize, usize, usize, usize)) -> V
 
 impl SceneRender {
     fn new(scene: &Scene, clean: &[u8], width: usize, height: usize) -> Option<Self> {
+        // Per-pixel weights of a panel-sized close-up are about a million
+        // coverage lookups each; split by rows like the drawing (a page of
+        // scenes from the cache stalled the app for 50-85 ms on one core).
         let grid = |shape: &Shape, w: usize, h: usize| -> Vec<f32> {
-            let mut out = Vec::with_capacity(w * h);
-            for y in 0..h {
-                for x in 0..w {
-                    out.push(shape.coverage((x as f32 + 0.5) / w as f32, (y as f32 + 0.5) / h as f32));
+            let mut out = vec![0f32; w * h];
+            rows_in_parallel(&mut out, w, 0, h, |y, row| {
+                for (x, value) in row.iter_mut().enumerate() {
+                    *value = shape.coverage((x as f32 + 0.5) / w as f32, (y as f32 + 0.5) / h as f32);
                 }
-            }
+            });
             out
         };
         let mut puppets = Vec::new();
@@ -155,7 +158,8 @@ impl SceneRender {
         })
     }
 
-    fn draw(&mut self, clean: &[u8], pixels: &mut [u8], width: usize, height: usize, seconds: f32) {
+    /// `ramp` (0..1) scales the characters' motion as it first fades in.
+    fn draw(&mut self, clean: &[u8], pixels: &mut [u8], width: usize, height: usize, seconds: f32, ramp: f32) {
         let (w, h) = ((width - 1) as f32, (height - 1) as f32);
         // Lettering areas go back to the page first; active ones redraw below.
         for d in &self.decals {
@@ -184,6 +188,7 @@ impl SceneRender {
             }
             let scale = p.scale.min(crate::panel_motion::size_limit());
             let (angle, mx, my) = puppet_motion(p.kind, local / length, scale);
+            let (angle, mx, my) = (angle * ramp, mx * ramp, my * ramp);
             let (sin, cos) = angle.sin_cos();
             let (x, y, pw, ph) = p.rect;
             let (head, body, pivot) = (&p.head, &p.body, p.pivot);
@@ -492,6 +497,14 @@ impl Patch {
     }
 
     fn draw(&mut self, cue: &Cue, elapsed: Duration) -> Option<Rect> {
+        // The first movement fades in over FADE_IN so a page whose scenes arrive
+        // at once (from the cache) does not jump into motion.
+        const FADE_IN: f32 = 0.8;
+        let since = elapsed.saturating_sub(cue.delay).as_secs_f32();
+        let ramp = {
+            let x = (since / FADE_IN).clamp(0., 1.);
+            x * x * (3. - 2. * x)
+        };
         // A looping cue (continuous pace) replays its own motion from its delay on.
         let elapsed = match cue.repeat {
             Some(period) if elapsed > cue.delay && !period.is_zero() => {
@@ -510,7 +523,7 @@ impl Patch {
 
         if let Some(scene) = &mut self.scene {
             let (w, h) = (self.area.w as usize, self.area.h as usize);
-            scene.draw(&self.clean, &mut self.pixels, w, h, time.as_secs_f32());
+            scene.draw(&self.clean, &mut self.pixels, w, h, time.as_secs_f32(), ramp);
             self.animated = true;
             return Some(self.rect());
         }
@@ -815,7 +828,9 @@ impl Platform {
                     return Err("アニメーションの表示領域を結合できません".into());
                 }
             }
-            if SetWindowRgn(self.overlay, union, 0) == 0 {
+            // Redraw: a newly exposed part was shown unpainted (black) until the
+            // next patch transfer, which read as rectangles popping in.
+            if SetWindowRgn(self.overlay, union, 1) == 0 {
                 DeleteObject(union);
                 return Err("アニメーションの表示領域を変更できません".into());
             }
@@ -860,7 +875,7 @@ impl Platform {
         if !self.motion_enabled()
             || self.surface.reference_border
             || self.color_owner == 0
-            || unsafe { GetForegroundWindow() } != self.color_owner
+            || !is_front(self.color_owner)
         {
             return false;
         }
@@ -878,7 +893,7 @@ impl Platform {
         if self.color_owner == 0 || self.surface.reference_border {
             return;
         }
-        if unsafe { GetForegroundWindow() } != self.color_owner {
+        if !is_front(self.color_owner) {
             self.hide();
             return;
         }

@@ -125,7 +125,7 @@ impl Capture {
 fn foreground(view: &View) -> bool {
     let mut pid = 0;
     unsafe {
-        GetForegroundWindow() == view.hwnd
+        is_front(view.hwnd)
             && GetWindowThreadProcessId(view.hwnd, &mut pid) != 0
             && pid == view.pid
     }

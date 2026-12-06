@@ -2,7 +2,7 @@
 
 NeeView・Chrome・Edge・Firefoxで白黒漫画を開くと、元の明るさと線を生かした淡い色がつきます。Windows x64用のポータブルアプリです。着色は手元のPCで実行し、原本への書き込みはありません。
 
-**[Windows x64 ポータブル版 v0.3.9 をダウンロード](https://github.com/zufall-upon/ComiColorMate/releases/download/v0.3.9/ComiColorMate-v0.3.9-windows-x64.zip)** · **[GPUアニメ同梱版をダウンロード](https://github.com/zufall-upon/ComiColorMate/releases/download/v0.3.9/ComiColorMate-v0.3.9-windows-x64-motion.zip)**
+**[Windows x64 ポータブル版 v0.3.10 をダウンロード](https://github.com/zufall-upon/ComiColorMate/releases/download/v0.3.10/ComiColorMate-v0.3.10-windows-x64.zip)** · **[GPUアニメ同梱版をダウンロード](https://github.com/zufall-upon/ComiColorMate/releases/download/v0.3.10/ComiColorMate-v0.3.10-windows-x64-motion.zip)**
 
 標準のColorUNetを同梱しています。ZIPを展開すればオフラインで読めます。Sana Manga Coloringは希望する場合だけ後から追加できます。
 
@@ -20,6 +20,12 @@ NeeView・Chrome・Edge・Firefoxで白黒漫画を開くと、元の明るさ�
 
 ほかのビューアでも、GPUアニメーションが有効なときは前面のウィンドウにある大きな画像をローカルで調べ、コマや人物を検出すると対象にします。トレイの「直前のウィンドウのアプリを対象にする」から、対象にするアプリを記憶できます。
 
+## NeeViewのショートカットから操作する
+
+ZIPの `neeview-scripts` に、再開・一時停止・切り替え・終了の4本が入っています。NeeViewの設定でスクリプトを有効にし、4本の `.nvjs` をNeeViewのスクリプトフォルダーへコピーしてください。各ファイルの `var exe` を自分の `ComiColorMate.exe` の場所に合わせると、NeeViewのキーや右クリックメニューに割り当てられます。[設定手順とコマンド一覧](neeview-scripts/README.txt)
+
+NeeViewから再開してアプリを初めて起動した場合、その回はNeeView専用になります。別のウィンドウにフォーカスを移しても処理を続け、NeeViewを閉じると一緒に終了します。一時停止と再開では作品別の着色・アニメ設定を保持します。
+
 ## GPUでコマを動かす
 
 ![オリジナル漫画『鉢植えの新入り』をNeeViewで開いたときのアニメーション](docs/animation-demo.gif)
@@ -30,7 +36,7 @@ GIFは『鉢植えの新入り』の下段を実画面から切り出したも�
 2. 「推論デバイス」でGPUを選び、「アニメーション（選択したGPU）」にチェックを入れます。
 3. NeeViewで白黒漫画を開きます。人物を検出したコマから動き始め、顔の表情や擬音の動きが順に加わります。動きの手がかりが見つからないコマは静止します。小さな顔や複雑なコマでは見落としや誤認があります。
 
-擬音の解析に使う子プロセスのメモリ上限は、PCの物理メモリの20%です。上限に達したページでは、人物の動きを続けて擬音の解析を省きます。
+擬音の解析に使う子プロセスのメモリ上限は、PCの物理メモリの20%です。上限に達したページでは、人物の動きを続けて擬音の解析を省きます。今回のAMD環境（64 GB）では擬音の解析に約3.5～3.7 GiBを使いました。18 GB未満では擬音アニメを利用できない目安です。NVIDIA・IntelのGPU、メモリ16～32 GBのPCは実機未検証です。
 
 初めて開いた画面では、グレーのゲージが左上から枠を時計回りに進みます。完成した動きはSQLiteに可逆圧縮して保存します。全作品合計で4 GBを超えると、最後に読んだ時期の古い画面から整理します。着色オン・オフどちらでも同じ画面の動きを再利用します。読み返すときは保存した動きを再生します。ページをめくると前の動きは消えます。
 

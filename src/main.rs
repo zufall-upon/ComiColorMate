@@ -153,6 +153,20 @@ fn run() -> Result<(), String> {
     fs::create_dir_all(&data)
         .map_err(|e| format!("exeの隣に書き込める場所が必要です。{}: {e}", data.display()))?;
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // `--command=on|off|toggle|color-*|motion-*|quit` controls the running
+    // instance and exits: 0 sent, 2 not running, 3 unknown command. No dialog,
+    // because NeeView scripts run it (neeview-scripts/).
+    #[cfg(windows)]
+    if let Some(command) = args.iter().enumerate().find_map(|(i, a)| {
+        a.strip_prefix("--command=").map(str::to_owned)
+            .or_else(|| (a == "--command").then(|| args.get(i + 1).cloned().unwrap_or_default()))
+    }) {
+        std::process::exit(match window::send_command(&command) {
+            Ok(true) => 0,
+            Ok(false) => start_with(&command),
+            Err(_) => 3,
+        });
+    }
     if args.iter().any(|arg| arg == "--cpu") {
         std::env::set_var("COMICOLORMATE_CPU_ONLY", "1");
     }
@@ -197,6 +211,41 @@ fn run() -> Result<(), String> {
         Err("画面着色はWindows専用です。".into())
     }
 }
+/// `--command` without a running instance: a command that turns something on
+/// starts ComiColorMate and then sends it (a toggle becomes "on"). Others do
+/// nothing. Returns the exit code.
+#[cfg(windows)]
+fn start_with(command: &str) -> i32 {
+    use std::time::Duration;
+    let on = match command {
+        "on" | "toggle" => "on",
+        "color-on" | "color-toggle" => "color-on",
+        "motion-on" | "motion-toggle" => "motion-on",
+        _ => return 2,
+    };
+    let Ok(exe) = std::env::current_exe() else { return 2 };
+    let Some(dir) = exe.parent() else { return 2 };
+    // Started for the calling program (a NeeView script, say): only its windows
+    // are followed (see Platform::set_only_exe). Shells pass no restriction.
+    let mut app = std::process::Command::new(&exe);
+    if let Some((pid, caller)) = window::caller() {
+        app.arg(format!("--only={caller}")).arg(format!("--caller-pid={pid}"));
+    }
+    if app.current_dir(dir).spawn().is_err() {
+        return 2;
+    }
+    // The tray window appears once the app is up; then give it a moment to
+    // find the reader in front, whose book the setting belongs to.
+    for _ in 0..100 {
+        std::thread::sleep(Duration::from_millis(200));
+        if window::instance_running() {
+            std::thread::sleep(Duration::from_millis(1500));
+            return if window::send_command(on) == Ok(true) { 0 } else { 2 };
+        }
+    }
+    2
+}
+
 fn main() {
     if let Err(e) = run() {
         if let Ok(exe) = std::env::current_exe() {
