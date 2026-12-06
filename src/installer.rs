@@ -5,7 +5,7 @@ use std::{
     process::{Child, Command, Stdio},
 };
 
-pub const MOTION_VERSION: &str = "v0.3.8";
+pub const MOTION_VERSION: &str = "v0.3.9";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Pack {

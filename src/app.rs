@@ -13,6 +13,12 @@ const ONE: Duration = Duration::from_secs(1);
 // A NeeView turn often yields a transition frame before the final spread.
 // Starting CPU inference on that frame delays even an already cached spread.
 const SETTLE: Duration = Duration::from_millis(150);
+/// While pages keep changing (a scrolled or animated browser page), wait for
+/// this much stillness before processing again. Without it a browser whose page
+/// area flipped between two sizes was resubmitted every 0.3-0.5 s, keeping the
+/// color, motion and lettering processes on the GPU without a pause.
+const CHURN_SETTLE: Duration = Duration::from_millis(800);
+const CHURN_WINDOW: Duration = Duration::from_secs(3);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FadeTime {
     Standard,
@@ -80,6 +86,8 @@ struct Reader {
     reference_fade: Option<Instant>,
     playback: Option<Playback>,
     last_motion_scene: Option<(String, scene::Scene)>,
+    /// When recent pages were submitted, to slow down while pages churn.
+    recent_submits: std::collections::VecDeque<Instant>,
     log: PathBuf,
     next_capture: Instant,
     last_err: Option<(String, Instant)>,
@@ -334,8 +342,12 @@ impl Reader {
             self.next_capture = self.next_capture.min(now + Duration::from_millis(25));
         }
         self.platform.keep_above(&v);
+        while self.recent_submits.front().is_some_and(|t| now.duration_since(*t) > CHURN_WINDOW) {
+            self.recent_submits.pop_front();
+        }
+        let settle = if self.recent_submits.len() >= 2 { CHURN_SETTLE } else { SETTLE };
         if let Some(c) = self.candidate.as_mut() {
-            if now.duration_since(c.observed) >= SETTLE {
+            if now.duration_since(c.observed) >= settle {
                 if let Some(frame) = c.frame.take() {
                     if !c.scene.blank {
                         if self.last_motion_scene.as_ref().is_some_and(|(book, page)| {
@@ -343,7 +355,11 @@ impl Reader {
                         }) {
                             self.last_motion_scene = None;
                         }
-                        crate::record(&self.log, &format!("submit gen={}", self.generation));
+                        self.recent_submits.push_back(now);
+                        crate::record(
+                            &self.log,
+                            &format!("submit gen={} settle={}ms", self.generation, settle.as_millis()),
+                        );
                         let choice = self.platform.device().clone();
                         self.platform
                             .status(&format!("ページ処理中（{}）", choice.name));
@@ -1079,6 +1095,7 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         reference_fade: None,
         playback: None,
         last_motion_scene: None,
+        recent_submits: std::collections::VecDeque::new(),
         log,
         next_capture: now,
         last_err: None,

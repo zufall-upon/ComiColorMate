@@ -2,7 +2,7 @@
 
 NeeView・Chrome・Edge・Firefoxで白黒漫画を開くと、元の明るさと線を生かした淡い色がつきます。Windows x64用のポータブルアプリです。着色は手元のPCで実行し、原本への書き込みはありません。
 
-**[Windows x64 ポータブル版 v0.3.8 をダウンロード](https://github.com/zufall-upon/ComiColorMate/releases/download/v0.3.8/ComiColorMate-v0.3.8-windows-x64.zip)** · **[GPUアニメ同梱版をダウンロード](https://github.com/zufall-upon/ComiColorMate/releases/download/v0.3.8/ComiColorMate-v0.3.8-windows-x64-motion.zip)**
+**[Windows x64 ポータブル版 v0.3.9 をダウンロード](https://github.com/zufall-upon/ComiColorMate/releases/download/v0.3.9/ComiColorMate-v0.3.9-windows-x64.zip)** · **[GPUアニメ同梱版をダウンロード](https://github.com/zufall-upon/ComiColorMate/releases/download/v0.3.9/ComiColorMate-v0.3.9-windows-x64-motion.zip)**
 
 標準のColorUNetを同梱しています。ZIPを展開すればオフラインで読めます。Sana Manga Coloringは希望する場合だけ後から追加できます。
 
