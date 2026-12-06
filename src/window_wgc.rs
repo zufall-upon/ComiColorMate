@@ -55,7 +55,6 @@ pub(super) struct Source {
 }
 enum Mode {
     Live(Stream),
-    ReaderPaint,
     SourcePaint(String),
     Denied,
 }
@@ -63,7 +62,6 @@ impl Source {
     pub(super) fn name(&self) -> &str {
         match &self.mode {
             Mode::Live(_) => "WGC",
-            Mode::ReaderPaint => "PrintWindow",
             Mode::SourcePaint(reason) => reason,
             Mode::Denied => "denied",
         }
@@ -71,14 +69,10 @@ impl Source {
     pub(super) fn start(view: &View) -> Self {
         Self {
             window: (view.hwnd, view.pid, view.width, view.height),
-            mode: if view.kind.is_browser() {
-                // Browsers paint their client directly. NeeView uses WGC: frames
-                // arrive only when the page changes, whereas PrintWindow made it
-                // re-render its whole client on every poll (about 18 times a second).
-                Mode::ReaderPaint
-            } else {
-                Self::start_wgc(view)
-            },
+            // Every reader uses WGC: frames arrive only when the page changes,
+            // whereas PrintWindow made NeeView and browsers re-render their
+            // whole client on every poll (about 18 times a second).
+            mode: Self::start_wgc(view),
         }
     }
     fn start_wgc(view: &View) -> Mode {
@@ -88,20 +82,13 @@ impl Source {
             Err(e) => Mode::SourcePaint(format!("PrintWindow(WGC start: {e})")),
         }
     }
-    pub(super) fn try_wgc_after_paint_failure(&mut self, view: &View) -> bool {
-        if !matches!(self.mode, Mode::ReaderPaint) {
-            return false;
-        }
-        self.mode = Self::start_wgc(view);
-        true
-    }
     pub(super) fn matches(&self, view: &View) -> bool {
         self.window == (view.hwnd, view.pid, view.width, view.height)
     }
     pub(super) fn next(&mut self, view: &View) -> Option<Result<Option<Frame>, String>> {
         match &mut self.mode {
             Mode::Denied => Some(Err("対象ウィンドウのキャプチャが許可されていません".into())),
-            Mode::ReaderPaint | Mode::SourcePaint(_) => None,
+            Mode::SourcePaint(_) => None,
             Mode::Live(stream) => match stream.next(view) {
                 Ok(result) => Some(Ok(result)),
                 Err(error) if error.code() == E_ACCESSDENIED => {

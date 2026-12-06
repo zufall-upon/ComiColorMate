@@ -8,9 +8,8 @@ import sys
 from time import monotonic
 
 
-SCRIPT_DIR = Path(__file__).resolve().parent
-HOME = Path(os.environ.get("COMICOLORMATE_MOTION_HOME", SCRIPT_DIR))
-sys.path.insert(0, str(SCRIPT_DIR))  # Embedded Python runs with an isolated module path.
+HOME = Path(__file__).resolve().parent
+sys.path.insert(0, str(HOME))  # Embedded Python runs with an isolated module path.
 # On Windows, ONNX Runtime writes some native diagnostics as UTF-16 to stderr.
 # Python diagnostics and all IPC messages below use explicit encodings.
 sys.stderr.reconfigure(encoding="utf-8", errors="backslashreplace")
@@ -173,7 +172,7 @@ class LayoutChild:
     def _start(self):
         import subprocess
         child = subprocess.Popen(
-            [sys.executable, "-B", "-u", str(SCRIPT_DIR / "layout_worker.py"), str(self.device_id)],
+            [sys.executable, "-B", "-u", str(HOME / "layout_worker.py"), str(self.device_id)],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=str(HOME),
             creationflags=0x08000000)  # CREATE_NO_WINDOW; stderr is shared with this worker
         try:
@@ -209,6 +208,22 @@ class LayoutChild:
         with self.lock:
             if self.talker is None and monotonic() - self.last_used >= LAYOUT_IDLE_SECONDS - 1:
                 self._close()
+
+    def prewarm(self):
+        """Starts the process when a page arrives; it loads its graphs at once,
+        so the page's lettering request does not wait for the load."""
+        import threading
+        with self.lock:
+            if self.timer is not None:
+                self.timer.cancel()
+            if self.child is not None and self.child.poll() is not None:
+                self._close()
+            if self.child is None:
+                self._start()
+            self.last_used = monotonic()
+            self.timer = threading.Timer(LAYOUT_IDLE_SECONDS, self._close_if_idle)
+            self.timer.daemon = True
+            self.timer.start()
 
     def detect(self, image, check):
         import pickle
@@ -271,12 +286,18 @@ class PageLetters:
     panel has shown its characters. One foreground user of the GPU at a time
     keeps it fast; the detection runs in a child process (layout_once)."""
 
-    def __init__(self, detect):
+    def __init__(self, detect, prewarm=None):
         self.detect = detect
+        self.prewarm = prewarm
         self.page_id, self.result, self.pending = 0, None, None
 
     def submit(self, page_id, image):
         self.page_id, self.result, self.pending = page_id, None, image
+        if self.prewarm:
+            try:
+                self.prewarm()
+            except Exception as error:  # The request starts the process again.
+                log("Letters prewarm error: " + " ".join(str(error).split())[:300])
 
     def run(self, check):
         if self.pending is None:
@@ -374,7 +395,7 @@ def main():
     args = parser.parse_args()
     dlls = configure_dlls()  # Keep the DLL search locations registered.
     from dxgi import CancelEvent, find_adapter
-    from inference import LayoutDetector, PeopleDetector, Segmenter, Tagger
+    from inference import HeadDetector, LayoutDetector, PeopleDetector, Segmenter, Tagger
     from effects import sfx_cues
     import puppets
     from PIL import Image
@@ -383,8 +404,26 @@ def main():
     cancel = CancelEvent(args.cancel_event)
     try:
         log(f"Qwen starting: GPU={adapter_name} LUID={args.luid:#x} DirectML device_id={index}")
+        # Expressions from a tagger trained on anime art, loaded with the first
+        # page that has faces. Without it every character is calm.
         tagger = None
-        has_tagger = all((HOME / "wd-tagger" / f).is_file() for f in ("model.onnx", "selected_tags.csv"))
+        has_tagger = (HOME / "wd-tagger" / "model.onnx").is_file()
+
+        def merged_faces(image, faces):
+            """Head boxes stand in for faces: the rig turns the whole head. Faces
+            the manga detector is sure of stay when no head covers them (tilted or
+            cropped close-ups score low as heads)."""
+            if not heads:
+                return faces
+            found_heads = heads.detect(image, cancel.check)
+
+            def covered(f):
+                # A quarter of the face inside a head box is the same person.
+                area = max(1., (f[2] - f[0]) * (f[3] - f[1]))
+                return any(max(0., min(f[2], h[2]) - max(f[0], h[0]))
+                           * max(0., min(f[3], h[3]) - max(f[1], h[1])) >= .25 * area
+                           for _, h in found_heads)
+            return found_heads + [f for f in faces if f[0] >= FACE_SCORE and not covered(f[1])]
         def get_tagger():
             nonlocal tagger
             if tagger is None:
@@ -396,7 +435,8 @@ def main():
         if (folder / "koharu-layout-highres-dml.onnx").is_file():
             # The worker waits for the child, so only one of them uses the GPU at
             # a time (sharing it concurrently slowed both to 15 s and more).
-            letters = PageLetters(layout_once(index))
+            layout = LayoutChild(index)
+            letters = PageLetters(layout.detect, layout.prewarm)
         elif (folder / "koharu-layout-highres.onnx").is_file():
             letters = Letters(LayoutDetector(folder))  # CPU, in the background
         people = None
@@ -405,9 +445,12 @@ def main():
         elif (HOME / "rtdetr" / "model.onnx").is_file():
             people = PeopleDetector(HOME / "rtdetr")
         segmenter = Segmenter(HOME / "animeseg", index) if (HOME / "animeseg" / "isnetis.onnx").is_file() else None
+        # Optional, local only (see HeadDetector): heads replace the manga
+        # detector's faces when the graph is present.
+        heads = HeadDetector(HOME / "anime-head" / "model.onnx", index) if (HOME / "anime-head" / "model.onnx").is_file() else None
         log(f"Scene detectors: lettering={'none' if letters is None else 'koharu-layout-highres ' + ('GPU' if isinstance(letters, PageLetters) else 'CPU background')} "
-            f"people={'rtdetr' if people else 'none'} faces=rtdetr silhouette={'anime-seg' if segmenter else 'none'} "
-            f"expressions={'wd-tagger' if has_tagger else 'neutral'}")
+            f"people={'rtdetr' if people else 'none'} faces={'anime-head' if heads else 'rtdetr'} silhouette={'anime-seg' if segmenter else 'none'} "
+            f"expressions={'wd-tagger' if has_tagger else 'none (calm)'}")
         log(f"Qwen ready: PID={os.getpid()} GPU={adapter_name} LUID={args.luid:#x}")
         respond("READY")
         page, page_id, page_people, rigs_cache = None, 0, None, {}
@@ -468,6 +511,7 @@ def main():
                         # Only faces use the lower threshold; the rest keep the default.
                         page_people = {name: boxes if name == "face" else [b for b in boxes if b[0] >= .35]
                                        for name, boxes in page_people.items()}
+                        page_people["face"] = merged_faces(page, page_people["face"])
                     text_guards = []
                     if page_people:
                         for _, (x0, y0, x1, y1) in page_people["text"]:
@@ -535,16 +579,17 @@ def main():
                                 # A close-up filling a large panel scores higher on its own
                                 # than at page scale.
                                 near = people.detect(image, cancel.check)
-                                chars = puppets.characters(near["face"],
+                                chars = puppets.characters(merged_faces(image, near["face"]),
                                                            [b for b in near["body"] if b[0] >= .35],
                                                            width, height, face_score=FACE_SCORE)
                             if chars:
                                 silhouette = puppets.blur(segmenter.segment(image, cancel.check), 3)
-                                kinds = tagged(image, chars, width, height) if has_tagger else None
+                                kinds = tagged(image, chars, width, height) if has_tagger else ["calm"] * len(chars)
                                 cached = (chars, kinds, silhouette)
                         rigs_cache[panel] = cached
                     cached = rigs_cache[panel]
                     if mode == "FINAL":
+                        # FACES already carried the expressions.
                         rigs, decals = panel_scene(panel, found, cached)
                         if not decals and not (cached and found):
                             respond("NONE")  # Same as the first reply.
@@ -558,7 +603,9 @@ def main():
                         + f" ({len(reply)} bytes)")
                     respond(reply)
                     continue
-                respond("NONE")  # Legacy PANEL requests have no free-form reader in this pack.
+                # PANEL asked the Qwen panel reader, which was removed: it found a
+                # motion in 3 of 56 answers (the app no longer asks; READ_PANELS).
+                respond("NONE")
             except InterruptedError:
                 respond("CANCELLED")
     finally:

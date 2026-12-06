@@ -3,13 +3,10 @@
 Inputs are detections in panel pixels; the output is one SCENE line for
 the renderer (src/panel_motion.rs, Scene::parse). No model runs here.
 """
-import re
-
 import numpy as np
 from PIL import Image, ImageFilter
 
 CELL = 4
-EMOTIONS = ("happy", "angry", "surprised", "sad", "calm")
 
 # Danbooru tags read by the expression tagger, grouped by the motion they start.
 EXPRESSION_TAGS = {
@@ -29,31 +26,6 @@ TAG_NAMES = tuple(t for group in EXPRESSION_TAGS.values() for t in group)
 # A strong blush: 88 of 134 heads on adult pages, 3 of 180 on others.
 EXPRESSION_ORDER = (("angry", .35), ("surprised", .3), ("flushed", .5), ("nervous", .4), ("happy", .33),
                     ("sad", .35))
-
-
-# Mood words in a ToriiGate caption (torii.py), for characters the tagger left calm.
-MOOD_WORDS = {
-    "angry": r"angry|angrily|anger|furious|enraged|rage|glar(?:e|es|ing)|annoyed|irritated|scowl(?:s|ing)?",
-    "sad": (r"sad|sadly|sadness|cr(?:y|ies|ying)|tears?|tearful|weep(?:s|ing)?|sob(?:s|bing)?|distress(?:ed)?"
-            r"|downcast|upset|gloomy|depressed"),
-    "surprised": r"surprised?|shock(?:ed)?|startled|astonished|stunned|wide-eyed|gasp(?:s|ing)?",
-    "nervous": r"nervous(?:ly)?|worried|anxious(?:ly)?|sweat(?:s|ing|y)?|embarrassed|flustered|uneasy|panick(?:ed|ing)",
-    "happy": r"smil(?:e|es|ed|ing)|laugh(?:s|ed|ing)?|grin(?:s|ning)?|cheerful(?:ly)?|happ(?:y|ily)|joyful(?:ly)?|giggl(?:e|es|ed|ing)",
-}
-MOOD_PATTERNS = {kind: re.compile(r"\b(?:" + words + r")\b") for kind, words in MOOD_WORDS.items()}
-NEGATED = re.compile(r"(?:\bno|\bnot|\bwithout|\bnever|n't)\W+(?:\w+\W+)?$")
-
-
-def caption_mood(text):
-    """The one mood a caption gives a panel's characters, or None when it
-    names none or several (one character crying while another smiles)."""
-    text = text.lower().replace("’", "'")
-    found = set()
-    for kind, pattern in MOOD_PATTERNS.items():
-        for match in pattern.finditer(text):
-            if not NEGATED.search(text[max(0, match.start() - 30):match.start()]):
-                found.add(kind)
-    return found.pop() if len(found) == 1 else None
 
 
 def expression(scores):

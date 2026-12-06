@@ -69,17 +69,6 @@ fn main() -> io::Result<()> {
             add_record(&mut res, id, p)?;
             writeln!(index, "({name:?},{id}),")?;
         }
-        // Keep the IPC scripts in step with this executable when reusing an older model pack.
-        let scripts = Path::new("tools/qwen_motion");
-        println!("cargo:rerun-if-changed={}", scripts.display());
-        let workers = ["dxgi.py", "effects.py", "inference.py", "layout_worker.py", "motions.py", "puppets.py", "worker.py"];
-        for (n, filename) in workers.iter().enumerate() {
-            let p = scripts.join(filename);
-            let name = format!("motion-worker/{}", p.file_name().unwrap().to_string_lossy());
-            let id = u16::try_from(200 + files.len() + n).unwrap();
-            add_record(&mut res, id, &p)?;
-            writeln!(index, "({name:?},{id}),")?;
-        }
         res.flush()?;
         println!("cargo:rustc-link-arg={}", dest.display());
         if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {

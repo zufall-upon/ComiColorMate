@@ -5,7 +5,7 @@ use std::{
     process::{Child, Command, Stdio},
 };
 
-pub const MOTION_VERSION: &str = "v0.3.7";
+pub const MOTION_VERSION: &str = "v0.3.8";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Pack {
@@ -27,6 +27,10 @@ impl Pack {
                 std::fs::read_to_string(dir.join("installed-motion.txt")).is_ok_and(|s| s.trim() == MOTION_VERSION) && [
                     "runtime/python.exe",
                     "worker.py",
+                    "inference.py",
+                    "puppets.py",
+                    "effects.py",
+                    "dxgi.py",
                     "rtdetr/model-dml.onnx",
                     "animeseg/isnetis.onnx",
                     "koharu-layout/koharu-layout-highres-dml.onnx",

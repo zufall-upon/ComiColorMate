@@ -185,7 +185,7 @@ impl Session {
     fn launch(data: &Path, luid: u64, cancel: &str) -> Result<Self, String> {
         let home = data.join("qwen-motion");
         let exe = home.join("runtime/python.exe");
-        let script = data.join("runtime-0.1/motion-worker/worker.py");
+        let script = home.join("worker.py");
         if !exe.is_file() || !script.is_file() {
             return Err("ComiColorMate-data/qwen-motion にQwen実行ファイルがありません".into());
         }
@@ -221,7 +221,6 @@ impl Session {
             .arg("--cancel-event")
             .arg(cancel)
             .env("PYTHONIOENCODING", "utf-8")
-            .env("COMICOLORMATE_MOTION_HOME", &home)
             .current_dir(home)
             .creation_flags(CREATE_NO_WINDOW.0)
             .stdin(Stdio::piped())

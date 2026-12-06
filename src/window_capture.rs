@@ -140,19 +140,8 @@ fn read(
     if let Some(result) = source.next(view) {
         return result;
     }
-    match paint(bitmap, view, force) {
-        Ok(frame) => Ok(frame),
-        Err(error) => {
-            if error.kind() != std::io::ErrorKind::PermissionDenied
-                && source.try_wgc_after_paint_failure(view)
-            {
-                if let Some(result) = source.next(view) {
-                    return result;
-                }
-            }
-            Err(error.to_string())
-        }
-    }
+    // PrintWindow only after WGC failed for this window (see wgc::Source).
+    paint(bitmap, view, force).map_err(|error| error.to_string())
 }
 
 fn paint(

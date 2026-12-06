@@ -26,6 +26,11 @@ def main():
     from PIL import Image
     source, out = sys.stdin.buffer, sys.stdout.buffer
     detector = None
+    try:
+        # Loaded at once: the worker starts this process when a page arrives.
+        detector = LayoutDetector(HOME / "koharu-layout", int(sys.argv[1]))
+    except Exception as error:
+        log("Layout error: " + " ".join(str(error).split())[:300])
     while True:
         header = source.readline(64)
         if not header:

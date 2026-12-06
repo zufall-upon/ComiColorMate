@@ -349,13 +349,6 @@ pub fn mostly_overlaps(a: Area, b: Area) -> bool {
     u64::from(w) * u64::from(h) * 100 > smaller * 15
 }
 
-pub fn overlaps(a: Area, b: Area) -> bool {
-    a.x < b.x.saturating_add(b.w)
-        && b.x < a.x.saturating_add(a.w)
-        && a.y < b.y.saturating_add(b.h)
-        && b.y < a.y.saturating_add(a.h)
-}
-
 /// Repeat frequency choices: label, start offset between panels and rest
 /// between cycles, in milliseconds.
 pub const PACES: [(&str, u64, u64); 5] = [

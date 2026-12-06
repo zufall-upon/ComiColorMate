@@ -8,6 +8,16 @@ from worker import PageLetters
 
 
 class PageLettersTest(unittest.TestCase):
+    def test_a_failed_prewarm_still_allows_lettering_on_demand(self):
+        found = {0: [], 1: [], 2: []}
+        detect = Mock(return_value=found)
+        prewarm = Mock(side_effect=OSError("unavailable on first attempt"))
+        letters = PageLetters(detect, prewarm)
+        letters.submit(1, "page")
+        prewarm.assert_called_once_with()
+        detect.assert_not_called()
+        self.assertEqual(letters.wait(1, lambda: None), found)
+
     def test_only_the_requested_page_runs_the_detector(self):
         found = {0: [], 1: [], 2: []}
         detect = Mock(return_value=found)

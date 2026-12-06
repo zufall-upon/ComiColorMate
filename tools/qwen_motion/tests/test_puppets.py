@@ -5,7 +5,7 @@ import unittest
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from puppets import CELL, caption_mood, characters, expression, loose_figures, first_row, outside_bubbles, protection, reading_order, rig, scene_line
+from puppets import CELL, characters, expression, loose_figures, first_row, outside_bubbles, protection, reading_order, rig, scene_line
 
 
 class Puppets(unittest.TestCase):
@@ -65,15 +65,6 @@ class Expressions(unittest.TestCase):
         self.assertEqual(boxes, [(650, 300, 1000, 900)])  # body joined with the head above it
         self.assertEqual(loose_figures(panels, [(.9, (700, 300, 760, 360))], [], 1400, 1000), [(670, 288, 790, 450)])
         self.assertEqual(loose_figures(panels, [], [(.9, (650, 330, 700, 380))], 1400, 1000), [])  # too small
-
-    def test_caption_mood_needs_one_unnegated_mood(self):
-        self.assertEqual(caption_mood("A girl stands in front of a house, looking surprised."), "surprised")
-        self.assertEqual(caption_mood("A blonde girl is laughing with her mouth open."), "happy")
-        self.assertEqual(caption_mood("Two girls stand before a wall. One looks sad and cries."), "sad")
-        self.assertIsNone(caption_mood("One girl looks surprised, while the other looks sad."))
-        self.assertIsNone(caption_mood("A boy sits on a wall without a smile."))
-        self.assertIsNone(caption_mood("A girl doesn't look happy at all."))
-        self.assertIsNone(caption_mood("A girl in a sweater stands still."))
 
 
 class Layout(unittest.TestCase):

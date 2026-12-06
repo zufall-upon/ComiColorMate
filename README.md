@@ -2,7 +2,7 @@
 
 NeeView・Chrome・Edge・Firefoxで白黒漫画を開くと、元の明るさと線を生かした淡い色がつきます。Windows x64用のポータブルアプリです。着色は手元のPCで実行し、原本への書き込みはありません。
 
-**[Windows x64 ポータブル版 v0.3.7 をダウンロード](https://github.com/zufall-upon/ComiColorMate/releases/download/v0.3.7/ComiColorMate-v0.3.7-windows-x64.zip)** · **[GPUアニメ同梱版をダウンロード](https://github.com/zufall-upon/ComiColorMate/releases/download/v0.3.7/ComiColorMate-v0.3.7-windows-x64-motion.zip)**
+**[Windows x64 ポータブル版 v0.3.8 をダウンロード](https://github.com/zufall-upon/ComiColorMate/releases/download/v0.3.8/ComiColorMate-v0.3.8-windows-x64.zip)** · **[GPUアニメ同梱版をダウンロード](https://github.com/zufall-upon/ComiColorMate/releases/download/v0.3.8/ComiColorMate-v0.3.8-windows-x64-motion.zip)**
 
 標準のColorUNetを同梱しています。ZIPを展開すればオフラインで読めます。Sana Manga Coloringは希望する場合だけ後から追加できます。
 
@@ -76,7 +76,7 @@ NeeViewでColorUNetがカラー原稿の配色を取り込んでいる間、ウ�
 | 色が浮かぶ速さを選ぶ | 通知領域の犬アイコンを右クリックし、「フェード時間」で0.375秒か0.188秒を選ぶ。左にチェックがつき、次回起動にも引き継がれます |
 | アプリを終了 | 通知領域のアイコンを右クリックし「終了」を選ぶ |
 
-NeeView・Chrome・Edge・Firefoxでは、前面のウィンドウが描いた本文を直接取得します。この方式では、Windowsがキャプチャ中に表示するピンクの外枠は出ません。直接取得できない描画環境では、互換用のWindows Graphics Captureに切り替わり、Windowsの枠が表示されることがあります。
+NeeView・Chrome・Edge・FirefoxではWindows Graphics Captureを使い、前面のウィンドウの表示が変わったときに新しいフレームを取得します。Windowsの設定によってはキャプチャ枠が表示されます。キャプチャを開始できない環境ではPrintWindowに切り替えます。
 
 Chrome・Edge・Firefoxでは前面のウィンドウに表示された白黒の領域が着色の対象です。拡張機能は不要です。スクロールして画面が静止すると着色し直します。掲示板の濃い背景や黒いビューア枠がある場合、表示中の大きな白黒画像を1つ検出して、その範囲に着色します。元から色のある部分は原稿の色を使います。境界が判別できない場合は従来の本文範囲の推定を使います。ブラウザでは表示中の画面から配色を推定します。
 

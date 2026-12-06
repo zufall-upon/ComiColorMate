@@ -14,7 +14,7 @@ TOOLS = Path(__file__).resolve().parent
 SOURCE = TOOLS / "qwen_motion"
 PREFIX = "ComiColorMate-data/qwen-motion/"
 OLD_SCENES_SHA = "8acf0e59f28c4d00a28035d1e80e3660203125256329d08fe8180fc1ced4e98c"
-SCRIPTS = ("worker.py", "layout_worker.py", "inference.py", "puppets.py", "motions.py", "dxgi.py", "effects.py")
+SCRIPTS = ("worker.py", "layout_worker.py", "inference.py", "puppets.py", "dxgi.py", "effects.py")
 MODELS = {
     "koharu-layout/koharu-layout-highres-dml.onnx": "9c3c714d0a0419c2854bffdec3c72ded7ea9e27ed3c93c8a171588b8fa24877a",
     "koharu-layout/koharu-layout-highres-mask-head.onnx": "5a409979dbe1167f58a178f3bae77f9fac195c64b956938409161a59fd2b63ea",
