@@ -501,7 +501,7 @@ impl Processor {
             self.engine = None;
             self.device = job.device.clone();
         }
-        self.status = "原稿の色を表示中".into();
+        self.status = "原稿の色を表示中 / Showing the original colors".into();
         let Job {
             book,
             frame,
@@ -577,7 +577,7 @@ impl Processor {
                 if web {
                     preserve_web_pixels(&frame.rgb, &mut bytes);
                 }
-                self.status = "着色表示中（キャッシュ）".into();
+                self.status = "着色表示中 / Colored（キャッシュ / cache）".into();
                 crate::record(
                     &self.log,
                     &format!(
@@ -596,7 +596,7 @@ impl Processor {
         }
         if !mixed && !web {
             if let Some(result) = self.from_prefetched(job, frame) {
-                self.status = "着色表示中（先読み）".into();
+                self.status = "着色表示中 / Colored（先読み / prefetched）".into();
                 self.defer_store(book, &page, &result);
                 self.recent.lock().unwrap().put(memory_key, result.rgb.clone());
                 return Ok(Some(result));
@@ -643,7 +643,7 @@ impl Processor {
         }
         let device = self.model()?.device().to_owned();
         self.status = format!(
-            "着色表示中（{device}・{:.2}秒）",
+            "着色表示中 / Colored（{device}・{:.2}s）",
             start.elapsed().as_secs_f64()
         );
         crate::record(

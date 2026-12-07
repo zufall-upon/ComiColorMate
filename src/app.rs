@@ -51,7 +51,7 @@ impl FadeTime {
     }
 
     pub fn label(self) -> String {
-        format!("0.{:03}秒", self.millis())
+        format!("0.{ms:03}秒 / 0.{ms:03} s", ms = self.millis())
     }
 }
 
@@ -175,9 +175,9 @@ impl Reader {
         self.reference_fade = None;
         self.playback = None;
         self.platform.status(if self.color_enabled || self.qwen.adapter().is_some() {
-            "待機中（ページを確認中）"
+            "待機中 / Waiting（ページを確認中 / checking the page）"
         } else {
-            "着色・アニメーションは停止中"
+            "着色・アニメーションは停止中 / Color and animation are off"
         });
         self.candidate = None;
         self.worker.discard_unseen(self.generation);
@@ -190,7 +190,7 @@ impl Reader {
             return;
         }
         crate::record(&self.log, &msg);
-        self.platform.status(&format!("エラー：{msg}"));
+        self.platform.status(&format!("エラー / Error：{msg}"));
         self.platform.notify(&msg);
         self.last_err = Some((msg, now));
     }
@@ -257,11 +257,11 @@ impl Reader {
                 };
                 self.invalidate(&reason);
                 self.platform.status(if active {
-                    "待機中（リーダーを前面に）"
+                    "待機中 / Waiting（リーダーを前面に / bring a reader to the front）"
                 } else if self.paused {
-                    "一時停止中"
+                    "一時停止中 / Paused"
                 } else {
-                    "着色・アニメーションは停止中"
+                    "着色・アニメーションは停止中 / Color and animation are off"
                 });
                 self.platform.suspend_capture();
             }
@@ -362,7 +362,7 @@ impl Reader {
                         if changed {
                             self.invalidate(if redone { "repaint" } else { "frame" });
                             if info.blank {
-                                self.platform.status("待機中（白紙）");
+                                self.platform.status("待機中 / Waiting（白紙 / blank page）");
                             }
                             crate::record(
                                 &self.log,
@@ -437,7 +437,7 @@ impl Reader {
                         );
                         let choice = self.platform.device().clone();
                         self.platform
-                            .status(&format!("ページ処理中（{}）", choice.name));
+                            .status(&format!("ページ処理中 / Processing（{}）", choice.name));
                         let motion_enabled = motion_allowed
                             && (self.platform.motion_repeat() || self.last_motion_scene.is_none());
                         let frame = Arc::new(frame);
@@ -574,7 +574,7 @@ impl Reader {
                         if active {
                             self.reference_fade = None;
                             match self.platform.show_reference_border(&v) {
-                                Ok(()) => self.platform.status("カラー原稿の配色を取り込み中"),
+                                Ok(()) => self.platform.status("カラー原稿の配色を取り込み中 / Learning colors from a color page"),
                                 Err(e) => crate::record(&self.log, &e),
                             }
                         } else {
@@ -663,7 +663,7 @@ impl Reader {
                     match self.platform.present_original_region(&v, c.area.x, c.area.y, &frame) {
                         Ok(()) => {
                             c.motion_after = Some(Instant::now());
-                            self.platform.status("原稿の色でアニメーション");
+                            self.platform.status("原稿の色でアニメーション / Animating the original page");
                             crate::record(&self.log, &format!("present original gen={} motion", self.generation));
                         }
                         Err(e) => self.error(e, now),
@@ -872,11 +872,11 @@ impl Reader {
             }
             let info = if ended && ready {
                 match pack {
-                    Pack::Motion => "導入完了。「推論デバイス」でGPUを選び、「アニメーション」をオンにしてください。",
-                    Pack::Sana => "導入完了。「着色モデル」→「Sana Manga Coloring」→「このモデルを使う」で選べます。",
+                    Pack::Motion => "導入完了。「推論デバイス」でGPUを選び、「アニメーション」をオンにしてください。 / Installed. Choose a GPU in Inference device, then turn on Animation.",
+                    Pack::Sana => "導入完了。「着色モデル」→「Sana Manga Coloring」→「このモデルを使う」で選べます。 / Installed. Choose Coloring model > Sana Manga Coloring > Use this model.",
                 }
             } else {
-                "導入できませんでした。空き容量と通信を確認して再度お試しください。詳細は ComiColorMate-data/model-install.log にあります。"
+                "導入できませんでした。空き容量と通信を確認して再度お試しください。 / Installation failed. Check free space and the connection, then try again. (ComiColorMate-data/model-install.log)"
             };
             self.platform.notify(info);
             self.platform.status(info);
@@ -889,13 +889,13 @@ impl Reader {
                     self.installer = Some((pack, child));
                     self.platform.set_installing(Some(pack));
                     let info = format!(
-                        "{}を取得・展開中です。完了するとお知らせします。",
+                        "取得・展開中 / Downloading：{}。完了するとお知らせします。 / You will be notified when it is done.",
                         pack.label()
                     );
                     self.platform.notify(&info);
                     self.platform.status(&info);
                 }
-                Err(e) => self.error(format!("{}の導入：{e}", pack.label()), Instant::now()),
+                Err(e) => self.error(format!("導入 / Install（{}）：{e}", pack.label()), Instant::now()),
             }
         }
     }
@@ -1021,7 +1021,7 @@ impl Reader {
                 self.paused = paused;
                 crate::record(&self.log, if paused { "一時停止" } else { "再開" });
                 if paused {
-                    self.platform.status("一時停止中");
+                    self.platform.status("一時停止中 / Paused");
                 } else {
                     self.next_capture = Instant::now();
                 }
@@ -1040,9 +1040,9 @@ impl Reader {
                     match self.profiles.save(&self.settings, modes) {
                         Ok(()) => {
                             self.apply_modes(modes);
-                            let status = format!("着色 {} / アニメーション {}",
-                                if modes.color { "オン" } else { "オフ" },
-                                if modes.motion { "オン" } else { "オフ" });
+                            let status = format!("着色 / Color：{}　アニメーション / Animation：{}",
+                                if modes.color { "オン / On" } else { "オフ / Off" },
+                                if modes.motion { "オン / On" } else { "オフ / Off" });
                             self.platform.notify(&status);
                             crate::record(&self.log, &status);
                         }
@@ -1321,7 +1321,7 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         last_err: None,
     };
     app.platform
-        .notify("NeeViewや対応ブラウザを前面にすると、作品ごとの設定で着色やアニメーションを表示します。");
+        .notify("NeeViewや対応ブラウザを前面にすると、作品ごとの設定で着色やアニメーションを表示します。 / Bring NeeView or a supported browser to the front to color and animate it with each book's settings.");
     app.run();
     Ok(())
 }

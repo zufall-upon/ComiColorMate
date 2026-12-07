@@ -18,7 +18,7 @@ $null = [IO.Directory]::CreateDirectory($OutputDirectory)
 $destination = Join-Path $OutputDirectory "ComiColorMate-v$ReleaseVersion-windows-x64.zip"
 $temp = "$destination.$([guid]::NewGuid().ToString('N')).tmp"
 $files = [ordered]@{'ComiColorMate.exe' = $exe.FullName}
-foreach ($relative in @('README.md', 'LICENSE', 'Install-Motion.cmd', 'tools/install-motion.ps1', 'tools/motion-release.json', 'tools/install-sana.ps1', 'tools/sana-directml.json', 'tools/sana-NOTICE.txt', 'third-party/Rust-NOTICES.txt')) {
+foreach ($relative in @('README.md', 'docs/details-ja.md', 'LICENSE', 'Install-Motion.cmd', 'tools/install-motion.ps1', 'tools/motion-release.json', 'tools/install-sana.ps1', 'tools/sana-directml.json', 'tools/sana-NOTICE.txt', 'third-party/Rust-NOTICES.txt')) {
     $files[$relative] = Join-Path $root $relative
 }
 foreach ($name in @('ComiColorMate-On.nvjs', 'ComiColorMate-Off.nvjs', 'ComiColorMate-Toggle.nvjs', 'ComiColorMate-Quit.nvjs', 'OnPageChanged.nvjs', 'README.txt')) {

@@ -352,12 +352,12 @@ pub fn mostly_overlaps(a: Area, b: Area) -> bool {
 /// Repeat frequency choices: label, start offset between panels and rest
 /// between cycles, in milliseconds.
 pub const PACES: [(&str, u64, u64); 5] = [
-    ("控えめ", 350, 4000),
-    ("ふつう", 350, 1500),
-    ("多め", 180, 400),
-    ("たくさん", 60, 0),
+    ("控えめ / Low", 350, 4000),
+    ("ふつう / Normal", 350, 1500),
+    ("多め / High", 180, 400),
+    ("たくさん / Very high", 60, 0),
     // Every panel loops on its own (Cue::loop_period); all start together.
-    ("常に", 250, 0),
+    ("常に / Always", 250, 0),
 ];
 pub const CONTINUOUS_PACE: u8 = 4;
 pub const DEFAULT_PACE: u8 = 2;
@@ -365,7 +365,7 @@ pub const DEFAULT_PACE: u8 = 2;
 /// Motion size choices: label and the largest character scale in percent.
 /// Motion grows with the face (100% for a 70-pixel face); close-ups reach
 /// the limit, so it sets how far a panel-filling face moves.
-pub const SIZES: [(&str, u32); 3] = [("控えめ", 160), ("ふつう", 250), ("大きめ", 400)];
+pub const SIZES: [(&str, u32); 3] = [("控えめ / Small", 160), ("ふつう / Normal", 250), ("大きめ / Large", 400)];
 pub const DEFAULT_SIZE: u8 = 1;
 static SIZE_LIMIT: AtomicU32 = AtomicU32::new(250);
 

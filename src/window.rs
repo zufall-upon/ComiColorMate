@@ -777,7 +777,7 @@ fn tray_menu(state: &TrayState) -> Handle {
                 menu,
                 checked(COLOR_ENABLED),
                 TOGGLE,
-                utf16("自動着色\tCtrl+Alt+C").as_ptr(),
+                utf16("自動着色 / Auto color\tCtrl+Alt+C").as_ptr(),
             );
             let gpu_selected = state.motion_gpu_selected();
             let motion_flags = if !gpu_selected {
@@ -789,15 +789,15 @@ fn tray_menu(state: &TrayState) -> Handle {
             };
             if state.has_motion {
                 AppendMenuW(menu, motion_flags, MOTION, utf16(if gpu_selected {
-                    "アニメーション（選択したGPU）"
+                    "アニメーション / Animation（選択したGPU / selected GPU）"
                 } else {
-                    "アニメーション（GPUを選択）"
+                    "アニメーション / Animation（GPUを選択 / choose a GPU）"
                 }).as_ptr());
             } else {
                 let label = if state.installing == Some(crate::installer::Pack::Motion) {
-                    "アニメーション用モデルを導入中…"
+                    "アニメーション用モデルを導入中… / Installing the animation model…"
                 } else {
-                    "アニメーション用モデルをダウンロード（2.59 GB・GPU用）"
+                    "アニメーション用モデルをダウンロード / Download the animation model（1.12 GB・GPU）"
                 };
                 AppendMenuW(menu, u32::from(state.installing.is_some()), INSTALL_MOTION, utf16(label).as_ptr());
             }
@@ -807,7 +807,7 @@ fn tray_menu(state: &TrayState) -> Handle {
                 menu,
                 checked(TARGET_SELECTED),
                 GENERIC,
-                utf16("直前のウィンドウのアプリを対象にする").as_ptr(),
+                utf16("直前のウィンドウのアプリを対象にする / Follow the previous window's app").as_ptr(),
             );
             AppendMenuW(menu, 0x800, 0, null());
             let devices = CreatePopupMenu();
@@ -821,7 +821,7 @@ fn tray_menu(state: &TrayState) -> Handle {
                         utf16(&device.name.replace('&', "&&")).as_ptr(),
                     );
                 }
-                AppendMenuW(menu, 0x10, devices as usize, utf16("推論デバイス").as_ptr());
+                AppendMenuW(menu, 0x10, devices as usize, utf16("推論デバイス / Inference device").as_ptr());
             }
             let models = CreatePopupMenu();
             if models != 0 {
@@ -833,9 +833,9 @@ fn tray_menu(state: &TrayState) -> Handle {
                                 u32::from(state.installing.is_some()),
                                 INSTALL_SANA,
                                 utf16(if state.installing == Some(crate::installer::Pack::Sana) {
-                                    "Sana Manga Coloring を導入中…"
+                                    "Sana Manga Coloring を導入中… / Installing…"
                                 } else {
-                                    "Sana Manga Coloring をダウンロード（2.7 GB）"
+                                    "Sana Manga Coloring をダウンロード / Download（2.7 GB）"
                                 }).as_ptr(),
                             );
                             continue;
@@ -849,7 +849,7 @@ fn tray_menu(state: &TrayState) -> Handle {
                             sana,
                             checked,
                             MODEL_FIRST + i,
-                            utf16("このモデルを使う").as_ptr(),
+                            utf16("このモデルを使う / Use this model").as_ptr(),
                         );
                         AppendMenuW(sana, 0x800, 0, null());
                         for (field, (name, options)) in
@@ -888,7 +888,7 @@ fn tray_menu(state: &TrayState) -> Handle {
                     }
                     let missing = *m == Model::Int8 && !state.has_int8;
                     let name = if missing {
-                        format!("{}（未導入）", m.name())
+                        format!("{}（未導入 / not installed）", m.name())
                     } else {
                         m.name().into()
                     };
@@ -901,7 +901,7 @@ fn tray_menu(state: &TrayState) -> Handle {
                     };
                     AppendMenuW(models, flags, MODEL_FIRST + i, utf16(&name).as_ptr());
                 }
-                AppendMenuW(menu, 0x10, models as usize, utf16("着色モデル").as_ptr());
+                AppendMenuW(menu, 0x10, models as usize, utf16("着色モデル / Coloring model").as_ptr());
             }
             let fades = CreatePopupMenu();
             if fades != 0 {
@@ -909,7 +909,7 @@ fn tray_menu(state: &TrayState) -> Handle {
                     let flags = if state.fade == fade { MF_CHECKED } else { 0 };
                     AppendMenuW(fades, flags, FADE_FIRST + i, utf16(&fade.label()).as_ptr());
                 }
-                AppendMenuW(menu, 0x10, fades as usize, utf16("フェード時間").as_ptr());
+                AppendMenuW(menu, 0x10, fades as usize, utf16("フェード時間 / Fade time").as_ptr());
             }
             let strengths = CreatePopupMenu();
             if strengths != 0 {
@@ -921,13 +921,13 @@ fn tray_menu(state: &TrayState) -> Handle {
                         utf16(&format!("{v}%")).as_ptr(),
                     );
                 }
-                AppendMenuW(menu, 0x10, strengths as usize, utf16("着色の濃さ").as_ptr());
+                AppendMenuW(menu, 0x10, strengths as usize, utf16("着色の濃さ / Color strength").as_ptr());
             }
             AppendMenuW(
                 menu,
                 if state.web { MF_CHECKED } else { 0 },
                 WEB,
-                utf16("ブラウザでも着色・アニメーション").as_ptr(),
+                utf16("ブラウザでも着色・アニメーション / Also color and animate browsers").as_ptr(),
             );
             AppendMenuW(
                 menu,
@@ -938,7 +938,7 @@ fn tray_menu(state: &TrayState) -> Handle {
                         1
                     }),
                 MOTION_REPEAT,
-                utf16("Qwenの動きをリピート").as_ptr(),
+                utf16("Qwenの動きをリピート / Repeat Qwen motion").as_ptr(),
             );
             let paces = CreatePopupMenu();
             for (i, (label, ..)) in crate::panel_motion::PACES.iter().enumerate() {
@@ -953,7 +953,7 @@ fn tray_menu(state: &TrayState) -> Handle {
                     1
                 }),
                 paces as usize,
-                utf16("繰り返し頻度").as_ptr(),
+                utf16("繰り返し頻度 / Repeat pace").as_ptr(),
             );
             let sizes = CreatePopupMenu();
             for (i, (label, _)) in crate::panel_motion::SIZES.iter().enumerate() {
@@ -964,9 +964,9 @@ fn tray_menu(state: &TrayState) -> Handle {
                 menu,
                 0x10 | (if gpu_selected && state.motion_enabled { 0 } else { 1 }),
                 sizes as usize,
-                utf16("動きの大きさ").as_ptr(),
+                utf16("動きの大きさ / Motion size").as_ptr(),
             );
-            AppendMenuW(menu, 0, QUIT, utf16("終了").as_ptr());
+            AppendMenuW(menu, 0, QUIT, utf16("終了 / Exit").as_ptr());
         }
         menu
     }
@@ -1156,7 +1156,7 @@ impl Platform {
                 flags: COLOR_ENABLED,
                 devices,
                 selected,
-                status: "待機中（リーダーを前面に）".into(),
+                status: "待機中 / Waiting（リーダーを前面に / bring a reader to the front）".into(),
             }),
             tray,
             overlay,
@@ -1239,7 +1239,7 @@ impl Platform {
         let mut data = self.icon();
         data.flags = 2 | 4; // NIF_ICON | NIF_TIP
         data.icon = self.tray_image();
-        write_wide(&mut data.tip, &format!("{} ｜ 左クリックで着色切替・右クリックで設定", self.tray_name()));
+        write_wide(&mut data.tip, &format!("{} ｜ 左クリック：着色切替 / Left-click: color on/off　右クリック：設定 / Right-click: settings", self.tray_name()));
         unsafe {
             Shell_NotifyIconW(1, &mut data);
         }
@@ -1253,7 +1253,7 @@ impl Platform {
     }
     fn tray_name(&self) -> String {
         match &self.only_exe {
-            Some(exe) => format!("ComiColorMate（{exe} 専用）"),
+            Some(exe) => format!("ComiColorMate（{exe} 専用 / only）"),
             None => "ComiColorMate".into(),
         }
     }
@@ -1347,7 +1347,7 @@ impl Platform {
         data.flags = 1 | 2 | 4;
         data.callback = WM_TRAY;
         data.icon = self.tray_image();
-        write_wide(&mut data.tip, &format!("{} ｜ 左クリックで着色切替・右クリックで設定", self.tray_name()));
+        write_wide(&mut data.tip, &format!("{} ｜ 左クリック：着色切替 / Left-click: color on/off　右クリック：設定 / Right-click: settings", self.tray_name()));
         unsafe {
             Shell_NotifyIconW(0, &mut data);
         }

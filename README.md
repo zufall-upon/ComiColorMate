@@ -1,198 +1,80 @@
 # ComiColorMate — 読んでいる漫画のコマをAIで動かすWindowsアプリ
 
-ComiColorMateは、漫画ビューアの **NeeView** や **Chrome・Edge・Firefox** で漫画を読みながら、コマの中の人物の顔や体、擬音に動きを付けるWindows x64用ポータブルアプリです。白黒漫画の自動着色にも対応します。AIの処理は自分のPCで行い、元の漫画には手を加えません。
+[日本語](#日本語) | [English](#english)
 
-![NeeViewで白黒の4コマ漫画を読んでいるときに、コマの中の人物が動く実画面](docs/animation-original.gif)
+![オリジナル漫画『鉢植えの新入り』をNeeViewで開いたときのアニメーション / Animation of the original manga "The New Arrival in a Pot" in NeeView](docs/animation-demo.gif)
 
-上のGIFは、自作漫画『鉢植えの新入り』を**着色オフ・アニメオン**で開いた実画面です。着色と動きは作品ごとに選べます。
+**Windows x64 ポータブル版 / Portable downloads · v0.3.13**
 
-ComiColorMate adds local AI manga animation and black-and-white manga colorization to NeeView and web manga in Chrome, Edge, and Firefox on Windows.
+- [通常版（着色） / Standard · 141 MB](https://github.com/zufall-upon/ComiColorMate/releases/download/v0.3.13/ComiColorMate-v0.3.13-windows-x64.zip)
+- [GPUアニメ同梱版 / GPU animation + coloring · 1.12 GB](https://github.com/zufall-upon/ComiColorMate/releases/download/v0.3.13/ComiColorMate-v0.3.13-windows-x64-motion.zip)
 
-## ダウンロード
 
-| やりたいこと | Windows x64 ポータブル版 v0.3.12 |
-| --- | --- |
-| コマの人物や擬音を動かす。自動着色も使う | [GPUアニメ同梱版をダウンロード（約1.12 GB）](https://github.com/zufall-upon/ComiColorMate/releases/download/v0.3.12/ComiColorMate-v0.3.12-windows-x64-motion.zip) |
-| 白黒漫画を着色する。CPUから試したい | [通常版をダウンロード（約141 MB）](https://github.com/zufall-upon/ComiColorMate/releases/download/v0.3.12/ComiColorMate-v0.3.12-windows-x64.zip) |
+## 日本語
 
-どちらも標準の着色モデルを同梱しています。通常版からも、後でトレイのメニューからGPUアニメを追加できます。旧版の設定やキャッシュを引き継ぐ方法は「GPUでコマを動かす」にあります。[v0.3.12の変更点](https://github.com/zufall-upon/ComiColorMate/releases/tag/v0.3.12)
+NeeView・Chrome・Edge・Firefoxで開いた白黒漫画に、元の線と明るさを生かした淡い色をつけ、コマの人物や擬音を動かします。Windows x64用のポータブルアプリです。処理はすべて手元のPCで行い、原本は書き換えません。
 
-[はじめての設定](#初めて使うとき) · [NeeViewで先読み](#neeviewで次のページを先読みする) · [着色の作例](#着色の例) · [モデルと保存場所](#推論と保存場所)
+### 使い方
 
-## 初めて使うとき
+1. ZIPを展開して `ComiColorMate.exe` を起動します。通知領域に犬のアイコンが出ます。
+2. NeeViewか対応ブラウザで白黒ページを開くと色がつきます。標準の着色モデルは同梱済みで、オフラインで使えます。
+3. コマを動かすには、通常版ではアイコンを右クリックして「アニメーション用モデルをダウンロード」を選びます（約1.12 GB、導入時に約3 GBの空きが必要）。GPUアニメ同梱版ではこのダウンロードを省けます。「推論デバイス」でGPUを選び、「アニメーション」をオンにします。
 
-1. ZIPを「すべて展開」して、中の `ComiColorMate.exe` をダブルクリックします。初回はexeの隣に標準モデルと実行用ファイル（約152 MiB）が展開され、通知領域に犬のアイコンが出ます。[画像付きの操作案内](はじめに.html)
-2. NeeViewで漫画を開くか、対応ブラウザでWeb漫画を表示し、読みたいページを手前にします。白黒ページが静止すると着色が始まります。ページをめくると前の色は消えます。
-3. 動きを使うには、犬アイコンを右クリックして「推論デバイス」でGPUを選び、「アニメーション」をオンにします。通常版では先に「アニメーション用モデルをダウンロード」を選んでください（約1.12 GB、導入時に約3 GBの空きが必要）。
+着色とアニメーションのオン・オフは作品ごとに保存されます。
 
-## 白黒のままアニメだけを見る
-
-読みたい作品を前面にし、犬のトレイアイコンを右クリックします。**「推論デバイス」でGPUを選ぶ →「アニメーション（選択したGPU）」をオン →「自動着色」をオフ**にすると、原画のまま人物や擬音が動きます。ブラウザで原画を動かすときは「ブラウザでも着色・アニメーション」もオンにします。カラーイラストにも使えます。アニメを初めて使う場合は、「初めて使うとき」の手順で追加パックを導入してください。
-
-着色とアニメのチェックは、NeeViewでは作品名ごと、ブラウザではページ番号を除いたタイトルごとに保存します。着色だけ・アニメだけ・両方オン・両方オフを選べます。ページをめくるたびに設定する必要はなく、再起動後も同じ作品を開くと復元します。同じ表示タイトルの作品は設定を共有します。
-
-ほかのビューアでも、GPUアニメーションが有効なときは前面のウィンドウにある大きな画像をローカルで調べ、コマや人物を検出すると対象にします。トレイの「直前のウィンドウのアプリを対象にする」から、対象にするアプリを記憶できます。
-
-## GPUでコマを動かす
-
-![オリジナル漫画『鉢植えの新入り』をNeeViewで開いたときのアニメーション](docs/animation-demo.gif)
-
-GIFは『鉢植えの新入り』の下段を実画面から切り出したものです。Radeon RX 6950 XT・GPU準備後にこの4コマを開くと、約1.2秒で最初の人物の動きが画面に現れ、3コマに動きがつきました。解析と保存は約23秒、アプリを起動し直してからの読み返しは約1.1秒でした。別の画面をGPUが解析している途中で戻った試行では、元のページが確定してから再生まで約4.7秒かかりました。初回のGPU準備、コマ数、絵柄によっても待ち時間は変わります。
-
-1. GPUアニメ同梱版を展開するか、通常版のトレイから追加パックを導入します。アニメ用ファイルは展開後約1.22 GBです。
-2. 「推論デバイス」でGPUを選び、「アニメーション（選択したGPU）」にチェックを入れます。
-3. NeeViewで白黒漫画を開きます。人物を検出したコマから動き始め、顔の表情や擬音の動きが順に加わります。動きの手がかりが見つからないコマは静止します。小さな顔や複雑なコマでは見落としや誤認があります。
-
-擬音の解析に使う子プロセスのメモリ上限は、PCの物理メモリの20%です。上限に達したページでは、人物の動きを続けて擬音の解析を省きます。今回のAMD環境（64 GB）では擬音の解析に約3.5～3.7 GiBを使いました。18 GB未満では擬音アニメを利用できない目安です。NVIDIA・IntelのGPU、メモリ16～32 GBのPCは実機未検証です。
-
-初めて開いた画面では、グレーのゲージが左上から枠を時計回りに進みます。完成した動きはSQLiteに可逆圧縮して保存します。全作品合計で4 GBを超えると、最後に読んだ時期の古い画面から整理します。着色オン・オフどちらでも同じ画面の動きを再利用します。読み返すときは保存した動きを再生します。ページをめくると前の動きは消えます。
-
-見開きは右ページから左ページへ、各ページでは同じ段の右から左へ順に動きます。トレイの「動きの大きさ」で「控えめ」「ふつう」「大きめ」を選べます。初期設定は「ふつう」です。「繰り返し頻度」で再生間隔も変えられます。「常に」では、読む順に動き始めた各コマが個別に繰り返します。「動きをリピート」を外すと一度だけ再生します。
-
-擬音の検出には1296×1296のGPUモデル、顔の表情にはWD SwinV2 Tagger v3を使います。表情モデルはパックに含まれます。[表情モデルの配布元](https://huggingface.co/SmilingWolf/wd-swinv2-tagger-v3)
-
-オフラインで新規導入する場合は、GPUアニメ同梱版を展開して、その中のexeを起動してください。旧版から設定やキャッシュを引き継ぐ場合は、トレイから終了し、通常版を今のフォルダーに上書き展開します。アニメ同梱ZIPもexeの隣に置いて `Install-Motion.cmd` を実行すると、ダウンロードを省いて更新できます。インストーラーは旧パックを `ComiColorMate-data/qwen-motion-backup-…` に退避します。動作確認後、空き容量が必要ならこのバックアップを削除できます。
-
-## NeeViewから一時停止・再開する
-
-漫画を一瞬だけ原画に戻したいときは、NeeViewの**「ComiColorMate 一時停止／再開」**を使います。もう一度押すと、その作品で使っていた着色・アニメに戻ります。たとえば「着色オフ・アニメオン」の作品なら、再開するのはアニメだけです。
-
-1. ポータブルZIPを展開し、NeeViewの設定でスクリプトを有効にします。
-2. NeeViewの「スクリプト フォルダーを開く」で開いた場所に、ZIP内の `neeview-scripts` から `ComiColorMate-*.nvjs` の4本 をコピーします。
-3. コピーした各ファイルの `var exe` に、展開したexeの場所を書きます。例は `var exe = "C:/Tools/ComiColorMate/ComiColorMate.exe"` です。
-4. NeeViewのコマンド一覧で「ComiColorMate 一時停止／再開」をキー、右クリックメニュー、またはマウスジェスチャーに割り当てます。「再開」「一時停止」「終了」も個別に割り当てられます。[右クリックメニューの設定手順](neeview-scripts/README.txt)
-
-ComiColorMateを先に起動しておく必要はありません。未起動の状態でNeeViewから「再開」または「一時停止／再開」を実行すると、**NeeView専用モード**で起動します。その回は別のウィンドウにフォーカスを移してもNeeViewを対象にし、呼び出したNeeViewを閉じると一緒に終了します。すでに起動中なら、そのアプリに操作が届きます。
-
-<details>
-<summary>コマンドで操作する</summary>
-
-たとえば `ComiColorMate.exe --command=color-toggle` で、表示中の作品の着色だけを切り替えられます。
-
-| `--command=` に続ける値 | 起動中の動作 | 未起動のとき |
-| --- | --- | --- |
-| `on` / `off` / `toggle` | 全体を再開／一時停止／その切り替え。作品ごとの設定は保持 | `on` と `toggle` は起動して再開。`off` は終了コード `2` |
-| `color-on` / `color-off` / `color-toggle` | その作品の着色だけをオン／オフ／切り替えて保存 | `color-on` と `color-toggle` は起動して着色をオン。`color-off` は `2` |
-| `motion-on` / `motion-off` / `motion-toggle` | その作品のアニメだけをオン／オフ／切り替えて保存 | `motion-on` と `motion-toggle` は起動してアニメをオン。`motion-off` は `2` |
-| `pages` | ページ一覧を通知（先読み用イベントが自動実行） | 起動せず `2` |
-| `quit` | ComiColorMateを終了 | 起動せず `2` |
-
-終了コードは `0` がコマンド送信成功、`2` が送信先なし、または起動・送信失敗、`3` が未知のコマンドです。アニメの再生にはGPUアニメパックとGPUの選択が必要です。
-
-</details>
-
-## NeeViewで次のページを先読みする
-
-vNeeViewのページ切り替えイベントからCLIの `--command=pages` にページ一覧を渡せます。現在の画面が約2秒静止し、着色とアニメの処理が空いたら、次の**2画面分**を1ページずつ先に着色します。単ページなら最大2ページ、2ページ見開きなら最大4ページです。ページをめくったとき、表示と一致する結果があれば、その色を使います。
-
-1. NeeViewでスクリプトを有効にし、ZIPの `neeview-scripts/OnPageChanged.nvjs` をNeeViewのスクリプトフォルダーに置きます。
-2. スクリプト内の `var exe` を、展開した `ComiColorMate.exe` の場所に合わせます。キーへの割り当ては不要です。すでに同名のスクリプトを使っている場合は、既存の処理に追記する方法があります。[スクリプトの設定手順](neeview-scripts/README.txt)
-
-**v0.3.11からの更新**　NeeView 40.8では、先読み用スクリプトが本の先頭を繰り返し選ぶことがありました。先読みを設定済みなら、下のスクリプト1本で修正できます。NeeViewの設定にあるスクリプトフォルダーで、現在のファイルの `var exe` の行を控え、新しいファイルに同じパスを設定してください。既存のページ変更イベントから別名で読み込んでいる場合は、読み込み先のファイルを更新します。[修正版 OnPageChanged.nvjs をダウンロード](https://github.com/zufall-upon/ComiColorMate/releases/download/v0.3.12/OnPageChanged.nvjs)
-
-対象は画像フォルダー・ZIP・CBZ内のJPEG・PNG・WebPです。着色オフや一時停止中、Sana使用中は先読みを休みます。カラー・白紙・横長の見開き画像は対象外です。RAR・7zや拡大表示などで先読み結果を使えないときは、従来どおり表示中の画面から処理します。ページ通知だけでComiColorMateが自動起動することはありません。
-
-## 着色の例
-
-### オリジナル漫画『鉢植えの新入り』
-
-![花屋の店員と植木鉢の子猫。左は着色オフ、右は標準のColorUNetで濃さ80%を選んだ同じページの実画面](docs/flower-shop-80.jpg)
-
-花屋の店先を描いた4コマです。Chromeで同じページを開き、トレイで「着色の濃さ」を80%にして撮影しました。表紙を参照せず、標準のColorUNetが葉や子猫、人物の肌の色を推定しています。白黒原稿はこの作例用にAIで生成しました。[v0.1での45%表示を見る](docs/flower-shop-comparison.jpg) · [白黒原稿を開く（PNG）](docs/flower-shop-page.png)
-
-### 葛飾北斎『北斎漫画』
-
-![葛飾北斎の描いた旅人と馬。左は着色オフ、右は標準モデルの着色を45%重ねた画面](docs/hokusai-comparison.jpg)
-
-葛飾北斎『北斎漫画』初編の一図を白黒で表示し、同じ画面で着色を切り替えました。右は表紙の参照なしで標準モデルが推定した色です。原画像はメトロポリタン美術館のオープンアクセス資料です（CC0、Rogers Fund, 1931、JIB81.1）。[作品と原画像](https://www.metmuseum.org/art/collection/search/57679) · [画像の利用条件](https://www.metmuseum.org/about-the-met/policies-and-documents/open-access)
-
-## トレイの操作とブラウザでの読み方
-
-推論またはキャッシュの読み出しが終わると、選んだフェード時間（初期設定は0.375秒）をかけて、選んだ濃さまで色が浮かびます。ページをめくると前の色が消えます。トレイの右クリックメニューでは、有効な項目の左にチェックがつきます。
-
-NeeViewでColorUNetがカラー原稿の配色を取り込んでいる間、ウィンドウの縁にグレーにわずかな明暗をつけた細い枠が出ます。保存が終わると枠がすっと消えます。すでに記憶した同じ配色を使うときや、配色参照を使わないSanaでは表示されません。
+### 主な操作
 
 | 操作 | 方法 |
 | --- | --- |
-| 着色を一時停止・再開 | `Ctrl + Alt + C` または通知領域のアイコンを左クリック |
-| 別のビューアを対象にする・解除する | 対象のウィンドウを手前にして `Ctrl + Alt + Shift + C`。同じ操作で解除 |
-| トレイから別のビューアを指定 | ビューアを一度手前にしてから、通知領域のアイコンを右クリックし「直前のウィンドウのアプリを対象にする」を選ぶ。もう一度選ぶと解除 |
-| 推論に使うCPU・GPUを選択 | 通知領域のアイコンを右クリックし「推論デバイス」を開く。チェックが現在の設定。選択は次回起動にも引き継がれます |
-| ブラウザを対象にする | トレイの「ブラウザでも着色・アニメーション」。初期設定はオンです。オフにするとブラウザの自動検出による着色と動きを両方停止します。手動で指定したウィンドウは対象にできます |
-| 着色モデルを選ぶ | トレイの「着色モデル」を開きます。左のチェックが現在のモデルで、次回起動にも引き継がれます |
-| 着色の濃さを変える | 「着色の濃さ」から45%（初期値）・80%・100%を選びます。選択を記憶し、キャッシュにある同じページでも濃さを変えられます |
-| 色が浮かぶ速さを選ぶ | 通知領域の犬アイコンを右クリックし、「フェード時間」で0.375秒か0.188秒を選ぶ。左にチェックがつき、次回起動にも引き継がれます |
-| アプリを終了 | 通知領域のアイコンを右クリックし「終了」を選ぶ |
+| 着色のオン・オフ | `Ctrl + Alt + C`、またはアイコンを左クリック |
+| 設定（モデル・GPU・濃さ・動きなど） | アイコンを右クリック |
+| 別のビューアを対象にする・解除する | そのウィンドウを手前にして `Ctrl + Alt + Shift + C` |
+| 終了 | アイコンを右クリックして「終了」 |
 
-NeeView・Chrome・Edge・FirefoxではWindows Graphics Captureを使い、前面のウィンドウの表示が変わったときに新しいフレームを取得します。Windowsの設定によってはキャプチャ枠が表示されます。キャプチャを開始できない環境ではPrintWindowに切り替えます。
+NeeViewのスクリプトから起動・一時停止したり、次のページを先読みしたりできます。[NeeViewスクリプトの設定手順](neeview-scripts/README.txt) · [着色の先読み](docs/details-ja.md#neeviewで次のページを先読みする)
 
-Chrome・Edge・Firefoxでは前面のウィンドウに表示された白黒の領域が着色の対象です。拡張機能は不要です。スクロールして画面が静止すると着色し直します。掲示板の濃い背景や黒いビューア枠がある場合、表示中の大きな白黒画像を1つ検出して、その範囲に着色します。元から色のある部分は原稿の色を使います。境界が判別できない場合は従来の本文範囲の推定を使います。ブラウザでは表示中の画面から配色を推定します。
+追加の着色モデル（Sana Manga Coloring）、表紙の色の参照、保存場所、自己診断、ビルド方法は [詳しい説明](docs/details-ja.md) にあります。
 
-## 表紙を開かずに色を参照する
+## English
 
-NeeView 46のイベントスクリプトを一度設定すると、作品の途中から読み始めても、ComiColorMateが本の保存場所からカラー表紙を探せます。通常の画面着色はEXEを起動するだけで使えます。
+ComiColorMate adds soft colors to black-and-white manga in NeeView, Chrome, Edge and Firefox while keeping the original lines and shading, and it animates characters and sound effects in the panels. It is a portable app for Windows x64. Everything runs on your PC, and your files are never changed.
 
-1. NeeViewの設定で「スクリプト」→「スクリプトを使用する」を有効にし、「スクリプト フォルダーの場所」を開きます。
-2. 初回起動時に展開された `ComiColorMate-data\runtime-0.1\neeview\OnBookLoaded.nvjs` をそのフォルダーにコピーします。すでに同名のイベントを使っている場合は、同梱ファイルを `ComiColorMateBook.nvjs` に改名してコピーし、既存の `OnBookLoaded.nvjs` の末尾に `include("ComiColorMateBook.nvjs");` を追記します。
-3. NeeViewで本を開き直します。対象はZIP・CBZ・画像フォルダーです。JPEG・PNG・WebPのうち、`cover` や `表紙` を含む候補、続いて先頭付近の画像を調べ、色のあるものを採用します。
+### Getting started
 
-スクリプトは本を開いた時だけWindows PowerShellを使い、作品パスを一時フォルダー内の小さなファイルに渡します。画面から取り込んだカラー原稿も参照に使います。表紙と登場人物の色の対応はモデルの推定です。表紙情報が得られない本では、白黒画像だけで色を推定します。 [NeeView 46のスクリプトマニュアル](https://neelabo.github.io/NeeView/ja-jp/script-manual.html)
+1. Extract the ZIP and run `ComiColorMate.exe`. A dog icon appears in the notification area.
+2. Open a black-and-white page in NeeView or a supported browser to color it. The default coloring model is built in and works offline.
+3. To animate panels with the standard edition, right-click the tray icon and choose "Download the animation model" (about 1.12 GB, with about 3 GB of free space needed). The GPU animation edition already includes it. Choose your GPU under "Inference device" and turn on "Animation".
 
-## 推論と保存場所
+Color and animation are turned on or off for each book separately, and the choice is remembered.
 
-標準の着色モデルは参照画像対応のColorUNet-Manga-61M（FP16）です。本ごとにカラー原稿の特徴量を保存します。「自動」はRadeon 780Mを優先し、使用できない場合はCPUで推論します。GPU名を選ぶと、そのGPUでDirectMLを試します。CPU推論は最大4スレッドです。キャッシュ済みのページは、デバイスを切り替えた後もすぐに復元できます。トレイアイコンにマウスを置くと、待機・処理中・着色表示中の状態を確認できます。 [モデルカード](https://huggingface.co/PianoNic/ColorUNet-Manga-61M)
+### Controls
 
-追加のlookx2/manga-colorization（INT8）は長辺576ピクセルで色を推定します。このモデルを自分で入手した場合は、次の表の場所に置いてアプリを再起動すると、トレイの「着色モデル」から選べます。[追加モデルの配布元](https://huggingface.co/lookx2/manga-colorization)
-
-Manga Light Colorizer V6は手動導入に対応します。お手元の `v6_generator.onnx` と `v6_sam_encoder.onnx` を `ComiColorMate-data/models/manga-light-colorizer-v6/` に配置すると、着色モデルのメニューに表示されます。V6の重みは配布ZIPに含まれません。
-
-### Sanaで彩度や配色を選ぶ
-
-トレイの「着色モデル」→「Sana Manga Coloring をダウンロード」を押します。約2.7 GBを取得し、モデルとDirectML対応グラフのSHA-256を照合します。完了通知が出たら「着色モデル」→「Sana Manga Coloring」→「このモデルを使う」を選びます。同じメニューで **雰囲気・時間帯・光・彩度・配色** を指定できます。初期値は彩度「鮮やか」、ほかは「おまかせ」です。設定を変えたページはその組み合わせで着色し、以前の設定に戻すと対応するキャッシュを使えます。Sana全体で最近の500画面を保存します。
-
-「推論デバイス」でGPUを指定するとDirectMLを使い、実行できない場合はCPUに切り替えます。Sanaは1ページにつき20ステップを計算します。初回と入力サイズが変わったときはGPU用の準備時間が加わります。[Sanaのモデルカード](https://huggingface.co/masterofaudio2077/sana-manga-coloring) · [ONNX INT8版](https://huggingface.co/masterofaudio2077/sana-manga-coloring-onnx-int8)
-
-上の花屋の漫画（720×1080、1ページ）で、キャッシュを使わずに同じ設定で測ると、モデルの準備後の推論はRadeon RX 6950 XTで4.25秒、CPUで83.89秒でした。この測定では初回のGPU準備に別途7.25秒かかりました。
-
-同じ原稿で、Sanaの彩度を「鮮やか」、配色を「明るい原色」、着色の濃さを80%にすると、花や店先が朱色に染まりました。[Sanaの実画面を見る](docs/flower-shop-sana-80.jpg)
-
-| EXEの隣の `ComiColorMate-data` 内 | 内容 |
+| Action | How |
 | --- | --- |
-| `ComiColorMate.sqlite3` | 作品別の参照特徴量と着色済みページのキャッシュ。モデル別に最近使った500画面。見開きは1画面。JPEG品質90、1件最大2 MiBで、大きすぎる場合は縮小保存。旧版の画像を初回に圧縮し、空き領域を回収します |
-| `models\manga-colorizer-int8.onnx` | 追加モデル。SHA-256は `cbf5f19c289107f37de2add52b03c6ed713800a33ac2baf80ad3188c22c152f3` |
-| `ComiColorMate.log` | 実際に使った推論デバイス、処理時間、エラー |
-| `runtime-0.1` | 同梱モデル、推論用DLL、NeeView用スクリプト、第三者ライセンス |
+| Turn color on or off | `Ctrl + Alt + C`, or left-click the icon |
+| Settings (model, GPU, strength, motion and more) | Right-click the icon |
+| Follow another viewer, or stop following it | Bring its window to the front and press `Ctrl + Alt + Shift + C` |
+| Exit | Right-click the icon and choose "Exit" |
 
-表示が黒くなる、あるいは着色されないビューアでは、まずNeeViewの通常ウィンドウで確認してください。画面取得の互換性はビューアと描画方式に依存します。NeeView以外では作品名を判別できない場合があり、タブやタイトル変更後の表紙情報の再利用は限定されます。
+The menus and notifications show Japanese and English. NeeView scripts can start or pause the app and color the next pages ahead; see [neeview-scripts/README.txt](neeview-scripts/README.txt) (Japanese). More details, such as the optional Sana Manga Coloring model, cover colors, data locations, self-test and building from source, are in [docs/details-ja.md](docs/details-ja.md) (Japanese).
 
-## 自己診断とCPU指定
+## 作例 / Examples
 
-アプリをいったん終了し、EXEのフォルダーでPowerShellを開いて実行します。
+### オリジナル漫画『鉢植えの新入り』 / Original manga "The New Arrival in a Pot"
 
-```powershell
-Start-Process .\ComiColorMate.exe -ArgumentList '--self-test' -Wait
-Get-Content .\ComiColorMate-data\self-test.txt -Encoding UTF8
-```
+![花屋の店員と植木鉢の子猫。左は着色オフ、右は標準モデルで濃さ80% / A florist and a kitten in a flowerpot. Left: color off. Right: the default model at 80% strength](docs/flower-shop-80.jpg)
 
-`PASS` は合成画像の参照抽出、着色、SQLiteへの書き込みと再読込が通ったことを示します。実際のNeeViewの画面取得やオーバーレイは本を開いて確認できます。CPUだけで推論したい時は `ComiColorMate.exe --cpu` で起動します。自己診断にも `--cpu` を併用できます。
+Chromeで表示し、標準モデルの濃さを80%にした実画面です。白黒原稿はこの作例用にAIで生成しました。 / A real screen in Chrome with the default model at 80% strength. The black-and-white page was generated with AI for this example.
+[白黒原稿 / Original page (PNG)](docs/flower-shop-page.png) · [Sanaで着色 / Colored with Sana](docs/flower-shop-sana-80.jpg) · [白黒のまま動かす / Animation without color (GIF)](docs/animation-original.gif)
 
-表示を診断するときは、アプリを終了して `ComiColorMate.exe --verify-display` で起動すると、デスクトップのスクリーンショットに着色レイヤーを含められます。通常起動に戻すと、着色レイヤーは再び画面キャプチャから除外されます。
+### 葛飾北斎『北斎漫画』 / Katsushika Hokusai, *Hokusai Manga*
 
-## ソースからビルドする
+![葛飾北斎の描いた旅人と馬。左は着色オフ、右は標準モデルの着色を45%重ねた画面 / A traveler and a horse by Hokusai. Left: color off. Right: the default model at 45% strength](docs/hokusai-comparison.jpg)
 
-Windows x64、Rust 1.85.1以降のMSVCツールチェーン、Visual Studio Build Toolsの「C++ によるデスクトップ開発」とWindows SDKを用意します。ソースフォルダーのPowerShellで次を実行します。
+原画像はメトロポリタン美術館のオープンアクセス資料です。 / The source image is from The Metropolitan Museum of Art Open Access (CC0, Rogers Fund, 1931, JIB81.1).
+[作品と原画像 / Artwork](https://www.metmuseum.org/art/collection/search/57679) · [利用条件 / Terms](https://www.metmuseum.org/about-the-met/policies-and-documents/open-access)
 
-```powershell
-rustup target add x86_64-pc-windows-msvc
-.\build.ps1
-```
+## ライセンス / License
 
-初回は `tools\models.ps1` がモデル・DLLを取得し、SHA-256を照合します。配布ZIPの `ComiColorMate.exe` を `build.ps1` と同じ場所に置いておけば、そこから同梱資材を展開できます。Cargoの依存パッケージを初めて取得する場合はネット接続が必要です。ロックファイルに固定した依存関係でビルドし、`--prepare-only` で同梱リソースの展開を検査します。完成した単体EXEは `dist\ComiColorMate.exe` にあります。外部資材を再取得・検証するには `.\build.ps1 -RefreshAssets` を使います。
-
-Rustと関連ライブラリの表記は `third-party\Rust-NOTICES.txt` にあります。モデル、ONNX Runtime、DirectML、Visual C++ランタイムを含む全表記は起動後の `ComiColorMate-data\runtime-0.1\licenses` で確認できます。
-
-## ライセンス
-
-ComiColorMateの自作コードはMITライセンスです。著作権表示とライセンス本文を添えて、利用・改変・再配布できます。[MITライセンス全文](LICENSE)
-
-モデルと外部ライブラリには各配布元の条件が適用されます。SanaのONNXモデルはApache-2.0で、導入先に配布元とグラフの変更内容を記載した `sana-NOTICE.txt` が入ります。作例画像の出典は「着色の例」に記載しています。[Sanaモデルの表記](tools/sana-NOTICE.txt)
+ComiColorMateの自作コードはMITライセンスです。モデルと外部ライブラリには各配布元の条件が適用されます。 / ComiColorMate's own code is under the MIT License. Models and third-party libraries follow their own terms.
+[MITライセンス / MIT License](LICENSE) · [Sanaモデルの表記 / Sana model notice](tools/sana-NOTICE.txt)

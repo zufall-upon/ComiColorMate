@@ -14,8 +14,8 @@ pub enum Pack {
 impl Pack {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Motion => "アニメモデル",
-            Self::Sana => "Sana着色モデル",
+            Self::Motion => "アニメモデル / Animation model",
+            Self::Sana => "Sana着色モデル / Sana coloring model",
         }
     }
     pub fn ready(self, data: &Path) -> bool {

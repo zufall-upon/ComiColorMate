@@ -92,7 +92,7 @@ pub fn choices() -> Vec<Choice> {
     let mut choices = vec![
         Choice {
             key: AUTO.into(),
-            name: "自動（780M 優先／CPU）".into(),
+            name: "自動 / Auto（780M → CPU）".into(),
         },
         cpu,
     ];

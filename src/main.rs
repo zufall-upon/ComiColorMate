@@ -152,7 +152,7 @@ fn run() -> Result<(), String> {
     let parent = exe.parent().ok_or("exe フォルダを取得できません")?;
     let data = parent.join("ComiColorMate-data");
     fs::create_dir_all(&data)
-        .map_err(|e| format!("exeの隣に書き込める場所が必要です。{}: {e}", data.display()))?;
+        .map_err(|e| format!("exeの隣に書き込める場所が必要です。 / A writable folder next to the exe is required.\n{}: {e}", data.display()))?;
     let args: Vec<String> = std::env::args().skip(1).collect();
     // `--command=on|off|toggle|color-*|motion-*|quit` controls the running
     // instance and exits: 0 sent, 2 not running, 3 unknown command. No dialog,
@@ -194,7 +194,7 @@ fn run() -> Result<(), String> {
             Ok(f) => f,
             Err(e) if e.raw_os_error() == Some(32) => {
                 return Err(
-                    "ComiColorMate はすでに起動しています。タスクトレイから操作できます。".into(),
+                    "ComiColorMate はすでに起動しています。タスクトレイから操作できます。\nComiColorMate is already running. Use its icon in the notification area.".into(),
                 )
             }
             Err(e) => return Err(e.to_string()),

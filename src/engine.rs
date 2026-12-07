@@ -28,10 +28,10 @@ impl Model {
     }
     pub fn name(self) -> &'static str {
         match self {
-            Self::ColorUnet => "ColorUNet-Manga-61M（FP16・表紙参照）",
+            Self::ColorUnet => "ColorUNet-Manga-61M（FP16・表紙参照 / cover reference）",
             Self::Int8 => "lookx2/manga-colorization（INT8）",
             Self::Sana => "Sana Manga Coloring",
-            Self::LightV6 => "Manga Light Colorizer V6（非商用）",
+            Self::LightV6 => "Manga Light Colorizer V6（非商用 / non-commercial）",
         }
     }
     /// Optional CC BY-NC-SA model folder (sharky172/manga-light-colorizer). Not bundled.
