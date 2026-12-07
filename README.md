@@ -10,12 +10,12 @@ ComiColorMate adds local AI manga animation and black-and-white manga colorizati
 
 ## ダウンロード
 
-| やりたいこと | Windows x64 ポータブル版 v0.3.11 |
+| やりたいこと | Windows x64 ポータブル版 v0.3.12 |
 | --- | --- |
-| コマの人物や擬音を動かす。自動着色も使う | [GPUアニメ同梱版をダウンロード（約1.12 GB）](https://github.com/zufall-upon/ComiColorMate/releases/download/v0.3.11/ComiColorMate-v0.3.11-windows-x64-motion.zip) |
-| 白黒漫画を着色する。CPUから試したい | [通常版をダウンロード（約141 MB）](https://github.com/zufall-upon/ComiColorMate/releases/download/v0.3.11/ComiColorMate-v0.3.11-windows-x64.zip) |
+| コマの人物や擬音を動かす。自動着色も使う | [GPUアニメ同梱版をダウンロード（約1.12 GB）](https://github.com/zufall-upon/ComiColorMate/releases/download/v0.3.12/ComiColorMate-v0.3.12-windows-x64-motion.zip) |
+| 白黒漫画を着色する。CPUから試したい | [通常版をダウンロード（約141 MB）](https://github.com/zufall-upon/ComiColorMate/releases/download/v0.3.12/ComiColorMate-v0.3.12-windows-x64.zip) |
 
-どちらも標準の着色モデルを同梱しています。通常版からも、後でトレイのメニューからGPUアニメを追加できます。旧版の設定やキャッシュを引き継ぐ方法は「GPUでコマを動かす」にあります。[v0.3.11の変更点](https://github.com/zufall-upon/ComiColorMate/releases/tag/v0.3.11)
+どちらも標準の着色モデルを同梱しています。通常版からも、後でトレイのメニューからGPUアニメを追加できます。旧版の設定やキャッシュを引き継ぐ方法は「GPUでコマを動かす」にあります。[v0.3.12の変更点](https://github.com/zufall-upon/ComiColorMate/releases/tag/v0.3.12)
 
 [はじめての設定](#初めて使うとき) · [NeeViewで先読み](#neeviewで次のページを先読みする) · [着色の作例](#着色の例) · [モデルと保存場所](#推論と保存場所)
 
@@ -83,10 +83,12 @@ ComiColorMateを先に起動しておく必要はありません。未起動の�
 
 ## NeeViewで次のページを先読みする
 
-v0.3.11では、NeeViewのページ切り替えイベントからCLIの `--command=pages` にページ一覧を渡せます。現在の画面が約2秒静止し、着色とアニメの処理が空いたら、次の**2画面分**を1ページずつ先に着色します。単ページなら最大2ページ、2ページ見開きなら最大4ページです。ページをめくったとき、表示と一致する結果があれば、その色を使います。
+vNeeViewのページ切り替えイベントからCLIの `--command=pages` にページ一覧を渡せます。現在の画面が約2秒静止し、着色とアニメの処理が空いたら、次の**2画面分**を1ページずつ先に着色します。単ページなら最大2ページ、2ページ見開きなら最大4ページです。ページをめくったとき、表示と一致する結果があれば、その色を使います。
 
 1. NeeViewでスクリプトを有効にし、ZIPの `neeview-scripts/OnPageChanged.nvjs` をNeeViewのスクリプトフォルダーに置きます。
 2. スクリプト内の `var exe` を、展開した `ComiColorMate.exe` の場所に合わせます。キーへの割り当ては不要です。すでに同名のスクリプトを使っている場合は、既存の処理に追記する方法があります。[スクリプトの設定手順](neeview-scripts/README.txt)
+
+**v0.3.11からの更新**　NeeView 40.8では、先読み用スクリプトが本の先頭を繰り返し選ぶことがありました。先読みを設定済みなら、下のスクリプト1本で修正できます。NeeViewの設定にあるスクリプトフォルダーで、現在のファイルの `var exe` の行を控え、新しいファイルに同じパスを設定してください。既存のページ変更イベントから別名で読み込んでいる場合は、読み込み先のファイルを更新します。[修正版 OnPageChanged.nvjs をダウンロード](https://github.com/zufall-upon/ComiColorMate/releases/download/v0.3.12/OnPageChanged.nvjs)
 
 対象は画像フォルダー・ZIP・CBZ内のJPEG・PNG・WebPです。着色オフや一時停止中、Sana使用中は先読みを休みます。カラー・白紙・横長の見開き画像は対象外です。RAR・7zや拡大表示などで先読み結果を使えないときは、従来どおり表示中の画面から処理します。ページ通知だけでComiColorMateが自動起動することはありません。
 

@@ -29,19 +29,33 @@ var exe = "C:/Tools/ComiColorMate/ComiColorMate.exe";
         return;
     }
     var args = ['--command=pages', arg('book', book.Path)];
+    var pages = book.Pages;
+    var total = count(pages);
     var last = -1;
+    var located = true;
     for (var i = 0; i < shown; i++) {
-        args.push(arg('view', view[i].Path));
-        if (view[i].Index > last) {
-            last = view[i].Index;
+        var path = String(view[i].Path);
+        args.push(arg('view', path));
+        var index = view[i].Index;
+        // Older NeeView versions (including 40.8) expose the path but no Index.
+        if (typeof index !== 'number' || index < 0 || index >= total || String(pages[index].Path) !== path) {
+            index = 0;
+            while (index < total && String(pages[index].Path) !== path) {
+                index++;
+            }
+        }
+        if (index === total) {
+            located = false;
+        } else {
+            last = Math.max(last, index);
         }
     }
     // The next two screens: two pages per screen in a two-page view.
     var perScreen = Math.max(1, Number(book.Config.ViewPageSize) || shown);
-    var pages = book.Pages;
-    var total = count(pages);
-    for (var j = last + 1; j < total && j <= last + 2 * perScreen; j++) {
-        args.push(arg('next', pages[j].Path));
+    if (located) {
+        for (var j = last + 1; j < total && j <= last + 2 * perScreen; j++) {
+            args.push(arg('next', pages[j].Path));
+        }
     }
     system(exe, args.join(' '));
 })();
