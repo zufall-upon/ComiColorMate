@@ -18,6 +18,7 @@ mod installer;
 #[cfg(windows)]
 mod layout;
 mod page_cache;
+mod prefetch;
 #[cfg(windows)]
 mod panel_motion;
 #[cfg(windows)]
@@ -161,6 +162,16 @@ fn run() -> Result<(), String> {
         a.strip_prefix("--command=").map(str::to_owned)
             .or_else(|| (a == "--command").then(|| args.get(i + 1).cloned().unwrap_or_default()))
     }) {
+        if command == "pages" {
+            // NeeView's OnPageChanged.nvjs: hand over the page list, never start the app.
+            let pid = window::caller().map_or(0, |(pid, _)| pid);
+            let pages = prefetch::Pages::from_args(pid, &args);
+            std::process::exit(match window::send_pages(&pages.encode()) {
+                Ok(true) => 0,
+                Ok(false) => 2,
+                Err(_) => 3,
+            });
+        }
         std::process::exit(match window::send_command(&command) {
             Ok(true) => 0,
             Ok(false) => start_with(&command),

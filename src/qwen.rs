@@ -47,6 +47,8 @@ struct State {
     generation: u64,
     pending: Option<Page>,
     probe: Option<(u64, Arc<Frame>)>,
+    /// A page or probe is being processed (the GPU is in use).
+    busy: bool,
     closed: bool,
 }
 
@@ -130,6 +132,12 @@ impl Worker {
 
     pub fn adapter(&self) -> Option<u64> {
         self.control.state.lock().unwrap().adapter
+    }
+
+    /// Nothing is being processed or waiting.
+    pub fn idle(&self) -> bool {
+        let state = self.control.state.lock().unwrap();
+        !state.busy && state.pending.is_none() && state.probe.is_none()
     }
 
     pub fn submit(&self, generation: u64, frame: Arc<Frame>, illustration: bool) {
@@ -817,6 +825,7 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
         revision = state.revision;
         let page = state.pending.take();
         let probe = state.probe.take();
+        state.busy = adapter.is_some() && (page.is_some() || probe.is_some());
         drop(state);
         if changed {
             session = None;
@@ -1013,6 +1022,7 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                 let _ = out.send(Event::Failed(adapter, request_generation, error));
             }
         }
+        control.state.lock().unwrap().busy = false;
     }
 }
 

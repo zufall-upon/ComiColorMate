@@ -151,6 +151,15 @@ unsafe extern "system" {
     fn TranslateMessage(msg: *const Message) -> Bool;
     fn DispatchMessageW(msg: *const Message) -> Lresult;
     fn PostMessageW(hwnd: Handle, msg: u32, wp: usize, lp: isize) -> Bool;
+    fn SendMessageTimeoutW(
+        hwnd: Handle,
+        msg: u32,
+        wp: usize,
+        lp: isize,
+        flags: u32,
+        timeout: u32,
+        result: *mut usize,
+    ) -> isize;
     fn FindWindowW(class: *const u16, name: *const u16) -> Handle;
     fn RegisterHotKey(hwnd: Handle, id: i32, modifiers: u32, key: u32) -> Bool;
     fn UnregisterHotKey(hwnd: Handle, id: i32) -> Bool;
@@ -422,6 +431,47 @@ pub fn caller() -> Option<(u32, String)> {
     (!exe.is_empty() && !SHELLS.contains(&exe.as_str())).then_some((parent_pid, exe))
 }
 
+#[repr(C)]
+struct CopyData {
+    tag: usize,
+    size: u32,
+    data: *const c_void,
+}
+/// The latest page list from `--command=pages`, taken by the next poll.
+static PAGES: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// `ComiColorMate.exe --command=pages ...`: hands NeeView's page list to the running
+/// instance (WM_COPYDATA). Ok(false) when none is running; it is never started for this.
+pub fn send_pages(payload: &str) -> Result<bool, String> {
+    if payload.len() > crate::prefetch::MAX_PAYLOAD {
+        return Err("page list too long".into());
+    }
+    let class = utf16(TRAY_CLASS);
+    let data = CopyData {
+        tag: crate::prefetch::COPYDATA_TAG,
+        size: payload.len() as u32,
+        data: payload.as_ptr().cast(),
+    };
+    unsafe {
+        let tray = FindWindowW(class.as_ptr(), class.as_ptr());
+        if tray == 0 {
+            return Ok(false);
+        }
+        let mut result = 0usize;
+        // SMTO_ABORTIFHUNG: a page turn must never wait on a stuck instance.
+        let sent = SendMessageTimeoutW(
+            tray,
+            0x004A,
+            0,
+            &data as *const CopyData as isize,
+            0x0002,
+            1000,
+            &mut result,
+        );
+        Ok(sent != 0 && result == 1)
+    }
+}
+
 /// Whether an instance's tray window exists.
 pub fn instance_running() -> bool {
     let class = utf16(TRAY_CLASS);
@@ -475,6 +525,8 @@ pub struct Events {
     /// Pause (true) or resume the whole app without touching any book's modes.
     pub set_paused: Option<bool>,
     pub toggle_paused: bool,
+    /// A page list from NeeView's OnPageChanged script (see crate::prefetch).
+    pub pages: Option<String>,
 }
 
 enum PageLayer<'a> {
@@ -690,6 +742,7 @@ struct TrayState {
     motion_size: u8,
     model: Model,
     has_int8: bool,
+    has_light: bool,
     overlay: Handle,
     flags: isize,
     devices: Vec<crate::gpu::Choice>,
@@ -830,6 +883,9 @@ fn tray_menu(state: &TrayState) -> Handle {
                         );
                         continue;
                     }
+                    if *m == Model::LightV6 && !state.has_light {
+                        continue;
+                    }
                     let missing = *m == Model::Int8 && !state.has_int8;
                     let name = if missing {
                         format!("{}（未導入）", m.name())
@@ -950,6 +1006,27 @@ unsafe extern "system" fn tray_proc(hwnd: Handle, msg: u32, wp: usize, lp: isize
                 PostMessageW(hwnd, WM_USER_ACTION, QUIT, 0);
                 0
             }
+            0x004A => {
+                // WM_COPYDATA: the payload is only valid during this call.
+                let Some(data) = (lp as *const CopyData).as_ref() else { return 0 };
+                let size = data.size as usize;
+                if data.tag != crate::prefetch::COPYDATA_TAG
+                    || size > crate::prefetch::MAX_PAYLOAD
+                    || data.data.is_null()
+                {
+                    return 0;
+                }
+                let bytes = std::slice::from_raw_parts(data.data.cast::<u8>(), size);
+                match std::str::from_utf8(bytes) {
+                    Ok(text) => {
+                        if let Ok(mut slot) = PAGES.lock() {
+                            *slot = Some(text.to_owned());
+                        }
+                        1
+                    }
+                    Err(_) => 0,
+                }
+            }
             _ => DefWindowProcW(hwnd, msg, wp, lp),
         }
     }
@@ -1029,6 +1106,7 @@ impl Platform {
         saved: &str,
         model: Model,
         has_int8: bool,
+        has_light: bool,
         web: bool,
         fade: FadeTime,
         strength: u8,
@@ -1068,6 +1146,7 @@ impl Platform {
                 fade,
                 model,
                 has_int8,
+                has_light,
                 web,
                 motion_enabled,
                 motion_repeat,
@@ -1367,6 +1446,7 @@ impl Platform {
                         let m = Model::ALL[id - MODEL_FIRST];
                         if (m != Model::Int8 || self.menu.has_int8)
                             && (m != Model::Sana || self.menu.has_sana)
+                            && (m != Model::LightV6 || self.menu.has_light)
                         {
                             events.model = Some(m);
                         }
@@ -1385,6 +1465,7 @@ impl Platform {
                 }
             }
         }
+        events.pages = PAGES.lock().ok().and_then(|mut slot| slot.take());
         events
     }
     /// Toggles the last reader window. A viewer program (anything but NeeView
@@ -1854,6 +1935,7 @@ mod tests {
                 fade: FadeTime::Standard,
                 model: Model::ColorUnet,
                 has_int8: true,
+                has_light: true,
                 web: true,
                 motion_enabled: state & 4 != 0,
                 motion_repeat: state & 8 != 0,
@@ -1911,6 +1993,7 @@ mod tests {
             fade: FadeTime::Standard,
             model: Model::Int8,
             has_int8: true,
+            has_light: true,
             web: true,
             motion_enabled: false,
             motion_repeat: true,

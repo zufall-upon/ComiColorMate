@@ -1,0 +1,516 @@
+//! NeeView page prefetch. OnPageChanged.nvjs sends the shown and the next page
+//! paths (`--command=pages`). The worker colors the next pages from their files
+//! while it is idle. When such a page is shown, its colors are laid over the
+//! captured screen, but only if the capture matches the file.
+use crate::{scene, window::Frame};
+use image::{imageops::FilterType, io::Limits, io::Reader as ImageReader, ImageFormat};
+use std::fs::File;
+use std::io::{Cursor, Read};
+use std::path::{Path, PathBuf};
+use zip::ZipArchive;
+
+/// WM_COPYDATA tag for a page list ("CMPG").
+pub const COPYDATA_TAG: usize = 0x434d_5047;
+pub const MAX_PAYLOAD: usize = 64 * 1024;
+const MAX_NEXT: usize = 8;
+const MAX_ENCODED: u64 = 64 * 1024 * 1024;
+const MAX_PIXELS: u64 = 60_000_000;
+const MAX_ENTRIES: usize = 20_000;
+/// Long side of a prefetched page. The models work at 768-1152 pixels and the
+/// screen's own luminance supplies the detail when composing.
+const EDGE: u32 = 1600;
+/// Mean difference (0-255) between the screen and the file, averaged over cells.
+const MATCH_LIMIT: f64 = 10.0;
+const CELLS: (usize, usize) = (16, 24);
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Pages {
+    /// The reader process that sent the list; 0 when unknown.
+    pub pid: u32,
+    pub book: String,
+    /// Pages on screen, in NeeView's order.
+    pub view: Vec<String>,
+    /// The following pages, nearest first.
+    pub next: Vec<String>,
+}
+
+impl Pages {
+    /// From `--book=PATH --view=PATH... --next=PATH...` command-line arguments.
+    pub fn from_args(pid: u32, args: &[String]) -> Self {
+        let mut pages = Self {
+            pid,
+            ..Self::default()
+        };
+        for arg in args {
+            if let Some(v) = arg.strip_prefix("--book=") {
+                pages.book = v.to_owned();
+            } else if let Some(v) = arg.strip_prefix("--view=") {
+                pages.view.push(v.to_owned());
+            } else if let Some(v) = arg.strip_prefix("--next=") {
+                pages.next.push(v.to_owned());
+            }
+        }
+        pages
+    }
+
+    pub fn encode(&self) -> String {
+        let mut text = format!("pid\t{}\nbook\t{}\n", self.pid, self.book);
+        for v in &self.view {
+            text += &format!("view\t{v}\n");
+        }
+        for n in &self.next {
+            text += &format!("next\t{n}\n");
+        }
+        text
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        if text.len() > MAX_PAYLOAD {
+            return None;
+        }
+        let mut pages = Self::default();
+        for line in text.lines() {
+            let (key, value) = line.split_once('\t')?;
+            let value = value.trim();
+            if value.is_empty() {
+                continue;
+            }
+            match key {
+                "pid" => pages.pid = value.parse().ok()?,
+                "book" => pages.book = value.to_owned(),
+                "view" if pages.view.len() < 2 => pages.view.push(value.to_owned()),
+                "next" if pages.next.len() < MAX_NEXT => pages.next.push(value.to_owned()),
+                _ => {}
+            }
+        }
+        (!pages.view.is_empty()).then_some(pages)
+    }
+}
+
+/// Reads page images from folders and zip/cbz archives, keeping the last archive open.
+#[derive(Default)]
+pub struct Loader {
+    archive: Option<(PathBuf, ZipArchive<File>)>,
+    /// Member names read with the system code page (NeeView's reading of
+    /// archives whose names are not marked UTF-8, e.g. Shift_JIS), lowercase.
+    local_names: Option<Vec<(String, usize)>>,
+}
+
+impl Loader {
+    /// `page` is NeeView's page path: a file, or an archive path followed by the member
+    /// name ("D:\\books\\a.zip\\001.jpg"). Large pages are reduced to EDGE.
+    pub fn load(&mut self, page: &str) -> Result<Frame, String> {
+        let path = Path::new(page);
+        if !path.is_absolute() {
+            return Err("ページのパスが絶対パスではありません".into());
+        }
+        if path.is_file() {
+            return decode(File::open(path).map_err(|e| e.to_string())?);
+        }
+        let archive = path
+            .ancestors()
+            .skip(1)
+            .find(|a| a.is_file())
+            .ok_or("ページのファイルが見つかりません")?;
+        if !archive
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("zip") || s.eq_ignore_ascii_case("cbz"))
+        {
+            return Err("zip・cbz以外の書庫は先読みしません".into());
+        }
+        let member: Vec<String> = path
+            .strip_prefix(archive)
+            .map_err(|e| e.to_string())?
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        let member = member.join("/");
+        if self.archive.as_ref().is_none_or(|(p, _)| p != archive) {
+            self.archive = None;
+            let file = File::open(archive).map_err(|e| e.to_string())?;
+            let zip = ZipArchive::new(file).map_err(|e| e.to_string())?;
+            if zip.len() > MAX_ENTRIES {
+                return Err("書庫のファイル数が多すぎます".into());
+            }
+            self.archive = Some((archive.to_owned(), zip));
+            self.local_names = None;
+        }
+        let (_, zip) = self.archive.as_mut().unwrap();
+        let direct = zip.file_names().any(|n| n == member);
+        let index = match direct {
+            true => None,
+            false => {
+                if self.local_names.is_none() {
+                    let mut names = Vec::with_capacity(zip.len());
+                    for i in 0..zip.len() {
+                        if let Ok(entry) = zip.by_index_raw(i) {
+                            names.push((normalized(&local_name(entry.name_raw())), i));
+                        }
+                    }
+                    self.local_names = Some(names);
+                }
+                let wanted = normalized(&member);
+                let index = self
+                    .local_names
+                    .as_ref()
+                    .and_then(|names| names.iter().find(|(n, _)| *n == wanted))
+                    .map(|(_, i)| *i)
+                    .ok_or("書庫の中にページが見つかりません")?;
+                Some(index)
+            }
+        };
+        let entry = match index {
+            None => zip.by_name(&member),
+            Some(index) => zip.by_index(index),
+        }
+        .map_err(|e| e.to_string())?;
+        if entry.size() > MAX_ENCODED {
+            return Err("ページの画像が大きすぎます".into());
+        }
+        decode(entry)
+    }
+}
+
+fn normalized(name: &str) -> String {
+    name.replace('\\', "/").to_lowercase()
+}
+
+/// A member name as NeeView shows it: UTF-8 when valid, else the system code page.
+fn local_name(raw: &[u8]) -> String {
+    if let Ok(name) = std::str::from_utf8(raw) {
+        return name.to_owned();
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn MultiByteToWideChar(
+                page: u32,
+                flags: u32,
+                text: *const u8,
+                len: i32,
+                wide: *mut u16,
+                wide_len: i32,
+            ) -> i32;
+        }
+        let len = raw.len().min(i32::MAX as usize) as i32;
+        // CP_ACP: the code page NeeView uses for names without the UTF-8 flag.
+        let need = unsafe { MultiByteToWideChar(0, 0, raw.as_ptr(), len, std::ptr::null_mut(), 0) };
+        if need > 0 {
+            let mut wide = vec![0u16; need as usize];
+            let got = unsafe { MultiByteToWideChar(0, 0, raw.as_ptr(), len, wide.as_mut_ptr(), need) };
+            if got > 0 {
+                return String::from_utf16_lossy(&wide[..got as usize]);
+            }
+        }
+    }
+    String::from_utf8_lossy(raw).into_owned()
+}
+
+fn decode(reader: impl Read) -> Result<Frame, String> {
+    let mut bytes = Vec::new();
+    reader
+        .take(MAX_ENCODED + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX_ENCODED {
+        return Err("ページの画像が大きすぎます".into());
+    }
+    let format = image::guess_format(&bytes).map_err(|e| e.to_string())?;
+    if !matches!(format, ImageFormat::Jpeg | ImageFormat::Png | ImageFormat::WebP) {
+        return Err("JPEG・PNG・WebP以外の画像は先読みしません".into());
+    }
+    let open = || ImageReader::with_format(Cursor::new(bytes.as_slice()), format);
+    let (width, height) = open().into_dimensions().map_err(|e| e.to_string())?;
+    if width < 8 || height < 8 || u64::from(width) * u64::from(height) > MAX_PIXELS {
+        return Err("ページの画像の大きさに対応していません".into());
+    }
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(20_000);
+    limits.max_image_height = Some(20_000);
+    limits.max_alloc = Some(512 * 1024 * 1024);
+    let mut decoder = open();
+    decoder.limits(limits);
+    let mut page = decoder.decode().map_err(|e| e.to_string())?;
+    if width.max(height) > EDGE {
+        page = page.resize(EDGE, EDGE, FilterType::Triangle);
+    }
+    let rgb = page.into_rgb8();
+    let (width, height) = rgb.dimensions();
+    Ok(Frame {
+        width,
+        height,
+        rgb: rgb.into_raw(),
+    })
+}
+
+/// Whether a page file is worth coloring ahead: a monochrome, non-blank single page.
+pub fn wants_color(page: &Frame) -> bool {
+    f64::from(page.width) / f64::from(page.height) < 1.14
+        && scene::inspect(page.width, page.height, &page.rgb).is_some_and(|i| !i.blank && !i.is_color)
+}
+
+/// A page colored ahead from its file: its luminance and the model's colors.
+pub struct Prepared {
+    width: usize,
+    height: usize,
+    gray: Vec<u8>,
+    color: Vec<u8>,
+}
+
+impl Prepared {
+    pub fn new(source: &Frame, colored: &Frame) -> Option<Self> {
+        if (source.width, source.height) != (colored.width, colored.height)
+            || source.rgb.len() != colored.rgb.len()
+        {
+            return None;
+        }
+        Some(Self {
+            width: source.width as usize,
+            height: source.height as usize,
+            gray: source.rgb.chunks_exact(3).map(luma).collect(),
+            color: colored.rgb.clone(),
+        })
+    }
+}
+
+fn luma(p: &[u8]) -> u8 {
+    ((299 * u32::from(p[0]) + 587 * u32::from(p[1]) + 114 * u32::from(p[2]) + 500) / 1000) as u8
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Rect {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+}
+
+/// NeeView's default view: the pages side by side with equal heights, fit inside
+/// the capture and centered.
+fn layout(width: u32, height: u32, pages: &[&Prepared]) -> Vec<Rect> {
+    let aspects: Vec<f64> = pages
+        .iter()
+        .map(|p| p.width as f64 / p.height as f64)
+        .collect();
+    let total: f64 = aspects.iter().sum();
+    let (sw, sh) = (f64::from(width), f64::from(height));
+    let gh = sh.min(sw / total);
+    let mut x = (sw - gh * total) / 2.;
+    let y = (sh - gh) / 2.;
+    aspects
+        .iter()
+        .map(|a| {
+            let r = Rect { x, y, w: gh * a, h: gh };
+            x += gh * a;
+            r
+        })
+        .collect()
+}
+
+/// Mean absolute difference of cell averages between the screen and the pages.
+fn difference(screen: &Frame, pages: &[&Prepared], rects: &[Rect]) -> f64 {
+    let (cx, cy) = CELLS;
+    let sw = screen.width as usize;
+    let mut total = 0.;
+    let mut count = 0usize;
+    for (page, r) in pages.iter().zip(rects) {
+        let mut on_screen = vec![(0u64, 0u64); cx * cy];
+        let x0 = r.x.ceil().max(0.) as usize;
+        let x1 = ((r.x + r.w).floor() as usize).min(sw);
+        let y0 = r.y.ceil().max(0.) as usize;
+        let y1 = ((r.y + r.h).floor() as usize).min(screen.height as usize);
+        if x1 <= x0 || y1 <= y0 {
+            return f64::MAX;
+        }
+        for y in y0..y1 {
+            let j = (((y as f64 + 0.5 - r.y) / r.h * cy as f64) as usize).min(cy - 1);
+            for x in x0..x1 {
+                let i = (((x as f64 + 0.5 - r.x) / r.w * cx as f64) as usize).min(cx - 1);
+                let p = (y * sw + x) * 3;
+                let cell = &mut on_screen[j * cx + i];
+                cell.0 += u64::from(luma(&screen.rgb[p..p + 3]));
+                cell.1 += 1;
+            }
+        }
+        let mut in_file = vec![(0u64, 0u64); cx * cy];
+        for v in 0..page.height {
+            let j = (v * cy / page.height).min(cy - 1);
+            for u in 0..page.width {
+                let i = (u * cx / page.width).min(cx - 1);
+                let cell = &mut in_file[j * cx + i];
+                cell.0 += u64::from(page.gray[v * page.width + u]);
+                cell.1 += 1;
+            }
+        }
+        for (a, b) in on_screen.iter().zip(&in_file) {
+            if a.1 > 0 && b.1 > 0 {
+                total += (a.0 as f64 / a.1 as f64 - b.0 as f64 / b.1 as f64).abs();
+                count += 1;
+            }
+        }
+    }
+    if count == 0 {
+        f64::MAX
+    } else {
+        total / count as f64
+    }
+}
+
+/// Lays the prefetched colors over a capture showing these pages. The screen keeps
+/// its own luminance; only each page's color offset is added. Err holds the best
+/// mismatch score when no arrangement matches.
+pub fn compose(screen: &Frame, pages: &[&Prepared]) -> Result<(Frame, f64), f64> {
+    let orders: Vec<Vec<&Prepared>> = match pages {
+        [a] => vec![vec![*a]],
+        // Right-to-left manga first: the first page sits on the right.
+        [a, b] => vec![vec![*b, *a], vec![*a, *b]],
+        _ => return Err(f64::MAX),
+    };
+    let (score, order, rects) = orders
+        .into_iter()
+        .map(|order| {
+            let rects = layout(screen.width, screen.height, &order);
+            (difference(screen, &order, &rects), order, rects)
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .ok_or(f64::MAX)?;
+    if score > MATCH_LIMIT {
+        return Err(score);
+    }
+    let sw = screen.width as usize;
+    let mut out = screen.rgb.clone();
+    for (page, r) in order.iter().zip(&rects) {
+        let x0 = r.x.ceil().max(0.) as usize;
+        let x1 = ((r.x + r.w).floor() as usize).min(sw);
+        let y0 = r.y.ceil().max(0.) as usize;
+        let y1 = ((r.y + r.h).floor() as usize).min(screen.height as usize);
+        let sample = |pos: f64, origin: f64, extent: f64, size: usize| {
+            let at = ((pos + 0.5 - origin) * size as f64 / extent - 0.5).clamp(0., (size - 1) as f64);
+            let a = at as usize;
+            (a, (a + 1).min(size - 1), (at - a as f64) as f32)
+        };
+        let xs: Vec<_> = (x0..x1).map(|x| sample(x as f64, r.x, r.w, page.width)).collect();
+        for y in y0..y1 {
+            let (va, vb, vt) = sample(y as f64, r.y, r.h, page.height);
+            for (k, &(ua, ub, ut)) in xs.iter().enumerate() {
+                let at = |plane: &dyn Fn(usize) -> f32| {
+                    let row = |v: usize| {
+                        plane(v * page.width + ua) * (1. - ut) + plane(v * page.width + ub) * ut
+                    };
+                    row(va) * (1. - vt) + row(vb) * vt
+                };
+                let gray = at(&|i| f32::from(page.gray[i]));
+                let p = (y * sw + x0 + k) * 3;
+                let l = f32::from(luma(&screen.rgb[p..p + 3]));
+                for c in 0..3 {
+                    let color = at(&|i| f32::from(page.color[i * 3 + c]));
+                    out[p + c] = (l + color - gray).clamp(0., 255.).round() as u8;
+                }
+            }
+        }
+    }
+    Ok((
+        Frame {
+            width: screen.width,
+            height: screen.height,
+            rgb: out,
+        },
+        score,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn page(width: u32, height: u32, seed: u32) -> Frame {
+        let mut rgb = Vec::new();
+        for y in 0..height {
+            for x in 0..width {
+                let v = [30, 100, 170, 230][((x / 60) * 7 + (y / 70) * 3 + seed) as usize % 4];
+                rgb.extend_from_slice(&[v as u8; 3]);
+            }
+        }
+        Frame { width, height, rgb }
+    }
+
+    fn tinted(f: &Frame) -> Frame {
+        let mut out = f.clone();
+        for p in out.rgb.chunks_exact_mut(3) {
+            p[0] = p[0].saturating_add(20);
+        }
+        out
+    }
+
+    fn shown(pages: &[&Frame], width: u32, height: u32) -> Frame {
+        let prepared: Vec<Prepared> = pages.iter().map(|p| Prepared::new(p, p).unwrap()).collect();
+        let refs: Vec<&Prepared> = prepared.iter().collect();
+        let rects = layout(width, height, &refs);
+        let mut rgb = vec![40u8; (width * height * 3) as usize];
+        for (p, r) in pages.iter().zip(&rects) {
+            for y in r.y.ceil() as u32..(r.y + r.h).floor() as u32 {
+                for x in r.x.ceil() as u32..(r.x + r.w).floor() as u32 {
+                    let u = (((f64::from(x) + 0.5 - r.x) / r.w * f64::from(p.width)) as u32).min(p.width - 1);
+                    let v = (((f64::from(y) + 0.5 - r.y) / r.h * f64::from(p.height)) as u32).min(p.height - 1);
+                    let s = ((v * p.width + u) * 3) as usize;
+                    let d = ((y * width + x) * 3) as usize;
+                    rgb[d..d + 3].copy_from_slice(&p.rgb[s..s + 3]);
+                }
+            }
+        }
+        Frame { width, height, rgb }
+    }
+
+    #[test]
+    fn page_lists_round_trip_and_reject_garbage() {
+        let args: Vec<String> = ["--command=pages", "--book=D:\\b\\a.zip", "--view=D:\\b\\a.zip\\1.jpg", "--next=D:\\b\\a.zip\\2.jpg"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let pages = Pages::from_args(42, &args);
+        assert_eq!(Pages::parse(&pages.encode()), Some(pages));
+        assert_eq!(Pages::parse("garbage"), None);
+        assert_eq!(Pages::parse("pid\t1\nbook\tx\n"), None, "no page on screen");
+    }
+
+    #[test]
+    fn a_spread_matches_in_reading_order_and_takes_the_colors() {
+        let (a, b) = (page(300, 420, 0), page(300, 420, 1));
+        let screen = shown(&[&b, &a], 900, 500);
+        let pa = Prepared::new(&a, &tinted(&a)).unwrap();
+        let pb = Prepared::new(&b, &tinted(&b)).unwrap();
+        let (out, score) = compose(&screen, &[&pa, &pb]).unwrap();
+        assert!(score < 3., "score {score}");
+        let mid = ((250 * 900 + 450) * 3) as usize;
+        assert!(out.rgb[mid] > out.rgb[mid + 1], "red offset applied");
+        let margin = ((250 * 900 + 5) * 3) as usize;
+        assert_eq!(&out.rgb[margin..margin + 3], &[40, 40, 40], "outside the pages untouched");
+    }
+
+    /// Manual check against a real archive (read only):
+    /// COMICOLORMATE_PAGE="D:\books\a.zip\001.jpg" cargo test --release real_archive_page -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn real_archive_page() {
+        let page = std::env::var("COMICOLORMATE_PAGE").unwrap();
+        let start = std::time::Instant::now();
+        let frame = Loader::default().load(&page).unwrap();
+        eprintln!(
+            "{}x{} in {:.2}s, wants color: {}",
+            frame.width,
+            frame.height,
+            start.elapsed().as_secs_f64(),
+            wants_color(&frame)
+        );
+    }
+
+    #[test]
+    fn another_page_is_rejected() {
+        let (a, b) = (page(300, 420, 0), page(300, 420, 1));
+        let screen = shown(&[&b], 600, 500);
+        let pa = Prepared::new(&a, &a).unwrap();
+        assert!(compose(&screen, &[&pa]).is_err());
+    }
+}

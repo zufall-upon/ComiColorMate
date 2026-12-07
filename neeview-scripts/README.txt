@@ -41,3 +41,17 @@ NeeView のエフェクトパネルについて
 ショートカットキー、マウスジェスチャー、右クリックメニューのいずれかで操作してください。
 
 スクリプトは NeeView のスクリプト関数 system(実行ファイル, 引数) で ComiColorMate.exe を起動しています。
+
+ページの先読み（OnPageChanged.nvjs）
+OnPageChanged.nvjs を置くと、NeeView でページが変わるたびに、表示中のページと次の2画面分のページを ComiColorMate に知らせます。
+ComiColorMate は手が空いているあいだに、そのページを画像ファイルから先に着色しておき、めくったときにすぐ表示します。
+1. OnPageChanged.nvjs を、ほかの .nvjs と同じスクリプト フォルダーにコピーします。ファイル名は変えません。
+2. exe の行を ComiColorMate.exe の場所に書き換えます（上の 3. と同じ書き方です）。
+3. コマンドへの割り当ては不要です。NeeView がページの切り替えごとに自動で実行します。
+すでに別の OnPageChanged.nvjs を使っている場合は、このファイルを ComiColorMatePages.nvjs などの名前でコピーし、
+いまの OnPageChanged.nvjs の最後に include("ComiColorMatePages.nvjs") を書き足します。
+・先読みできるのは、フォルダーと zip / cbz の中の JPEG・PNG・WebP です。rar・7z などは、これまでどおり画面から着色します。
+・Shift_JIS の名前が入った zip も読めます（Windows の既定の文字コードで読みます）。
+・カラーページ、白紙、横長の見開き画像は先読みしません。Sana Manga Coloring を使っているときも先読みしません。
+・画面に表示されたページと先読みした画像が一致したときだけ使います。拡大表示中などで一致しないときは、これまでどおり画面から着色します。
+・ComiColorMate が起動していないときや一時停止中は、何もしません（ComiColorMate を起動することもありません）。

@@ -120,6 +120,12 @@ struct Reader {
     paused: bool,
     /// When recent pages were submitted, to slow down while pages churn.
     recent_submits: std::collections::VecDeque<Instant>,
+    /// The latest page list from NeeView's OnPageChanged script.
+    pages: Option<crate::prefetch::Pages>,
+    /// Pages to color ahead, handed to the worker one at a time while the GPU is idle.
+    prefetch_queue: std::collections::VecDeque<crate::jobs::Prefetch>,
+    /// When the view last changed (see invalidate).
+    page_changed: Instant,
     log: PathBuf,
     next_capture: Instant,
     last_err: Option<(String, Instant)>,
@@ -163,6 +169,7 @@ impl Reader {
             );
         }
         self.generation = self.generation.wrapping_add(1);
+        self.page_changed = Instant::now();
         self.platform.hide();
         self.fade_started = None;
         self.reference_fade = None;
@@ -404,7 +411,18 @@ impl Reader {
         }
         let settle = if self.recent_submits.len() >= 2 { CHURN_SETTLE } else { SETTLE };
         if let Some(c) = self.candidate.as_mut() {
-            if now.duration_since(c.observed) >= settle {
+            // Turning back to a page colored moments ago: its exact pixels are in
+            // memory, so there is no transition frame to wait out.
+            let settle = if c.frame.is_some()
+                && color_allowed
+                && self.worker.remembers(self.platform.model(), &self.book, &c.exact)
+            {
+                Duration::ZERO
+            } else {
+                settle
+            };
+            // A page colored ahead holds the GPU: start this page's work after it.
+            if now.duration_since(c.observed) >= settle && !self.worker.prefetching() {
                 if let Some(frame) = c.frame.take() {
                     if !c.scene.blank {
                         if self.last_motion_scene.as_ref().is_some_and(|(book, page)| {
@@ -436,6 +454,18 @@ impl Reader {
                                 book: self.book.clone(),
                                 frame,
                                 scene: c.scene.clone(),
+                                view: self
+                                    .pages
+                                    .as_ref()
+                                    .filter(|p| p.pid == 0 || p.pid == v.pid)
+                                    .map(|p| p.view.clone())
+                                    .unwrap_or_default(),
+                                upcoming: self
+                                    .pages
+                                    .as_ref()
+                                    .filter(|p| p.pid == 0 || p.pid == v.pid)
+                                    .map(|p| p.next.clone())
+                                    .unwrap_or_default(),
                             });
                         } else if motion_enabled {
                             c.motion_paper = Some(frame);
@@ -869,6 +899,59 @@ impl Reader {
             }
         }
     }
+    /// NeeView turned a page: color the following pages ahead while idle.
+    fn request_prefetch(&mut self, pages: crate::prefetch::Pages) {
+        if self.view.as_ref().is_some_and(|v| pages.pid != 0 && v.pid != pages.pid) {
+            return;
+        }
+        let name = |p: &String| p.rsplit(['\\', '/']).next().unwrap_or_default().to_owned();
+        crate::record(
+            &self.log,
+            &format!(
+                "pages pid={} view={:?} next={:?}",
+                pages.pid,
+                pages.view.iter().map(name).collect::<Vec<_>>(),
+                pages.next.iter().map(name).collect::<Vec<_>>()
+            ),
+        );
+        let model = self.platform.model();
+        let device = self.platform.device().key.clone();
+        // Drop pages still waiting for the previous view; one already on the GPU finishes.
+        self.worker.prefetch(Vec::new());
+        self.prefetch_queue.clear();
+        if self.color_enabled && !self.paused && model != crate::engine::Model::Sana {
+            self.prefetch_queue = pages
+                .next
+                .iter()
+                .map(|page| crate::jobs::Prefetch {
+                    model,
+                    device: device.clone(),
+                    book: self.book.clone(),
+                    page: page.clone(),
+                })
+                .collect();
+        }
+        self.pages = Some(pages);
+    }
+    /// Colors one page ahead only when nothing else uses the GPU: the view has been
+    /// still for PREFETCH_QUIET, its page was submitted, and the color worker and the
+    /// motion worker are both idle. Running these side by side once preceded a PC reset.
+    fn feed_prefetch(&mut self, now: Instant) {
+        const PREFETCH_QUIET: Duration = Duration::from_secs(2);
+        if self.prefetch_queue.is_empty()
+            || !self.color_enabled
+            || self.paused
+            || now.duration_since(self.page_changed) < PREFETCH_QUIET
+            || self.candidate.as_ref().is_some_and(|c| c.frame.is_some())
+            || !self.worker.idle()
+            || !self.qwen.idle()
+        {
+            return;
+        }
+        if let Some(item) = self.prefetch_queue.pop_front() {
+            self.worker.prefetch(vec![item]);
+        }
+    }
     fn run(&mut self) {
         loop {
             let events = self.platform.poll(self.color_enabled);
@@ -1084,7 +1167,13 @@ impl Reader {
                 self.invalidate("manual target");
                 self.next_capture = Instant::now();
             }
+            // A resume and a page change can arrive in the same poll. Use the
+            // newly applied pause, model and color settings to schedule this page.
+            if let Some(pages) = events.pages.as_deref().and_then(crate::prefetch::Pages::parse) {
+                self.request_prefetch(pages);
+            }
             self.track(Instant::now());
+            self.feed_prefetch(Instant::now());
             std::thread::sleep(Duration::from_millis(
                 if self.fade_started.is_some() || self.reference_fade.is_some() {
                     15
@@ -1113,12 +1202,14 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
     let selected = settings.setting("model")?;
     let has_sana = crate::engine::sana::installed(&runtime);
     let has_int8 = crate::engine::Model::int8_file(&runtime).is_file();
+    let has_light = crate::engine::Model::light_installed(&runtime);
     let model = crate::engine::Model::ALL
         .into_iter()
         .find(|m| {
             Some(m.id()) == selected.as_deref()
                 && (*m != crate::engine::Model::Int8 || has_int8)
                 && (*m != crate::engine::Model::Sana || has_sana)
+                && (*m != crate::engine::Model::LightV6 || has_light)
         })
         .unwrap_or(crate::engine::Model::ColorUnet);
     let web = settings.setting("web")?.as_deref() != Some("0");
@@ -1138,6 +1229,7 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         &key,
         model,
         has_int8,
+        has_light,
         web,
         fade,
         strength,
@@ -1213,6 +1305,9 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         identity_check: now,
         session_tag,
         scope_title: String::new(),
+        pages: None,
+        prefetch_queue: Default::default(),
+        page_changed: Instant::now(),
         candidate: None,
         generation: 0,
         fade_started: None,

@@ -14,14 +14,16 @@ pub enum Model {
     ColorUnet,
     Int8,
     Sana,
+    LightV6,
 }
 impl Model {
-    pub const ALL: [Self; 3] = [Self::ColorUnet, Self::Int8, Self::Sana];
+    pub const ALL: [Self; 4] = [Self::ColorUnet, Self::Int8, Self::Sana, Self::LightV6];
     pub fn id(self) -> &'static str {
         match self {
             Self::ColorUnet => MODEL_ID,
             Self::Int8 => "lookx2-cbf5f19/576-v1",
             Self::Sana => "sana-4ce79a1/512-v1",
+            Self::LightV6 => "light-v6-a7f6e8c/768-v1",
         }
     }
     pub fn name(self) -> &'static str {
@@ -29,7 +31,18 @@ impl Model {
             Self::ColorUnet => "ColorUNet-Manga-61M（FP16・表紙参照）",
             Self::Int8 => "lookx2/manga-colorization（INT8）",
             Self::Sana => "Sana Manga Coloring",
+            Self::LightV6 => "Manga Light Colorizer V6（非商用）",
         }
+    }
+    /// Optional CC BY-NC-SA model folder (sharky172/manga-light-colorizer). Not bundled.
+    pub fn light_dir(runtime: &Path) -> std::path::PathBuf {
+        runtime
+            .with_file_name("models")
+            .join("manga-light-colorizer-v6")
+    }
+    pub fn light_installed(runtime: &Path) -> bool {
+        let dir = Self::light_dir(runtime);
+        dir.join("v6_generator.onnx").is_file() && dir.join("v6_sam_encoder.onnx").is_file()
     }
     pub fn int8_file(runtime: &Path) -> std::path::PathBuf {
         runtime
@@ -368,6 +381,7 @@ impl Api {
 struct Sessions {
     page: Owned,
     encoder: Option<Owned>,
+    sam: Option<Owned>,
     sana: Option<sana::Stages>,
     gpu: bool,
     sana_size: (usize, usize),
@@ -383,6 +397,7 @@ impl Sessions {
     ) -> Result<Self, String> {
         let models = dir.join("models");
         let mut sana = None;
+        let mut sam = None;
         let (page, encoder) = match model {
             Model::ColorUnet => (
                 api.session(env, &models.join("colorizer-ref-fp16.onnx"), index, model)?,
@@ -392,6 +407,14 @@ impl Sessions {
                 api.session(env, &Model::int8_file(dir), index, model)?,
                 None,
             ),
+            Model::LightV6 => {
+                let root = Model::light_dir(dir);
+                sam = Some(api.session(env, &root.join("v6_sam_encoder.onnx"), index, model)?);
+                (
+                    api.session(env, &root.join("v6_generator.onnx"), index, model)?,
+                    None,
+                )
+            }
             Model::Sana => {
                 let root = sana::directory(dir);
                 let (w, h) = (sana_size.0 as i64, sana_size.1 as i64);
@@ -450,6 +473,7 @@ impl Sessions {
         Ok(Self {
             page,
             encoder,
+            sam,
             sana,
             gpu: index.is_some(),
             sana_size,
@@ -667,6 +691,82 @@ impl Engine {
             rgb,
         })
     }
+    /// Follows the publisher's inference.py: BT.601 gray stretched to 768x768, SAM 2.1
+    /// features from a 1024x1024 copy, WD14 disabled (zeros), RGB in [-1, 1].
+    fn light_v6(&self, frame: &Frame, w: usize, h: usize) -> Result<Frame, String> {
+        use image::imageops::{resize as resize_gray, FilterType};
+        const SIDE: usize = 768;
+        const SAM: usize = 1024;
+        let gray: Vec<u8> = frame
+            .rgb
+            .chunks_exact(3)
+            .map(|p| {
+                ((299 * u32::from(p[0]) + 587 * u32::from(p[1]) + 114 * u32::from(p[2]) + 500)
+                    / 1000) as u8
+            })
+            .collect();
+        let src = image::GrayImage::from_raw(frame.width, frame.height, gray)
+            .ok_or("Invalid grayscale frame")?;
+        let small = resize_gray(&src, SIDE as u32, SIDE as u32, FilterType::Triangle);
+        let plane = SIDE * SIDE;
+        let unit: Vec<f32> = small.as_raw().iter().map(|p| f32::from(*p) / 255.).collect();
+        let input: Vec<f32> = unit.iter().map(|v| v * 2. - 1.).collect();
+        let big = resize(&unit, SIDE, SIDE, SAM, SAM);
+        let mut rgb_sam = Vec::with_capacity(3 * SAM * SAM);
+        for _ in 0..3 {
+            rgb_sam.extend_from_slice(&big);
+        }
+        let mut level0 = vec![0f32; 256 * 64 * 64];
+        let mut level1 = vec![0f32; 256 * 32 * 32];
+        let wd14 = [0f32; 1024];
+        let mut pred = vec![0f32; 3 * plane];
+        self.with_sessions(|s| {
+            self.api.run(
+                s.sam.as_ref().ok_or("SAM encoder is not loaded")?,
+                &self.memory,
+                &[(c"rgb_input", &[1, 3, SAM as i64, SAM as i64], &rgb_sam)],
+                &mut [
+                    (c"sam_level0", &[1, 256, 64, 64], &mut level0),
+                    (c"sam_level1", &[1, 256, 32, 32], &mut level1),
+                ],
+            )?;
+            self.api.run(
+                &s.page,
+                &self.memory,
+                &[
+                    (c"L_bw", &[1, 1, SIDE as i64, SIDE as i64], &input),
+                    (c"sam_level0", &[1, 256, 64, 64], &level0),
+                    (c"sam_level1", &[1, 256, 32, 32], &level1),
+                    (c"wd14_embedding", &[1, 1024], &wd14),
+                ],
+                &mut [(c"rgb_pred", &[1, 3, SIDE as i64, SIDE as i64], &mut pred)],
+            )
+        })?;
+        if pred.iter().any(|v| !v.is_finite()) {
+            return Err("V6モデルが無効な色を返しました".into());
+        }
+        // Keep the page's full-resolution line art: add the predicted color offset to the
+        // source luminance instead of upscaling the 768-pixel prediction itself.
+        let xs = axis(SIDE, w);
+        let ys = axis(SIDE, h);
+        let mut rgb = Vec::with_capacity(frame.rgb.len());
+        for (y, &sy) in ys.iter().enumerate() {
+            for (x, &sx) in xs.iter().enumerate() {
+                let l = f32::from(src.as_raw()[y * w + x]) / 255.;
+                for c in 0..3 {
+                    let delta = bilinear(sx, sy, |i, j| {
+                        pred[c * plane + j * SIDE + i] * 0.5 + 0.5 - unit[j * SIDE + i]
+                    });
+                    rgb.push(((l + delta).clamp(0., 1.) * 255.).round() as u8);
+                }
+            }
+        }
+        Ok(Frame {
+            width: frame.width,
+            height: frame.height,
+            rgb,
+        })
+    }
     pub fn colorize(&self, frame: &Frame, reference: Option<&[u8]>) -> Result<Frame, String> {
         if self.model == Model::Sana {
             return self.sana_colorize(frame, sana::Options::default(), &|| false);
@@ -674,6 +774,9 @@ impl Engine {
         let (w, h) = validate_frame(frame)?;
         if self.model == Model::Int8 {
             return self.int8(frame, w, h);
+        }
+        if self.model == Model::LightV6 {
+            return self.light_v6(frame, w, h);
         }
         let source_gray: Vec<f32> = frame
             .rgb
@@ -799,4 +902,58 @@ fn resize(src: &[f32], w: usize, h: usize, new_w: usize, new_h: usize) -> Vec<f3
         }
     }
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Manual check with the optional local model:
+    /// cargo test --release light_v6_page -- --ignored --nocapture
+    /// Set COMICOLORMATE_V6_DEVICE=cpu to force the CPU path.
+    #[test]
+    #[ignore]
+    fn light_v6_page() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let runtime = root.join("ComiColorMate-data").join("runtime-0.1");
+        let device = std::env::var("COMICOLORMATE_V6_DEVICE").unwrap_or_else(|_| "auto".into());
+        if device == "cpu" {
+            std::env::set_var("COMICOLORMATE_CPU_ONLY", "1");
+        }
+        #[cfg(windows)]
+        for c in crate::gpu::choices() {
+            eprintln!("device {} = {}", c.key, c.name);
+        }
+        let page = image::open(root.join("docs").join("flower-shop-page.png"))
+            .unwrap()
+            .to_luma8();
+        let frame = Frame {
+            width: page.width(),
+            height: page.height(),
+            rgb: page.as_raw().iter().flat_map(|v| [*v; 3]).collect(),
+        };
+        let start = std::time::Instant::now();
+        let engine = Engine::load_for(&runtime, &device, Model::LightV6).unwrap();
+        eprintln!("load {:.2}s on {}", start.elapsed().as_secs_f64(), engine.device());
+        if let Some(error) = engine.take_fallback() {
+            eprintln!("fallback: {error}");
+        }
+        let mut out = None;
+        for _ in 0..3 {
+            let start = std::time::Instant::now();
+            out = Some(engine.colorize(&frame, None).unwrap());
+            eprintln!("page {:.2}s on {}", start.elapsed().as_secs_f64(), engine.device());
+        }
+        let out = out.unwrap();
+        let chromatic = out
+            .rgb
+            .chunks_exact(3)
+            .filter(|p| p[0].abs_diff(p[1]).max(p[1].abs_diff(p[2])) > 12)
+            .count();
+        assert!(chromatic > out.rgb.len() / 30, "too few colored pixels: {chromatic}");
+        image::RgbImage::from_raw(out.width, out.height, out.rgb)
+            .unwrap()
+            .save(root.join("target").join("light-v6-page.png"))
+            .unwrap();
+    }
 }
