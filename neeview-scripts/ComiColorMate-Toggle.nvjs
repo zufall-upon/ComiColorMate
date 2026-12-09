@@ -1,7 +1,0 @@
-// @name ComiColorMate 一時停止／再開
-// @description ComiColorMate を一時停止・再開します（作品ごとの着色・アニメーションの設定はそのまま）
-//
-// ComiColorMate.exe の場所に合わせて、下の exe を書き換えてください。
-// フォルダーの区切りは / で書きます（\ を使うときは \\ と2つ重ねます）。
-var exe = "C:/Tools/ComiColorMate/ComiColorMate.exe"
-system(exe, "--command=toggle")

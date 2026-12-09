@@ -1,4 +1,0 @@
-SmilingWolf/wd-swinv2-tagger-v3 (https://huggingface.co/SmilingWolf/wd-swinv2-tagger-v3)
-License: Apache-2.0. Files: model.onnx, selected_tags.csv
-SHA-256 model.onnx e6774bff34d43bd49f75a47db4ef217dce701c9847b546523eb85ff6dbba1db1
-Used for character expressions and sweat; runs on the selected GPU (DirectML matches the CPU).
