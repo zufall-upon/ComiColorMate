@@ -48,10 +48,10 @@ GIFは『鉢植えの新入り』の下段を実画面から切り出したも�
 
 漫画を一瞬だけ原画に戻したいときは、NeeViewの**「ComiColorMate 一時停止／再開」**を使います。もう一度押すと、その作品で使っていた着色・アニメに戻ります。たとえば「着色オフ・アニメオン」の作品なら、再開するのはアニメだけです。
 
-1. ポータブルZIPを展開し、NeeViewの設定でスクリプトを有効にします。
-2. NeeViewの「スクリプト フォルダーを開く」で開いた場所に、ZIP内の `neeview-scripts` から `ComiColorMate-*.nvjs` の4本 をコピーします。
-3. コピーした各ファイルの `var exe` に、展開したexeの場所を書きます。例は `var exe = "C:/Tools/ComiColorMate/ComiColorMate.exe"` です。
-4. NeeViewのコマンド一覧で「ComiColorMate 一時停止／再開」をキー、右クリックメニュー、またはマウスジェスチャーに割り当てます。「再開」「一時停止」「終了」も個別に割り当てられます。[右クリックメニューの設定手順](../neeview-scripts/README.txt)
+1. [NeeView用の追加ZIP](https://github.com/zufall-upon/ComiColorMate/releases/download/v0.3.14/ComiColorMate-v0.3.14-NeeView-Setup.zip) を展開し、`Install-NeeView.cmd` を開きます。
+2. 普段使う `ComiColorMate.exe` とNeeViewのスクリプトフォルダーを確認し、「登録する」を押します。フォルダーが空欄なら、NeeViewの「オプション → スクリプト フォルダーを開く」で場所を確認できます。
+3. NeeViewの設定でスクリプトを有効にし、本を開くかページをめくります。46.3では「ファイル → 外部アプリで開く」に「ComiColorMate 再開」「ComiColorMate 一時停止」「ComiColorMate 終了」が追加されます。
+4. キーで操作したい場合や40.8を使う場合は、「コマンド設定」で「ComiColorMate 一時停止／再開」を割り当てます。[右クリックメニューの設定手順](../neeview-scripts/README.txt)
 
 ComiColorMateを先に起動しておく必要はありません。未起動の状態でNeeViewから「再開」または「一時停止／再開」を実行すると、**NeeView専用モード**で起動します。その回は別のウィンドウにフォーカスを移してもNeeViewを対象にし、呼び出したNeeViewを閉じると一緒に終了します。すでに起動中なら、そのアプリに操作が届きます。
 
@@ -76,8 +76,7 @@ ComiColorMateを先に起動しておく必要はありません。未起動の�
 
 NeeViewのページ切り替えイベントからCLIの `--command=pages` にページ一覧を渡せます。現在の画面が約2秒静止し、着色とアニメの処理が空いたら、次の**2画面分**を1ページずつ先に着色します。単ページなら最大2ページ、2ページ見開きなら最大4ページです。ページをめくったとき、表示と一致する結果があれば、その色を使います。
 
-1. NeeViewでスクリプトを有効にし、ZIPの `neeview-scripts/OnPageChanged.nvjs` をNeeViewのスクリプトフォルダーに置きます。
-2. スクリプト内の `var exe` を、展開した `ComiColorMate.exe` の場所に合わせます。キーへの割り当ては不要です。すでに同名のスクリプトを使っている場合は、既存の処理に追記する方法があります。[スクリプトの設定手順](../neeview-scripts/README.txt)
+上の導入ツールで登録すると、先読み用のページ変更イベントも設定されます。独自のページ変更イベントがある場合は、既存の処理に呼び出しを追記します。手作業で導入することもできます。[手動の設定手順](../neeview-scripts/README.txt)
 
 **v0.3.11の先読みスクリプトをお使いの方へ**　NeeView 40.8では、先読み用スクリプトが本の先頭を繰り返し選ぶことがありました。旧スクリプトを設定済みなら、NeeViewのスクリプトフォルダーで現在の `var exe` の行を控え、修正版に同じパスを設定してください。既存のページ変更イベントから別名で読み込んでいる場合は、読み込み先のファイルを更新します。[修正版 OnPageChanged.nvjs をダウンロード](https://github.com/zufall-upon/ComiColorMate/releases/download/v0.3.14/OnPageChanged.nvjs)
 

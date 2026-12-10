@@ -1,0 +1,62 @@
+// @name ComiColorMate の操作をファイルメニューに登録
+// @description 本を開くと「ファイル → 外部アプリで開く」に再開・一時停止・終了を追加します。
+var exe = "C:/Tools/ComiColorMate/ComiColorMate.exe";
+
+(function () {
+    function register(apps, label, action) {
+        var name = 'ComiColorMate ' + label;
+        // 固有の引数で、このスクリプトが登録した項目を識別します。
+        var parameter = '--command=' + action + ' --comicolormate-neeview-menu "{File}"';
+        var list = apps.Items;
+        var count = list.length !== undefined ? list.length : list.Length;
+        var nameTaken = false;
+        for (var i = 0; i < count; i++) {
+            var item = list[i];
+            if (item.Parameter === parameter && /(?:^|[\\/])ComiColorMate\.exe$/i.test(item.Command)) {
+                if (item.Command !== exe) {
+                    item.Command = exe;
+                }
+                return;
+            }
+            if (item.Name === name) {
+                nameTaken = true;
+            }
+        }
+        if (nameTaken) {
+            return;
+        }
+
+        var added = apps.CreateNew();
+        try {
+            added.Name = name;
+            added.Command = exe;
+            added.ArchivePolicy = 'SendArchiveFile';
+            added.Parameter = parameter;
+        } catch (error) {
+            apps.Remove(added);
+            throw error;
+        }
+    }
+
+    try {
+        var sessionKey = 'ComiColorMate.ExternalAppMenu.v1';
+        if (nv.Values[sessionKey] === exe) {
+            return;
+        }
+        // NeeView 40.8 には外部アプリの登録 API がありません。
+        var apps = nv.ExternalAppCollection;
+        if (!apps || typeof apps.CreateNew !== 'function') {
+            nv.Values[sessionKey] = exe;
+            return;
+        }
+
+        // 見開きの両ページから実行されても状態が反転しない操作を使います。
+        register(apps, '再開', 'on');
+        register(apps, '一時停止', 'off');
+        register(apps, '終了', 'quit');
+        nv.Values[sessionKey] = exe;
+    } catch (error) {
+        // メニューを登録できないときも、呼び出し元の先読みは続行します。
+        log('ComiColorMate メニュー登録: ' + error);
+    }
+})();

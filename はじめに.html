@@ -17,9 +17,9 @@
 <p>トレイからComiColorMateを終了し、v0.3.14の通常版ZIPの中身を、今のexeがあるフォルダーに上書きコピーします。<code>ComiColorMate-data</code> を残すと、作品ごとの設定とキャッシュを引き継げます。</p>
 <p><b>アニメーションを使っている方は動きのパックも更新してください。</b> 本体を起動し、犬アイコンを右クリックして「アニメーション用モデルをダウンロード」を選びます。オフラインの場合は、起動前にv0.3.14のGPUアニメ同梱ZIPを元の名前でexeの隣に置き、<code>Install-Motion.cmd</code> を実行します。</p>
 <h2>NeeViewから一時停止・再開する</h2>
-<p>同梱の4本の操作用スクリプトをNeeViewに登録すると、再開・一時停止・切り替え・終了をキーや右クリックメニューに割り当てられます。各スクリプトの <code>var exe</code> をご自分のexeの場所に合わせてください。<a href="neeview-scripts/README.txt">登録手順とコマンド一覧</a></p>
+<p><a href="https://github.com/zufall-upon/ComiColorMate/releases/download/v0.3.14/ComiColorMate-v0.3.14-NeeView-Setup.zip">NeeView用の追加ZIP</a>を展開して <code>Install-NeeView.cmd</code> を開き、普段使う <code>ComiColorMate.exe</code> を選んで「登録する」を押します。NeeViewの設定でスクリプトを有効にし、本を開くかページをめくってください。46.3では「ファイル → 外部アプリで開く」から再開・一時停止・終了を選べます。40.8ではコマンド設定でショートカットキーを割り当てます。<a href="neeview-scripts/README.txt">登録手順とコマンド一覧</a></p>
 <h2>NeeViewで次のページを先読みする</h2>
-<p><code>neeview-scripts/OnPageChanged.nvjs</code> をNeeViewのスクリプトフォルダーに置き、<code>var exe</code> を設定します。着色オンで画面が落ち着くと、次の2画面分を空き時間に先に着色します。画像フォルダー・ZIP・CBZに対応します。<a href="neeview-scripts/README.txt">既存スクリプトとの併用と対応形式</a></p>
+<p>上の導入ツールで先読みも設定されます。着色オンで画面が落ち着くと、次の2画面分を空き時間に先に着色します。画像フォルダー・ZIP・CBZに対応します。<a href="neeview-scripts/README.txt">既存スクリプトとの併用と対応形式</a></p>
 <h2>GPUでコマを動かす</h2>
 <p>これまでのGPUアニメーションの実機確認にはAMD・64 GBのPCを使用しました。擬音の解析に使うメモリは物理メモリの20%までです。18 GB未満では擬音の動きを省くのが目安です。NVIDIA・IntelのGPUや16～32 GBのPCでの動作はベータ扱いです。</p>
 <ol><li>時計の横（隠れている場合は「∧」の中）の犬アイコンを右クリックし、上から2番目の「アニメーション用モデルをダウンロード」を押します。通常版からの追加ダウンロードは約1.12 GBです。導入時は約3 GBの空きを用意してください。GPUアニメ同梱版ではこの手順を省けます。</li><li>犬アイコンのメニューで「推論デバイス」でGPUを選び、「アニメーション」をオンにします。</li><li>漫画を開くと検出した人物や擬音が動きます。グレーの枠ゲージが一周すると保存完了です。「動きの大きさ」は控えめ・ふつう・大きめの3段階です。「繰り返し頻度」で再生間隔も変えられます。</li></ol>

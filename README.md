@@ -35,7 +35,7 @@ ComiColorMateを終了し、v0.3.14の通常版ZIPの中身を、普段の `Comi
 | 別のビューアを対象にする・解除する | そのウィンドウを手前にして `Ctrl + Alt + Shift + C` |
 | 終了 | アイコンを右クリックして「終了」 |
 
-NeeViewのスクリプトから起動・一時停止したり、次のページを先読みしたりできます。[NeeViewスクリプトの設定手順](neeview-scripts/README.txt) · [着色の先読み](docs/details-ja.md#neeviewで次のページを先読みする)
+**NeeViewから操作するには**、追加ZIPを展開して `Install-NeeView.cmd` を開き、普段使う `ComiColorMate.exe` を選んで「登録する」を押します。NeeViewの設定でスクリプトを有効にし、本を開くかページをめくってください。NeeView 46.3では **「ファイル → 外部アプリで開く」** に「ComiColorMate 再開」「一時停止」「終了」が並びます。40.8ではコマンド設定からキーを割り当てられます。ページの先読みも一緒に設定されます。[NeeView用の追加ZIP](https://github.com/zufall-upon/ComiColorMate/releases/download/v0.3.14/ComiColorMate-v0.3.14-NeeView-Setup.zip) · [詳しい設定手順](neeview-scripts/README.txt)
 
 追加の着色モデル（Sana Manga Coloring）、表紙の色の参照、保存場所、自己診断、ビルド方法は [詳しい説明](docs/details-ja.md) にあります。
 
@@ -64,7 +64,9 @@ Exit ComiColorMate and copy the contents of the v0.3.14 standard ZIP into the fo
 | Follow another viewer, or stop following it | Bring its window to the front and press `Ctrl + Alt + Shift + C` |
 | Exit | Right-click the icon and choose "Exit" |
 
-The menus and notifications show Japanese and English. NeeView scripts can start or pause the app and color the next pages ahead; see [neeview-scripts/README.txt](neeview-scripts/README.txt) (Japanese). More details, such as the optional Sana Manga Coloring model, cover colors, data locations, self-test and building from source, are in [docs/details-ja.md](docs/details-ja.md) (Japanese).
+**To control ComiColorMate from NeeView**, extract the add-on ZIP, open `Install-NeeView.cmd`, select your usual `ComiColorMate.exe` and click Install. Enable scripts in NeeView settings, then open a book or turn a page. In 46.3, the File menu’s external-app submenu gains three entries labeled 再開 (Resume), 一時停止 (Pause) and 終了 (Quit). In 40.8, assign shortcuts in Command Settings. The installer also sets up page prefetch. [Download the NeeView add-on](https://github.com/zufall-upon/ComiColorMate/releases/download/v0.3.14/ComiColorMate-v0.3.14-NeeView-Setup.zip)
+
+For optional coloring models, cover colors, data locations, the self-test and building from source, see the [detailed guide (Japanese)](docs/details-ja.md).
 
 ## 作例 / Examples
 
