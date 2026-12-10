@@ -26,11 +26,6 @@ def main():
     from PIL import Image
     source, out = sys.stdin.buffer, sys.stdout.buffer
     detector = None
-    try:
-        # Loaded at once: the worker starts this process when a page arrives.
-        detector = LayoutDetector(HOME / "koharu-layout", int(sys.argv[1]))
-    except Exception as error:
-        log("Layout error: " + " ".join(str(error).split())[:300])
     while True:
         header = source.readline(64)
         if not header:
@@ -41,6 +36,8 @@ def main():
             return
         try:
             if detector is None:
+                # The parent sends the first page only after assigning the
+                # memory limit to this process. Allocate the graphs after that.
                 detector = LayoutDetector(HOME / "koharu-layout", int(sys.argv[1]))
             found = detector.detect(Image.frombytes("RGB", (width, height), pixels))
         except Exception as error:
@@ -49,6 +46,7 @@ def main():
         payload = pickle.dumps(found, protocol=pickle.HIGHEST_PROTOCOL)
         out.write(struct.pack("<Q", len(payload)) + payload)
         out.flush()
+        del pixels, found, payload
 
 
 if __name__ == "__main__":

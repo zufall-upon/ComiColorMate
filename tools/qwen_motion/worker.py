@@ -150,13 +150,16 @@ class MemoryJob:
 
 # A lettering process with nothing to do for this long ends and frees its memory.
 LAYOUT_IDLE_SECONDS = 120
+# A cold load alone can take several seconds. Allow it and the in-flight
+# DirectML run to finish without overlapping or repeatedly killing cold loads.
+LAYOUT_CANCEL_GRACE_SECONDS = 10
 
 
 class LayoutChild:
     """layout_worker.py kept running between pages: loading its graphs took
     about 2.7 s of the 3.4 s a page took with one process per page. A page
-    turn does not kill it (a page takes under a second); the late answer is
-    read and dropped before the next request. It ends after
+    turn drains the current run (normally under a second), or kills a
+    stalled child before the next GPU request starts. It ends after
     LAYOUT_IDLE_SECONDS without requests, and a failed process is replaced
     on the next page. Its memory is capped by a MemoryJob."""
 
@@ -176,7 +179,7 @@ class LayoutChild:
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=str(HOME),
             creationflags=0x08000000)  # CREATE_NO_WINDOW; stderr is shared with this worker
         try:
-            # Assigned before the child loads its graphs (that takes about a second).
+            # The child loads its graphs only after we send the first request.
             job = MemoryJob(LAYOUT_MEMORY_LIMIT)
             try:
                 job.assign(child)
@@ -189,8 +192,12 @@ class LayoutChild:
             raise RuntimeError(f"lettering memory limit unavailable: {error}")
         self.child, self.job = child, job
 
-    def _close(self):
+    def _close(self, force=False):
         if self.child is not None:
+            # A pipe write may be holding stdin's buffer lock. Terminate before
+            # closing the pipe when interrupting a child that stopped reading.
+            if force and self.child.poll() is None:
+                self.child.kill()
             try:
                 self.child.stdin.close()
             except OSError:
@@ -200,6 +207,9 @@ class LayoutChild:
             except Exception:
                 self.child.kill()
                 self.child.wait()
+            if self.talker is not None:
+                self.talker.join()
+            self.child.stdout.close()
             log(f"Letters process ended, peak memory {self.job.peak() >> 20} MB")
             self.job.close()
         self.child = self.job = self.talker = None
@@ -209,35 +219,14 @@ class LayoutChild:
             if self.talker is None and monotonic() - self.last_used >= LAYOUT_IDLE_SECONDS - 1:
                 self._close()
 
-    def prewarm(self):
-        """Starts the process when a page arrives; it loads its graphs at once,
-        so the page's lettering request does not wait for the load."""
-        import threading
-        with self.lock:
-            if self.timer is not None:
-                self.timer.cancel()
-            if self.child is not None and self.child.poll() is not None:
-                self._close()
-            if self.child is None:
-                self._start()
-            self.last_used = monotonic()
-            self.timer = threading.Timer(LAYOUT_IDLE_SECONDS, self._close_if_idle)
-            self.timer.daemon = True
-            self.timer.start()
-
     def detect(self, image, check):
         import pickle
         import struct
         import threading
+        check()
         with self.lock:
             if self.timer is not None:
                 self.timer.cancel()
-            if self.talker is not None:
-                # A request cancelled by a page turn is still finishing; drop its answer.
-                self.talker.join(10)
-                if self.talker.is_alive():
-                    self._close()
-                self.talker = None
             if self.child is not None and self.child.poll() is not None:
                 self._close()
             if self.child is None:
@@ -246,7 +235,8 @@ class LayoutChild:
 
             def talk():
                 try:
-                    child.stdin.write(f"{image.width} {image.height}\n".encode("ascii") + image.tobytes())
+                    child.stdin.write(f"{image.width} {image.height}\n".encode("ascii"))
+                    child.stdin.write(image.tobytes())
                     child.stdin.flush()
                     size, = struct.unpack("<Q", child.stdout.read(8))
                     box["found"] = pickle.loads(child.stdout.read(size))
@@ -257,20 +247,24 @@ class LayoutChild:
         try:
             while talker.is_alive():
                 talker.join(0.1)
-                check()  # A page turn leaves the answer to be dropped later.
+                check()
         finally:
             with self.lock:
-                self.last_used = monotonic()
-                self.timer = threading.Timer(LAYOUT_IDLE_SECONDS, self._close_if_idle)
-                self.timer.daemon = True
-                self.timer.start()
-        with self.lock:
-            if self.talker is talker:
-                self.talker = None
-            if "error" in box:
-                code = child.poll()
-                self._close()
-                raise RuntimeError(f"lettering process failed (exit {code}): {box['error']}")
+                if talker.is_alive():
+                    talker.join(LAYOUT_CANCEL_GRACE_SECONDS)
+                if talker.is_alive():
+                    log("Cancelled lettering did not finish in time; stopping the child")
+                    self._close(force=True)
+                elif "error" in box:
+                    self._close()
+                else:
+                    self.talker = None
+                    self.last_used = monotonic()
+                    self.timer = threading.Timer(LAYOUT_IDLE_SECONDS, self._close_if_idle)
+                    self.timer.daemon = True
+                    self.timer.start()
+        if "error" in box:
+            raise RuntimeError(f"lettering process failed (exit {child.poll()}): {box['error']}")
         log(f"Letters process peak memory {job.peak() >> 20} MB "
             f"(limit {LAYOUT_MEMORY_LIMIT >> 20} MB, {LAYOUT_MEMORY_PERCENT}% of physical memory)")
         return box["found"]
@@ -286,18 +280,12 @@ class PageLetters:
     panel has shown its characters. One foreground user of the GPU at a time
     keeps it fast; the detection runs in a child process (layout_once)."""
 
-    def __init__(self, detect, prewarm=None):
+    def __init__(self, detect):
         self.detect = detect
-        self.prewarm = prewarm
         self.page_id, self.result, self.pending = 0, None, None
 
     def submit(self, page_id, image):
         self.page_id, self.result, self.pending = page_id, None, image
-        if self.prewarm:
-            try:
-                self.prewarm()
-            except Exception as error:  # The request starts the process again.
-                log("Letters prewarm error: " + " ".join(str(error).split())[:300])
 
     def run(self, check):
         if self.pending is None:
@@ -436,7 +424,7 @@ def main():
             # The worker waits for the child, so only one of them uses the GPU at
             # a time (sharing it concurrently slowed both to 15 s and more).
             layout = LayoutChild(index)
-            letters = PageLetters(layout.detect, layout.prewarm)
+            letters = PageLetters(layout.detect)
         elif (folder / "koharu-layout-highres.onnx").is_file():
             letters = Letters(LayoutDetector(folder))  # CPU, in the background
         people = None

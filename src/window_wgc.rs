@@ -3,7 +3,7 @@
 use super::{Frame, View};
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
-use windows::core::{factory, Error, Interface, Result as WinResult};
+use windows::core::{factory, Error, Interface, Result as WinResult, HRESULT};
 use windows::Foundation::TimeSpan;
 use windows::Graphics::Capture::{
     Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
@@ -12,13 +12,15 @@ use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
 use windows::Win32::Foundation::{
-    E_ACCESSDENIED, E_FAIL, E_POINTER, HMODULE, HWND, RECT, RPC_E_CHANGED_MODE,
+    ERROR_NOT_SUPPORTED, ERROR_TIMEOUT, ERROR_WRITE_PROTECT, E_ACCESSDENIED, E_BOUNDS, E_FAIL,
+    E_NOINTERFACE, E_NOTIMPL, E_POINTER, HMODULE, HWND, RECT, REGDB_E_CLASSNOTREG,
+    RPC_E_CHANGED_MODE,
 };
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
-use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIDevice};
+use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIDevice, DXGI_ERROR_UNSUPPORTED};
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
@@ -78,14 +80,17 @@ pub(super) struct Source {
 }
 enum Mode {
     Live(Stream),
-    SourcePaint(String),
+    SourcePaint {
+        reason: String,
+        unreported_fault: bool,
+    },
     Denied,
 }
 impl Source {
     pub(super) fn name(&self) -> &str {
         match &self.mode {
             Mode::Live(_) => "WGC",
-            Mode::SourcePaint(reason) => reason,
+            Mode::SourcePaint { reason, .. } => reason,
             Mode::Denied => "denied",
         }
     }
@@ -102,16 +107,55 @@ impl Source {
         match Stream::start(view) {
             Ok(stream) => Mode::Live(stream),
             Err(error) if error.code() == E_ACCESSDENIED => Mode::Denied,
-            Err(e) => Mode::SourcePaint(format!("PrintWindow(WGC start: {e})")),
+            Err(e) => Self::source_paint("start", e),
         }
+    }
+    fn source_paint(stage: &str, error: Error) -> Mode {
+        let code = error.code();
+        // Unsupported APIs, expected geometry changes and a still window
+        // that did not deliver its initial frame are ordinary fallbacks.
+        let expected = matches!(
+            code,
+            E_NOTIMPL | E_NOINTERFACE | REGDB_E_CLASSNOTREG | DXGI_ERROR_UNSUPPORTED | E_BOUNDS
+        ) || code == HRESULT::from_win32(ERROR_NOT_SUPPORTED.0)
+            || code == HRESULT::from_win32(ERROR_TIMEOUT.0);
+        Mode::SourcePaint {
+            reason: format!("PrintWindow(WGC {stage}: {error})"),
+            unreported_fault: !expected,
+        }
+    }
+    pub(super) fn take_fault(&mut self) -> Option<String> {
+        if let Mode::SourcePaint {
+            reason,
+            unreported_fault,
+        } = &mut self.mode
+        {
+            if std::mem::take(unreported_fault) {
+                return Some(reason.clone());
+            }
+        }
+        None
     }
     pub(super) fn matches(&self, view: &View) -> bool {
         self.window == (view.hwnd, view.pid, view.width, view.height)
     }
+    pub(super) fn discard_buffered_page(&mut self) -> bool {
+        let Mode::Live(stream) = &mut self.mode else {
+            return false;
+        };
+        // The pool has two slots. A busy producer must not keep us here.
+        for _ in 0..2 {
+            let Ok(frame) = stream.pool.TryGetNextFrame() else {
+                break;
+            };
+            let _ = frame.Close();
+        }
+        true
+    }
     pub(super) fn next(&mut self, view: &View) -> Option<Result<Option<Frame>, String>> {
         match &mut self.mode {
             Mode::Denied => Some(Err("対象ウィンドウのキャプチャが許可されていません".into())),
-            Mode::SourcePaint(_) => None,
+            Mode::SourcePaint { .. } => None,
             Mode::Live(stream) => match stream.next(view) {
                 Ok(result) => Some(Ok(result)),
                 Err(error) if error.code() == E_ACCESSDENIED => {
@@ -119,10 +163,67 @@ impl Source {
                     Some(Err("対象ウィンドウのキャプチャが許可されていません".into()))
                 }
                 Err(e) => {
-                    self.mode = Mode::SourcePaint(format!("PrintWindow(WGC frame: {e})"));
+                    self.mode = Self::source_paint("frame", e);
                     None
                 }
             },
+        }
+    }
+}
+
+#[cfg(test)]
+mod fault_tests {
+    use super::*;
+
+    #[test]
+    fn a_wgc_downgrade_reports_once_even_if_printwindow_keeps_capturing() {
+        let view = View {
+            hwnd: 0,
+            pid: 0,
+            width: 1,
+            height: 1,
+            x: 0,
+            y: 0,
+            title: String::new(),
+            kind: crate::browser::ReaderKind::NeeView,
+        };
+        for stage in ["start", "frame"] {
+            let mut source = Source {
+                window: (0, 0, 1, 1),
+                mode: Source::source_paint(
+                    stage,
+                    Error::from(HRESULT::from_win32(ERROR_WRITE_PROTECT.0)),
+                ),
+            };
+            assert!(source.next(&view).is_none());
+            let reason = source.take_fault().unwrap();
+            assert!(reason.contains(stage));
+            for _ in 0..10 {
+                assert!(source.next(&view).is_none());
+                assert_eq!(source.name(), reason);
+                assert!(source.take_fault().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn unavailable_capture_and_normal_window_changes_are_quiet() {
+        let mut source = Source {
+            window: (0, 0, 1, 1),
+            mode: Mode::Denied,
+        };
+        assert!(source.take_fault().is_none());
+        for code in [
+            E_NOTIMPL,
+            E_NOINTERFACE,
+            REGDB_E_CLASSNOTREG,
+            DXGI_ERROR_UNSUPPORTED,
+            E_BOUNDS,
+            HRESULT::from_win32(ERROR_NOT_SUPPORTED.0),
+            HRESULT::from_win32(ERROR_TIMEOUT.0),
+        ] {
+            source.mode = Source::source_paint("start", Error::from(code));
+            assert!(source.take_fault().is_none());
         }
     }
 }
@@ -141,19 +242,26 @@ impl Stream {
     fn start(view: &View) -> WinResult<Self> {
         pin_capture_library();
         if !APARTMENT.with(|a| a.0) || !GraphicsCaptureSession::IsSupported()? {
-            return Err(Error::new(E_FAIL, "WinRT/WGC unavailable"));
+            return Err(Error::new(E_NOTIMPL, "WinRT/WGC unavailable"));
         }
         let hwnd = HWND(view.hwnd as *mut c_void);
         let interop: IGraphicsCaptureItemInterop = factory::<GraphicsCaptureItem, _>()?;
         let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(hwnd)? };
         let capture_size = item.Size()?;
         if capture_size.Width < 1 || capture_size.Height < 1 {
-            return Err(Error::from(E_FAIL));
+            return Err(Error::from(E_BOUNDS));
         }
         if let Some((_, adapter)) = crate::gpu::physical_integrated_adapter() {
             match Self::start_on_adapter(&item, capture_size, Some(&adapter)) {
                 Ok(stream) => return Ok(stream),
-                Err(error) if error.code() == E_ACCESSDENIED => return Err(error),
+                // No immediate second D3D session on the same window when
+                // Windows refuses the capture or reports write protection.
+                Err(error)
+                    if error.code() == E_ACCESSDENIED
+                        || error.code() == HRESULT::from_win32(ERROR_WRITE_PROTECT.0) =>
+                {
+                    return Err(error)
+                }
                 Err(_) => {} // Some display/driver pairs need the default adapter.
             }
         }
@@ -196,15 +304,20 @@ impl Stream {
             2,
             capture_size,
         )?;
-        let session = pool.CreateCaptureSession(item)?;
+        let session = match pool.CreateCaptureSession(item) {
+            Ok(session) => session,
+            Err(error) => {
+                let _ = pool.Close();
+                return Err(error);
+            }
+        };
         let _ = session.SetIsCursorCaptureEnabled(false);
         let _ = session.SetIncludeSecondaryWindows(false);
         // Newer Windows can reduce the capture work at the source, too.
         let _ = session.SetMinUpdateInterval(TimeSpan {
             Duration: 1_000_000,
         });
-        session.StartCapture()?;
-        Ok(Self {
+        let stream = Self {
             device,
             context,
             pool,
@@ -213,7 +326,11 @@ impl Stream {
             capture_size,
             since: Instant::now(),
             delivered: false,
-        })
+        };
+        // StartCapture can fail after creating native resources. Route that
+        // path through the same explicit Close calls as a running stream.
+        stream.session.StartCapture()?;
+        Ok(stream)
     }
     fn next(&mut self, view: &View) -> WinResult<Option<Frame>> {
         let mut frame = match self.pool.TryGetNextFrame() {
@@ -222,7 +339,10 @@ impl Stream {
             // Error::empty() (HRESULT 0). An empty pool is normal on a still page.
             Err(error) if error.code().is_ok() || error.code() == E_POINTER => {
                 if !self.delivered && self.since.elapsed() > Duration::from_secs(2) {
-                    return Err(Error::new(E_FAIL, "No initial WGC frame"));
+                    return Err(Error::new(
+                        HRESULT::from_win32(ERROR_TIMEOUT.0),
+                        "No initial WGC frame",
+                    ));
                 }
                 return Ok(None);
             }
@@ -243,7 +363,7 @@ impl Stream {
     fn copy_client(&mut self, frame: &Direct3D11CaptureFrame, view: &View) -> WinResult<Frame> {
         let size = frame.ContentSize()?;
         if size != self.capture_size {
-            return Err(Error::from(E_FAIL));
+            return Err(Error::from(E_BOUNDS));
         }
         let surface = frame.Surface()?;
         let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
@@ -254,7 +374,7 @@ impl Stream {
         }
         let (left, top) = client_offset(view, size)?;
         if left + view.width > desc.Width || top + view.height > desc.Height {
-            return Err(Error::from(E_FAIL));
+            return Err(Error::from(E_BOUNDS));
         }
         if self.staging.is_none() {
             let staging_desc = D3D11_TEXTURE2D_DESC {
@@ -367,5 +487,5 @@ fn client_offset(view: &View, size: SizeInt32) -> WinResult<(u32, u32)> {
     }
     match_
         .map(|(_, x, y)| (x, y))
-        .ok_or_else(|| Error::new(E_FAIL, format!("client offset: size={size:?} client=({}, {}) {}x{} dwm={visible:?} native={native:?}",view.x,view.y,view.width,view.height)))
+        .ok_or_else(|| Error::new(E_BOUNDS, format!("client offset: size={size:?} client=({}, {}) {}x{} dwm={visible:?} native={native:?}",view.x,view.y,view.width,view.height)))
 }

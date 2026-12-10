@@ -1690,8 +1690,11 @@ impl Platform {
     pub fn capture_pending(&self) -> bool {
         self.capture.borrow().pending()
     }
+    pub fn take_capture_fault(&self) -> Option<String> {
+        self.capture.borrow().take_fault()
+    }
     pub fn restart_page_capture(&self) {
-        self.suspend_capture();
+        self.capture.borrow_mut().page_changed();
     }
     pub fn poll_frame(&self, view: &View, need_frame: bool) -> Result<Option<Frame>, String> {
         self.capture.borrow_mut().poll(view, need_frame)

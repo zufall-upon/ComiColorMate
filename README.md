@@ -4,10 +4,10 @@
 
 ![オリジナル漫画『鉢植えの新入り』をNeeViewで開いたときのアニメーション / Animation of the original manga "The New Arrival in a Pot" in NeeView](docs/animation-demo.gif)
 
-**Windows x64 ポータブル版 / Portable downloads · v0.3.13**
+**Windows x64 ポータブル版 / Portable downloads · v0.3.14**
 
-- [通常版（着色） / Standard · 141 MB](https://github.com/zufall-upon/ComiColorMate/releases/download/v0.3.13/ComiColorMate-v0.3.13-windows-x64.zip)
-- [GPUアニメ同梱版 / GPU animation + coloring · 1.12 GB](https://github.com/zufall-upon/ComiColorMate/releases/download/v0.3.13/ComiColorMate-v0.3.13-windows-x64-motion.zip)
+- [通常版（着色） / Standard · 141 MB](https://github.com/zufall-upon/ComiColorMate/releases/download/v0.3.14/ComiColorMate-v0.3.14-windows-x64.zip)
+- [GPUアニメ同梱版 / GPU animation + coloring · 1.12 GB](https://github.com/zufall-upon/ComiColorMate/releases/download/v0.3.14/ComiColorMate-v0.3.14-windows-x64-motion.zip)
 
 
 ## 日本語
@@ -21,6 +21,10 @@ NeeView・Chrome・Edge・Firefoxで開いた白黒漫画に、元の線と明�
 3. コマを動かすには、通常版ではアイコンを右クリックして「アニメーション用モデルをダウンロード」を選びます（約1.12 GB、導入時に約3 GBの空きが必要）。GPUアニメ同梱版ではこのダウンロードを省けます。「推論デバイス」でGPUを選び、「アニメーション」をオンにします。
 
 着色とアニメーションのオン・オフは作品ごとに保存されます。
+
+### 旧版からの更新
+
+ComiColorMateを終了し、v0.3.14の通常版ZIPの中身を、普段の `ComiColorMate.exe` があるフォルダーに上書きコピーします。**アニメーションを使っている方は、本体を起動し、トレイの「アニメーション用モデルをダウンロード」で動きのパックも更新してください。** 旧パックを検出すると、アニメーションは更新完了まで待機します。作品ごとの設定とキャッシュは引き継がれます。[オフラインでの更新手順](docs/details-ja.md#旧版から更新する)
 
 ### 主な操作
 
@@ -46,6 +50,10 @@ ComiColorMate adds soft colors to black-and-white manga in NeeView, Chrome, Edge
 3. To animate panels with the standard edition, right-click the tray icon and choose "Download the animation model" (about 1.12 GB, with about 3 GB of free space needed). The GPU animation edition already includes it. Choose your GPU under "Inference device" and turn on "Animation".
 
 Color and animation are turned on or off for each book separately, and the choice is remembered.
+
+### Updating an existing installation
+
+Exit ComiColorMate and copy the contents of the v0.3.14 standard ZIP into the folder containing your usual `ComiColorMate.exe`, replacing existing files. **If you use animation, start the app and choose “Download the animation model” from the tray menu to update the motion pack too.** Animation waits for a compatible pack. Your per-book settings and cached pages carry over. For an offline update, place the v0.3.14 GPU animation ZIP beside the EXE and run `Install-Motion.cmd` before starting the app.
 
 ### Controls
 

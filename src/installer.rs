@@ -11,6 +11,14 @@ pub enum Pack {
     Sana,
 }
 
+// Older workers report cancellation while their lettering subprocess still uses the GPU.
+fn motion_pack_compatible(marker: &str) -> bool {
+    let Some(version) = marker.trim().strip_prefix('v') else { return false };
+    let mut fields = version.split('.').map(str::parse::<u32>);
+    matches!((fields.next(), fields.next(), fields.next(), fields.next()),
+        (Some(Ok(major)), Some(Ok(minor)), Some(Ok(patch)), None) if (major, minor, patch) >= (0, 3, 14))
+}
+
 impl Pack {
     pub fn label(self) -> &'static str {
         match self {
@@ -22,7 +30,8 @@ impl Pack {
         match self {
             Self::Motion => {
                 let dir = data.join("qwen-motion");
-                [
+                std::fs::read_to_string(dir.join("installed-motion.txt"))
+                    .is_ok_and(|tag| motion_pack_compatible(&tag)) && [
                     "runtime/python.exe",
                     "worker.py",
                     "rtdetr/model-dml.onnx",
@@ -81,5 +90,20 @@ impl Pack {
             .stderr(err)
             .spawn()
             .map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_motion_workers_cannot_run_with_the_serial_scheduler() {
+        for marker in ["", "v0.3.9", "v0.3.13\r\n", "v0.3.bad", "v0.3.14.0"] {
+            assert!(!motion_pack_compatible(marker));
+        }
+        for marker in ["v0.3.14\r\n", "v0.3.15", "v0.4.0"] {
+            assert!(motion_pack_compatible(marker));
+        }
     }
 }

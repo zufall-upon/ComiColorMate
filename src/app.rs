@@ -26,6 +26,36 @@ const REPAINT_REDO: Duration = Duration::from_millis(1500);
 /// color, motion and lettering processes on the GPU without a pause.
 const CHURN_SETTLE: Duration = Duration::from_millis(800);
 const CHURN_WINDOW: Duration = Duration::from_secs(3);
+
+#[derive(Debug, PartialEq, Eq)]
+enum PageWork { Wait, StartPage, StartMotion }
+
+// All inference requests originate on the reader thread. A worker stays busy until
+// its in-flight native call has actually returned, including after a page turn.
+fn page_work(color_idle: bool, motion_idle: bool, ready: bool, motion_waiting: bool) -> PageWork {
+    if !color_idle || !motion_idle {
+        PageWork::Wait
+    } else if ready {
+        PageWork::StartPage
+    } else if motion_waiting {
+        PageWork::StartMotion
+    } else {
+        PageWork::Wait
+    }
+}
+
+fn page_settle(recent_pages: usize, color_cached: bool) -> Duration {
+    if recent_pages >= 3 { CHURN_SETTLE } else if color_cached { Duration::ZERO } else { SETTLE }
+}
+
+fn reader_pages(pages: &crate::prefetch::Pages, view: &View, book: &str) -> bool {
+    if view.kind != crate::browser::ReaderKind::NeeView || (pages.pid != 0 && pages.pid != view.pid) {
+        return false;
+    }
+    let path = pages.book.replace('/', "\\").to_lowercase();
+    path.is_empty() || book.strip_prefix("book:").is_some_and(|b| b.replace('/', "\\").to_lowercase() == path)
+        || scene::matches_book_title(&format!("book:{path}"), book)
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FadeTime {
     Standard,
@@ -67,6 +97,7 @@ struct Candidate {
     redone: bool,
     motion_after: Option<Instant>,
     motion_paper: Option<Arc<Frame>>,
+    pending_motion: Option<Arc<Frame>>,
     waiting_cues: Vec<crate::panel_motion::Cue>,
     scan_complete: bool,
     gauge_until: Option<Instant>,
@@ -118,14 +149,15 @@ struct Reader {
     /// Paused by `--command=off` / `toggle`: nothing is captured or shown,
     /// and every book keeps its modes. Not saved.
     paused: bool,
-    /// When recent pages were submitted, to slow down while pages churn.
-    recent_submits: std::collections::VecDeque<Instant>,
+    /// Page appearances, including pages turned before inference could start.
+    recent_pages: std::collections::VecDeque<Instant>,
     /// The latest page list from NeeView's OnPageChanged script.
     pages: Option<crate::prefetch::Pages>,
     /// Pages to color ahead, handed to the worker one at a time while the GPU is idle.
-    prefetch_queue: std::collections::VecDeque<crate::jobs::Prefetch>,
+    prefetch_queue: std::collections::VecDeque<String>,
     /// When the view last changed (see invalidate).
     page_changed: Instant,
+    capture_resume: Option<Instant>,
     log: PathBuf,
     next_capture: Instant,
     last_err: Option<(String, Instant)>,
@@ -291,6 +323,10 @@ impl Reader {
             self.select_book(&v, now);
         }
         self.view = Some(v.clone());
+        if self.capture_resume.is_some_and(|resume| now < resume) {
+            return;
+        }
+        self.capture_resume = None;
         if self.platform.probing(&v) && self.platform.probe_pending(v.hwnd) {
             return; // The manga detector is looking at this window.
         }
@@ -303,7 +339,18 @@ impl Reader {
                         55
                     },
                 );
-            match self.platform.poll_frame(&v, self.candidate.is_none()) {
+            let capture = self.platform.poll_frame(&v, self.candidate.is_none());
+            if let Some(reason) = self.platform.take_capture_fault() {
+                self.worker.stop_color_jobs();
+                self.invalidate("capture fault");
+                self.platform.restart_page_capture();
+                self.next_capture = now + Duration::from_secs(10);
+                self.capture_resume = Some(self.next_capture);
+                self.platform.status("画面取り込みエラーのため10秒休止 / Capture error, waiting 10 seconds");
+                crate::record(&self.log, &format!("capture fault; suspending inference and prefetch for 10s: {reason}"));
+                return;
+            }
+            match capture {
                 Ok(Some(original)) => {
                     let (area, image, illustration) =
                         crate::browser::paper(&v, original, motion_allowed);
@@ -317,6 +364,9 @@ impl Reader {
                                     >= 35 * u64::from(v.width) * u64::from(v.height)
                         });
                         if page_like && self.qwen.adapter().is_some() {
+                            if !self.worker.idle() || !self.qwen.idle() {
+                                return;
+                            }
                             self.platform.start_probe(v.hwnd);
                             self.qwen.probe(v.hwnd as u64, Arc::new(image));
                         } else {
@@ -360,6 +410,9 @@ impl Reader {
                             return;
                         }
                         if changed {
+                            if !info.blank && !redone {
+                                self.recent_pages.push_back(now);
+                            }
                             self.invalidate(if redone { "repaint" } else { "frame" });
                             if info.blank {
                                 self.platform.status("待機中 / Waiting（白紙 / blank page）");
@@ -385,6 +438,7 @@ impl Reader {
                                 redone,
                                 motion_after: None,
                                 motion_paper: None,
+                                pending_motion: None,
                                 waiting_cues: Vec::new(),
                                 scan_complete: false,
                                 gauge_until: None,
@@ -406,23 +460,23 @@ impl Reader {
             self.next_capture = self.next_capture.min(now + Duration::from_millis(25));
         }
         self.platform.keep_above(&v);
-        while self.recent_submits.front().is_some_and(|t| now.duration_since(*t) > CHURN_WINDOW) {
-            self.recent_submits.pop_front();
+        while self.recent_pages.front().is_some_and(|t| now.duration_since(*t) > CHURN_WINDOW) {
+            self.recent_pages.pop_front();
         }
-        let settle = if self.recent_submits.len() >= 2 { CHURN_SETTLE } else { SETTLE };
         if let Some(c) = self.candidate.as_mut() {
-            // Turning back to a page colored moments ago: its exact pixels are in
-            // memory, so there is no transition frame to wait out.
-            let settle = if c.frame.is_some()
+            let cached = c.frame.is_some()
                 && color_allowed
-                && self.worker.remembers(self.platform.model(), &self.book, &c.exact)
-            {
-                Duration::ZERO
-            } else {
-                settle
-            };
-            // A page colored ahead holds the GPU: start this page's work after it.
-            if now.duration_since(c.observed) >= settle && !self.worker.prefetching() {
+                && self.worker.remembers(self.platform.model(), &self.book, &c.exact);
+            let settle = page_settle(self.recent_pages.len(), cached);
+            let work = page_work(self.worker.idle(), self.qwen.idle(),
+                c.frame.is_some() && now.duration_since(c.observed) >= settle,
+                c.pending_motion.is_some());
+            if work == PageWork::StartMotion {
+                if let Some(frame) = c.pending_motion.take() {
+                    crate::record(&self.log, &format!("motion start gen={} color idle", self.generation));
+                    self.qwen.submit(self.generation, frame, c.illustration);
+                }
+            } else if work == PageWork::StartPage {
                 if let Some(frame) = c.frame.take() {
                     if !c.scene.blank {
                         if self.last_motion_scene.as_ref().is_some_and(|(book, page)| {
@@ -430,7 +484,6 @@ impl Reader {
                         }) {
                             self.last_motion_scene = None;
                         }
-                        self.recent_submits.push_back(now);
                         crate::record(
                             &self.log,
                             &format!("submit gen={} settle={}ms", self.generation, settle.as_millis()),
@@ -442,7 +495,7 @@ impl Reader {
                             && (self.platform.motion_repeat() || self.last_motion_scene.is_none());
                         let frame = Arc::new(frame);
                         if motion_enabled {
-                            self.qwen.submit(self.generation, Arc::clone(&frame), c.illustration);
+                            c.pending_motion = Some(Arc::clone(&frame));
                         }
                         if color_allowed {
                             self.worker.submit(Job {
@@ -457,13 +510,13 @@ impl Reader {
                                 view: self
                                     .pages
                                     .as_ref()
-                                    .filter(|p| p.pid == 0 || p.pid == v.pid)
+                                    .filter(|p| reader_pages(p, &v, &self.book))
                                     .map(|p| p.view.clone())
                                     .unwrap_or_default(),
                                 upcoming: self
                                     .pages
                                     .as_ref()
-                                    .filter(|p| p.pid == 0 || p.pid == v.pid)
+                                    .filter(|p| reader_pages(p, &v, &self.book))
                                     .map(|p| p.next.clone())
                                     .unwrap_or_default(),
                             });
@@ -914,23 +967,18 @@ impl Reader {
                 pages.next.iter().map(name).collect::<Vec<_>>()
             ),
         );
-        let model = self.platform.model();
-        let device = self.platform.device().key.clone();
-        // Drop pages still waiting for the previous view; one already on the GPU finishes.
-        self.worker.prefetch(Vec::new());
-        self.prefetch_queue.clear();
-        if self.color_enabled && !self.paused && model != crate::engine::Model::Sana {
-            self.prefetch_queue = pages
-                .next
-                .iter()
-                .map(|page| crate::jobs::Prefetch {
-                    model,
-                    device: device.clone(),
-                    book: self.book.clone(),
-                    page: page.clone(),
-                })
-                .collect();
+        // A CLI notification can precede the next capture and its new book identity.
+        // Retire the old view now; bind the new jobs to the confirmed reader at dispatch.
+        if self.view.as_ref().is_some_and(|v| v.kind == crate::browser::ReaderKind::NeeView
+            && (pages.pid == 0 || pages.pid == v.pid))
+            && self.pages.as_ref().is_some_and(|p| p.book != pages.book || p.view != pages.view)
+        {
+            self.invalidate("CLI page change");
+            self.platform.restart_page_capture();
+            self.next_capture = Instant::now();
         }
+        self.worker.prefetch(Vec::new());
+        self.prefetch_queue = pages.next.iter().cloned().collect();
         self.pages = Some(pages);
     }
     /// Colors one page ahead only when nothing else uses the GPU: the view has been
@@ -941,15 +989,23 @@ impl Reader {
         if self.prefetch_queue.is_empty()
             || !self.color_enabled
             || self.paused
+            || self.capture_resume.is_some()
+            || self.platform.model() == crate::engine::Model::Sana
             || now.duration_since(self.page_changed) < PREFETCH_QUIET
-            || self.candidate.as_ref().is_some_and(|c| c.frame.is_some())
+            || self.view.as_ref().is_none_or(|v| self.pages.as_ref().is_none_or(|p| !reader_pages(p, v, &self.book)))
+            || self.candidate.as_ref().is_none_or(|c| c.frame.is_some() || c.pending_motion.is_some() || c.scene.blank)
             || !self.worker.idle()
             || !self.qwen.idle()
         {
             return;
         }
-        if let Some(item) = self.prefetch_queue.pop_front() {
-            self.worker.prefetch(vec![item]);
+        if let Some(page) = self.prefetch_queue.pop_front() {
+            self.worker.prefetch(vec![crate::jobs::Prefetch {
+                page,
+                model: self.platform.model(),
+                device: self.platform.device().key.clone(),
+                book: self.book.clone(),
+            }]);
         }
     }
     fn run(&mut self) {
@@ -1308,6 +1364,7 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         pages: None,
         prefetch_queue: Default::default(),
         page_changed: Instant::now(),
+        capture_resume: None,
         candidate: None,
         generation: 0,
         fade_started: None,
@@ -1315,7 +1372,7 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         playback: None,
         last_motion_scene: None,
         paused: false,
-        recent_submits: std::collections::VecDeque::new(),
+        recent_pages: std::collections::VecDeque::new(),
         log,
         next_capture: now,
         last_err: None,
@@ -1324,4 +1381,49 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         .notify("NeeViewや対応ブラウザを前面にすると、作品ごとの設定で着色やアニメーションを表示します。 / Bring NeeView or a supported browser to the front to color and animate it with each book's settings.");
     app.run();
     Ok(())
+}
+
+#[cfg(test)]
+mod scheduling_tests {
+    use super::*;
+
+    #[test]
+    fn rapid_turns_wait_for_stillness_even_on_a_color_cache_hit() {
+        assert_eq!(page_settle(1, true), Duration::ZERO);
+        assert_eq!(page_settle(1, false), SETTLE);
+        for cached in [false, true] {
+            assert_eq!(page_settle(3, cached), CHURN_SETTLE);
+        }
+    }
+
+    #[test]
+    fn an_old_native_call_blocks_both_work_types_until_it_finishes() {
+        for page_ready in [false, true] {
+            for motion_waiting in [false, true] {
+                for (color_idle, motion_idle) in [(false, true), (true, false), (false, false)] {
+                    assert_eq!(page_work(color_idle, motion_idle, page_ready, motion_waiting), PageWork::Wait);
+                }
+            }
+        }
+        assert_eq!(page_work(true, true, true, false), PageWork::StartPage);
+        assert_eq!(page_work(true, true, false, true), PageWork::StartMotion);
+        assert_eq!(page_work(true, true, false, false), PageWork::Wait);
+    }
+
+    #[test]
+    fn cli_prefetch_belongs_to_the_active_neeview_process_and_book() {
+        use crate::browser::ReaderKind;
+        let mut view = View { hwnd: 1, pid: 123, x: 0, y: 0, width: 800, height: 600,
+            title: String::new(), kind: ReaderKind::NeeView };
+        let pages = crate::prefetch::Pages { pid: 123, book: "D:/Books/A.cbz".into(),
+            ..Default::default() };
+        assert!(reader_pages(&pages, &view, r"book:d:\books\a.cbz"));
+        assert!(reader_pages(&pages, &view, "title:a.cbz"));
+        assert!(!reader_pages(&pages, &view, "book:d:/books/b.cbz"));
+        view.pid = 321;
+        assert!(!reader_pages(&pages, &view, "title:a.cbz"));
+        view.pid = 123;
+        view.kind = ReaderKind::Chrome;
+        assert!(!reader_pages(&pages, &view, "title:a.cbz"));
+    }
 }

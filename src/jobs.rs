@@ -7,7 +7,7 @@ use crate::{
 };
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 
@@ -23,6 +23,11 @@ pub struct Job {
     /// NeeView's page files on screen and the next ones (see crate::prefetch).
     pub view: Vec<String>,
     pub upcoming: Vec<String>,
+}
+impl Job {
+    fn retains_reference(&self) -> bool {
+        self.scene.reference_eligible && self.model == Model::ColorUnet && !self.book.starts_with("web:")
+    }
 }
 /// A page file to color ahead while the worker is idle.
 pub struct Prefetch {
@@ -96,9 +101,9 @@ impl Recent {
 pub struct Worker {
     generation: Arc<AtomicU64>,
     color_epoch: Arc<AtomicU64>,
+    prefetch_epoch: Arc<AtomicU64>,
     queue: Arc<(Mutex<Queue>, Condvar)>,
-    /// 0 idle, 1 a page on screen, 2 a page colored ahead.
-    running: Arc<std::sync::atomic::AtomicU8>,
+    running: Arc<AtomicBool>,
     recent: Arc<Mutex<Recent>>,
     pub completed: mpsc::Receiver<WorkerEvent>,
 }
@@ -118,11 +123,13 @@ impl Worker {
         let active = generation.clone();
         let color_epoch = Arc::new(AtomicU64::new(0));
         let current_epoch = Arc::clone(&color_epoch);
+        let prefetch_epoch = Arc::new(AtomicU64::new(0));
+        let current_prefetch = Arc::clone(&prefetch_epoch);
         let (tx, rx) = mpsc::channel();
         let (startup, ready) = mpsc::sync_channel(1);
         let recent = Arc::new(Mutex::new(Recent::default()));
         let shared = Arc::clone(&recent);
-        let running = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let running = Arc::new(AtomicBool::new(false));
         let state = Arc::clone(&running);
         thread::Builder::new()
             .name("manga-colorizer".into())
@@ -149,19 +156,21 @@ impl Worker {
                     if q.pending.is_empty() {
                         let item = q.prefetch.pop_front().unwrap();
                         let epoch = current_epoch.load(Ordering::Acquire);
-                        state.store(2, Ordering::Release);
+                        let ahead = current_prefetch.load(Ordering::Acquire);
+                        state.store(true, Ordering::Release);
                         drop(q);
                         let color_active = || current_epoch.load(Ordering::Acquire) == epoch;
-                        processor.prefetch(&item, &color_active);
-                        state.store(0, Ordering::Release);
+                        let wanted = || color_active() && current_prefetch.load(Ordering::Acquire) == ahead;
+                        processor.prefetch(&item, &wanted, &color_active);
+                        state.store(false, Ordering::Release);
                         continue;
                     }
                     let job = q.pending.pop_front().unwrap();
-                    state.store(1, Ordering::Release);
+                    state.store(true, Ordering::Release);
                     let epoch = current_epoch.load(Ordering::Acquire);
                     drop(q);
                     let gen = job.generation;
-                    let cancelled = || active.load(Ordering::Relaxed) != gen;
+                    let cancelled = || active.load(Ordering::Acquire) != gen;
                     let color_active = || current_epoch.load(Ordering::Acquire) == epoch;
                     let image = processor.process(&job, &cancelled, &color_active, &|active| {
                         let _ = tx.send(WorkerEvent::Reference {
@@ -169,12 +178,16 @@ impl Worker {
                             active,
                         });
                     });
-                    if image
+                    if cancelled() || !color_active() || image
                         .as_ref()
                         .err()
                         .is_some_and(|e| e == crate::engine::sana::CANCELLED)
                     {
-                        state.store(0, Ordering::Release);
+                        // A finished one-page inference is still useful on return,
+                        // but an obsolete full-size image needn't enter the UI queue.
+                        drop(image);
+                        processor.store_deferred();
+                        state.store(false, Ordering::Release);
                         continue;
                     }
                     if let Some(reason) = processor.engine.as_ref().and_then(Engine::take_fallback)
@@ -197,7 +210,7 @@ impl Worker {
                         break;
                     }
                     processor.store_deferred();
-                    state.store(0, Ordering::Release);
+                    state.store(false, Ordering::Release);
                 }
             })
             .map_err(|e| e.to_string())?;
@@ -205,6 +218,7 @@ impl Worker {
         Ok(Self {
             generation,
             color_epoch,
+            prefetch_epoch,
             queue,
             recent,
             running,
@@ -214,12 +228,7 @@ impl Worker {
     /// Nothing is queued or being processed.
     pub fn idle(&self) -> bool {
         let q = self.queue.0.lock().unwrap();
-        q.pending.is_empty() && q.prefetch.is_empty() && self.running.load(Ordering::Acquire) == 0
-    }
-    /// A page colored ahead is queued or on the GPU.
-    pub fn prefetching(&self) -> bool {
-        !self.queue.0.lock().unwrap().prefetch.is_empty()
-            || self.running.load(Ordering::Acquire) == 2
+        q.pending.is_empty() && q.prefetch.is_empty() && !self.running.load(Ordering::Acquire)
     }
     /// A colored copy of exactly these screen pixels is in memory.
     pub fn remembers(&self, model: Model, book: &str, page: &str) -> bool {
@@ -231,10 +240,15 @@ impl Worker {
     pub fn submit(&self, job: Job) {
         let (lock, signal) = &*self.queue;
         let mut q = lock.lock().unwrap();
+        if self.generation.load(Ordering::Acquire) != job.generation && !job.retains_reference() {
+            return;
+        }
+        self.prefetch_epoch.fetch_add(1, Ordering::Release);
+        q.prefetch.clear();
         // Remember a genuine color page even when the reader turns to the first
         // monochrome page while the worker is busy; obsolete B&W jobs can go.
         q.pending
-            .retain(|j| j.scene.reference_eligible && j.book == job.book);
+            .retain(|j| j.retains_reference() && j.book == job.book);
         if q.pending.len() >= 2 {
             q.pending.pop_front();
         }
@@ -242,13 +256,11 @@ impl Worker {
         signal.notify_one();
     }
     pub fn discard_unseen(&self, generation: u64) {
-        self.generation.store(generation, Ordering::Relaxed);
-        self.queue
-            .0
-            .lock()
-            .unwrap()
-            .pending
-            .retain(|j| j.scene.reference_eligible);
+        let mut queue = self.queue.0.lock().unwrap();
+        self.generation.store(generation, Ordering::Release);
+        self.prefetch_epoch.fetch_add(1, Ordering::Release);
+        queue.prefetch.clear();
+        queue.pending.retain(Job::retains_reference);
     }
 
     pub fn stop_color_jobs(&self) {
@@ -261,16 +273,18 @@ impl Worker {
     pub fn prefetch(&self, pages: Vec<Prefetch>) {
         let (lock, signal) = &*self.queue;
         let mut q = lock.lock().unwrap();
+        self.prefetch_epoch.fetch_add(1, Ordering::Release);
         q.prefetch = pages.into();
         signal.notify_one();
     }
 }
 impl Drop for Worker {
     fn drop(&mut self) {
-        self.generation.fetch_add(1, Ordering::Relaxed);
         let mut q = self.queue.0.lock().unwrap();
+        self.color_epoch.fetch_add(1, Ordering::Release);
         q.closed = true;
         q.pending.clear();
+        q.prefetch.clear();
         self.queue.1.notify_one();
     }
 }
@@ -313,7 +327,8 @@ impl Processor {
             deferred: None,
         })
     }
-    fn model(&mut self) -> Result<&Engine, String> {
+    fn model(&mut self, wanted: &dyn Fn() -> bool) -> Result<&Engine, String> {
+        ensure_wanted(wanted)?;
         if self.engine.is_none() {
             let engine = Engine::load_for(&self.assets, &self.device, self.selected)?;
             crate::record(
@@ -326,6 +341,9 @@ impl Processor {
             );
             self.engine = Some(engine);
         }
+        // Loading DirectML can outlast a page turn. Keep the session for the
+        // next page, but recheck before submitting inference to it.
+        ensure_wanted(wanted)?;
         Ok(self.engine.as_ref().unwrap())
     }
     fn learn(&mut self, book: &str, frame: &Frame, color_active: &dyn Fn() -> bool, learning: &dyn Fn(bool)) -> Result<(), String> {
@@ -341,16 +359,15 @@ impl Processor {
             return Ok(());
         }
         learning(true);
-        let saved = self
-            .model()
+        let reference = self
+            .model(color_active)
             .and_then(|engine| engine.reference(frame))
-            .and_then(|data| if color_active() {
+            .and_then(|data| {
+                ensure_wanted(color_active)?;
                 self.store.put_reference(book, &key, &data)
-            } else {
-                Ok(())
             });
         learning(false);
-        saved?;
+        reference?;
         // Saving a reference drops this book's cached ColorUNet pages in SQLite.
         self.recent
             .lock()
@@ -386,8 +403,8 @@ impl Processor {
             .map(|(_, p)| Arc::clone(p))
     }
     /// Colors a page file ahead. Failures only leave the page to the screen path.
-    fn prefetch(&mut self, item: &Prefetch, color_active: &dyn Fn() -> bool) {
-        if item.model == Model::Sana || !color_active() {
+    fn prefetch(&mut self, item: &Prefetch, wanted: &dyn Fn() -> bool, color_active: &dyn Fn() -> bool) {
+        if item.model == Model::Sana || !wanted() {
             return;
         }
         if self.device != item.device || self.selected != item.model {
@@ -408,6 +425,9 @@ impl Processor {
                 return;
             }
         };
+        if !wanted() {
+            return;
+        }
         if !crate::prefetch::wants_color(&source) {
             crate::record(&self.log, &format!("prefetch skip {name}: color, blank or wide"));
             return;
@@ -423,10 +443,11 @@ impl Processor {
             None
         };
         let colored = match self
-            .model()
+            .model(wanted)
             .and_then(|engine| engine.colorize(&source, reference.as_deref()))
         {
             Ok(colored) => colored,
+            Err(e) if e == crate::engine::sana::CANCELLED => return,
             Err(e) => {
                 crate::record(&self.log, &format!("prefetch error {name}: {e}"));
                 return;
@@ -495,6 +516,10 @@ impl Processor {
         color_active: &dyn Fn() -> bool,
         learning: &dyn Fn(bool),
     ) -> Result<Option<Frame>, String> {
+        let wanted = || color_active() && !cancelled();
+        // Only a genuinely useful, captured palette may outlive its generation.
+        let reference_active = || color_active() && (job.retains_reference() || !cancelled());
+        ensure_wanted(&reference_active)?;
         if self.device != job.device || self.selected != job.model {
             self.selected = job.model;
             self.last_cover_probe = None;
@@ -518,7 +543,7 @@ impl Processor {
         let mixed = wide && (info.left_color != info.right_color);
         if info.is_color && !mixed {
             if use_reference && info.reference_eligible {
-                self.learn(book, frame, color_active, learning)?;
+                self.learn(book, frame, &reference_active, learning)?;
             }
             return Ok(None);
         }
@@ -528,9 +553,10 @@ impl Processor {
             if scene::inspect(original.width, original.height, &original.rgb)
                 .is_some_and(|s| s.reference_eligible)
             {
-                self.learn(book, &original, color_active, learning)?;
+                self.learn(book, &original, &reference_active, learning)?;
             }
         }
+        ensure_wanted(&wanted)?;
         let model_prefix = format!("{MODEL_ID}:");
         let mut current_reference = use_reference
             && self
@@ -544,22 +570,21 @@ impl Processor {
         {
             self.last_cover_probe = Some(book.clone());
             match crate::cover::candidate(book) {
-                Ok(Some(original)) => match self.learn(book, &original, color_active, &|_| {}) {
-                    Ok(()) => current_reference = color_active(),
+                Ok(Some(original)) => match self.learn(book, &original, &wanted, &|_| {}) {
+                    Ok(()) => current_reference = wanted(),
+                    Err(e) if e == crate::engine::sana::CANCELLED => {}
                     Err(e) => crate::record(&self.log, &format!("表紙の参照を保存できません: {e}")),
                 },
                 Ok(None) => {}
                 Err(e) => crate::record(&self.log, &format!("表紙を読み出せません: {e}")),
             }
-            if !color_active() {
+            if !wanted() {
                 self.last_cover_probe = None;
-                return Ok(None);
+                return Err(crate::engine::sana::CANCELLED.into());
             }
         }
         let mut page = scene::pixel_key(frame.width, frame.height, &frame.rgb);
-        if !color_active() {
-            return Ok(None);
-        }
+        ensure_wanted(&wanted)?;
         if self.selected == Model::Sana {
             page.push_str(&format!("-{}", job.sana.key()));
         }
@@ -569,6 +594,7 @@ impl Processor {
             Some(data) => Some(data.as_ref().clone()),
             None => self.store.cached(book, &page, self.selected.id())?,
         };
+        ensure_wanted(&wanted)?;
         if let Some(mut bytes) = cached {
             if bytes.len() == frame.rgb.len() {
                 if remembered.is_none() {
@@ -609,31 +635,24 @@ impl Processor {
         };
         let start = std::time::Instant::now();
         let model = self.selected;
-        let engine = self.model()?;
+        let engine = self.model(&wanted)?;
         let paint = |frame: &Frame| {
+            ensure_wanted(&wanted)?;
             if model == Model::Sana {
-                engine.sana_colorize(frame, job.sana, cancelled)
+                engine.sana_colorize(frame, job.sana, &|| !wanted())
             } else {
                 engine.colorize(frame, ref_data.as_deref())
             }
         };
         let mut result = if mixed {
             let area = side[if info.left_color { 1 } else { 0 }];
-            let colored = paint(&area.extract(frame))?;
-            let mut out = frame.clone();
-            area.write(&mut out, &colored);
-            out
+            paint_areas(frame, &[area], &wanted, paint)?
         } else {
             // A full-width illustration should keep one shared composition.
             // Split only if there is a neutral vertical gutter in the middle.
             let wants_split = wide && has_gutter(frame);
             if wants_split {
-                let mut out = frame.clone();
-                for a in side {
-                    let c = paint(&a.extract(frame))?;
-                    a.write(&mut out, &c);
-                }
-                out
+                paint_areas(frame, &side, &wanted, paint)?
             } else {
                 paint(frame)?
             }
@@ -641,7 +660,7 @@ impl Processor {
         if web {
             preserve_web_pixels(&frame.rgb, &mut result.rgb);
         }
-        let device = self.model()?.device().to_owned();
+        let device = engine.device().to_owned();
         self.status = format!(
             "着色表示中 / Colored（{device}・{:.2}s）",
             start.elapsed().as_secs_f64()
@@ -664,6 +683,24 @@ impl Processor {
         self.recent.lock().unwrap().put(memory_key, result.rgb.clone());
         Ok(Some(result))
     }
+}
+fn ensure_wanted(wanted: &dyn Fn() -> bool) -> Result<(), String> {
+    if wanted() { Ok(()) } else { Err(crate::engine::sana::CANCELLED.into()) }
+}
+
+fn paint_areas(
+    frame: &Frame,
+    areas: &[layout::Area],
+    wanted: &dyn Fn() -> bool,
+    mut paint: impl FnMut(&Frame) -> Result<Frame, String>,
+) -> Result<Frame, String> {
+    let mut out = frame.clone();
+    for &area in areas {
+        ensure_wanted(wanted)?;
+        let colored = paint(&area.extract(frame))?;
+        area.write(&mut out, &colored);
+    }
+    Ok(out)
 }
 // Web artwork can include a spot color (e.g. eyes) and black margins. Restore both
 // from the current capture, including after decoding a lossy cached page.
@@ -691,6 +728,63 @@ fn has_gutter(f: &Frame) -> bool {
 #[cfg(test)]
 mod recent_tests {
     use super::*;
+
+    #[test]
+    fn page_turn_during_first_half_skips_second_inference() {
+        let frame = Frame { width: 16, height: 8, rgb: vec![127; 16 * 8 * 3] };
+        let calls = std::cell::Cell::new(0);
+        let result = paint_areas(&frame, &layout::halves(&frame), &|| calls.get() == 0, |half| {
+            calls.set(calls.get() + 1);
+            Ok(half.clone())
+        });
+        assert!(matches!(result, Err(e) if e == crate::engine::sana::CANCELLED));
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn page_turn_drops_queued_prefetch_but_retains_cover() {
+        let worker = Worker {
+            generation: Default::default(),
+            color_epoch: Default::default(),
+            prefetch_epoch: Default::default(),
+            queue: Arc::new((Mutex::new(Queue {
+                pending: VecDeque::new(), prefetch: VecDeque::new(), closed: false,
+            }), Condvar::new())),
+            running: Default::default(),
+            recent: Default::default(),
+            completed: mpsc::channel().1,
+        };
+        let make_job = |cover| {
+            let frame = Arc::new(Frame { width: 8, height: 8, rgb: vec![0; 8 * 8 * 3] });
+            let mut scene = scene::inspect(frame.width, frame.height, &frame.rgb).unwrap();
+            scene.reference_eligible = cover;
+            Job {
+                model: Model::ColorUnet, motion_enabled: false, sana: Default::default(),
+                device: String::new(), generation: 0, book: "book:a".into(), frame, scene,
+                view: Vec::new(), upcoming: Vec::new(),
+            }
+        };
+        worker.submit(make_job(true));
+        worker.submit(make_job(false));
+        worker.prefetch(vec![Prefetch {
+            model: Model::ColorUnet, device: String::new(), book: "book:a".into(), page: "b".into(),
+        }]);
+        let ahead = worker.prefetch_epoch.load(Ordering::Acquire);
+        worker.discard_unseen(1);
+        worker.submit(make_job(false));
+        assert_ne!(worker.prefetch_epoch.load(Ordering::Acquire), ahead);
+        {
+            let queue = worker.queue.0.lock().unwrap();
+            assert!(queue.prefetch.is_empty());
+            assert_eq!(queue.pending.len(), 1);
+            assert!(queue.pending[0].retains_reference());
+        }
+        worker.running.store(true, Ordering::Release);
+        worker.stop_color_jobs();
+        assert!(!worker.idle());
+        worker.running.store(false, Ordering::Release);
+        assert!(worker.idle());
+    }
 
     #[test]
     fn recent_pages_stay_within_budget() {

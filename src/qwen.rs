@@ -47,7 +47,7 @@ struct State {
     generation: u64,
     pending: Option<Page>,
     probe: Option<(u64, Arc<Frame>)>,
-    /// A page or probe is being processed (the GPU is in use).
+    /// Includes starting and tearing down the inference process.
     busy: bool,
     closed: bool,
 }
@@ -125,6 +125,7 @@ impl Worker {
             state.adapter = adapter;
             state.revision = state.revision.wrapping_add(1);
             state.pending = None;
+            state.busy = true;
             self.control.signal_cancel();
             self.control.changed.notify_one();
         }
@@ -186,7 +187,6 @@ struct Session {
     _job: OwnedHandle,
     input: ChildStdin,
     lines: mpsc::Receiver<String>,
-    ready: bool,
 }
 
 impl Session {
@@ -261,33 +261,18 @@ impl Session {
             _job: job,
             input,
             lines,
-            ready: false,
         })
     }
 
     fn reply(&self, control: &Control, revision: u64, timeout: Duration) -> Result<String, String> {
-        self.wait_for_reply(control, revision, timeout, None)?
-            .ok_or_else(|| "Qwen応答待ちが中断されました".into())
-    }
-
-    // Only startup can be preempted without consuming the pending reply:
-    // READY belongs to the process, whereas normal replies belong to a request.
-    fn wait_for_reply(&self, control: &Control, revision: u64, timeout: Duration,
-                      startup_generation: Option<u64>) -> Result<Option<String>, String> {
         let until = Instant::now() + timeout;
         loop {
-            {
-                let state = control.state.lock().unwrap();
-                if state.closed || state.revision != revision {
-                    return Err("Qwen設定変更".into());
-                }
-                if startup_generation.is_some_and(|generation| generation != state.generation) {
-                    return Ok(None);
-                }
+            if !control.current(revision) {
+                return Err("Qwen設定変更".into());
             }
             match self.lines.recv_timeout(Duration::from_millis(60)) {
                 Ok(line) if line.starts_with("ERROR ") => return Err(line[6..].to_owned()),
-                Ok(line) => return Ok(Some(line)),
+                Ok(line) => return Ok(line),
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     return Err("Qwen終了。Qwen.log を確認してください".into())
                 }
@@ -814,6 +799,9 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
     let mut store = None;
     loop {
         let mut state = control.state.lock().unwrap();
+        // Publish idle only while actually waiting. A pending configuration
+        // change must first dispose of the old child and all of its GPU work.
+        state.busy = false;
         while !state.closed && state.revision == revision && state.pending.is_none() && state.probe.is_none() {
             state = control.changed.wait(state).unwrap();
         }
@@ -825,7 +813,7 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
         revision = state.revision;
         let page = state.pending.take();
         let probe = state.probe.take();
-        state.busy = adapter.is_some() && (page.is_some() || probe.is_some());
+        state.busy = true;
         drop(state);
         if changed {
             session = None;
@@ -839,6 +827,12 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                     &log,
                     &format!("Qwen 起動 pid={} luid={adapter:#x}", fresh.child.id()),
                 );
+                // A page turn cannot cancel DirectML model initialization.
+                // Keep the GPU reserved until READY, then check the generation.
+                if fresh.reply(&control, revision, Duration::from_secs(180))? != "READY" {
+                    return Err("Qwenの起動応答が不正です".into());
+                }
+                crate::record(&log, &format!("Qwen 準備完了 luid={adapter:#x}"));
                 Ok(fresh)
             };
             if let Some((id, frame)) = probe {
@@ -846,16 +840,6 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                     session = Some(launch()?);
                 }
                 let worker = session.as_mut().unwrap();
-                if !worker.ready {
-                    let Some(reply) = worker.wait_for_reply(&control, revision, Duration::from_secs(180), None)? else {
-                        return Ok(());
-                    };
-                    if reply != "READY" {
-                        return Err("Qwenの起動応答が不正です".into());
-                    }
-                    worker.ready = true;
-                    crate::record(&log, &format!("Qwen 準備完了 luid={adapter:#x}"));
-                }
                 if control.begin_probe(revision) {
                     worker.probe(&frame)?;
                     let reply = worker.reply(&control, revision, Duration::from_secs(30))?;
@@ -865,11 +849,8 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                 }
             }
             let Some(page) = page else {
-                // Warm the GPU while the reader opens a book. Cached pages can
-                // be delivered even before this process signals READY.
-                if session.is_none() {
-                    session = Some(launch()?);
-                }
+                // Start the models only for a probe or an uncached page, after
+                // the scheduler has granted this worker the GPU.
                 return Ok(());
             };
             if !control.begin_panel(revision, page.generation) {
@@ -952,19 +933,6 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                     session = Some(launch()?);
                 }
                 let worker = session.as_mut().unwrap();
-                if !worker.ready {
-                    let Some(reply) = worker.wait_for_reply(&control, revision, Duration::from_secs(180),
-                                                            Some(page.generation))? else {
-                        cache.push_front(plan);
-                        cache.truncate(4);
-                        return Ok(());
-                    };
-                    if reply != "READY" {
-                        return Err("Qwenの起動応答が不正です".into());
-                    }
-                    worker.ready = true;
-                    crate::record(&log, &format!("Qwen 準備完了 luid={adapter:#x}"));
-                }
                 if from_cache {
                     let (quiet, _unused) = mpsc::channel();
                     let scanned = scan(&page, &mut plan, worker, &control, revision, &quiet, &log);
@@ -1022,7 +990,6 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                 let _ = out.send(Event::Failed(adapter, request_generation, error));
             }
         }
-        control.state.lock().unwrap().busy = false;
     }
 }
 
@@ -1038,6 +1005,30 @@ fn probe_verdict(reply: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enabling_motion_does_not_start_a_model_until_work_is_requested() {
+        // A file in place of the data directory guarantees that any attempted
+        // launch fails. No adapter, pack or reader window is required.
+        let missing = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let worker = Worker::new(&missing).unwrap();
+        {
+            let mut state = worker.control.state.lock().unwrap();
+            state.adapter = Some(7);
+            state.revision += 1;
+            state.busy = true;
+            worker.control.changed.notify_one();
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !worker.idle() {
+            assert!(Instant::now() < deadline, "configuration did not finish");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(matches!(worker.events.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        worker.probe(1, Arc::new(Frame { width: 1, height: 1, rgb: vec![0; 3] }));
+        assert!(matches!(worker.events.recv_timeout(Duration::from_secs(3)),
+                         Ok(Event::Failed(7, None, _))));
+    }
 
     #[test]
     fn probes_accept_panels_or_a_figure_with_a_face() {
