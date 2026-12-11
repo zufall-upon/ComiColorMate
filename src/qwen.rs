@@ -43,6 +43,8 @@ struct Page {
 #[derive(Default)]
 struct State {
     adapter: Option<u64>,
+    /// Read held objects with the readier v30 rules (tray "head_bob aggressive").
+    head_bob_aggressive: bool,
     revision: u64,
     generation: u64,
     pending: Option<Page>,
@@ -131,6 +133,19 @@ impl Worker {
         }
     }
 
+    /// The worker restarts with the other reading; plans are kept per choice.
+    pub fn set_head_bob_aggressive(&self, on: bool) {
+        let mut state = self.control.state.lock().unwrap();
+        if state.head_bob_aggressive != on {
+            state.head_bob_aggressive = on;
+            state.revision = state.revision.wrapping_add(1);
+            state.pending = None;
+            state.busy = true;
+            self.control.signal_cancel();
+            self.control.changed.notify_one();
+        }
+    }
+
     pub fn adapter(&self) -> Option<u64> {
         self.control.state.lock().unwrap().adapter
     }
@@ -190,12 +205,16 @@ struct Session {
 }
 
 impl Session {
-    fn launch(data: &Path, luid: u64, cancel: &str) -> Result<Self, String> {
+    fn launch(data: &Path, luid: u64, cancel: &str, head_bob_aggressive: bool) -> Result<Self, String> {
+        let data = std::path::absolute(data).map_err(|e| e.to_string())?;
         let home = data.join("qwen-motion");
         let exe = home.join("runtime/python.exe");
-        let script = home.join("worker.py");
-        if !exe.is_file() || !script.is_file() {
+        let script = data.join("runtime-0.1/motion/worker.py");
+        if !exe.is_file() {
             return Err("ComiColorMate-data/qwen-motion にQwen実行ファイルがありません".into());
+        }
+        if !script.is_file() {
+            return Err(format!("同梱のアニメーションスクリプトがありません: {}", script.display()));
         }
         let stderr = data.join("Qwen.log");
         if fs::metadata(&stderr).is_ok_and(|m| m.len() > 1024 * 1024) {
@@ -228,6 +247,8 @@ impl Session {
             .arg(format!("{luid:#x}"))
             .arg("--cancel-event")
             .arg(cancel)
+            .args(head_bob_aggressive.then_some("--head-bob-aggressive"))
+            .env("COMICOLORMATE_MOTION_DATA", &home)
             .env("PYTHONIOENCODING", "utf-8")
             .current_dir(home)
             .creation_flags(CREATE_NO_WINDOW.0)
@@ -459,7 +480,16 @@ struct Plan {
 }
 
 /// Bump when the reply format or the motion pipeline changes.
-const MOTION_VARIANT: &str = "motion-v14"; // v14: lettering at 1296 pixels, all on the GPU
+/// Bump when the reply format or the motion pipeline changes. Each choice of
+/// "head_slide_aggressive mode" keeps its own plans.
+fn motion_variant(head_bob_aggressive: bool) -> &'static str {
+    // v32: a slide_bar rig also carries the face's expression ("slide_bar+flushed").
+    if head_bob_aggressive {
+        "motion-v32-aggressive" // The v30 reading: no silhouette or mosaic block-edge check.
+    } else {
+        "motion-v32" // Region bars must lie on the character; mosaics need block edges.
+    }
+}
 
 impl Plan {
     fn finished(&self) -> bool {
@@ -498,6 +528,11 @@ impl Plan {
     /// A plan saved by `encode`, finished or with every panel's characters;
     /// None if anything does not parse.
     fn decode(text: &str, page_key: String, adapter: u64, width: u32, height: u32) -> Option<Self> {
+        // The old worker recorded both ice bars and straws as "P straw".
+        // Reinspect only those pages; other v17 motion plans are still current.
+        if text.contains("| P straw ") {
+            return None;
+        }
         let mut lines = text.lines();
         let panels = parse_panels(lines.next()?.strip_prefix("PANELS ")?, width, height)?;
         let mut plan = Plan {
@@ -809,6 +844,8 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
             break;
         }
         let adapter = state.adapter;
+        let head_bob_aggressive = state.head_bob_aggressive;
+        let variant = motion_variant(head_bob_aggressive);
         let changed = revision != state.revision;
         revision = state.revision;
         let page = state.pending.take();
@@ -817,12 +854,14 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
         drop(state);
         if changed {
             session = None;
+            // Plans from another device or motion choice do not apply.
+            cache.clear();
         }
         let Some(adapter) = adapter else { continue };
         let request_generation = page.as_ref().map(|p| p.generation);
         let result = (|| -> Result<(), String> {
             let launch = || -> Result<Session, String> {
-                let fresh = Session::launch(data, adapter, &control.cancel_name)?;
+                let fresh = Session::launch(data, adapter, &control.cancel_name, head_bob_aggressive)?;
                 crate::record(
                     &log,
                     &format!("Qwen 起動 pid={} luid={adapter:#x}", fresh.child.id()),
@@ -872,7 +911,7 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
             {
                 let mut plan = cache.remove(i).unwrap();
                 if plan.persisted {
-                    plan.persisted = store.as_ref().is_some_and(|s| s.touch_motion(&key, MOTION_VARIANT).unwrap_or(false));
+                    plan.persisted = store.as_ref().is_some_and(|s| s.touch_motion(&key, variant).unwrap_or(false));
                 }
                 crate::record(
                     &log,
@@ -887,7 +926,7 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                 plan
             } else if let Some(plan) = store
                 .as_ref()
-                .and_then(|s| s.motion(&key, MOTION_VARIANT).ok().flatten())
+                .and_then(|s| s.motion(&key, variant).ok().flatten())
                 .and_then(|data| Plan::decode(&String::from_utf8_lossy(&data), key.clone(), adapter,
                                                page.frame.width, page.frame.height))
             {
@@ -949,7 +988,7 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                 && !plan.panels.is_empty() && plan.faces.len() == plan.panels.len()
             {
                 if let Some(s) = store.as_ref() {
-                    if s.put_motion(&plan.page_key, MOTION_VARIANT, plan.encode().as_bytes()).is_ok() {
+                    if s.put_motion(&plan.page_key, variant, plan.encode().as_bytes()).is_ok() {
                         plan.saved_faces = true;
                         crate::record(&log, &format!("動きを途中まで保存 gen={} panels={}", page.generation, plan.panels.len()));
                     }
@@ -960,7 +999,7 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                     Ok(())
                 } else {
                     store.as_ref().ok_or_else(|| "SQLiteを開けません".to_owned())
-                        .and_then(|s| s.put_motion(&plan.page_key, MOTION_VARIANT, plan.encode().as_bytes()))
+                        .and_then(|s| s.put_motion(&plan.page_key, variant, plan.encode().as_bytes()))
                 };
                 match saved {
                     Ok(()) => {
@@ -1038,6 +1077,41 @@ mod tests {
         assert!(!probe_verdict("PROBE 0 1 0"));
         assert!(!probe_verdict("PROBE 0 0 0"));
         assert!(!probe_verdict("CANCELLED"));
+    }
+
+    #[test]
+    fn cached_panel_keeps_each_facial_reaction_and_its_timing() {
+        use crate::panel_motion::Kind;
+        let scene = "SCENE 0 0 30 10 | P twitch 0 0 10 10 1 1 ff ff 5 8 100 0 | P shy 10 0 10 10 1 1 ff ff 5 8 120 250 | P laugh 20 0 10 10 1 1 ff ff 5 8 160 500";
+        let record = format!("PANELS 0 0 30 10\nF 0 {scene}\nL 0 {scene}\nA 0 NONE\n");
+        let decode = |text: &str| Plan::decode(text, "k".into(), 1, 30, 10).unwrap();
+        let plan = decode(&decode(&record).encode());
+        let rigs = &plan.finals[0][0].scene.as_ref().unwrap().puppets;
+        let cues: Vec<_> = rigs.iter().map(|rig| (rig.kind, rig.delay.as_millis())).collect();
+        assert_eq!(cues, [(Kind::Twitch, 0), (Kind::Shy, 250), (Kind::Laugh, 500)]);
+    }
+
+    #[test]
+    fn only_old_ambiguous_mouth_prop_plans_require_rescanning() {
+        let scene = "SCENE 0 0 20 20 | P straw 0 0 20 20 1 1 ff ff 4 8 100 0 4 6 18 12 2";
+        let slide = "SCENE 0 0 20 20 | P slide_bar 0 0 20 20 1 1 ff ff 4 8 100 0 4 6 18 12 2";
+        let decode = |text: &str| Plan::decode(text, "k".into(), 1, 20, 20);
+        let partial = format!("PANELS 0 0 20 20\nF 0 {scene}\n");
+        let finished = format!("PANELS 0 0 20 20\nF 0 NONE\nL 0 {scene}\nA 0 NONE\n");
+        for record in [partial, finished] {
+            assert!(decode(&record).is_none());
+            for (wire, kind) in [("ice_bar", crate::panel_motion::Kind::IceBar), ("sip", crate::panel_motion::Kind::Straw)] {
+                let plan = decode(&record.replace("P straw ", &format!("P {wire} "))).unwrap();
+                assert_eq!(plan.visible_scene(0)[0].scene.as_ref().unwrap().puppets[0].kind, kind);
+                assert_eq!(decode(&plan.encode()).unwrap().encode(), plan.encode());
+            }
+        }
+        // A bar cut by the panel edge is planned as slide_bar and round-trips.
+        let slid = decode(&format!("PANELS 0 0 20 20\nF 0 NONE\nL 0 {slide}\nA 0 NONE\n")).unwrap();
+        assert_eq!(slid.visible_scene(0)[0].scene.as_ref().unwrap().puppets[0].kind,
+                   crate::panel_motion::Kind::SlideBar);
+        assert_eq!(decode(&slid.encode()).unwrap().encode(), slid.encode());
+        assert!(decode("PANELS 0 0 20 20\nF 0 NONE\n").is_some());
     }
 
     #[test]

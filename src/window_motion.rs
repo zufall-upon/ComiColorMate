@@ -1,6 +1,6 @@
 use super::*;
 use crate::layout::Area;
-use crate::panel_motion::{Cue, Kind, Scene, Shape};
+use crate::panel_motion::{Cue, HeldStick, Kind, Scene, Shape};
 use std::f32::consts::{PI, TAU};
 use std::time::Duration;
 
@@ -34,15 +34,37 @@ struct Patch {
 /// Head rotation (radians) and body translation for a character at
 /// progress `u` of its motion; every motion starts and ends at rest.
 fn puppet_motion(kind: Kind, u: f32, k: f32) -> (f32, f32, f32) {
+    if u <= 0. || u >= 1. {
+        return (0., 0., 0.);
+    }
     let env = (PI * u).sin();
     let wave = (TAU * u).sin();
     match kind {
         // Two bounces with a small head wobble.
         Kind::Happy => (2.5f32.to_radians() * (2. * TAU * u).sin(), 0., -7. * k * wave.abs()),
-        // A quick jump, then still.
+        // A quick recoil to one side, then settle back into the drawing.
         Kind::Surprised => {
-            let jump = if u < 0.4 { (PI * u / 0.4).sin() } else { 0. };
-            (-2f32.to_radians() * jump, 0., -12. * k * jump)
+            let recoil = motion_beat(u, 0., 0.16, 0.53);
+            (-2f32.to_radians() * recoil, 2. * k * recoil, -8. * k * recoil)
+        }
+        // Two separate flinches, the second smaller and in the other direction.
+        Kind::Twitch => {
+            let first = motion_beat(u, 0.13, 0.24, 0.39);
+            let second = 0.72 * motion_beat(u, 0.45, 0.56, 0.73);
+            let side = first - second;
+            (0.8f32.to_radians() * side, 3.8 * k * side, -2.4 * k * (first + second))
+        }
+        // Draw in the shoulders slowly; the head tucks down towards them.
+        Kind::Shy => {
+            let tuck = motion_beat(u, 0., 0.58, 1.);
+            (1.6f32.to_radians() * tuck, -1.8 * k * tuck, -3. * k * tuck)
+        }
+        // Three shoulder lifts on a laughing exhale, then a rest before repeating.
+        Kind::Laugh => {
+            let beats = motion_beat(u, 0.05, 0.17, 0.30)
+                + 0.85 * motion_beat(u, 0.31, 0.43, 0.57)
+                + 0.65 * motion_beat(u, 0.58, 0.70, 0.86);
+            (-1.2f32.to_radians() * beats, 0.7 * k * beats, -5. * k * beats)
         }
         // A trembling burst.
         Kind::Angry => (
@@ -68,6 +90,13 @@ fn puppet_motion(kind: Kind, u: f32, k: f32) -> (f32, f32, f32) {
     }
 }
 
+/// One eased movement with independent attack and recovery.
+fn motion_beat(t: f32, start: f32, peak: f32, end: f32) -> f32 {
+    let x = if t < peak { (t - start) / (peak - start) } else { (end - t) / (end - peak) };
+    let x = x.clamp(0., 1.);
+    x * x * (3. - 2. * x)
+}
+
 struct PuppetRender {
     rect: (usize, usize, usize, usize),
     head: Vec<f32>,
@@ -75,7 +104,9 @@ struct PuppetRender {
     pivot: (f32, f32),
     scale: f32,
     kind: Kind,
+    also: Option<Kind>,
     delay: f32,
+    stick: Option<StickGuard>,
 }
 
 struct DecalRender {
@@ -85,6 +116,69 @@ struct DecalRender {
     sticker: Sticker,
     kind: Kind,
     delay: f32,
+    fixed_pixels: Vec<usize>,
+}
+
+/// Capsule covering the drawn shaft, in scene pixels. Keep a bilinear
+/// sampling footprint clear of its ink even when another rig overlaps it.
+#[derive(Clone, Copy)]
+struct StickGuard {
+    mouth: (f32, f32),
+    axis: (f32, f32),
+    length: f32,
+    radius: f32,
+    bounds: (f32, f32, f32, f32),
+}
+
+impl StickGuard {
+    fn new(stick: HeldStick, rect: Area, ice_bar: bool) -> Self {
+        let mouth = (rect.x as f32 + stick.mouth.0 as f32, rect.y as f32 + stick.mouth.1 as f32);
+        let tip = (rect.x as f32 + stick.tip.0 as f32, rect.y as f32 + stick.tip.1 as f32);
+        let (dx, dy) = (tip.0 - mouth.0, tip.1 - mouth.1);
+        let full_length = dx.hypot(dy);
+        let axis = (dx / full_length, dy / full_length);
+        let mut length = full_length;
+        if ice_bar {
+            // If a panel crops off the handle, anchor the visible end at the
+            // edge of the drawable rig instead of stretching across the seam.
+            for (pos, dir, extent) in [(stick.mouth.0, axis.0, rect.w), (stick.mouth.1, axis.1, rect.h)] {
+                if dir > 0. { length = length.min((extent as f32 - 1. - pos as f32) / dir); }
+                if dir < 0. { length = length.min(-(pos as f32) / dir); }
+            }
+        }
+        let radius = stick.radius as f32 + 1.5;
+        Self {
+            mouth, axis, length, radius,
+            bounds: (mouth.0.min(tip.0) - radius, mouth.1.min(tip.1) - radius,
+                     mouth.0.max(tip.0) + radius, mouth.1.max(tip.1) + radius),
+        }
+    }
+
+    fn clearance(&self, x: f32, y: f32, reach: f32) -> f32 {
+        let (l, t, r, b) = self.bounds;
+        if x + reach < l || x - reach > r || y + reach < t || y - reach > b {
+            return f32::INFINITY;
+        }
+        let (x, y) = (x - self.mouth.0, y - self.mouth.1);
+        let along = (x * self.axis.0 + y * self.axis.1).clamp(0., self.length);
+        (x - along * self.axis.0).hypot(y - along * self.axis.1) - self.radius
+    }
+
+    fn limit(&self, x: f32, y: f32, dx: &mut f32, dy: &mut f32) {
+        // The shaft stays put and nearby pixels cannot pull a second copy of
+        // it into the face. Ease displacement over the remaining clearance.
+        let clearance = self.clearance(x, y, 2. * (dx.abs() + dy.abs()));
+        if clearance == f32::INFINITY {
+            return;
+        }
+        let allowed = (0.65 * clearance).max(0.);
+        let travel_squared = *dx * *dx + *dy * *dy;
+        if travel_squared > allowed * allowed {
+            let k = allowed / travel_squared.sqrt();
+            *dx *= k;
+            *dy *= k;
+        }
+    }
 }
 
 /// A panel scene: per-pixel displacement from all characters, then lettering.
@@ -93,6 +187,7 @@ struct SceneRender {
     decals: Vec<DecalRender>,
     dx: Vec<f32>,
     dy: Vec<f32>,
+    sticks: Vec<StickGuard>,
 }
 
 fn sub_rect(area: Area, width: usize, height: usize) -> Option<(usize, usize, usize, usize)> {
@@ -110,6 +205,63 @@ fn copy_rect(src: &[u8], stride: usize, rect: (usize, usize, usize, usize)) -> V
     out
 }
 
+// Extend the head's displacement into its surroundings with a bounded slope.
+// This makes room for the translated silhouette without duplicating its outline.
+fn soften_head_boundary(head: &mut [f32], width: usize, travel: f32) {
+    let falloff = 1. / (2. * travel).max(1.);
+    for row in head.chunks_exact_mut(width) {
+        for x in 1..width { row[x] = row[x].max(row[x - 1] - falloff); }
+        for x in (0..width - 1).rev() { row[x] = row[x].max(row[x + 1] - falloff); }
+    }
+    for i in width..head.len() { head[i] = head[i].max(head[i - width] - falloff); }
+    for i in (0..head.len() - width).rev() { head[i] = head[i].max(head[i + width] - falloff); }
+}
+
+impl PuppetRender {
+    fn draw_ice_bar(&self, bar: StickGuard, dx: &mut [f32], dy: &mut [f32], width: usize, advance: f32) {
+        if advance <= 0. { return; }
+        let (x, y, pw, ph) = self.rect;
+        let (ax, ay) = bar.axis;
+        let shift_x = (advance * ax).round() as isize;
+        let shift_y = (advance * ay).round() as isize;
+        let feather = (bar.radius * 0.25).clamp(4., 24.);
+        rows_in_parallel2(dx, dy, width, y, y + ph, |row, dx_row, dy_row| {
+            let ry = row - y;
+            let sy = ry as isize - shift_y;
+            let v = row as f32 - bar.mouth.1;
+            for rx in 0..pw {
+                let gx = x + rx;
+                let sx = rx as isize - shift_x;
+                let mut head = self.head[ry * pw + rx];
+                if (0..pw as isize).contains(&sx) && (0..ph as isize).contains(&sy) {
+                    // A facial feature occupies both its original position and
+                    // its destination over the course of the movement.
+                    head = head.max(self.head[sy as usize * pw + sx as usize]);
+                }
+                let u = gx as f32 - bar.mouth.0;
+                let along = u * ax + v * ay;
+                let across = (u * ay - v * ax).abs();
+                let mut travel = advance * head;
+                if across < bar.radius + feather && along > -bar.radius && along < bar.length + 2. * bar.radius {
+                    let cover = smooth((bar.radius + feather - across) / feather)
+                        * smooth(1. + along / bar.radius)
+                        * smooth((bar.length + 2. * bar.radius - along) / bar.radius);
+                    // Inverse of compressing [0, length] into [advance, length].
+                    // Mouth and face travel together; the handle end stays put.
+                    let edible = advance * ((bar.length - along) / (bar.length - advance)).clamp(0., 1.);
+                    travel += cover * (edible - travel);
+                    dx_row[gx] *= 1. - cover;
+                    dy_row[gx] *= 1. - cover;
+                }
+                let edge = rx.min(pw - 1 - rx).min(ry.min(ph - 1 - ry));
+                travel *= smooth(edge as f32 / 8.);
+                dx_row[gx] += ax * travel;
+                dy_row[gx] += ay * travel;
+            }
+        });
+    }
+}
+
 impl SceneRender {
     fn new(scene: &Scene, clean: &[u8], width: usize, height: usize) -> Option<Self> {
         // Per-pixel weights of a panel-sized close-up are about a million
@@ -125,25 +277,50 @@ impl SceneRender {
             out
         };
         let mut puppets = Vec::new();
+        let mut sticks = Vec::new();
         for p in &scene.puppets {
             let rect = sub_rect(p.rect, width, height)?;
+            let mut head = grid(&p.head, rect.2, rect.3);
+            let stick = p.stick.map(|geometry| {
+                let bar = StickGuard::new(geometry, p.rect, matches!(p.kind, Kind::IceBar | Kind::SlideBar));
+                if matches!(p.kind, Kind::IceBar | Kind::SlideBar) {
+                    soften_head_boundary(&mut head, rect.2, (24. * p.scale as f32 / 100.).min(0.28 * bar.length));
+                } else {
+                    sticks.push(bar);
+                }
+                bar
+            });
             puppets.push(PuppetRender {
                 rect,
-                head: grid(&p.head, rect.2, rect.3),
+                head,
                 body: grid(&p.body, rect.2, rect.3),
                 pivot: (p.pivot.0 as f32, p.pivot.1 as f32),
                 scale: p.scale as f32 / 100.,
                 kind: p.kind,
+                also: p.also,
                 delay: p.delay.as_secs_f32(),
+                stick,
             });
         }
         let mut decals = Vec::new();
         for d in &scene.decals {
             let rect = sub_rect(d.rect, width, height)?;
             let sub = copy_rect(clean, width, rect);
+            let mut sticker = Sticker::new(&sub, rect.2, rect.3, &d.alpha);
+            let mut fixed_pixels = Vec::new();
+            if !sticks.is_empty() {
+                for (i, alpha) in sticker.alpha.iter_mut().enumerate() {
+                    let (x, y) = (rect.0 + i % rect.2, rect.1 + i / rect.2);
+                    if sticks.iter().any(|s| s.clearance(x as f32, y as f32, 0.) <= 0.) {
+                        *alpha = 0.;
+                        fixed_pixels.push(i);
+                    }
+                }
+            }
             decals.push(DecalRender {
                 rect,
-                sticker: Sticker::new(&sub, rect.2, rect.3, &d.alpha),
+                sticker,
+                fixed_pixels,
                 buffer: sub.clone(),
                 clean: sub,
                 kind: d.kind,
@@ -153,6 +330,7 @@ impl SceneRender {
         Some(Self {
             puppets,
             decals,
+            sticks,
             dx: vec![0.; width * height],
             dy: vec![0.; width * height],
         })
@@ -181,14 +359,32 @@ impl SceneRender {
         // is about a million pixels, which took 40-46 ms per frame on one core
         // and stalled the whole tray app.
         for p in &self.puppets {
-            let length = p.kind.length().as_secs_f32();
+            // A held bar moves the head along it below; its expression, if
+            // any, plays on top at half size so the lips stay on the bar.
+            let (kind, weight) = match (p.kind, p.also) {
+                (Kind::IceBar | Kind::SlideBar, Some(also)) => (also, 0.5),
+                (Kind::IceBar | Kind::SlideBar, None) => continue,
+                (kind, _) => (kind, 1.),
+            };
+            let length = kind.length().as_secs_f32();
             let local = seconds - p.delay;
             if !(0. ..length).contains(&local) {
                 continue;
             }
-            let scale = p.scale.min(crate::panel_motion::size_limit());
-            let (angle, mx, my) = puppet_motion(p.kind, local / length, scale);
+            let scale = p.scale.min(crate::panel_motion::size_limit()) * weight;
+            let phase = local / length;
+            let (angle, mx, my, head_x, head_y) = if let (Kind::Straw, Some(stick)) = (p.kind, p.stick) {
+                let (ax, ay) = stick.axis;
+                let distance = 4. * scale * motion_beat(phase, 0., 0.55, 1.);
+                (0., 0., 0., ax * distance * ramp, ay * distance * ramp)
+            } else {
+                let (angle, mx, my) = puppet_motion(kind, phase, scale);
+                (angle * weight, mx, my, 0., 0.)
+            };
             let (angle, mx, my) = (angle * ramp, mx * ramp, my * ramp);
+            // The head mask also has body weight. Lower the chin relative to the
+            // rising shoulders so a shy shrug does not lift the entire face.
+            let chin_drop = if kind == Kind::Shy { -1.8 * my } else { 0. };
             let (sin, cos) = angle.sin_cos();
             let (x, y, pw, ph) = p.rect;
             let (head, body, pivot) = (&p.head, &p.body, p.pivot);
@@ -201,10 +397,20 @@ impl SceneRender {
                         continue;
                     }
                     let (ox, oy) = (rx as f32 - pivot.0, ry as f32 - pivot.1);
-                    dx_row[x + rx] += hw * ((cos - 1.) * ox - sin * oy) + bw * mx;
-                    dy_row[x + rx] += hw * (sin * ox + (cos - 1.) * oy) + bw * my;
+                    dx_row[x + rx] += hw * ((cos - 1.) * ox - sin * oy + head_x) + bw * mx;
+                    dy_row[x + rx] += hw * (sin * ox + (cos - 1.) * oy + chin_drop + head_y) + bw * my;
                 }
             });
+        }
+        for p in self.puppets.iter().filter(|p| matches!(p.kind, Kind::IceBar | Kind::SlideBar)) {
+            if let Some(bar) = p.stick {
+                let phase = (seconds - p.delay) / p.kind.length().as_secs_f32();
+                let travel = (24. * p.scale.min(crate::panel_motion::size_limit())).min(0.28 * bar.length);
+                let advance = travel * ramp * motion_beat(phase, 0., 0.55, 1.);
+                // A slide bar is cut by the panel: the head travels along it and
+                // the visible part compresses toward the cut end, as for an ice bar.
+                p.draw_ice_bar(bar, &mut self.dx, &mut self.dy, width, advance);
+            }
         }
         let (dxs, dys) = (&self.dx, &self.dy);
         for p in &self.puppets {
@@ -212,7 +418,10 @@ impl SceneRender {
             rows_in_parallel(pixels, 4 * width, y, y + p.rect.3, |gy, row| {
                 for gx in x..x + pw {
                     let g = gy * width + gx;
-                    let (dx, dy) = (dxs[g], dys[g]);
+                    let (mut dx, mut dy) = (dxs[g], dys[g]);
+                    for stick in &self.sticks {
+                        stick.limit(gx as f32, gy as f32, &mut dx, &mut dy);
+                    }
                     let o = 4 * gx;
                     if dx.abs() < 0.01 && dy.abs() < 0.01 {
                         row[o..o + 3].copy_from_slice(&clean[4 * g..4 * g + 3]);
@@ -240,6 +449,9 @@ impl SceneRender {
             }
             let (x, y, dw, dh) = d.rect;
             d.sticker.draw(&d.clean, &mut d.buffer, dw, dh, d.kind, local / length);
+            for &i in &d.fixed_pixels {
+                d.buffer[4 * i..4 * i + 4].copy_from_slice(&d.clean[4 * i..4 * i + 4]);
+            }
             for row in 0..dh {
                 let s = 4 * ((y + row) * width + x);
                 pixels[s..s + 4 * dw].copy_from_slice(&d.buffer[4 * row * dw..4 * (row + 1) * dw]);
@@ -584,7 +796,8 @@ impl Patch {
                     Kind::Nod => (-0.20 * (2. * v - 1.) * step, (1. - v) * step),
                     Kind::Glint => unreachable!(),
                     Kind::Calm | Kind::Happy | Kind::Surprised | Kind::Angry | Kind::Sad | Kind::Nervous
-                    | Kind::Flushed | Kind::Scene => {
+                    | Kind::Flushed | Kind::Twitch | Kind::Shy | Kind::Laugh | Kind::Straw | Kind::IceBar
+                    | Kind::SlideBar | Kind::Scene => {
                         (0., -step)
                     }
                 };
@@ -978,6 +1191,53 @@ mod tests {
     }
 
     #[test]
+    fn facial_reactions_have_distinct_beats_and_scaled_travel() {
+        let pose = |kind, time| puppet_motion(kind, time, 1.);
+        for (kind, peak) in [(Kind::Twitch, 0.24), (Kind::Shy, 0.58), (Kind::Laugh, 0.17), (Kind::Surprised, 0.16)] {
+            assert_eq!(pose(kind, 0.), (0., 0., 0.));
+            assert_eq!(pose(kind, 1.), (0., 0., 0.));
+            let (_, _, y) = pose(kind, peak);
+            assert!(y < -2.);
+            for limit in [1.6, 2.5, 4.] {
+                let (_, _, scaled) = puppet_motion(kind, peak, limit);
+                assert!((scaled - y * limit).abs() < 0.01);
+            }
+        }
+        assert!(pose(Kind::Twitch, 0.24).1 > 3. && pose(Kind::Twitch, 0.56).1 < -2.);
+        assert_eq!(pose(Kind::Twitch, 0.42).1, 0.);
+        assert!(pose(Kind::Shy, 0.3).2 > pose(Kind::Shy, 0.58).2);
+        for (lift, rest) in [(0.17, 0.30), (0.43, 0.57), (0.70, 0.86)] {
+            assert!(pose(Kind::Laugh, lift).2 < -3.);
+            assert_eq!(pose(Kind::Laugh, rest).2, 0.);
+        }
+    }
+
+    #[test]
+    fn facial_rigs_move_only_after_their_delay_and_restore_the_original_pixels() {
+        let (w, h) = (40, 32);
+        let clean: Vec<u8> = (0..w*h).flat_map(|i| [(i % w * 5) as u8, (i / w * 7) as u8, 80, 255]).collect();
+        for (name, peak) in [("twitch", 0.24), ("shy", 0.58), ("laugh", 0.17)] {
+            let spec = format!("P {name} 6 4 24 24 1 1 ff ff 12 16 100 250");
+            let scene = Scene::parse(&spec, w as u32, h as u32).unwrap();
+            let mut render = SceneRender::new(&scene, &clean, w, h).unwrap();
+            let mut pixels = clean.clone();
+            let delay = scene.puppets[0].delay.as_secs_f32();
+            let length = scene.puppets[0].kind.length().as_secs_f32();
+            render.draw(&clean, &mut pixels, w, h, delay, 1.);
+            assert_eq!(pixels, clean);
+            render.draw(&clean, &mut pixels, w, h, delay + peak * length, 1.);
+            assert_ne!(pixels, clean);
+            for (i, (a, b)) in pixels.chunks_exact(4).zip(clean.chunks_exact(4)).enumerate() {
+                if !(6..30).contains(&(i % w)) || !(4..28).contains(&(i / w)) {
+                    assert_eq!(a, b);
+                }
+            }
+            render.draw(&clean, &mut pixels, w, h, delay + length, 1.);
+            assert_eq!(pixels, clean);
+        }
+    }
+
+    #[test]
     fn only_the_grounded_patch_moves_and_its_edges_and_rest_are_exact() {
         let surface = striped_surface();
         let area = Area {
@@ -1011,6 +1271,124 @@ mod tests {
             }
         )
         .is_none());
+    }
+
+    #[test]
+    fn face_moves_along_a_thick_fixed_object_and_rests_at_both_ends() {
+        let (w, h) = (96usize, 80usize);
+        // A 14 px wide diagonal bar alongside a roughly 40 px face. Only the
+        // bar uses red, so duplicates from inverse sampling also fail the test.
+        let mut clean = vec![0u8; 4 * w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let (rx, ry) = (x as f32 - 30., y as f32 - 40.);
+                let along = (rx * 0.8 + ry * 0.6).clamp(0., 60.);
+                let on_bar = (rx - 0.8 * along).hypot(ry - 0.6 * along) <= 7.;
+                let i = 4 * (y * w + x);
+                clean[i..i + 4].copy_from_slice(&[(2 * x) as u8, (3 * y) as u8, if on_bar { 255 } else { 0 }, 255]);
+            }
+        }
+        let head = "ff".repeat(12) + "00000000";
+        let body = "ff".repeat(16);
+        let rig = format!("P straw 0 0 {w} {h} 4 4 {head} {body} 30 50 200 0 30 40 78 76 7");
+        for extra in ["", " | P twitch 20 28 60 42 1 1 ff ff 20 16 300 600 | S hop 46 48 12 10 1 1 8 700"] {
+            let scene = Scene::parse(&format!("{rig}{extra}"), w as u32, h as u32).unwrap();
+            let mut render = SceneRender::new(&scene, &clean, w, h).unwrap();
+            let mut pixels = clean.clone();
+            for time in [0., 0.9, 1.1, 2.] {
+                render.draw(&clean, &mut pixels, w, h, time, 1.);
+                if time == 0. || time == 2. {
+                    assert_eq!(pixels, clean);
+                } else {
+                    for (a, b) in pixels.chunks_exact(4).zip(clean.chunks_exact(4)) {
+                        assert_eq!(a[2], b[2], "shaft ink moved or was copied");
+                        if b[2] != 0 { assert_eq!(a, b); }
+                    }
+                    // At its maximum travel the head moves 8 px along (0.8,0.6).
+                    if time == 1.1 {
+                        let i = 4 * (16 * w + 40);
+                        assert_eq!(&pixels[i..i + 2], &[67, 34]);
+                        let j = 4 * (76 * w + 10);
+                        assert_eq!(&pixels[j..j + 4], &clean[j..j + 4], "body-only region moved");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ice_bar_compresses_toward_the_grip_while_the_face_translates() {
+        let (w, h) = (224usize, 96usize);
+        for (kind, direction) in [("ice_bar", -1i32), ("ice_bar", 1), ("slide_bar", -1), ("slide_bar", 1)] {
+            let mirror = |x: i32| if direction == 1 { x } else { w as i32 - 1 - x };
+            let mask: String = (0..28 * 12)
+                .map(|i| if mirror(8 * (i % 28) + 4) < 72 { "ff" } else { "00" }).collect();
+            let mouth = mirror(64);
+            let tip = mirror(194);
+            let mut clean = vec![0u8; w * h * 4];
+            for (i, pixel) in clean.chunks_exact_mut(4).enumerate() {
+                let (x, y) = ((i % w) as i32, (i / w) as i32);
+                let on_bar = (64..=194).contains(&mirror(x)) && (52..=68).contains(&y);
+                pixel.copy_from_slice(&[x as u8, y as u8, if on_bar { 255 } else { 0 }, 255]);
+            }
+            let spec = format!("P {kind} 0 0 {w} {h} 28 12 {mask} {mask} 60 55 200 0 {mouth} 60 {tip} 60 8");
+            let scene = Scene::parse(&spec, w as u32, h as u32).unwrap();
+            let mut renderer = SceneRender::new(&scene, &clean, w, h).unwrap();
+            let mut pixels = clean.clone();
+            renderer.draw(&clean, &mut pixels, w, h, 1.1, 1.);
+            // Visible bar length caps the 48 px advance at 36.4 px.
+            // The 96 px point is outside the original head mask.
+            for (x, y) in [(48, 20), (96, 36), (61, 45)] {
+                let x = mirror(x);
+                let i = 4 * (y * w + x as usize);
+                assert_eq!(pixels[i] as i32, x - 36 * direction);
+                assert_eq!(pixels[i + 1], y as u8);
+            }
+            let at = |x: i32| 4 * (60 * w + mirror(x) as usize);
+            // The old mouth is clear, and one continuous, shortened bar now
+            // occupies [100.4,194]. Its grip and width are unchanged.
+            for x in 0..w as i32 {
+                let red = pixels[at(x) + 2];
+                if (102..=194).contains(&x) { assert_eq!(red, 255); }
+                if x < 99 || x > 194 { assert_eq!(red, 0); }
+            }
+            let middle = at(147);
+            assert_eq!(pixels[middle] as i32, mirror(129));
+            let grip = at(194);
+            assert_eq!(&pixels[grip..grip + 4], &clean[grip..grip + 4]);
+            renderer.draw(&clean, &mut pixels, w, h, 2., 1.);
+            assert_eq!(pixels, clean);
+        }
+    }
+
+    #[test]
+    fn slide_bar_plays_the_expression_on_top_and_returns_to_rest() {
+        let (w, h) = (224usize, 96usize);
+        let mask: String = (0..28 * 12).map(|i| if 8 * (i % 28) + 4 < 72 { "ff" } else { "00" }).collect();
+        let mut clean = vec![0u8; w * h * 4];
+        for (i, pixel) in clean.chunks_exact_mut(4).enumerate() {
+            let (x, y) = (i % w, i / w);
+            let on_bar = (64..=194).contains(&x) && (52..=68).contains(&y);
+            pixel.copy_from_slice(&[x as u8, y as u8, if on_bar { 255 } else { 0 }, 255]);
+        }
+        let spec = |kind: &str| format!("P {kind} 0 0 {w} {h} 28 12 {mask} {mask} 60 55 200 0 64 60 194 60 8");
+        // Only an expression may ride on a held bar.
+        for bad in ["calm+flushed", "slide_bar+pop", "straw+flushed"] {
+            assert!(Scene::parse(&spec(bad), w as u32, h as u32).is_none(), "{bad}");
+        }
+        let frame = |kind: &str, seconds: f32| {
+            let scene = Scene::parse(&spec(kind), w as u32, h as u32).unwrap();
+            let mut renderer = SceneRender::new(&scene, &clean, w, h).unwrap();
+            let mut pixels = clean.clone();
+            renderer.draw(&clean, &mut pixels, w, h, seconds, 1.);
+            (scene.duration(), pixels)
+        };
+        let (plain, early) = frame("slide_bar", 0.3);
+        let (flushed, breathing) = frame("slide_bar+flushed", 0.3);
+        assert_eq!(plain, std::time::Duration::from_millis(2000));
+        assert_eq!(flushed, std::time::Duration::from_millis(2400));
+        assert_ne!(early, breathing, "the expression adds to the slide");
+        assert_eq!(frame("slide_bar+flushed", 2.45).1, clean);
     }
 
     #[test]

@@ -8,8 +8,9 @@ import sys
 from time import monotonic
 
 
-HOME = Path(__file__).resolve().parent
-sys.path.insert(0, str(HOME))  # Embedded Python runs with an isolated module path.
+CODE_DIR = Path(__file__).resolve().parent
+HOME = Path(os.environ.get("COMICOLORMATE_MOTION_DATA", CODE_DIR)).resolve()
+sys.path.insert(0, str(CODE_DIR))  # Embedded Python runs with an isolated module path.
 # On Windows, ONNX Runtime writes some native diagnostics as UTF-16 to stderr.
 # Python diagnostics and all IPC messages below use explicit encodings.
 sys.stderr.reconfigure(encoding="utf-8", errors="backslashreplace")
@@ -175,7 +176,7 @@ class LayoutChild:
     def _start(self):
         import subprocess
         child = subprocess.Popen(
-            [sys.executable, "-B", "-u", str(HOME / "layout_worker.py"), str(self.device_id)],
+            [sys.executable, "-B", "-u", str(CODE_DIR / "layout_worker.py"), str(self.device_id)],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=str(HOME),
             creationflags=0x08000000)  # CREATE_NO_WINDOW; stderr is shared with this worker
         try:
@@ -376,11 +377,173 @@ class Letters:
 FACE_SCORE = .35
 
 
+# These probabilities come from the existing face-crop expression pass.
+MOUTH_PROP_TAGS = ("drinking_straw_in_mouth", "pocky_in_mouth", "stalk_in_mouth",
+                  "popsicle_in_mouth", "drinking_straw", "pocky", "mouth_hold",
+                  "popsicle", "holding_popsicle", "chocolate_bar", "drinking", "food", "food_in_mouth",
+                  "biting", "eating")
+
+
+def ice_detail_crop(image, prop, face_width):
+    """Include the visible bar and its ends, without the rest of the character."""
+    mx, my, tx, ty, radius = prop
+    pad = radius + .20 * face_width
+    return image.crop((max(0, round(min(mx, tx) - pad)), max(0, round(min(my, ty) - pad)),
+                       min(image.width, round(max(mx, tx) + pad)), min(image.height, round(max(my, ty) + pad))))
+
+
+# Anything held at or in the mouth, fingers and hands included. Unlike the
+# tags above, these do not tell which motion fits; the head moves along it.
+MOUTH_OBJECT_TAGS = ("mouth_hold", "food_in_mouth", "biting", "licking", "lollipop", "cigarette", "candy",
+                     "candy_cane", "stick", "chopsticks", "finger_in_own_mouth", "finger_to_mouth",
+                     "hand_to_own_mouth", "licking_finger", "hair_tie_in_mouth", "clothes_in_mouth",
+                     "holding_lollipop", "holding_cigarette", "holding_candy")
+# Enough to move the head along the edges found when no outline is closed.
+HELD_SCORE = .25
+# Some sign of something at the mouth. Below it only the readings that rarely
+# take clothes or hair for a held object run, and they ask for a clearer bar.
+HINT_SCORE = .10
+# Without such a sign, a clear expression is the safer reading.
+CLEAR_EXPRESSION = .60
+# How the last slide_bar was found, for the log.
+slide_source = None
+# Share of a page in colour above which it is colour artwork. Colour pages
+# take slide_bar first: their held objects are rarely screentone or hatching.
+COLOUR_SHARE = .05
+# A held object is drawn with the character; a bar found mostly outside the
+# characters' silhouette is the background beside a chin or neck.
+FIGURE_SHARE = .35
+# Tray "head_slide_aggressive mode": the readier v30 reading, without the two checks
+# above against backgrounds (silhouette and mosaic block edges).
+HEAD_BOB_AGGRESSIVE = False
+
+
+def colourful(page):
+    """Whether a page is colour artwork rather than a monochrome or tinted scan."""
+    small = page.convert("RGB")
+    small.thumbnail((256, 256))
+    rgb = np.asarray(small, np.float32)
+    r, g, b = rgb[..., 0], rgb[..., 1], rgb[..., 2]
+    lum = .299 * r + .587 * g + .114 * b
+    keep = (lum > 40) & (lum < 245)
+    if not keep.any():
+        return False
+    # Opponent colours relative to brightness, minus the paper's tint: a
+    # yellowed or sepia scan keeps one hue at every ink density.
+    a, yb = (r - g) / (lum + 20), (b - (r + g) / 2) / (lum + 20)
+    da, db = a - np.median(a[keep]), yb - np.median(yb[keep])
+    return float(((np.hypot(da, db) > .15) & keep).sum() / keep.sum()) >= COLOUR_SHARE
+
+
+def clear_expression(scores):
+    import puppets
+    kind = puppets.expression(scores)
+    # A blush or sweat often comes with a held object; they do not count.
+    if kind in ("calm", "flushed", "nervous"):
+        return False
+    return max(scores.get(tag, 0.) for tag in puppets.EXPRESSION_TAGS.get(kind, ())) >= CLEAR_EXPRESSION
+
+
+def with_expression(action, scores):
+    """A slide_bar keeps the face's expression on top: "slide_bar+flushed"."""
+    import puppets
+    kind, prop = action
+    if kind == "slide_bar":
+        expression = puppets.expression(scores)
+        if expression != "calm":
+            return f"slide_bar+{expression}", prop
+    return action
+
+
+def face_action(image, face, scores, score_ice_detail=None, colour=False, silhouette=None, aggressive=None):
+    import puppets
+    contact = max(scores.get(tag, 0.) for tag in ("mouth_hold", "biting", "food_in_mouth", "eating"))
+    ice_hint = max(scores.get("popsicle", 0.), scores.get("holding_popsicle", 0.))
+    ice_bar = (scores.get("popsicle_in_mouth", 0.) >= .25 or
+               (ice_hint >= .4 and contact >= .25))
+    # Tight crops can hide the handle. Strong evidence of food at this mouth
+    # justifies checking for a bar, but cannot identify an ice pop by itself.
+    eating_bar = (scores.get("food_in_mouth", 0.) >= .55 and scores.get("eating", 0.) >= .30)
+    chocolate = scores.get("chocolate_bar", 0.) >= .4 and contact >= .25
+    thin = (max(scores.get(tag, 0.) for tag in ("drinking_straw_in_mouth", "pocky_in_mouth", "stalk_in_mouth")) >= .25 or
+            (scores.get("drinking_straw", 0.) >= .4 and max(scores.get("mouth_hold", 0.), scores.get("drinking", 0.)) >= .25) or
+            (scores.get("pocky", 0.) >= .4 and contact >= .25))
+    wide = ice_bar or chocolate or (eating_bar and not thin)
+    stick = None
+    if wide or thin:
+        prop = stick = puppets.mouth_stick(image, face, allow_wide=wide, ice_bar=ice_bar)
+        if prop is not None:
+            # A visible ice-bar body reaches at least a fifth of the face width.
+            # An exposed wooden handle gets the smaller motion used for straws.
+            face_width = face[2] - face[0]
+            if 2 * prop[4] + .5 >= .20 * face_width:
+                if ice_bar or (eating_bar and ice_hint >= .18 and not (thin or chocolate)):
+                    return "ice_bar", prop
+                if eating_bar and not (thin or chocolate) and score_ice_detail is not None:
+                    if score_ice_detail(ice_detail_crop(image, prop, face_width)) >= .20:
+                        return "ice_bar", prop
+            if ice_bar or thin or chocolate:
+                return "sip", prop
+    # Anything else held at the lips moves the head along it (slide_bar),
+    # whatever it is. The tagger rarely names these, so a shape alone is
+    # enough. On colour pages every reading counts and slide_bar comes first.
+    # On monochrome pages, without some sign of something at the mouth from
+    # the tagger, only a bar cut by the panel, a filled region of one tone
+    # (solid ink, a flat tone, a blur; it must be a clearer bar) and a mosaic
+    # count; two tones and outlined regions take screentone, hatched clothes
+    # or hair for a bar there, and a clear expression wins. With a stronger
+    # sign but no closed outline, use the shaft found above, a shaft without
+    # visible lips (closed around it or covered), or the direction its edges
+    # run from the mouth. Straws and chocolate bars keep their own motion above.
+    global slide_source
+    slide_source = None
+    if image is not None and not (thin or chocolate):
+        held = max(scores.get(tag, 0.) for tag in MOUTH_OBJECT_TAGS)
+        hint = colour or held >= HINT_SCORE
+        if aggressive is None:
+            aggressive = HEAD_BOB_AGGRESSIVE
+        loose = {"blocks": False} if aggressive else {}
+
+        def drawn(found):
+            """A region-based bar only if it lies on the character."""
+            if (found is None or aggressive or silhouette is None
+                    or puppets.figure_share(silhouette, found) >= FIGURE_SHARE):
+                return found
+            return None
+
+        source, prop = "clipped_bar", puppets.clipped_bar(image, face)
+        if prop is None and hint:
+            prop, how = puppets.mouth_mass_detail(image, face, **loose)
+            prop, source = drawn(prop), f"mouth_mass/{how}"
+        elif prop is None:
+            prop, how = puppets.mouth_mass_detail(image, face, readings=("tone",), strict=True)
+            prop = drawn(prop)
+            if prop is None:
+                prop, how = puppets.mouth_mass_detail(image, face, readings=("mosaic",), **loose)
+                prop = drawn(prop)
+            source = f"mouth_mass/{how}"
+        if prop is None and hint:
+            source, prop = "mouth_object", drawn(puppets.mouth_object(image, face))
+        if prop is None and held >= HELD_SCORE:
+            source, prop = "stick", stick
+            if prop is None:
+                source, prop = "stick without lips", puppets.mouth_stick(image, face, allow_wide=True, lips=False)
+            if prop is None:
+                source, prop = "edge direction", puppets.mouth_direction(image, face)
+        if prop is not None and (hint or not clear_expression(scores)):
+            slide_source = f"{source}, mouth tag {held:.2f}" + (", colour page" if colour else "")
+            return "slide_bar", prop
+    return puppets.expression(scores), None
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--luid", required=True, type=lambda n: int(n, 16))
     parser.add_argument("--cancel-event")
+    parser.add_argument("--head-bob-aggressive", action="store_true")
     args = parser.parse_args()
+    global HEAD_BOB_AGGRESSIVE
+    HEAD_BOB_AGGRESSIVE = args.head_bob_aggressive
     dlls = configure_dlls()  # Keep the DLL search locations registered.
     from dxgi import CancelEvent, find_adapter
     from inference import HeadDetector, LayoutDetector, PeopleDetector, Segmenter, Tagger
@@ -391,7 +554,8 @@ def main():
     index, adapter_name = find_adapter(args.luid)
     cancel = CancelEvent(args.cancel_event)
     try:
-        log(f"Qwen starting: GPU={adapter_name} LUID={args.luid:#x} DirectML device_id={index}")
+        log(f"Qwen starting: GPU={adapter_name} LUID={args.luid:#x} DirectML device_id={index}"
+            + (" head_bob=aggressive" if HEAD_BOB_AGGRESSIVE else ""))
         # Expressions from a tagger trained on anime art, loaded with the first
         # page that has faces. Without it every character is calm.
         tagger = None
@@ -442,6 +606,7 @@ def main():
         log(f"Qwen ready: PID={os.getpid()} GPU={adapter_name} LUID={args.luid:#x}")
         respond("READY")
         page, page_id, page_people, rigs_cache = None, 0, None, {}
+        page_colour = False
 
         text_guards = []
 
@@ -454,23 +619,43 @@ def main():
             decals = sfx_cues(sounds, panel, limit=10)
             rigs = []
             if cached:
-                chars, kinds, silhouette = cached
+                chars, actions, silhouette = cached
                 guard = text_guards
                 if found:
                     guard = guard + found[LayoutDetector.TEXT] + found[LayoutDetector.BUBBLE] + found[LayoutDetector.SOUND]
                 protect = puppets.protection(guard, panel, (width, height))
-                for char, kind in zip(chars, kinds or ["calm"] * len(chars)):
+                for char, (kind, prop) in zip(chars, actions):
                     fitted = puppets.rig(char, width, height, silhouette, protect)
                     if fitted:
-                        rigs.append((kind, *fitted))
+                        if prop is not None:
+                            x, y, w, h = fitted[0]
+                            if not (x <= prop[0] < x + w and y <= prop[1] < y + h):
+                                # A clipped face can still have a valid body rig.
+                                kind, prop = "calm", None
+                        rigs.append((kind, *fitted, prop))
             return rigs, decals
 
-        def tagged(image, chars, width, height):
+        def tagged(image, chars, width, height, silhouette=None):
             """Expressions of every visible face in one tagger batch."""
             seen = [c for c in chars if c["seen"]]
             scores = iter(get_tagger().scores([puppets.face_crop(image, c["face"], width, height) for c in seen],
-                                              puppets.TAG_NAMES, cancel.check))
-            return [puppets.expression(next(scores)) if c["seen"] else "calm" for c in chars]
+                                              puppets.TAG_NAMES + MOUTH_PROP_TAGS + MOUTH_OBJECT_TAGS, cancel.check))
+            def score_ice_detail(crop):
+                tags = get_tagger().scores([crop], ("popsicle", "popsicle_in_mouth"), cancel.check)[0]
+                return max(tags.values(), default=0.)
+
+            actions = []
+            for char in chars:
+                cancel.check()
+                if char["seen"]:
+                    face_scores = next(scores)
+                    actions.append(with_expression(face_action(image, char["face"], face_scores, score_ice_detail,
+                                                               page_colour, silhouette), face_scores))
+                else:
+                    actions.append(("calm", None))
+                if actions[-1][0].startswith("slide_bar") and slide_source:
+                    log(f"slide_bar via {slide_source}")
+            return actions
 
         while (frame := read_panel(sys.stdin.buffer)) is not None:
             mode = frame[0]
@@ -490,6 +675,7 @@ def main():
                 if mode == "PAGE":
                     _, width, height, pixels = frame
                     page = Image.frombytes("RGB", (width, height), pixels)
+                    page_colour = colourful(page)
                     page_id += 1
                     rigs_cache = {}
                     # The detectors were trained on whole pages. The lettering
@@ -509,20 +695,17 @@ def main():
                     if letters:
                         letters.submit(page_id, page)
                     panels = []
+                    face_only_panels = set()
                     if page_people:
                         boxes = [tuple(round(v) for v in b) for _, b in page_people["frame"]]
-                        ordered = puppets.reading_order(boxes, width, height)
-                        # A big panel holding an inset panel is dropped as a container;
-                        # figures left outside every panel get a box of their own.
-                        loose = puppets.loose_figures(ordered, page_people["face"], page_people["body"], width, height)
-                        if loose:
-                            ordered = puppets.reading_order(ordered + loose, width, height)
+                        ordered, recovered = puppets.scene_panels(boxes, page_people["face"], page_people["body"], width, height)
+                        face_only_panels = {(x, y, r - x, s - y) for x, y, r, s in recovered}
                         for x0, y0, x1, y1 in ordered:
                             x0, y0, x1, y1 = max(0, x0), max(0, y0), min(width, x1), min(height, y1)
                             if x1 - x0 >= 24 and y1 - y0 >= 24:
                                 panels.append(f"{x0} {y0} {x1 - x0} {y1 - y0}")
 
-                    log(f"Page {width}x{height} {monotonic()-start:.2f}s panels={len(panels)}"
+                    log(f"Page {width}x{height} {monotonic()-start:.2f}s panels={len(panels)} colour={int(page_colour)}"
                         + (f" faces={len(page_people['face'])} bodies={len(page_people['body'])}"
                            if page_people else ""))
                     respond("PAGE " + "; ".join(panels) if panels else "PAGE")
@@ -561,19 +744,23 @@ def main():
                                 # Page detections centered in this panel, in panel pixels.
                                 return [(s, (x0 - px, y0 - py, x1 - px, y1 - py)) for s, (x0, y0, x1, y1) in boxes
                                         if px <= (x0 + x1) / 2 < px + width and py <= (y0 + y1) / 2 < py + height]
+                            # A rescued region belongs to detected faces. An unrelated
+                            # partial body must not create a second, estimated head there.
+                            body_score = float("inf") if panel in face_only_panels else .5
                             chars = puppets.characters(local(page_people["face"]), local(page_people["body"]),
-                                                       width, height, face_score=FACE_SCORE)
+                                                       width, height, face_score=FACE_SCORE, body_score=body_score)
                             if not chars and people and width * height >= .05 * page.width * page.height:
                                 # A close-up filling a large panel scores higher on its own
                                 # than at page scale.
                                 near = people.detect(image, cancel.check)
                                 chars = puppets.characters(merged_faces(image, near["face"]),
                                                            [b for b in near["body"] if b[0] >= .35],
-                                                           width, height, face_score=FACE_SCORE)
+                                                           width, height, face_score=FACE_SCORE, body_score=body_score)
                             if chars:
                                 silhouette = puppets.blur(segmenter.segment(image, cancel.check), 3)
-                                kinds = tagged(image, chars, width, height) if has_tagger else ["calm"] * len(chars)
-                                cached = (chars, kinds, silhouette)
+                                actions = (tagged(image, chars, width, height, silhouette) if has_tagger
+                                           else [("calm", None)] * len(chars))
+                                cached = (chars, actions, silhouette)
                         rigs_cache[panel] = cached
                     cached = rigs_cache[panel]
                     if mode == "FINAL":

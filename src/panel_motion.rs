@@ -27,6 +27,13 @@ pub enum Kind {
     Nervous,
     /// Blushing and breathing hard: quick, shallow breaths.
     Flushed,
+    Twitch,
+    Shy,
+    Laugh,
+    Straw,
+    IceBar,
+    /// A bar cut off by the panel edge: slid along its axis instead of compressed.
+    SlideBar,
     /// A whole panel: characters and lettering animated together.
     Scene,
 }
@@ -44,6 +51,10 @@ impl Kind {
             Kind::Nervous => 1500,
             Kind::Flushed => 2400,
             Kind::Happy => 2000,
+            Kind::Twitch => 950,
+            Kind::Shy => 2300,
+            Kind::Laugh => 1750,
+            Kind::Straw | Kind::IceBar | Kind::SlideBar => 2000,
             Kind::Surprised | Kind::Angry => 1200,
             Kind::Scene => 0,
         })
@@ -68,6 +79,12 @@ impl Kind {
             "sad" => Self::Sad,
             "nervous" => Self::Nervous,
             "flushed" => Self::Flushed,
+            "twitch" => Self::Twitch,
+            "shy" => Self::Shy,
+            "laugh" => Self::Laugh,
+            "straw" | "sip" => Self::Straw,
+            "ice_bar" => Self::IceBar,
+            "slide_bar" => Self::SlideBar,
             "scene" => Self::Scene,
             _ => return None,
         })
@@ -159,6 +176,17 @@ pub struct Puppet {
     /// Motion amplitude in percent of the reference size.
     pub scale: u32,
     pub delay: Duration,
+    pub stick: Option<HeldStick>,
+    /// An expression played over a held-bar motion, at a smaller size.
+    pub also: Option<Kind>,
+}
+
+/// A stationary shaft in puppet-local pixels. The tip can extend past the rig.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeldStick {
+    pub mouth: (i32, i32),
+    pub tip: (i32, i32),
+    pub radius: u32,
 }
 
 /// Lettering lifted off the page inside `rect`.
@@ -180,6 +208,7 @@ pub struct Scene {
 impl Scene {
     /// `spec` holds '|'-separated parts:
     /// `P kind x y w h cols rows head-hex body-hex pivot-x pivot-y scale delay-ms`
+    /// A mouth-held prop rig appends `mouth-x mouth-y tip-x tip-y radius` to the puppet.
     /// `S kind x y w h cols rows bits-hex delay-ms`
     pub fn parse(spec: &str, width: u32, height: u32) -> Option<Self> {
         let mut scene = Self::default();
@@ -199,22 +228,56 @@ impl Scene {
         for part in spec.split('|').map(str::trim).filter(|p| !p.is_empty()) {
             let f: Vec<_> = part.split_ascii_whitespace().collect();
             match f.as_slice() {
-                ["P", kind, x, y, w, h, cols, rows, head, body, px, py, scale, delay] => {
-                    let kind = Kind::parse(kind)?;
+                ["P", kind, x, y, w, h, cols, rows, head, body, px, py, scale, delay, extra @ ..] => {
+                    // A held bar may carry the face's expression: "slide_bar+flushed".
+                    let (kind, also) = match kind.split_once('+') {
+                        Some((kind, also)) => (Kind::parse(kind)?, Some(Kind::parse(also)?)),
+                        None => (Kind::parse(kind)?, None),
+                    };
+                    if also.is_some_and(|also| {
+                        !matches!(kind, Kind::IceBar | Kind::SlideBar)
+                            || !matches!(
+                                also,
+                                Kind::Calm | Kind::Happy | Kind::Surprised | Kind::Angry | Kind::Sad | Kind::Nervous
+                                | Kind::Flushed | Kind::Twitch | Kind::Shy | Kind::Laugh
+                            )
+                    }) {
+                        return None;
+                    }
+                    let rect = rect(x, y, w, h)?;
                     if !matches!(
                         kind,
-                        Kind::Calm | Kind::Happy | Kind::Surprised | Kind::Angry | Kind::Sad | Kind::Nervous | Kind::Flushed
+                        Kind::Calm | Kind::Happy | Kind::Surprised | Kind::Angry | Kind::Sad
+                        | Kind::Nervous | Kind::Flushed | Kind::Twitch | Kind::Shy | Kind::Laugh | Kind::Straw
+                        | Kind::IceBar | Kind::SlideBar
                     ) {
                         return None;
                     }
+                    let stick = match (kind, extra) {
+                        (Kind::Straw | Kind::IceBar | Kind::SlideBar, [mx, my, tx, ty, radius]) => {
+                            let mouth = (mx.parse::<i32>().ok()?, my.parse::<i32>().ok()?);
+                            let tip = (tx.parse::<i32>().ok()?, ty.parse::<i32>().ok()?);
+                            let radius = radius.parse::<u32>().ok()?;
+                            if mouth.0 < 0 || mouth.0 as u32 >= rect.w || mouth.1 < 0
+                                || mouth.1 as u32 >= rect.h || mouth == tip || radius == 0 {
+                                return None;
+                            }
+                            Some(HeldStick { mouth, tip, radius })
+                        }
+                        (Kind::Straw | Kind::IceBar | Kind::SlideBar, _) => return None,
+                        (_, []) => None,
+                        _ => return None,
+                    };
                     scene.puppets.push(Puppet {
                         kind,
-                        rect: rect(x, y, w, h)?,
+                        rect,
                         head: Shape::parse_bytes(cols, rows, head)?,
                         body: Shape::parse_bytes(cols, rows, body)?,
                         pivot: (px.parse().ok()?, py.parse().ok()?),
                         scale: scale.parse::<u32>().ok()?.min(400),
                         delay: Duration::from_millis(delay.parse::<u64>().ok()?.min(60_000)),
+                        stick,
+                        also,
                     });
                 }
                 ["S", kind, x, y, w, h, cols, rows, bits, delay] => {
@@ -236,7 +299,7 @@ impl Scene {
     }
 
     pub fn duration(&self) -> Duration {
-        let puppets = self.puppets.iter().map(|p| p.delay + p.kind.length());
+        let puppets = self.puppets.iter().map(|p| p.delay + p.kind.length().max(p.also.map_or(Duration::ZERO, Kind::length)));
         let decals = self.decals.iter().map(|d| d.delay + d.kind.length());
         puppets.chain(decals).max().unwrap_or_default()
     }
@@ -275,6 +338,12 @@ impl Effect {
             Kind::Sad => "sad",
             Kind::Nervous => "nervous",
             Kind::Flushed => "flushed",
+            Kind::Twitch => "twitch",
+            Kind::Shy => "shy",
+            Kind::Laugh => "laugh",
+            Kind::Straw => "sip",
+            Kind::IceBar => "ice_bar",
+            Kind::SlideBar => "slide_bar",
             Kind::Scene => "scene",
         }
     }
@@ -300,6 +369,10 @@ pub struct Cue {
 impl Cue {
     /// Both rectangles use the original paper's physical pixels.
     pub fn grounded(panel: Area, area: Area, kind: &str) -> Option<Self> {
+        // A held object needs both endpoints; its motion is valid only in a rig.
+        if matches!(kind, "straw" | "sip" | "ice_bar" | "slide_bar") {
+            return None;
+        }
         if area.w < 3
             || area.h < 3
             || area.x < panel.x
@@ -451,6 +524,19 @@ mod tests {
         assert!(Scene::parse(spec, 9, 9).is_none()); // outside the area
         assert!(Scene::parse("P pop 0 0 4 4 1 1 ff ff 0 0 100 0", 9, 9).is_none());
         assert!(Scene::parse("", 9, 9).is_none());
+    }
+
+    #[test]
+    fn held_objects_require_rig_local_endpoints_and_a_radius() {
+        let rig = "P straw 3 4 20 20 1 1 ff ff 9 12 170 100";
+        let parse = |extra| Scene::parse(&format!("{rig} {extra}"), 32, 32);
+        let scene = parse("10 12 -8 18 4").unwrap();
+        assert_eq!(scene.puppets[0].stick.unwrap().tip, (-8, 18));
+        assert_eq!(scene.duration(), Duration::from_millis(2100));
+        for bad in ["", "10 12 -8 18", "10 12 -8 18 0", "10 12 10 12 4", "20 12 -8 18 4"] {
+            assert!(parse(bad).is_none(), "{bad}");
+        }
+        assert!(Scene::parse("P calm 3 4 20 20 1 1 ff ff 9 12 170 100 10 12 -8 18 4", 32, 32).is_none());
     }
 
     #[test]

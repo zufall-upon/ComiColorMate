@@ -1137,6 +1137,22 @@ impl Reader {
                     Err(e) => self.error(e, Instant::now()),
                 }
             }
+            if events.toggle_head_bob {
+                let on = !self.platform.head_bob_aggressive();
+                match self.settings.save_setting("head_bob_aggressive", if on { "1" } else { "0" }) {
+                    Ok(()) => {
+                        self.platform.set_head_bob_aggressive(on);
+                        self.qwen.set_head_bob_aggressive(on);
+                        crate::record(&self.log, &format!("head_bob aggressive {}", if on { "オン" } else { "オフ" }));
+                        if self.platform.motion_enabled() {
+                            // Read the current page again with the other motion choice.
+                            self.invalidate("head_bob aggressive");
+                            self.next_capture = Instant::now();
+                        }
+                    }
+                    Err(e) => self.error(e, Instant::now()),
+                }
+            }
             if let Some(pace) = events.pace.filter(|p| *p != self.platform.motion_pace()) {
                 match self.settings.save_setting("motion_pace", &pace.to_string()) {
                     Ok(()) => {
@@ -1308,6 +1324,7 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
             .filter(|v| usize::from(*v) < crate::panel_motion::SIZES.len())
             .unwrap_or(crate::panel_motion::DEFAULT_SIZE),
     );
+    platform.set_head_bob_aggressive(settings.setting("head_bob_aggressive")?.as_deref() == Some("1"));
     platform.set_packs(crate::installer::Pack::Motion.ready(data),has_sana);
     platform.load_viewer_setting(&settings.setting("viewer_apps")?.unwrap_or_default());
     if let Some(only) = std::env::args().find_map(|a| a.strip_prefix("--only=").map(str::to_owned)) {
@@ -1338,6 +1355,7 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
     );
     let worker = Worker::start(runtime, data.join("ComiColorMate.sqlite3"), log.clone())?;
     let qwen = crate::qwen::Worker::new(data)?;
+    qwen.set_head_bob_aggressive(platform.head_bob_aggressive());
     qwen.configure(platform.motion_enabled(), &platform.device().key);
     let now = Instant::now();
     let session_tag = format!(

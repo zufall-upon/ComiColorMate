@@ -5,7 +5,7 @@ import unittest
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from puppets import CELL, characters, expression, loose_figures, first_row, outside_bubbles, protection, reading_order, rig, scene_line
+from puppets import CELL, characters, expression, loose_figures, first_row, outside_bubbles, protection, reading_order, rig, scene_line, scene_panels
 
 
 class Puppets(unittest.TestCase):
@@ -56,6 +56,13 @@ class Expressions(unittest.TestCase):
         self.assertEqual(expression({}), "calm")
         self.assertEqual(expression({"blush": .8, "smile": .6, "sweat": .5}), "flushed")
         self.assertEqual(expression({"blush": .4, "smile": .6}), "happy")
+        self.assertEqual(expression({"blush": .8, "embarrassed": .55}), "shy")
+        self.assertEqual(expression({"blush": .8, "averting_eyes": .6}), "shy")
+        self.assertEqual(expression({"looking_to_the_side": .9}), "calm")
+        self.assertEqual(expression({"blush": .8, "laughing": .65}), "laugh")
+        self.assertEqual(expression({"trembling": .7}), "twitch")
+        self.assertEqual(expression({"blush": .8, "wince": .33, "tears": .82}), "twitch")
+        self.assertEqual(expression({"blush": .8, "tears": .82, "one_eye_closed": .9}), "flushed")
 
     def test_figures_outside_panels_get_their_own_box(self):
         panels = [(0, 0, 500, 400)]
@@ -68,6 +75,15 @@ class Expressions(unittest.TestCase):
 
 
 class Layout(unittest.TestCase):
+    def test_parent_and_inset_faces_each_have_their_own_area(self):
+        parent, inset = (0, 0, 800, 800), (550, 0, 760, 520)
+        right = (805, 0, 1200, 800)
+        faces = [(.77, (160, 150, 390, 400)), (.75, (600, 20, 690, 140))]
+        self.assertEqual(scene_panels([parent, inset, right], faces, [(.88, parent)], 1200, 800),
+                         ([right, inset, (0, 0, 550, 800)], {(0, 0, 550, 800)}))
+        # With only an inset actor, the surrounding panel stays still.
+        self.assertEqual(scene_panels([parent, inset, right], faces[1:], [], 1200, 800), ([right, inset], set()))
+
     def test_reading_order_right_page_first_rows_right_to_left(self):
         W, H = 2000, 1400
         panels = [(1050, 50, 1500, 400), (1550, 50, 1950, 400), (1050, 450, 1950, 900),

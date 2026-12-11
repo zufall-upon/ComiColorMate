@@ -233,7 +233,8 @@ class PeopleDetector:
 
     def _run(self, image, check, threshold):
         width, height = image.size
-        pixels = np.asarray(image.resize((self.SIZE, self.SIZE), Image.Resampling.BILINEAR), np.float32) / 255
+        resized = image.resize((self.SIZE, self.SIZE), Image.Resampling.BILINEAR)
+        pixels = np.asarray(resized.convert("RGB"), np.float32) / 255
         check()
         labels, boxes, scores = self.session.run(None, {
             "images": np.ascontiguousarray(pixels.transpose(2, 0, 1)[None]),
@@ -246,16 +247,18 @@ class PeopleDetector:
         return out
 
     def detect(self, image, check, threshold=.35):
-        """{"face"|"body"|"text"|"frame": [(score, (x0, y0, x1, y1))]}. A two-page spread is
-        read one page at a time, as the model was trained, so that small
-        figures keep enough resolution."""
+        """Detect manga layout on luminance. Keep the caller's color image for
+        expression tagging, silhouettes and display. A wide color illustration
+        should only be scanned once, including faces crossing its center."""
         width, height = image.size
         halves = [(0, width)]
-        if width > 1.25 * height:
+        if width > 1.25 * height and self._looks_like_spread(image):
             halves = [(0, width // 2 + width // 20), (width // 2 - width // 20, width)]
+        gray = image.convert("L")
         found = {"face": [], "body": [], "text": [], "frame": []}
         for x0, x1 in halves:
-            part = self._run(image.crop((x0, 0, x1, height)), check, threshold)
+            crop = gray if len(halves) == 1 else gray.crop((x0, 0, x1, height))
+            part = self._run(crop, check, threshold)
             for label, name in ((self.FACE, "face"), (self.BODY, "body"), (self.TEXT, "text"),
                                 (self.FRAME, "frame")):
                 for score, (a, b, c, d) in part[label]:
@@ -266,6 +269,20 @@ class PeopleDetector:
                         continue  # Seen on both overlapping halves.
                     found[name].append((score, box))
         return found
+
+    @staticmethod
+    def _looks_like_spread(image):
+        # Preserve the two higher-resolution passes for monochrome manga and
+        # color spreads separated by a narrow, mostly uniform page margin.
+        if image.mode == "L":
+            return True
+        thumb = np.asarray(image.resize((96, 72), Image.Resampling.BOX).convert("RGB"))
+        if np.mean(np.ptp(thumb, axis=2) > 20) < .12:
+            return True
+        middle = thumb[4:-4, 45:51].astype(np.int16)
+        column_color = np.median(middle, axis=0)
+        flat = np.max(np.abs(middle - column_color), axis=2) < 14
+        return bool(np.any(flat.mean(axis=0) >= .9))
 
 
 class Segmenter:

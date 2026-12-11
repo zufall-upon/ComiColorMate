@@ -1,6 +1,6 @@
 NeeView から ComiColorMate を操作するスクリプト
 
-かんたん登録（ComiColorMate v0.3.14）
+かんたん登録（ComiColorMate v0.3.15）
 1. 追加ZIPをすべて展開し、Install-NeeView.cmd をダブルクリックします。
 2. 普段使う ComiColorMate.exe を選びます。NeeViewのスクリプトフォルダーを確認し、「登録する」を押します。
    空欄なら、NeeViewの「オプション → スクリプト フォルダーを開く」で表示される場所を選んでください。
