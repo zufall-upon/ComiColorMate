@@ -625,6 +625,12 @@ def main():
                     guard = guard + found[LayoutDetector.TEXT] + found[LayoutDetector.BUBBLE] + found[LayoutDetector.SOUND]
                 protect = puppets.protection(guard, panel, (width, height))
                 for char, (kind, prop) in zip(chars, actions):
+                    if char.get("lower"):
+                        # The shaft reaches below the body box; keep it in the rig.
+                        fitted = puppets.lower_body_rig(char["body"], width, height - 60, silhouette, protect, char.get("shaft"))
+                        if fitted:
+                            rigs.append(("ice_bar", *fitted, prop))
+                        continue
                     fitted = puppets.rig(char, width, height, silhouette, protect)
                     if fitted:
                         if prop is not None:
@@ -647,7 +653,16 @@ def main():
             actions = []
             for char in chars:
                 cancel.check()
-                if char["seen"]:
+                if char.get("lower"):
+                    # A full-page figure without a detected head: its lower part
+                    # moves along the shaft found at its bottom (an "ice_bar" rig).
+                    # Without a shaft there is nothing to move along, so it stays.
+                    prop = puppets.lower_shaft(image, char["body"], silhouette)
+                    char["shaft"] = prop
+                    if prop is not None:
+                        log("ice_bar via lower shaft")
+                    actions.append(("ice_bar", prop))
+                elif char["seen"]:
                     face_scores = next(scores)
                     actions.append(with_expression(face_action(image, char["face"], face_scores, score_ice_detail,
                                                                page_colour, silhouette), face_scores))

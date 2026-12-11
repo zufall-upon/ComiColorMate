@@ -242,7 +242,18 @@ impl PuppetRender {
                 let along = u * ax + v * ay;
                 let across = (u * ay - v * ax).abs();
                 let mut travel = advance * head;
-                if across < bar.radius + feather && along > -bar.radius && along < bar.length + 2. * bar.radius {
+                // A lower-body rig's shaft has no handle end to hold: the whole
+                // capsule slides along its axis (a thrust), driven by the hips.
+                if self.body.iter().all(|&v| v == 0.) {
+                    if across < bar.radius + feather && along > -bar.radius && along < bar.length + 2. * bar.radius {
+                        let cover = smooth((bar.radius + feather - across) / feather)
+                            * smooth(1. + along / bar.radius)
+                            * smooth((bar.length + 2. * bar.radius - along) / bar.radius);
+                        travel += cover * (advance - travel);
+                        dx_row[gx] *= 1. - cover;
+                        dy_row[gx] *= 1. - cover;
+                    }
+                } else if across < bar.radius + feather && along > -bar.radius && along < bar.length + 2. * bar.radius {
                     let cover = smooth((bar.radius + feather - across) / feather)
                         * smooth(1. + along / bar.radius)
                         * smooth((bar.length + 2. * bar.radius - along) / bar.radius);
@@ -361,9 +372,10 @@ impl SceneRender {
         for p in &self.puppets {
             // A held bar moves the head along it below; its expression, if
             // any, plays on top at half size so the lips stay on the bar.
+            // A lower-body rig ("ice_bar" with no shaft) sways on its own.
             let (kind, weight) = match (p.kind, p.also) {
                 (Kind::IceBar | Kind::SlideBar, Some(also)) => (also, 0.5),
-                (Kind::IceBar | Kind::SlideBar, None) => continue,
+                (Kind::IceBar | Kind::SlideBar, None) if p.stick.is_some() => continue,
                 (kind, _) => (kind, 1.),
             };
             let length = kind.length().as_secs_f32();
@@ -373,12 +385,20 @@ impl SceneRender {
             }
             let scale = p.scale.min(crate::panel_motion::size_limit()) * weight;
             let phase = local / length;
+            // A lower-body rig ("ice_bar" with no shaft) sways on its own.
+            let swaying = matches!(p.kind, Kind::IceBar) && p.stick.is_none();
             let (angle, mx, my, head_x, head_y) = if let (Kind::Straw, Some(stick)) = (p.kind, p.stick) {
                 let (ax, ay) = stick.axis;
                 let distance = 4. * scale * motion_beat(phase, 0., 0.55, 1.);
                 (0., 0., 0., ax * distance * ramp, ay * distance * ramp)
             } else {
-                let (angle, mx, my) = puppet_motion(kind, phase, scale);
+                let (angle, mx, my) = if swaying {
+                    // An unhurried side-to-side sway with a slight bob.
+                    let wave = (TAU * phase).sin();
+                    (2.5f32.to_radians() * wave, 3. * scale * wave, -2. * scale * wave.abs())
+                } else {
+                    puppet_motion(kind, phase, scale)
+                };
                 (angle * weight, mx, my, 0., 0.)
             };
             let (angle, mx, my) = (angle * ramp, mx * ramp, my * ramp);

@@ -706,7 +706,11 @@ def characters(faces, bodies, width, height, face_score=.35, body_score=.5, limi
             continue
         if any(c["body"] == body for c in chars):
             continue
-        chars.append({"face": head_from_body(body), "body": body, "seen": False})
+        char = {"face": head_from_body(body), "body": body, "seen": False}
+        # A figure filling most of the reading area (a full-page illustration) is
+        # judged as a whole: when its head is missing, only its lower part moves.
+        char["lower"] = (body[2] - body[0]) * (body[3] - body[1]) >= .45 * width * height
+        chars.append(char)
     chars.sort(key=lambda c: (round(c["face"][1] / max(1, .25 * height)), -c["face"][0]))
     return chars[:limit]
 
@@ -716,6 +720,156 @@ def _overlap(a, b):
     ax, ay, aw, ah = a
     bx, by, bw, bh = b
     return max(0, min(ax + aw, bx + bw) - max(ax, bx)) * max(0, min(ay + ah, by + bh) - max(ay, by))
+
+
+def lower_shaft(image, body, silhouette=None, *, sample_width=120):
+    """The shaft at the bottom of a faceless figure (an ice bar seen between the
+    buttocks in adult art): flesh that narrows to a strip running down the middle
+    of the hips and ends with the figure. Return (base x/y, tip x/y, radius) in
+    panel pixels, or None. The motion follows this axis rather than side to side."""
+    bx0, by0, bx1, by1 = body
+    bw, bh = bx1 - bx0, by1 - by0
+    # The shaft lies between the buttocks; its outline runs down their facing
+    # curves, so the search strip stays narrow around the body's centre.
+    ox, oy = int(max(0, bx0 + .38 * bw)), int(max(0, by0 + .76 * bh))
+    ex = int(min(image.width, bx1 - .38 * bw))
+    # Where the shaft ends: the last row with flesh across the middle of the strip
+    # (the figure can reach past the body box, so look down to the image's edge).
+    srgb = np.asarray(image.crop((ox, oy, ex, image.height)), np.float32)
+    slum = .299 * srgb[..., 0] + .587 * srgb[..., 1] + .114 * srgb[..., 2]
+    sflesh = (srgb[..., 0] > srgb[..., 1] + 6) & (slum > 80)
+    ends = np.flatnonzero(sflesh[:, sflesh.shape[1] // 3:2 * sflesh.shape[1] // 3].mean(axis=1) > .5)
+    if not ends.size:
+        return None
+    ey = oy + int(ends[-1]) + 1
+    rw, rh = ex - ox, ey - oy
+    if min(rw, rh) < 24:
+        return None
+    # Sample at the panel's own scale when it is small enough to read directly;
+    # a big image shrinks only enough to keep its width readable (a tall strip has
+    # few columns and many rows).
+    scale = min(1., sample_width / rw)
+    small = image.crop((ox, oy, ex, ey)).convert("RGB").resize(
+        (max(1, round(rw * scale)), max(1, round(rh * scale))), Image.Resampling.BOX)
+    rgb = np.asarray(small, np.float32)
+    r, g, b = rgb[..., 0], rgb[..., 1], rgb[..., 2]
+    lum = .299 * r + .587 * g + .114 * b
+    # Paper (a sheet or the page's background) is nearly white and unsaturated;
+    # everything else that is warm and bright enough is flesh.
+    paper = (lum >= 235) & (np.abs(r - g) < 12) & (np.abs(g - b) < 12)
+    skin = (r > g + 6) & (g >= b - 30) & (lum > 80) & ~paper
+    if skin.sum() < .05 * small.width * small.height:
+        return None
+    h, w = skin.shape
+    # Lettering drawn over the scene (white marks) cuts across the shaft; pixels
+    # it turns nearly white are not part of its flesh. Thin gaps left by a mark
+    # crossing the shaft are bridged; wide bands of paper stay gaps.
+    skin = _close(skin & (lum < 235), max(2, round(.10 * w)))
+    gy, gx = np.gradient(lum)
+    # An ink line is a short dark ridge; flesh shading changes gradually. Only
+    # the dark ridges cut the shaft's outline, so a wall must sit on dark pixels.
+    walls = (np.hypot(gx, gy) > 25) & (lum < 170)
+    def middle_run(row):
+        """The longest run of flesh covering the middle third of the row."""
+        row = np.flatnonzero(np.asarray(row))
+        if not row.size:
+            return None
+        # A gap in the row splits it into runs; a gap narrower than about a third
+        # of the strip is lettering over the shaft, not its outline.
+        edges = np.flatnonzero(np.diff(row) > max(2, round(.30 * w)))
+        spans = []
+        start = 0
+        for e in list(edges) + [len(row) - 1]:
+            spans.append((int(row[start]), int(row[e])))
+            start = e + 1
+        runs = spans
+        for a, c in runs:
+            # The strip crossing the middle of the search area (the shaft lies there).
+            lo, hi = .38 * w, .62 * w
+            if a <= lo and c >= hi:
+                return (max(a, lo) + min(c, hi)) / 2, min(c, hi) - max(a, lo)
+        return None
+
+    # From the bottom upward: keep every row whose flesh crosses the middle. The
+    # shaft is drawn over by lettering, so rows it turns white are skipped; only a
+    # long stretch with no shaft at all ends the run.
+    skip = max(3, round(.10 * h))
+    strip, missing = [], 0
+    for y in range(h - 1, -1, -1):
+        found = middle_run(skin[y] & ~walls)
+        if found is not None:
+            strip.append((y, *found))
+            missing = 0
+        else:
+            missing += 1
+            if missing > skip:
+                break
+    strip.reverse()
+    if len(strip) < .35 * h:
+        return None
+    ys_ = np.array([s[0] for s in strip], np.float64)
+    cx_ = np.array([s[1] for s in strip])
+    wid = np.array([s[2] for s in strip])
+    # Narrow compared with the search area, and not widening towards the end.
+    if wid.mean() > .45 * w or float(wid[-max(2, len(wid) // 6):].mean()) > 1.25 * float(wid[:max(2, len(wid) // 6)].mean()):
+        return None
+    # The strip runs down the middle: it must not lean over one buttock.
+    if abs(cx_.mean() - .5 * w) > .20 * w or (cx_.max() - cx_.min()) > .35 * w:
+        return None
+    # Average the ends over a few rows so one ragged row cannot move them.
+    n = max(2, len(strip) // 8)
+    lx, ly = float(cx_[:n].mean()), float(ys_[:n].mean())
+    tx, ty = float(cx_[-n:].mean()), float(ys_[-n:].mean())
+    length = np.hypot(tx - lx, ty - ly)
+    if length < .30 * h:
+        return None
+    base, tip = (round(ox + lx / scale), round(oy + ly / scale)), (round(ox + tx / scale), round(oy + ty / scale))
+    radius = max(2, round(.5 * float(np.median(wid)) / scale))
+    prop = (*base, *tip, radius)
+    if silhouette is not None and figure_share(silhouette, prop) < .5:
+        return None
+    return prop
+
+
+def lower_body_rig(body, width, height, silhouette, protect, shaft=None):
+    """A rig for the lower half of a figure whose head was not detected (a full-page
+    illustration showing torso and hips only), played as "ice_bar" without a shaft.
+    The weights follow the silhouette, so lettering and the page's edge stay still;
+    motion is strongest near the bottom."""
+    bx0, by0, bx1, by1 = body
+    bw, bh = bx1 - bx0, by1 - by0
+    if bw < 4 * CELL or bh < 4 * CELL:
+        return None
+    x0 = int(max(0, bx0 - 10))
+    y0 = int(max(0, round(by0 + .35 * bh)))
+    x1 = int(min(width, bx1 + 10))
+    # The rig must hold the whole shaft: when one was found its box reaches past
+    # the tip (the window may run to the bottom of the image); otherwise the page's
+    # bottom band stays still.
+    y1 = int(min(height, by1 + 10)) if shaft is None else max(height, shaft[3] + max(12, shaft[4]))
+    if shaft is not None:
+        # The window reaches from the hips that drive the motion down past the tip.
+        y0 = min(y0, int(max(0, by0 + .35 * bh)))
+    w, h = (x1 - x0) // CELL * CELL, (y1 - y0) // CELL * CELL
+    if w < 4 * CELL or h < 4 * CELL:
+        return None
+    xs = np.arange(x0, x0 + w, dtype=np.float32)[None, :]
+    ys = np.arange(y0, y0 + h, dtype=np.float32)[:, None]
+    edge = np.minimum(np.minimum(xs, width - 1 - xs), np.minimum(ys, height - 1 - ys))
+    keep = (1 - protect[y0:y0 + h, x0:x0 + w]) * _smooth(edge / 14)
+    shape = silhouette[y0:y0 + h, x0:x0 + w]
+    # The hips carry the motion: flesh around them and above stays still, what
+    # hangs below rides along. With a shaft the fade starts at the hips (not just
+    # under the shaft's base), so the root moves too, like the hips drive it.
+    anchor = by0 + .30 * bh if shaft is None else min(float(shaft[1]), by0 + .55 * bh)
+    weight = _smooth((ys - anchor) / (.25 * bh + 1))
+    head = _smooth(shape * weight * keep)
+    if head.max() < .2:
+        return None  # Lettering or the panel border covers the figure.
+    pool = lambda a: np.round(a.reshape(h // CELL, CELL, w // CELL, CELL).mean(axis=(1, 3)) * 255).astype(np.uint8)
+    pivot = (round(.5 * (x0 + x1) - x0), round(by0 + .35 * bh - y0))
+    scale = int(np.clip(max(bw, bh) / 240, .6, 4.) * 100)
+    return (x0, y0, w, h), pool(head), pool(np.zeros_like(head)), pivot, scale
 
 
 def loose_figures(panels, faces, bodies, width, height, min_area=.01):

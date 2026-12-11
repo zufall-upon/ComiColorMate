@@ -483,6 +483,7 @@ struct Plan {
 /// Bump when the reply format or the motion pipeline changes. Each choice of
 /// "head_slide_aggressive mode" keeps its own plans.
 fn motion_variant(head_bob_aggressive: bool) -> &'static str {
+    // v33: a full-page figure whose head was not found moves with its lower part.
     // v32: a slide_bar rig also carries the face's expression ("slide_bar+flushed").
     if head_bob_aggressive {
         "motion-v32-aggressive" // The v30 reading: no silhouette or mosaic block-edge check.

@@ -254,6 +254,8 @@ impl Scene {
                         return None;
                     }
                     let stick = match (kind, extra) {
+                        // A lower-body rig has no shaft to follow.
+                        (Kind::IceBar, []) => None,
                         (Kind::Straw | Kind::IceBar | Kind::SlideBar, [mx, my, tx, ty, radius]) => {
                             let mouth = (mx.parse::<i32>().ok()?, my.parse::<i32>().ok()?);
                             let tip = (tx.parse::<i32>().ok()?, ty.parse::<i32>().ok()?);
@@ -264,7 +266,8 @@ impl Scene {
                             }
                             Some(HeldStick { mouth, tip, radius })
                         }
-                        (Kind::Straw | Kind::IceBar | Kind::SlideBar, _) => return None,
+                        (Kind::IceBar, _) => None,
+                        (Kind::Straw | Kind::SlideBar, _) => return None,
                         (_, []) => None,
                         _ => return None,
                     };
@@ -370,7 +373,7 @@ impl Cue {
     /// Both rectangles use the original paper's physical pixels.
     pub fn grounded(panel: Area, area: Area, kind: &str) -> Option<Self> {
         // A held object needs both endpoints; its motion is valid only in a rig.
-        if matches!(kind, "straw" | "sip" | "ice_bar" | "slide_bar") {
+        if matches!(kind, "straw" | "sip" | "slide_bar") {
             return None;
         }
         if area.w < 3
