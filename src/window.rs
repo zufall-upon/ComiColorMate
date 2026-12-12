@@ -300,6 +300,8 @@ const ALL_ON: usize = 14;
 const ALL_OFF: usize = 15;
 const ALL_TOGGLE: usize = 16;
 const HEAD_BOB: usize = 17;
+const SHAFT_BOB: usize = 18;
+const HIP_BOB: usize = 19;
 const TRAY_CLASS: &str = "ComiColorMate.Tray";
 const HOTKEY_MODIFIERS: u32 = 0x4000 | 0x0001 | 0x0002;
 const GWLP_USERDATA: i32 = -21;
@@ -513,6 +515,8 @@ pub struct Events {
     pub toggle_motion: bool,
     pub toggle_motion_repeat: bool,
     pub toggle_head_bob: bool,
+    pub toggle_shaft_bob: bool,
+    pub(crate) toggle_hip_bob: bool,
     pub pace: Option<u8>,
     pub size: Option<u8>,
     pub model: Option<Model>,
@@ -744,6 +748,8 @@ struct TrayState {
     motion_size: u8,
     /// Slide the head along anything held at the lips more readily (motion-v30 reading).
     head_bob_aggressive: bool,
+    shaft_bob_aggressive: bool,
+    hip_bob_aggressive: bool,
     model: Model,
     has_int8: bool,
     has_light: bool,
@@ -972,6 +978,18 @@ fn tray_menu(state: &TrayState) -> Handle {
                 utf16("head_slide_aggressive mode").as_ptr(),
             );
             AppendMenuW(
+                sizes,
+                if state.shaft_bob_aggressive { MF_CHECKED } else { 0 },
+                SHAFT_BOB,
+                utf16("shaft_bob_aggressive").as_ptr(),
+            );
+            AppendMenuW(
+                sizes,
+                if state.hip_bob_aggressive { MF_CHECKED } else { 0 },
+                HIP_BOB,
+                utf16("接続部の動き / hip_bob_aggressive").as_ptr(),
+            );
+            AppendMenuW(
                 menu,
                 0x10 | (if gpu_selected && state.motion_enabled { 0 } else { 1 }),
                 sizes as usize,
@@ -1164,6 +1182,8 @@ impl Platform {
                 motion_pace: crate::panel_motion::DEFAULT_PACE,
                 motion_size: crate::panel_motion::DEFAULT_SIZE,
                 head_bob_aggressive: false,
+                shaft_bob_aggressive: false,
+                hip_bob_aggressive: false,
                 overlay,
                 flags: COLOR_ENABLED,
                 devices,
@@ -1243,6 +1263,18 @@ impl Platform {
     }
     pub fn set_head_bob_aggressive(&mut self, on: bool) {
         self.menu.head_bob_aggressive = on;
+    }
+    pub fn shaft_bob_aggressive(&self) -> bool {
+        self.menu.shaft_bob_aggressive
+    }
+    pub fn set_shaft_bob_aggressive(&mut self, on: bool) {
+        self.menu.shaft_bob_aggressive = on;
+    }
+    pub(crate) fn hip_bob_aggressive(&self) -> bool {
+        self.menu.hip_bob_aggressive
+    }
+    pub(crate) fn set_hip_bob_aggressive(&mut self, on: bool) {
+        self.menu.hip_bob_aggressive = on;
     }
     pub fn motion_pace(&self) -> u8 {
         self.menu.motion_pace
@@ -1431,6 +1463,8 @@ impl Platform {
                     ALL_TOGGLE => events.toggle_paused = !events.toggle_paused,
                     MOTION_REPEAT => events.toggle_motion_repeat = !events.toggle_motion_repeat,
                     HEAD_BOB => events.toggle_head_bob = !events.toggle_head_bob,
+                    SHAFT_BOB => events.toggle_shaft_bob = !events.toggle_shaft_bob,
+                    HIP_BOB => events.toggle_hip_bob = !events.toggle_hip_bob,
                     id if (PACE_FIRST..PACE_FIRST + crate::panel_motion::PACES.len()).contains(&id) => {
                         events.pace = Some((id - PACE_FIRST) as u8);
                     }
@@ -1947,7 +1981,7 @@ mod tests {
 
     #[test]
     fn menu_shows_current_settings_independently() {
-        for state in 0..16 {
+        for state in 0..128 {
             let menu = tray_menu(&TrayState {
                 has_motion: true,
                 installing: None,
@@ -1963,7 +1997,9 @@ mod tests {
                 motion_repeat: state & 8 != 0,
                 motion_pace: 1,
                 motion_size: crate::panel_motion::DEFAULT_SIZE,
-                head_bob_aggressive: state & 8 != 0,
+                head_bob_aggressive: state & 16 != 0,
+                shaft_bob_aggressive: state & 32 != 0,
+                hip_bob_aggressive: state & 64 != 0,
                 overlay: 0,
                 flags: state,
                 devices: vec![crate::gpu::Choice {
@@ -1981,7 +2017,9 @@ mod tests {
                 (GENERIC, TARGET_SELECTED),
                 (MOTION, 4),
                 (MOTION_REPEAT, 8),
-                (HEAD_BOB, 8),
+                (HEAD_BOB, 16),
+                (SHAFT_BOB, 32),
+                (HIP_BOB, 64),
                 (QUIT, 0),
             ] {
                 let flags = unsafe { GetMenuState(menu, item as u32, 0) };
@@ -2023,7 +2061,9 @@ mod tests {
             motion_repeat: true,
             motion_pace: 2,
             motion_size: crate::panel_motion::DEFAULT_SIZE,
-                head_bob_aggressive: false,
+            head_bob_aggressive: false,
+            shaft_bob_aggressive: false,
+            hip_bob_aggressive: false,
             overlay: 0,
             flags: COLOR_ENABLED,
             devices: keys

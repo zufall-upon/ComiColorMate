@@ -399,10 +399,15 @@ impl Store {
     }
 
     pub fn motion(&self, page: &str, variant: &str) -> Result<Option<Vec<u8>>, String> {
-        let found = self.get("SELECT data FROM motion_cache WHERE page=?1 AND variant=?2", &[page, variant])?
-            .and_then(|data| unpack_motion(&data));
+        let found = self.peek_motion(page, variant)?;
         if found.is_some() { self.touch_motion(page, variant)?; }
         Ok(found)
+    }
+
+    /// Compatibility checks must not promote a superseded plan in the LRU.
+    pub fn peek_motion(&self, page: &str, variant: &str) -> Result<Option<Vec<u8>>, String> {
+        Ok(self.get("SELECT data FROM motion_cache WHERE page=?1 AND variant=?2", &[page, variant])?
+            .and_then(|data| unpack_motion(&data)))
     }
 
     pub fn put_motion(&self, page: &str, variant: &str, data: &[u8]) -> Result<(), String> {

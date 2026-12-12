@@ -43,7 +43,8 @@ def log(message):
 
 def read_panel(stream):
     """PANEL w h + RGB asks the reader about one panel. PAGE w h + RGB caches
-    the whole page for the breathing pass, and FACES x y w h (no pixels)
+    the whole page (PAGE_SHAFT opts into contour checks for this page only).
+    FACES x y w h (no pixels)
     selects one panel of that page."""
     header = stream.readline(96)
     if not header:
@@ -55,7 +56,7 @@ def read_panel(stream):
         return ("LETTERS",)
     if re.fullmatch(rb"LETTERS\?\r?\n", header):
         return ("LETTERS?",)
-    match = re.fullmatch(rb"(PANEL|PAGE|PROBE) (\d{1,5}) (\d{1,5})\r?\n", header)
+    match = re.fullmatch(rb"(PANEL|PAGE|PAGE_SHAFT|PROBE) (\d{1,5}) (\d{1,5})\r?\n", header)
     if not match:
         raise ValueError("Invalid PANEL header")
     mode = match.group(1).decode("ascii")
@@ -541,6 +542,7 @@ def main():
     parser.add_argument("--luid", required=True, type=lambda n: int(n, 16))
     parser.add_argument("--cancel-event")
     parser.add_argument("--head-bob-aggressive", action="store_true")
+    parser.add_argument("--hip-bob-aggressive", action="store_true")
     args = parser.parse_args()
     global HEAD_BOB_AGGRESSIVE
     HEAD_BOB_AGGRESSIVE = args.head_bob_aggressive
@@ -607,6 +609,8 @@ def main():
         respond("READY")
         page, page_id, page_people, rigs_cache = None, 0, None, {}
         page_colour = False
+        shaft_bob_aggressive = False
+        log(f"接続部の動き: {'オン' if args.hip_bob_aggressive else 'オフ'}")
 
         text_guards = []
 
@@ -619,15 +623,20 @@ def main():
             decals = sfx_cues(sounds, panel, limit=10)
             rigs = []
             if cached:
-                chars, actions, silhouette = cached
+                chars, actions, silhouette, separate = cached
                 guard = text_guards
                 if found:
                     guard = guard + found[LayoutDetector.TEXT] + found[LayoutDetector.BUBBLE] + found[LayoutDetector.SOUND]
                 protect = puppets.protection(guard, panel, (width, height))
                 for char, (kind, prop) in zip(chars, actions):
                     if char.get("lower"):
-                        # The shaft reaches below the body box; keep it in the rig.
-                        fitted = puppets.lower_body_rig(char["body"], width, height - 60, silhouette, protect, char.get("shaft"))
+                        # The rig itself protects the panel edge. A fixed bottom
+                        # crop was removing part of the support on a miss.
+                        fitted = puppets.lower_body_rig(char["body"], width, height,
+                                                       silhouette, protect, prop, char.get("support"))
+                        if fitted is None and prop and not char.get("standalone") and not char.get("secondary"):
+                            fitted = puppets.lower_body_rig(char["body"], width, height, silhouette, protect)
+                            prop = None
                         if fitted:
                             rigs.append(("ice_bar", *fitted, prop))
                         continue
@@ -639,30 +648,55 @@ def main():
                                 # A clipped face can still have a valid body rig.
                                 kind, prop = "calm", None
                         rigs.append((kind, *fitted, prop))
+                    if char.get("joined"):
+                        axis, support = char["joined"]
+                        # The renderer moves the entire link, including its lettering.
+                        if not puppets.figure_share(protect, axis):
+                            pair = puppets._joined_body_rig(char["body"], width, height,
+                                                           silhouette, protect, axis, support)
+                            if pair:
+                                rigs.append(("ice_bar", *pair, axis))
+                if separate is not None:
+                    if puppets.axis_area_clear(separate, rigs, protect):
+                        rigs.append(separate)
+                        log("Axis: separate object with facial motion")
+                    else:
+                        log("Axis: separate object blocked by motion or lettering")
             return rigs, decals
 
         def tagged(image, chars, width, height, silhouette=None):
             """Expressions of every visible face in one tagger batch."""
             seen = [c for c in chars if c["seen"]]
             scores = iter(get_tagger().scores([puppets.face_crop(image, c["face"], width, height) for c in seen],
-                                              puppets.TAG_NAMES + MOUTH_PROP_TAGS + MOUTH_OBJECT_TAGS, cancel.check))
+                                              puppets.TAG_NAMES + MOUTH_PROP_TAGS + MOUTH_OBJECT_TAGS, cancel.check)
+                          if has_tagger and seen else ())
             def score_ice_detail(crop):
                 tags = get_tagger().scores([crop], ("popsicle", "popsicle_in_mouth"), cancel.check)[0]
                 return max(tags.values(), default=0.)
 
             actions = []
+            retry_available = not page_colour
             for char in chars:
                 cancel.check()
-                if char.get("lower"):
-                    # A full-page figure without a detected head: its lower part
-                    # moves along the shaft found at its bottom (an "ice_bar" rig).
-                    # Without a shaft there is nothing to move along, so it stays.
-                    prop = puppets.lower_shaft(image, char["body"], silhouette)
-                    char["shaft"] = prop
-                    if prop is not None:
-                        log("ice_bar via lower shaft")
-                    actions.append(("ice_bar", prop))
-                elif char["seen"]:
+                if not char["seen"]:
+                    retry = retry_available and not char.get("lower")
+                    # Standard mode keeps the ordinary colour cue and sway.
+                    assembly = (puppets.lower_shaft(image, char["body"], silhouette, with_support=True, retry=retry)
+                                if shaft_bob_aggressive else None)
+                    if retry:
+                        retry_available = False
+                    if assembly:
+                        prop, char["support"] = assembly
+                        char["lower"] = True
+                        log("Axis: connected support")
+                        actions.append(("ice_bar", prop))
+                    elif char.get("lower"):
+                        prop = puppets.colour_strip_axis(image, char["body"], silhouette) if page_colour else None
+                        log("Axis: colour strip" if prop else "Axis: no connected support, using full-height sway")
+                        actions.append(("ice_bar", prop))
+                    else:
+                        actions.append(("calm", None))
+                elif has_tagger and char["seen"]:
                     face_scores = next(scores)
                     actions.append(with_expression(face_action(image, char["face"], face_scores, score_ice_detail,
                                                                page_colour, silhouette), face_scores))
@@ -687,7 +721,8 @@ def main():
                     log(f"Probe {width}x{height} {monotonic()-start:.2f}s panels={counts[0]} faces={counts[1]} bodies={counts[2]}")
                     respond("PROBE {} {} {}".format(*counts))
                     continue
-                if mode == "PAGE":
+                if mode in ("PAGE", "PAGE_SHAFT"):
+                    shaft_bob_aggressive = mode == "PAGE_SHAFT"
                     _, width, height, pixels = frame
                     page = Image.frombytes("RGB", (width, height), pixels)
                     page_colour = colourful(page)
@@ -720,7 +755,21 @@ def main():
                             if x1 - x0 >= 24 and y1 - y0 >= 24:
                                 panels.append(f"{x0} {y0} {x1 - x0} {y1 - y0}")
 
+                    # A page detector can split a drawing across panel boxes,
+                    # or detect no people at all. Search the uncut drawing once.
+                    if shaft_bob_aggressive and page_people and not page_people["face"] and not page_people["body"]:
+                        cancel.check()
+                        standalone = puppets.graphic_assemblies(page)
+                        if standalone:
+                            panel = (0, 0, width, height)
+                            chars = [{"body": panel, "lower": True, "standalone": True, "support": support}
+                                     for _, support in standalone]
+                            actions = [("ice_bar", prop) for prop, _ in standalone]
+                            rigs_cache[panel] = (chars, actions, np.broadcast_to(np.float32(1), (height, width)), None)
+                            panels = [f"0 0 {width} {height}"]
+                            log(f"Axis: full-page geometric matches={len(standalone)}")
                     log(f"Page {width}x{height} {monotonic()-start:.2f}s panels={len(panels)} colour={int(page_colour)}"
+                        + f" shaft_bob_aggressive={int(shaft_bob_aggressive)}"
                         + (f" faces={len(page_people['face'])} bodies={len(page_people['body'])}"
                            if page_people else ""))
                     respond("PAGE " + "; ".join(panels) if panels else "PAGE")
@@ -752,7 +801,7 @@ def main():
                     # page's lettering, adds the expressions and the onomatopoeia.
                     panel = (px, py, width, height)
                     found = letters.ready(page_id) if letters else None
-                    if mode == "FACES" or panel not in rigs_cache:
+                    if panel not in rigs_cache:
                         cached = None
                         if page_people and segmenter:
                             def local(boxes):
@@ -762,20 +811,43 @@ def main():
                             # A rescued region belongs to detected faces. An unrelated
                             # partial body must not create a second, estimated head there.
                             body_score = float("inf") if panel in face_only_panels else .5
-                            chars = puppets.characters(local(page_people["face"]), local(page_people["body"]),
+                            bodies = local(page_people["body"])
+                            faces = local(page_people["face"])
+                            chars = puppets.characters(faces, bodies,
                                                        width, height, face_score=FACE_SCORE, body_score=body_score)
                             if not chars and people and width * height >= .05 * page.width * page.height:
                                 # A close-up filling a large panel scores higher on its own
                                 # than at page scale.
                                 near = people.detect(image, cancel.check)
-                                chars = puppets.characters(merged_faces(image, near["face"]),
-                                                           [b for b in near["body"] if b[0] >= .35],
+                                bodies = [b for b in near["body"] if b[0] >= .35]
+                                faces = merged_faces(image, near["face"])
+                                chars = puppets.characters(faces, bodies,
                                                            width, height, face_score=FACE_SCORE, body_score=body_score)
                             if chars:
                                 silhouette = puppets.blur(segmenter.segment(image, cancel.check), 3)
-                                actions = (tagged(image, chars, width, height, silhouette) if has_tagger
-                                           else [("calm", None)] * len(chars))
-                                cached = (chars, actions, silhouette)
+                                actions = tagged(image, chars, width, height, silhouette)
+                                if (args.hip_bob_aggressive and len(chars) == 1 and chars[0]["seen"]
+                                        and panel not in face_only_panels):
+                                    cancel.check()
+                                    chars[0]["joined"] = puppets._joined_assembly(image, faces, bodies, silhouette)
+                                # Only test secondary boxes on panels already segmented.
+                                # Weak detections without independent support stay inactive.
+                                if shaft_bob_aggressive and page_colour and panel not in face_only_panels:
+                                    candidate = puppets.secondary_region(bodies, chars, width, height)
+                                    if candidate is not None:
+                                        cancel.check()
+                                        prop = puppets.colour_strip_axis(image, candidate, silhouette)
+                                        if prop is not None:
+                                            chars.append({"body": candidate, "lower": True, "secondary": True})
+                                            actions.append(("ice_bar", prop))
+                                            log("Axis: secondary region confirmed")
+                                cancel.check()
+                                separate = None
+                                if shaft_bob_aggressive:
+                                    retry_bodies = bodies if page_colour and panel not in face_only_panels else ()
+                                    separate = puppets.separate_panel_axis(image, chars, silhouette,
+                                                                          retry_bodies=retry_bodies)
+                                cached = (chars, actions, silhouette, separate)
                         rigs_cache[panel] = cached
                     cached = rigs_cache[panel]
                     if mode == "FINAL":

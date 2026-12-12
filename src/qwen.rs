@@ -36,6 +36,7 @@ pub enum Event {
 
 struct Page {
     illustration: bool,
+    shaft_bob_aggressive: bool,
     generation: u64,
     frame: Arc<Frame>,
 }
@@ -45,6 +46,8 @@ struct State {
     adapter: Option<u64>,
     /// Read held objects with the readier v30 rules (tray "head_bob aggressive").
     head_bob_aggressive: bool,
+    shaft_bob_aggressive: bool,
+    hip_bob_aggressive: bool,
     revision: u64,
     generation: u64,
     pending: Option<Page>,
@@ -133,15 +136,22 @@ impl Worker {
         }
     }
 
-    /// The worker restarts with the other reading; plans are kept per choice.
-    pub fn set_head_bob_aggressive(&self, on: bool) {
+    /// Publish all tray choices under one lock. Only changes to launch
+    /// arguments invalidate the session. The shaft option travels with each page.
+    pub fn set_bob_options(&self, head: bool, shaft: bool, hip: bool) {
         let mut state = self.control.state.lock().unwrap();
-        if state.head_bob_aggressive != on {
-            state.head_bob_aggressive = on;
+        let restart = state.head_bob_aggressive != head || state.hip_bob_aggressive != hip;
+        if !restart && state.shaft_bob_aggressive == shaft {
+            return;
+        }
+        state.head_bob_aggressive = head;
+        state.shaft_bob_aggressive = shaft;
+        state.hip_bob_aggressive = hip;
+        state.pending = None;
+        self.control.signal_cancel();
+        if restart {
             state.revision = state.revision.wrapping_add(1);
-            state.pending = None;
             state.busy = true;
-            self.control.signal_cancel();
             self.control.changed.notify_one();
         }
     }
@@ -159,7 +169,9 @@ impl Worker {
     pub fn submit(&self, generation: u64, frame: Arc<Frame>, illustration: bool) {
         let mut state = self.control.state.lock().unwrap();
         if state.adapter.is_some() && state.generation == generation {
-            state.pending = Some(Page { generation, frame, illustration });
+            state.pending = Some(Page {
+                generation, frame, illustration, shaft_bob_aggressive: state.shaft_bob_aggressive,
+            });
             self.control.changed.notify_one();
         }
     }
@@ -205,7 +217,7 @@ struct Session {
 }
 
 impl Session {
-    fn launch(data: &Path, luid: u64, cancel: &str, head_bob_aggressive: bool) -> Result<Self, String> {
+    fn launch(data: &Path, luid: u64, cancel: &str, head_bob_aggressive: bool, hip_bob_aggressive: bool) -> Result<Self, String> {
         let data = std::path::absolute(data).map_err(|e| e.to_string())?;
         let home = data.join("qwen-motion");
         let exe = home.join("runtime/python.exe");
@@ -248,6 +260,7 @@ impl Session {
             .arg("--cancel-event")
             .arg(cancel)
             .args(head_bob_aggressive.then_some("--head-bob-aggressive"))
+            .args(hip_bob_aggressive.then_some("--hip-bob-aggressive"))
             .env("COMICOLORMATE_MOTION_DATA", &home)
             .env("PYTHONIOENCODING", "utf-8")
             .current_dir(home)
@@ -350,8 +363,10 @@ impl Session {
             .and_then(|_| self.input.flush())
             .map_err(|e| e.to_string())
     }
-    fn page(&mut self, frame: &Frame) -> Result<(), String> {
-        writeln!(self.input, "PAGE {} {}", frame.width, frame.height)
+    fn page(&mut self, page: &Page) -> Result<(), String> {
+        let frame = &page.frame;
+        let mode = if page.shaft_bob_aggressive { "PAGE_SHAFT" } else { "PAGE" };
+        writeln!(self.input, "{mode} {} {}", frame.width, frame.height)
             .and_then(|_| self.input.write_all(&frame.rgb))
             .and_then(|_| self.input.flush())
             .map_err(|e| e.to_string())
@@ -479,17 +494,80 @@ struct Plan {
     saved_faces: bool,
 }
 
-/// Bump when the reply format or the motion pipeline changes.
-/// Bump when the reply format or the motion pipeline changes. Each choice of
-/// "head_slide_aggressive mode" keeps its own plans.
-fn motion_variant(head_bob_aggressive: bool) -> &'static str {
-    // v33: a full-page figure whose head was not found moves with its lower part.
-    // v32: a slide_bar rig also carries the face's expression ("slide_bar+flushed").
-    if head_bob_aggressive {
-        "motion-v32-aggressive" // The v30 reading: no silhouette or mosaic block-edge check.
-    } else {
-        "motion-v32" // Region bars must lie on the character; mosaics need block edges.
+/// Memory, partial scans and SQLite use the same three independent switches.
+fn motion_variant(head: bool, shaft: bool, hip: bool) -> &'static str {
+    if hip {
+        return match (head, shaft) {
+            (false, false) => "motion-v45-hip",
+            (true, false) => "motion-v45-head-hip",
+            (false, true) => "motion-v45-shaft-hip",
+            (true, true) => "motion-v45-head-shaft-hip",
+        };
     }
+    match (head, shaft) {
+        (false, false) => "motion-v44",
+        (true, false) => "motion-v44-head",
+        (false, true) => "motion-v44-shaft",
+        (true, true) => "motion-v44-head-shaft",
+    }
+}
+
+/// Recover only a missing axis. Keep the new panel layout, masks, delay and
+/// lettering. Older plans may contain only FACES if the reader turned early.
+fn recover_axis<'a>(line: &str, hits: &[Hit], panel: Area, previous: impl FnOnce() -> Option<&'a Plan>) -> Option<String> {
+    use crate::panel_motion::Kind;
+    let [hit] = hits else { return None };
+    let scene = hit.scene.as_ref()?;
+    let missing = |p: &crate::panel_motion::Puppet| {
+        p.kind == Kind::IceBar && p.stick.is_none() && p.body.is_empty()
+    };
+    if !scene.puppets.iter().any(missing) {
+        return None;
+    }
+    let old = previous()?;
+    let panel_index = old.panels.iter().position(|&p| p == panel)?;
+    let [first] = old.faces.get(panel_index)?.as_slice() else { return None };
+    let old_scene = first.scene.as_ref()?;
+    let mut fields: Vec<_> = line.split('|').map(str::trim).collect();
+    let mut changes = Vec::new();
+    let indices = fields.iter().enumerate().filter_map(|(i, s)| s.starts_with("P ").then_some(i));
+    for (p, index) in scene.puppets.iter().zip(indices) {
+        if !missing(p) {
+            continue;
+        }
+        let x = hit.area.x + p.rect.x;
+        let y = hit.area.y + p.rect.y;
+        let mut candidates = old_scene.puppets.iter().filter(|q| {
+            q.kind == Kind::IceBar && q.stick.is_some() && q.body.is_empty()
+                && (first.area.x + q.rect.x).abs_diff(x) <= 4
+                && (first.area.y + q.rect.y).abs_diff(y) <= 4
+                && q.rect.w.abs_diff(p.rect.w) <= 4
+                && q.rect.h.abs_diff(p.rect.h) <= 64
+        });
+        let Some(q) = candidates.next() else { continue };
+        if candidates.next().is_some() {
+            continue; // Ambiguous overlapping objects.
+        }
+        let stick = q.stick?;
+        let dx = i64::from(first.area.x + q.rect.x) - i64::from(x);
+        let dy = i64::from(first.area.y + q.rect.y) - i64::from(y);
+        let local = |(u, v): (i32, i32)| (i64::from(u) + dx, i64::from(v) + dy);
+        let (a, b) = local(stick.mouth);
+        let (c, d) = local(stick.tip);
+        // StickGuard already clips a distant tip to the new drawable bounds.
+        // Check that the joint is inside and that the original tip was valid.
+        if (0..i64::from(p.rect.w)).contains(&a) && (0..i64::from(p.rect.h)).contains(&b)
+            && (0..i64::from(q.rect.w)).contains(&i64::from(stick.tip.0))
+            && (0..i64::from(q.rect.h)).contains(&i64::from(stick.tip.1))
+        {
+            changes.push((index, format!("{} {a} {b} {c} {d} {}", fields[index], stick.radius)));
+        }
+    }
+    if changes.is_empty() { return None; }
+    for (index, part) in &changes {
+        fields[*index] = part;
+    }
+    Some(fields.join(" | "))
 }
 
 impl Plan {
@@ -687,8 +765,23 @@ fn scan(
     revision: u64,
     out: &mpsc::Sender<Event>,
     log: &Path,
+    previous: impl FnOnce() -> Option<Plan>,
 ) -> Result<(), String> {
     let generation = page.generation;
+    // Only read the old SQLite record on a miss, at most once across both passes.
+    let previous = std::cell::LazyCell::new(previous);
+    let request = |session: &mut Session, panel, mode: &str, index| -> Result<Option<(Vec<Hit>, String)>, String> {
+        let Some((hits, line)) = ask(session, control, revision, page, panel, mode, index, log)? else {
+            return Ok(None);
+        };
+        if let Some(fixed) = recover_axis(&line, &hits, panel, || previous.as_ref()) {
+            if let Ok(restored) = parse_hits(&fixed, panel) {
+                crate::record(log, &format!("motion axis restored gen={generation} panel={} pass={mode}", index + 1));
+                return Ok(Some((restored, fixed)));
+            }
+        }
+        Ok(Some((hits, line)))
+    };
     let progress = |plan: &Plan| {
         let total = 3 * plan.panels.len();
         let done = plan.faces.len() + plan.finals.len() + plan.answers.len();
@@ -701,7 +794,7 @@ fn scan(
         if !control.begin_panel(revision, generation) {
             return Ok(());
         }
-        session.page(&page.frame)?;
+        session.page(page)?;
         let reply = session.reply(control, revision, Duration::from_secs(120))?;
         if reply == "CANCELLED" {
             return Ok(());
@@ -717,7 +810,7 @@ fn scan(
             } else if detected.is_empty() { reading_panels(&page.frame) } else { detected };
             crate::record(
                 log,
-                &format!("Qwen gen={generation} panels={}", plan.panels.len()),
+                &format!("Qwen gen={generation} panels={} shaft_bob_aggressive={}", plan.panels.len(), page.shaft_bob_aggressive),
             );
             progress(plan);
         }
@@ -731,7 +824,7 @@ fn scan(
             return Ok(());
         }
         if i == plan.faces.len() {
-            let Some((mut hits, mut line)) = ask(session, control, revision, page, panel, "FACES", i, log)?
+            let Some((mut hits, mut line)) = request(session, panel, "FACES", i)?
             else {
                 return Ok(());
             };
@@ -755,7 +848,7 @@ fn scan(
                         return Ok(());
                     }
                     let Some((hits, line)) =
-                        ask(session, control, revision, page, done, "FINAL", j, log)?
+                        request(session, done, "FINAL", j)?
                     else {
                         return Ok(());
                     };
@@ -778,7 +871,7 @@ fn scan(
             return Ok(());
         }
         if i == plan.finals.len() {
-            let Some((hits, line)) = ask(session, control, revision, page, panel, "FINAL", i, log)?
+            let Some((hits, line)) = request(session, panel, "FINAL", i)?
             else {
                 return Ok(());
             };
@@ -833,7 +926,7 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
     let log = data.join("ComiColorMate.log");
     let mut revision = 0;
     let mut session = None;
-    let mut cache = VecDeque::<Plan>::new();
+    let mut cache = VecDeque::<(&'static str, Plan)>::new();
     // Finished plans persist across launches; the cache is optional.
     let database = data.join("ComiColorMate.sqlite3");
     let mut store = None;
@@ -850,7 +943,7 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
         }
         let adapter = state.adapter;
         let head_bob_aggressive = state.head_bob_aggressive;
-        let variant = motion_variant(head_bob_aggressive);
+        let hip_bob_aggressive = state.hip_bob_aggressive;
         let changed = revision != state.revision;
         revision = state.revision;
         let page = state.pending.take();
@@ -866,7 +959,7 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
         let request_generation = page.as_ref().map(|p| p.generation);
         let result = (|| -> Result<(), String> {
             let launch = || -> Result<Session, String> {
-                let fresh = Session::launch(data, adapter, &control.cancel_name, head_bob_aggressive)?;
+                let fresh = Session::launch(data, adapter, &control.cancel_name, head_bob_aggressive, hip_bob_aggressive)?;
                 crate::record(
                     &log,
                     &format!("Qwen 起動 pid={} luid={adapter:#x}", fresh.child.id()),
@@ -900,6 +993,7 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
             if !control.begin_panel(revision, page.generation) {
                 return Ok(());
             }
+            let variant = motion_variant(head_bob_aggressive, page.shaft_bob_aggressive, hip_bob_aggressive);
             let key = scene::pixel_key(page.frame.width, page.frame.height, &page.frame.rgb);
             if store.is_none() {
                 match crate::store::Store::open(&database) {
@@ -909,16 +1003,16 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
             }
             let mut plan = if let Some(i) = cache
                 .iter()
-                .position(|p| p.page_key == key && p.adapter == adapter)
+                .position(|(tag, p)| *tag == variant && p.page_key == key && p.adapter == adapter)
             {
-                let mut plan = cache.remove(i).unwrap();
+                let (_, mut plan) = cache.remove(i).unwrap();
                 if plan.persisted {
                     plan.persisted = store.as_ref().is_some_and(|s| s.touch_motion(&key, variant).unwrap_or(false));
                 }
                 crate::record(
                     &log,
                     &format!(
-                        "Qwen cache hit gen={} panels={}+{}/{}",
+                        "Qwen cache hit gen={} panels={}+{}/{} variant={variant}",
                         page.generation,
                         plan.faces.len(),
                         plan.answers.len(),
@@ -934,7 +1028,7 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
             {
                 crate::record(
                     &log,
-                    &format!("Qwen motion restored gen={} panels={}", page.generation, plan.panels.len()),
+                    &format!("Qwen motion restored gen={} panels={} variant={variant}", page.generation, plan.panels.len()),
                 );
                 plan
             } else {
@@ -975,7 +1069,16 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                     session = Some(launch()?);
                 }
                 let worker = session.as_mut().unwrap();
-                scan(&page, &mut plan, worker, &control, revision, &out, &log)
+                let old_key = plan.page_key.clone();
+                scan(&page, &mut plan, worker, &control, revision, &out, &log, || {
+                    // Old scans cannot supply geometry for the new independent option.
+                    if !page.shaft_bob_aggressive || hip_bob_aggressive {
+                        return None;
+                    }
+                    let old_variant = if head_bob_aggressive { "motion-v32-aggressive" } else { "motion-v32" };
+                    let bytes = store.as_ref()?.peek_motion(&old_key, old_variant).ok()??;
+                    Plan::decode(std::str::from_utf8(&bytes).ok()?, old_key, adapter, page.frame.width, page.frame.height)
+                })
             };
             // Left before the lettering finished: keep the characters already found.
             if status.is_ok() && !plan.finished() && !plan.saved_faces
@@ -1010,9 +1113,9 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
             // Finished plans already live in SQLite. Keep the latest one hot,
             // alongside a few interrupted scans for quick page-back navigation.
             if plan.persisted {
-                cache.retain(|p| !p.persisted);
+                cache.retain(|(_, p)| !p.persisted);
             }
-            cache.push_front(plan);
+            cache.push_front((variant, plan));
             cache.truncate(4);
             status
         })();
@@ -1109,6 +1212,23 @@ mod tests {
     }
 
     #[test]
+    fn missing_axis_can_use_matching_partial_plan_without_replacing_lettering() {
+        let old = "PANELS 20 0 120 220\nF 0 SCENE 2 80 104 136 | P ice_bar 0 0 104 136 1 1 ff 00 51 0 200 0 48 43 51 125 6\n";
+        let plan = Plan::decode(old, "same".into(), 1, 140, 220).unwrap();
+        let panel = plan.panels[0];
+        let current = "SCENE 0 0 120 220 | P ice_bar 2 81 104 136 1 1 e3 00 51 0 200 0 | S hop 0 2 8 4 2 1 c 150";
+        let hits = parse_hits(current, panel).unwrap();
+        let fixed = recover_axis(current, &hits, panel, || Some(&plan)).unwrap();
+        assert_eq!(fixed, current.replace("200 0 |", "200 0 48 42 51 124 6 |"));
+        let complete = parse_hits(&fixed, panel).unwrap();
+        assert!(recover_axis(&fixed, &complete, panel, || panic!("new geometry must win")).is_none());
+        assert!(recover_axis(current, &hits, Area { x: 21, ..panel }, || Some(&plan)).is_none());
+        assert!(recover_axis(current, &hits, panel, || None).is_none());
+        let face = Plan::decode(&old.replace("ff 00", "ff 01"), "same".into(), 1, 140, 220).unwrap();
+        assert!(recover_axis(current, &hits, panel, || Some(&face)).is_none());
+    }
+
+    #[test]
     fn finished_plans_round_trip_through_the_motion_cache() {
         let panel = Area { x: 10, y: 20, w: 100, h: 80 };
         let scene = "SCENE 0 0 8 4 | S hop 0 0 8 4 2 1 c 150";
@@ -1162,7 +1282,7 @@ mod tests {
         let frame = Arc::new(Frame { width: 100, height: 80, rgb: vec![0; 100 * 80 * 3] });
         let key = scene::pixel_key(frame.width, frame.height, &frame.rgb);
         let db = crate::store::Store::open(&dir.join("ComiColorMate.sqlite3")).unwrap();
-        db.put_motion(&key, motion_variant(false), b"PANELS 0 0 100 80\nF 0 CUE bob 2 3 10 10\n").unwrap();
+        db.put_motion(&key, motion_variant(false, false, false), b"PANELS 0 0 100 80\nF 0 CUE bob 2 3 10 10\n").unwrap();
         drop(db);
         // No model pack in this directory. The saved cue must arrive first.
         let worker = Worker::new(&dir).unwrap();
@@ -1172,6 +1292,96 @@ mod tests {
         assert!(matches!(receive(), Event::Panel(0, cue) if cue.effect.kind() == "bob"));
         assert!(matches!(receive(), Event::Failed(7, Some(0), _)));
         drop(worker);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn shaft_switch_keeps_session_and_separates_cached_results_on_the_same_page() {
+        let dir = std::env::temp_dir().join(format!("comicolormate-options-{}-{}",
+            std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&dir).unwrap();
+        let frame = Arc::new(Frame { width: 100, height: 80, rgb: vec![0; 100 * 80 * 3] });
+        let key = scene::pixel_key(frame.width, frame.height, &frame.rgb);
+        let db = crate::store::Store::open(&dir.join("ComiColorMate.sqlite3")).unwrap();
+        let variants = [(false, false, "bob"), (false, true, "hop"), (true, true, "sway"), (true, false, "bob")];
+        let tags: std::collections::HashSet<_> = variants.iter().map(|&(h, s, _)| motion_variant(h, s, false)).collect();
+        assert_eq!(tags.len(), 4);
+        for (head, shaft, kind) in variants {
+            let plan = format!("PANELS 0 0 100 80\nF 0 CUE {kind} 2 3 10 10\nL 0 NONE\nA 0 NONE\n");
+            db.put_motion(&key, motion_variant(head, shaft, false), plan.as_bytes()).unwrap();
+        }
+        drop(db);
+        let worker = Worker::new(&dir).unwrap();
+        worker.control.state.lock().unwrap().adapter = Some(7);
+        for (i, (head, shaft, expected)) in variants.into_iter().chain(variants).enumerate() {
+            let generation = i as u64 + 1;
+            let revision = worker.control.state.lock().unwrap().revision;
+            worker.set_bob_options(head, shaft, false);
+            if i % 2 == 1 {
+                assert_eq!(worker.control.state.lock().unwrap().revision, revision);
+            }
+            worker.invalidate(generation);
+            worker.submit(generation, Arc::clone(&frame), false);
+            let receive = || worker.events.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert!(matches!(receive(), Event::Panel(g, cue) if g == generation && cue.effect.kind() == expected));
+            assert!(matches!(receive(), Event::Complete(g) if g == generation));
+        }
+        drop(worker);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn hip_switch_is_independent_and_keeps_saved_results_separate() {
+        let dir = std::env::temp_dir().join(format!("comicolormate-hip-{}-{}",
+            std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&dir).unwrap();
+        let frame = Arc::new(Frame { width: 100, height: 80, rgb: vec![0; 100 * 80 * 3] });
+        let key = scene::pixel_key(frame.width, frame.height, &frame.rgb);
+        let db = crate::store::Store::open(&dir.join("ComiColorMate.sqlite3")).unwrap();
+        assert_eq!(db.setting("hip_bob_aggressive").unwrap(), None);
+        let variants: Vec<_> = (0..8).map(|bits| (bits & 4 != 0, bits & 2 != 0, bits & 1 != 0)).collect();
+        let tags: std::collections::HashSet<_> = variants.iter().map(|&(h, s, p)| motion_variant(h, s, p)).collect();
+        assert_eq!(tags.len(), 8);
+        assert_eq!(motion_variant(false, false, false), "motion-v44");
+        assert_eq!(motion_variant(true, true, false), "motion-v44-head-shaft");
+        for &(head, shaft, hip) in &variants {
+            let kind = if hip { "hop" } else { "bob" };
+            let plan = format!("PANELS 0 0 100 80\nF 0 CUE {kind} 2 3 10 10\nL 0 NONE\nA 0 NONE\n");
+            db.put_motion(&key, motion_variant(head, shaft, hip), plan.as_bytes()).unwrap();
+        }
+        let worker = Worker::new(&dir).unwrap();
+        {
+            let mut state = worker.control.state.lock().unwrap();
+            assert!(!state.hip_bob_aggressive);
+            state.adapter = Some(7);
+        }
+        for (i, &(head, shaft, hip)) in variants.iter().chain(variants.iter().rev()).enumerate() {
+            let (revision, previous) = {
+                let state = worker.control.state.lock().unwrap();
+                (state.revision, (state.head_bob_aggressive, state.hip_bob_aggressive))
+            };
+            worker.set_bob_options(head, shaft, hip);
+            {
+                let state = worker.control.state.lock().unwrap();
+                assert_eq!(state.revision, revision + u64::from(previous != (head, hip)));
+                assert_eq!(
+                    (state.head_bob_aggressive, state.shaft_bob_aggressive, state.hip_bob_aggressive),
+                    (head, shaft, hip)
+                );
+            }
+            db.save_setting("hip_bob_aggressive", if hip { "1" } else { "0" }).unwrap();
+            let reopened = crate::store::Store::open(&dir.join("ComiColorMate.sqlite3")).unwrap();
+            assert_eq!(reopened.setting("hip_bob_aggressive").unwrap().as_deref(), Some(if hip { "1" } else { "0" }));
+            let generation = i as u64 + 1;
+            worker.invalidate(generation);
+            worker.submit(generation, Arc::clone(&frame), false);
+            let expected = if hip { "hop" } else { "bob" };
+            let receive = || worker.events.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert!(matches!(receive(), Event::Panel(g, cue) if g == generation && cue.effect.kind() == expected));
+            assert!(matches!(receive(), Event::Complete(g) if g == generation));
+        }
+        drop(worker);
+        drop(db);
         fs::remove_dir_all(dir).unwrap();
     }
 

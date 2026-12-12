@@ -722,137 +722,507 @@ def _overlap(a, b):
     return max(0, min(ax + aw, bx + bw) - max(ax, bx)) * max(0, min(ay + ah, by + bh) - max(ay, by))
 
 
-def lower_shaft(image, body, silhouette=None, *, sample_width=120):
-    """The shaft at the bottom of a faceless figure (an ice bar seen between the
-    buttocks in adult art): flesh that narrows to a strip running down the middle
-    of the hips and ends with the figure. Return (base x/y, tip x/y, radius) in
-    panel pixels, or None. The motion follows this axis rather than side to side."""
-    bx0, by0, bx1, by1 = body
-    bw, bh = bx1 - bx0, by1 - by0
-    # The shaft lies between the buttocks; its outline runs down their facing
-    # curves, so the search strip stays narrow around the body's centre.
-    ox, oy = int(max(0, bx0 + .38 * bw)), int(max(0, by0 + .76 * bh))
-    ex = int(min(image.width, bx1 - .38 * bw))
-    # Where the shaft ends: the last row with flesh across the middle of the strip
-    # (the figure can reach past the body box, so look down to the image's edge).
-    srgb = np.asarray(image.crop((ox, oy, ex, image.height)), np.float32)
-    slum = .299 * srgb[..., 0] + .587 * srgb[..., 1] + .114 * srgb[..., 2]
-    sflesh = (srgb[..., 0] > srgb[..., 1] + 6) & (slum > 80)
-    ends = np.flatnonzero(sflesh[:, sflesh.shape[1] // 3:2 * sflesh.shape[1] // 3].mean(axis=1) > .5)
-    if not ends.size:
+def _straight_runs(mask):
+    """Candidate centre lines from parallel sides. Scan both ways so no slope is special."""
+    short = min(mask.shape)
+    for transpose, rows in ((False, mask), (True, mask.T)):
+        edges = np.diff(np.pad(rows.view(np.int8), ((0, 0), (1, 1))), axis=1)
+        y, left = np.nonzero(edges == 1)
+        right = np.nonzero(edges == -1)[1]
+        width = right - left
+        keep = (width >= max(4, .025 * short)) & (width <= .38 * short)
+        y, left, width = y[keep], left[keep], width[keep]
+        if not len(y):
+            continue
+        centre = left + (width - 1) * .5
+        # Link consecutive cross sections only while the sides stay parallel.
+        # Stop at the shoulder instead of averaging the base into the line fit.
+        ids = np.cumsum(edges[:, :-1] == 1).reshape(rows.shape)
+        ids[~rows] = 0
+        index = np.full(len(keep) + 1, -1, int)
+        index[np.flatnonzero(keep) + 1] = np.arange(len(y))
+        prev = index[ids[y - 1, centre.astype(int)]]
+        valid = ((y > 0) & (prev >= 0) & (abs(centre[prev] - centre) <= 2) &
+                 (abs(width[prev] - width) <= np.maximum(2, .20 * width)))
+        prev[~valid] = -1
+        ends = np.ones(len(y), bool)
+        ends[prev[valid]] = False
+        for last in np.flatnonzero(ends & valid):
+            chain = []
+            i = last
+            while i >= 0:
+                chain.append(i)
+                i = prev[i]
+            if len(chain) < max(7, .055 * short):
+                continue
+            span = np.median(width[chain])
+            # A flat cap viewed diagonally tapers in scanline coordinates.
+            # Only fit the parallel run. The axial pass finds the actual cap.
+            chain = np.asarray(chain)
+            chain = chain[abs(width[chain] - span) <= max(1., .12 * span)]
+            if len(chain) < max(6, .65 * span):
+                continue
+            v = y[chain] - y[chain].mean()
+            u = centre[chain] - centre[chain].mean()
+            slope = (u @ v) / (v @ v)
+            if abs(slope) * len(chain) < 1.:
+                slope = 0.  # Sub-pixel drift after downsampling an axis-aligned edge.
+            if abs(slope) > 1.15 or np.mean(abs(u - v * slope)) > max(.8, .05 * span):
+                continue
+            norm = np.hypot(slope, 1.)
+            radius = span / (2 * norm)
+            if radius < 1.8 or np.mean(abs(width[chain] - span)) > .10 * span:
+                continue
+            mid = (centre[chain].mean(), y[chain].mean())
+            direction = (slope / norm, 1. / norm)
+            if transpose:
+                mid, direction = mid[::-1], direction[::-1]
+            yield mid, direction, radius
+
+
+def _supported_axis(mask, mid, direction, radius, *, joined=False):
+    """A wide base and either an open end or a second connected support."""
+    h, w = mask.shape
+    ux, uy = direction
+    n = int(np.ceil(np.hypot(h, w)))
+    t = np.arange(-n, n + 1)
+    offsets = radius * np.array([-.65, 0., .65, -1.5, 1.5, -1.95, 1.95])[:, None]
+    x = np.rint(mid[0] + ux * t - uy * offsets).astype(int)
+    y = np.rint(mid[1] + uy * t + ux * offsets).astype(int)
+    valid = (x >= 0) & (x < w) & (y >= 0) & (y < h)
+    samples = valid & mask[y.clip(0, h - 1), x.clip(0, w - 1)]
+    core = samples[:3].sum(axis=0) >= 2
+    narrow = core & ~samples[3] & ~samples[4]
+    if not narrow[n]:
         return None
-    ey = oy + int(ends[-1]) + 1
-    rw, rh = ex - ox, ey - oy
+    # Walk out from the fitted segment until it widens or ends. Isolated
+    # pixels on an antialiased outline should not terminate a run.
+    narrow[1:-1] |= narrow[:-2] & narrow[2:]
+    a = np.flatnonzero(~narrow[:n])[-1] + 1
+    b = n + np.flatnonzero(~narrow[n:])[0] - 1
+    length = b - a
+    if not max(.10 * min(h, w), 3.7 * radius) <= length <= 22 * radius:
+        return None
+    depth = max(3, round(1.3 * radius))
+    for root, tip, sign in ((a, b, 1), (b, a, -1)):
+        behind = root - sign * np.arange(1, 1 + depth)
+        ahead = tip + sign * np.arange(1, 1 + depth)
+        if min(behind.min(), ahead.min()) < 0 or max(behind.max(), ahead.max()) >= len(t):
+            continue
+        if core[behind].mean() < .90:
+            continue
+        front = core[ahead].mean()
+        if (joined and front < .90) or (not joined and front > .25):
+            continue
+        # Both shoulders must extend past the sides of the bar, eliminating
+        # isolated strips, box outlines and bars that merely graze an edge.
+        shoulders = samples[3:, behind].mean(axis=1)
+        if joined:
+            shoulders = np.minimum(shoulders, samples[3:, ahead].mean(axis=1))
+        if shoulders[:2].min() < .52 or shoulders[2:].min() < .25:
+            continue
+        start = np.array(mid) + t[root] * np.array(direction)
+        end = np.array(mid) + t[tip] * np.array(direction)
+        return length * radius * shoulders.mean(), start, end, radius
+    return None
+
+
+def _contact_point(image, faces, bodies, *, sample_width=192):
+    """Find a visible link between two broad supports in one panel.
+
+    Return the face-side endpoint and the direction away from the face. The
+    face determines the sign only; a box or an offset face is not an axis.
+    """
+    if len(faces) != 1 or len(bodies) != 1:
+        return None
+    score, (x0, y0, x1, y1) = bodies[0]
+    fs, (l, t, r, b) = faces[0]
+    w, h = image.size
+    face = np.array([(l + r) / 2, (t + b) / 2])
+    if (score < .5 or fs < .35 or (x1 - x0) * (y1 - y0) < .45 * w * h
+            or not (x0 <= face[0] < x1 and y0 <= face[1] < y1)):
+        return None
+    scale = min(1., sample_width / max(w, h))
+    size = (round(w * scale), round(h * scale))
+    if min(size) < 12:
+        return None
+    lum = np.asarray(image.resize(size, Image.Resampling.BOX).convert("L"), np.int16)
+    background = int(np.bincount(lum.ravel()).argmax())
+    outline = _close(abs(lum - background) > 20, 1)
+    factors = np.array([w, h]) / size
+    best = None
+    for candidate in _straight_runs(outline):
+        fit = _supported_axis(outline, *candidate, joined=True)
+        if fit is None:
+            continue
+        quality, start, end, _ = fit
+        start, end = (start + .5) * factors - .5, (end + .5) * factors - .5
+        if np.linalg.norm(start - face) < np.linalg.norm(end - face):
+            start, end = end, start
+        length = np.linalg.norm(end - start)
+        axis = (end - start) / length
+        # Keep both the link and the receiving shoulder clear of the face.
+        beyond = (face - end) @ axis
+        extent = abs(axis) @ [(r - l) / 2, (b - t) / 2]
+        if beyond < extent + length or beyond < .65 * np.linalg.norm(face - end):
+            continue
+        if best is None or quality > best[0]:
+            best = quality, (*map(int, np.rint(end)), tuple(-axis))
+    return best[1] if best else None
+
+
+def _joined_assembly(image, faces, bodies, silhouette):
+    contact = _contact_point(image, faces, bodies)
+    if contact is None:
+        return None
+    return next(_assemblies(image, bodies[0][1], silhouette, 192, True, contact=contact), None)
+
+
+def _joined_body_rig(body, width, height, silhouette, protect, shaft, support):
+    return _lower_body_rig(body, width, height, silhouette, protect, shaft, support, tip_fade=False)
+
+
+def lower_shaft(image, body, silhouette=None, *, sample_width=192, with_support=False, retry=False):
+    """Return (joint x/y, tip x/y, radius), optionally paired with the attached mask."""
+    result = next(_assemblies(image, body, silhouette, sample_width, with_support), None)
+    if result is not None or not retry or silhouette is None:
+        return result
+    # A one-pixel crop shift can split otherwise continuous edges on the BOX
+    # grid. Try a nearby grid first, then one finer grid for thin strokes.
+    extent = max(body[2] - body[0], body[3] - body[1])
+    if sample_width < 32 or extent <= sample_width:
+        return None
+    if extent > 4 * sample_width:
+        # One finer check for large views. Never copy or filter another
+        # full-size crop: sample a bounded grid from the existing buffers.
+        return next(_assemblies(image, body, silhouette, min(240, sample_width * 5 // 4),
+                                with_support, bounded=True), None)
+    for size in (sample_width - 8, sample_width * 5 // 4):
+        result = next(_assemblies(image, body, silhouette, size, with_support), None)
+        if result is not None:
+            return result
+    return None
+
+
+def secondary_region(bodies, chars, width, height):
+    """One unassigned, panel-sized candidate for an independent evidence check.
+
+    An oversized detection may contain a smaller, already paired character.
+    Do not duplicate that character, or launch extra inference on empty panels.
+    """
+    if not chars or len(chars) >= 10 or any(c.get("lower") for c in chars):
+        return None
+    def visible(rect):
+        l, t, r, b = rect
+        return (max(0, l), max(0, t), max(0, min(width, r) - max(0, l)),
+                max(0, min(height, b) - max(0, t)))
+    for score, rect in sorted(bodies, key=lambda item: -item[0]):
+        if not .35 <= score < .5:
+            continue
+        box = visible(rect)
+        area = box[2] * box[3]
+        if area < .45 * width * height:
+            continue
+        if any(_overlap(box, visible(c["body"])) >= .5 * area for c in chars):
+            continue
+        return rect
+    return None
+
+
+def colour_strip_axis(image, body, silhouette):
+    """Compatibility cue for large colour panels with an indistinct outer contour.
+
+    Only used if the directional detector missed. Keep the old centre strip,
+    but process a bounded grid once and require support in the segmentation.
+    """
+    if silhouette is None:
+        return None
+    x0, y0, x1, y1 = body
+    bw, bh = x1 - x0, y1 - y0
+    left, right = max(0, int(x0 + .38 * bw)), min(image.width, int(x1 - .38 * bw))
+    top = max(0, int(y0 + .76 * bh))
+    bottom = image.height
+    if min(right - left, bottom - top) < 24:
+        return None
+    prop = _strip_sample(image, left, right, top, silhouette)
+    if prop is not None:
+        return prop
+    # If both vertical edges clip a page-filling box, its visible height is
+    # a poor scale for estimating gaps. Try one width-based window (portrait
+    # paper aspect), anchored to the same bottom. Use only visible pixels.
+    margin = max(2, .025 * bottom)
+    if (y0 > margin or y1 < bottom - margin or bw < .60 * image.width
+            or bh < 96 or bw <= 0 or bw > 1.1 * image.width):
+        return None
+    ref_height = min(np.sqrt(2.) * bw, bh * 1.5)
+    alt_top = max(0, int(y1 - .24 * ref_height))
+    if top - alt_top < max(8, .1 * (bottom - top)):
+        return None
+    return _strip_sample(image, left, right, alt_top, silhouette)
+
+
+def _strip_sample(image, left, right, top, silhouette):
+    """Attached objects must have foreground support at the shaft and base."""
+    prop = _strip_geometry(image, left, right, top)
+    if prop is None or figure_share(silhouette, prop) < .5:
+        return None
+    cx, joint, _, _, radius = prop
+    base = silhouette[max(0, joint - 3 * radius):joint, cx - radius:cx + radius]
+    return prop if base.size and base.mean() >= .5 else None
+
+
+def _strip_geometry(image, left, right, top):
+    """Bottom-anchored colour cue only. The caller must verify the support."""
+    rw, rh = right - left, image.height - top
     if min(rw, rh) < 24:
         return None
-    # Sample at the panel's own scale when it is small enough to read directly;
-    # a big image shrinks only enough to keep its width readable (a tall strip has
-    # few columns and many rows).
-    scale = min(1., sample_width / rw)
-    small = image.crop((ox, oy, ex, ey)).convert("RGB").resize(
-        (max(1, round(rw * scale)), max(1, round(rh * scale))), Image.Resampling.BOX)
-    rgb = np.asarray(small, np.float32)
-    r, g, b = rgb[..., 0], rgb[..., 1], rgb[..., 2]
-    lum = .299 * r + .587 * g + .114 * b
-    # Paper (a sheet or the page's background) is nearly white and unsaturated;
-    # everything else that is warm and bright enough is flesh.
-    paper = (lum >= 235) & (np.abs(r - g) < 12) & (np.abs(g - b) < 12)
-    skin = (r > g + 6) & (g >= b - 30) & (lum > 80) & ~paper
-    if skin.sum() < .05 * small.width * small.height:
+    w, h = min(120, rw), min(320, rh)
+    small = image.resize((w, h), Image.Resampling.BOX, box=(left, top, right, image.height)).convert("RGB")
+    r, g, b = np.asarray(small, np.int16).transpose(2, 0, 1)
+    lum = np.asarray(small.convert("L"), np.float32)
+    warm = (r > g + 6) & (g >= b - 30) & (lum > 80) & (lum < 235)
+    ends = np.flatnonzero(warm[:, w // 3:2 * w // 3].mean(axis=1) > .5)
+    if not ends.size:
         return None
-    h, w = skin.shape
-    # Lettering drawn over the scene (white marks) cuts across the shaft; pixels
-    # it turns nearly white are not part of its flesh. Thin gaps left by a mark
-    # crossing the shaft are bridged; wide bands of paper stay gaps.
-    skin = _close(skin & (lum < 235), max(2, round(.10 * w)))
-    gy, gx = np.gradient(lum)
-    # An ink line is a short dark ridge; flesh shading changes gradually. Only
-    # the dark ridges cut the shaft's outline, so a wall must sit on dark pixels.
-    walls = (np.hypot(gx, gy) > 25) & (lum < 170)
-    def middle_run(row):
-        """The longest run of flesh covering the middle third of the row."""
-        row = np.flatnonzero(np.asarray(row))
-        if not row.size:
-            return None
-        # A gap in the row splits it into runs; a gap narrower than about a third
-        # of the strip is lettering over the shaft, not its outline.
-        edges = np.flatnonzero(np.diff(row) > max(2, round(.30 * w)))
-        spans = []
-        start = 0
-        for e in list(edges) + [len(row) - 1]:
-            spans.append((int(row[start]), int(row[e])))
-            start = e + 1
-        runs = spans
-        for a, c in runs:
-            # The strip crossing the middle of the search area (the shaft lies there).
-            lo, hi = .38 * w, .62 * w
-            if a <= lo and c >= hi:
-                return (max(a, lo) + min(c, hi)) / 2, min(c, hi) - max(a, lo)
+    stop = int(ends[-1]) + 1
+    if stop < 6 or stop * rh / h < 24 or warm[:stop].mean() < .05:
         return None
+    gy, gx = np.gradient(lum[:stop])
+    walls = (np.hypot(gx, gy) > 25) & (lum[:stop] < 170)
+    # A row must cross the centre on its own. Broadcasting one row against
+    # the complete edge map here used to rescan the entire image per row.
+    strip = _close(warm[:stop], max(2, round(.10 * w))) & ~walls
+    mid = w // 2
+    half = max(2, round(.12 * w))
+    centre = strip[:, mid - half:mid + half]
+    ok = (centre.mean(axis=1) >= .7) & centre[:, :half].any(axis=1) & centre[:, half:].any(axis=1)
+    rows = np.flatnonzero(ok)
+    gap = max(3, round(.10 * stop))
+    if not rows.size or stop - 1 - rows[-1] > gap:
+        return None
+    breaks = np.flatnonzero(np.diff(rows) > gap + 1)
+    if breaks.size:
+        rows = rows[breaks[-1] + 1:]
+    if rows.size < max(4, .35 * stop):
+        return None
+    # A featureless colour field is not evidence for a direction.
+    if not walls[rows].any() and warm[rows].mean() > .97:
+        return None
+    n = max(2, len(rows) // 8)
+    start, end = rows[:n].mean(), rows[-n:].mean()
+    if end - start < .30 * stop:
+        return None
+    cx = (left + right) // 2
+    joint, tip = (top + round(float(v) * rh / h) for v in (start, end))
+    radius = max(2, round(.12 * rw))
+    return cx, joint, cx, tip, radius
 
-    # From the bottom upward: keep every row whose flesh crosses the middle. The
-    # shaft is drawn over by lettering, so rows it turns white are skipped; only a
-    # long stretch with no shaft at all ends the run.
-    skip = max(3, round(.10 * h))
-    strip, missing = [], 0
-    for y in range(h - 1, -1, -1):
-        found = middle_run(skin[y] & ~walls)
-        if found is not None:
-            strip.append((y, *found))
-            missing = 0
+
+def graphic_assemblies(image):
+    """Find separate connected shapes without a person box or a panel crop."""
+    w, h = image.size
+    box = (0, 0, w, h)
+    found = []
+    for prop, support in _assemblies(image, box, None, 320, True):
+        x, y, tx, ty, radius = prop
+        # Avoid turning small glyphs or strokes in a page of text into objects.
+        if np.hypot(tx - x, ty - y) < .18 * min(w, h) or radius < .018 * min(w, h):
+            continue
+        if any(np.hypot(x - p[0], y - p[1]) < 3 * max(radius, p[4]) for p, _ in found):
+            continue
+        found.append((prop, support))
+        if len(found) == 8:
+            break
+    return sorted(found, key=lambda item: (round(item[0][1] / (.25 * h)), -item[0][0]))
+
+
+def _assemblies(image, body, silhouette, sample_width, with_support, *, bounded=False, detached=False, contact=None):
+    bx0, by0, bx1, by1 = body
+    bw, bh = bx1 - bx0, by1 - by0
+    if min(bw, bh) < 16:
+        return None
+    if detached:
+        # The search window is already in panel pixels, not a detector box.
+        ox, oy, ex, ey = body
+    else:
+        # Allow the tip to extend past the detector box in any direction.
+        ox, oy = max(0, int(bx0 - .20 * bw)), max(0, int(by0 - .20 * bh))
+        ex = min(image.width, int(np.ceil(bx1 + .20 * bw)))
+        ey = min(image.height, int(np.ceil(by1 + .20 * bh)))
+    rw, rh = ex - ox, ey - oy
+    if min(rw, rh) < 16:
+        return None
+    scale = min(1., sample_width / max(rw, rh))
+    size = (round(rw * scale), round(rh * scale))
+    if min(size) < 12:
+        return None
+    factors = np.array((rw / size[0], rh / size[1]))
+
+    # Four taps per output pixel, irrespective of the source resolution.
+    # Both inputs use the same crop and sample locations.
+    grid = (2 * size[0], 2 * size[1])
+    figure = None
+    if silhouette is not None:
+        if bounded:
+            xs = ox + ((np.arange(grid[0]) + .5) * rw / grid[0]).astype(int)
+            ys = oy + ((np.arange(grid[1]) + .5) * rh / grid[1]).astype(int)
+            patch = silhouette[np.ix_(ys, xs)]
         else:
-            missing += 1
-            if missing > skip:
-                break
-    strip.reverse()
-    if len(strip) < .35 * h:
-        return None
-    ys_ = np.array([s[0] for s in strip], np.float64)
-    cx_ = np.array([s[1] for s in strip])
-    wid = np.array([s[2] for s in strip])
-    # Narrow compared with the search area, and not widening towards the end.
-    if wid.mean() > .45 * w or float(wid[-max(2, len(wid) // 6):].mean()) > 1.25 * float(wid[:max(2, len(wid) // 6)].mean()):
-        return None
-    # The strip runs down the middle: it must not lean over one buttock.
-    if abs(cx_.mean() - .5 * w) > .20 * w or (cx_.max() - cx_.min()) > .35 * w:
-        return None
-    # Average the ends over a few rows so one ragged row cannot move them.
-    n = max(2, len(strip) // 8)
-    lx, ly = float(cx_[:n].mean()), float(ys_[:n].mean())
-    tx, ty = float(cx_[-n:].mean()), float(ys_[-n:].mean())
-    length = np.hypot(tx - lx, ty - ly)
-    if length < .30 * h:
-        return None
-    base, tip = (round(ox + lx / scale), round(oy + ly / scale)), (round(ox + tx / scale), round(oy + ty / scale))
-    radius = max(2, round(.5 * float(np.median(wid)) / scale))
-    prop = (*base, *tip, radius)
-    if silhouette is not None and figure_share(silhouette, prop) < .5:
-        return None
-    return prop
+            patch = silhouette[oy:ey, ox:ex]
+        shape = Image.fromarray(np.asarray(patch, np.float32))
+        figure = np.asarray(shape.resize(size, Image.Resampling.BOX)) >= .5
+        if not figure.any():
+            return None
+
+    if contact is not None:
+        if figure is None or not (ox <= contact[0] < ex and oy <= contact[1] < ey):
+            return
+        endpoint = (np.array(contact[:2]) - [ox, oy] + .5) / factors - .5
+
+    def masks():
+        if figure is not None:
+            yield figure
+        if contact is not None:
+            return  # The segmentation must independently confirm the join.
+        # Where segmentation joins the object to the rest of the drawing,
+        # look for the outline against paper or dark ground, including greyscale.
+        patch = (image.resize(grid, Image.Resampling.NEAREST, box=(ox, oy, ex, ey))
+                 if bounded else image.crop((ox, oy, ex, ey)))
+        small = patch.convert("RGB").resize(size, Image.Resampling.BOX)
+        lum = np.asarray(small.convert("L"))
+        paper = (lum >= 245).mean()
+        dark = (lum < 18).mean()
+        if paper > .12 or dark > .12:
+            ink = lum < 235 if paper >= dark else lum > 30
+            yield ink
+            # A closed line drawing may have the same fill as the background.
+            # Only fill interiors completely separated from the outside.
+            if .005 < ink.mean() < .20:
+                border = np.ones_like(ink)
+                border[1:-1, 1:-1] = False
+                filled = ~_grow(border, ~ink, sum(size))
+                if (filled & ~ink).sum() > .01 * ink.size:
+                    yield filled
+        counts = np.bincount(lum.ravel(), minlength=256)
+        bg = int(counts.argmax())
+        if 18 <= bg < 245 and counts[bg] > .35 * lum.size:
+            yield abs(lum.astype(np.int16) - bg) > 20
+        if detached:
+            return  # Colour alone cannot establish a separate object.
+        r, g, b = np.asarray(small, np.int16).transpose(2, 0, 1)
+        warm = (r > g + 6) & (g >= b - 30) & (lum > 80) & (lum < 235)
+        if warm.mean() > .015:
+            yield warm
+
+    def panel_point(p):
+        return tuple(map(int, np.rint((p + .5) * factors - .5) + [ox, oy]))
+
+    for mask in masks():
+        if mask.all() or not mask.any():
+            continue
+        if detached and np.count_nonzero(mask[:, 1:] != mask[:, :-1]) > .16 * mask.size:
+            continue  # Bound work on screens of fine hatching or text.
+        mask = _close(mask, 1)
+        matches = []
+        for candidate in _straight_runs(mask):
+            fit = _supported_axis(mask, *candidate, joined=contact is not None)
+            if fit is None:
+                continue
+            score, joint, tip, radius = fit
+            if contact is not None:
+                if (tip - joint) @ contact[2] > 0:
+                    joint, tip = tip, joint
+                if np.linalg.norm(tip - endpoint) > max(2., radius):
+                    continue
+                if (joint - tip) @ contact[2] < .90 * np.linalg.norm(joint - tip):
+                    continue
+            jx, jy = panel_point(joint)
+            if not (bx0 <= jx < bx1 and by0 <= jy < by1):
+                continue
+            prop = (jx, jy, *panel_point(tip), max(2, round(radius * factors.mean())))
+            if figure is not None and not figure.all():
+                # Require support on the same detected object as the shaft.
+                step = (tip - joint) / np.linalg.norm(tip - joint)
+                points = np.linspace(joint - radius * step, tip, 17)
+                x, y = np.rint(points).astype(int).T
+                inside = figure[y.clip(0, size[1] - 1), x.clip(0, size[0] - 1)]
+                if not inside[:2].any() or inside.mean() < .5:
+                    continue
+            matches.append((score, prop, joint, tip, radius))
+        ranked = sorted(matches, key=lambda m: -m[0])
+        for _, prop, joint, tip, radius in (ranked[:3] if detached else ranked):
+            if not with_support:
+                yield prop
+                continue
+            # Keep only the component connected to the shaft. Limit its reach
+            # on the base side so a neighbouring shape cannot pull the panel.
+            length = np.linalg.norm(tip - joint)
+            ux, uy = (tip - joint) / length
+            y, x = np.ogrid[:mask.shape[0], :mask.shape[1]]
+            along = (x - joint[0]) * ux + (y - joint[1]) * uy
+            across = abs((x - joint[0]) * uy - (y - joint[1]) * ux)
+            reach = max(6 * radius, length)
+            bounds = (along >= -1.4 * reach) & (along <= length + radius)
+            bounds &= across <= np.where(along < radius, 1.5 * reach, 1.5 * radius)
+            if contact is not None:
+                bounds |= (along >= length) & (along < 2 * length) & (across < length)
+            seed = (along >= 0) & (along <= length) & (across <= .55 * radius)
+            connected = _grow(seed, bounds & mask, sum(mask.shape))
+            if not connected.any():
+                continue
+            if detached:
+                # A clipped part of a larger drawing is not a separate object.
+                if (connected[[0, -1]].any() or connected[:, [0, -1]].any()
+                        or (_dilate(connected, 2) & mask & ~connected).any()):
+                    continue
+            if contact is not None:
+                # Move the second support less, blending out before the face.
+                distance = np.hypot(np.maximum(0., along - length), across)
+                response = _smooth(1 - np.maximum(0., distance - radius) / (length - radius))
+                connected = np.where(along >= length, response, 1.) * connected
+            support = Image.fromarray((connected * 255).astype(np.uint8))
+            yield prop, ((ox, oy, ex, ey), support)
+        if matches and not detached:
+            break
 
 
-def lower_body_rig(body, width, height, silhouette, protect, shaft=None):
-    """A rig for the lower half of a figure whose head was not detected (a full-page
-    illustration showing torso and hips only), played as "ice_bar" without a shaft.
-    The weights follow the silhouette, so lettering and the page's edge stay still;
-    motion is strongest near the bottom."""
+def lower_body_rig(body, width, height, silhouette, protect, shaft=None, support=None):
+    """A single moving assembly, or the original lower-region sway if no axis was found."""
+    return _lower_body_rig(body, width, height, silhouette, protect, shaft, support)
+
+
+def _lower_body_rig(body, width, height, silhouette, protect, shaft, support, *, tip_fade=True):
     bx0, by0, bx1, by1 = body
     bw, bh = bx1 - bx0, by1 - by0
     if bw < 4 * CELL or bh < 4 * CELL:
         return None
-    x0 = int(max(0, bx0 - 10))
-    y0 = int(max(0, round(by0 + .35 * bh)))
-    x1 = int(min(width, bx1 + 10))
-    # The rig must hold the whole shaft: when one was found its box reaches past
-    # the tip (the window may run to the bottom of the image); otherwise the page's
-    # bottom band stays still.
-    y1 = int(min(height, by1 + 10)) if shaft is None else max(height, shaft[3] + max(12, shaft[4]))
-    # Padding can extend past the last row. Keep the grid and both mask slices
-    # the same size so one clipped region cannot abort the rest of the page.
-    y1 = min(y1, silhouette.shape[0], protect.shape[0])
-    if shaft is not None:
-        # The window reaches from the hips that drive the motion down past the tip.
-        y0 = min(y0, int(max(0, by0 + .35 * bh)))
+    width = min(width, silhouette.shape[1], protect.shape[1])
+    height = min(height, silhouette.shape[0], protect.shape[0])
+    scale = int(np.clip(max(bw, bh) / 240, .6, 4.) * 100)
+    if shaft is None:
+        x0 = int(max(0, bx0 - 10))
+        y0 = int(max(0, round(by0 + .35 * bh)))
+        x1 = int(min(width, bx1 + 10))
+        y1 = int(min(height, by1 + 10))
+    else:
+        jx, jy, tx, ty, radius = shaft
+        length = np.hypot(tx - jx, ty - jy)
+        if length < 1 or radius < 1:
+            return None
+        reach = max(6 * radius, length)
+        if support is not None:
+            (ox, oy, ex, ey), component = support
+            sx, sy = (ex - ox) / component.width, (ey - oy) / component.height
+            l, t, r, b = component.getbbox()
+            left, top, right, bottom = ox + l * sx, oy + t * sy, ox + r * sx, oy + b * sy
+        else:
+            left, top, right, bottom = jx - 2 * reach, jy - 2 * reach, jx + 2 * reach, jy + 2 * reach
+        # Leave space for peak displacement, the 8px edge fade and CELL rounding.
+        pad = int(np.ceil(min(.24 * scale, .28 * length))) + 8 + CELL
+        x0 = max(0, int(min(left, jx - radius, tx - radius)) - pad)
+        y0 = max(0, int(min(top, jy - radius, ty - radius)) - pad)
+        x1 = min(width, int(np.ceil(max(right, jx + radius, tx + radius))) + pad)
+        y1 = min(height, int(np.ceil(max(bottom, jy + radius, ty + radius))) + pad)
     w, h = (x1 - x0) // CELL * CELL, (y1 - y0) // CELL * CELL
     if w < 4 * CELL or h < 4 * CELL:
         return None
@@ -861,18 +1231,136 @@ def lower_body_rig(body, width, height, silhouette, protect, shaft=None):
     edge = np.minimum(np.minimum(xs, width - 1 - xs), np.minimum(ys, height - 1 - ys))
     keep = (1 - protect[y0:y0 + h, x0:x0 + w]) * _smooth(edge / 14)
     shape = silhouette[y0:y0 + h, x0:x0 + w]
-    # The hips carry the motion: flesh around them and above stays still, what
-    # hangs below rides along. With a shaft the fade starts at the hips (not just
-    # under the shaft's base), so the root moves too, like the hips drive it.
-    anchor = by0 + .30 * bh if shaft is None else min(float(shaft[1]), by0 + .55 * bh)
-    weight = _smooth((ys - anchor) / (.25 * bh + 1))
+    if shaft is None:
+        weight = _smooth((ys - (by0 + .30 * bh)) / (.25 * bh + 1))
+        pivot = (round(.5 * (x0 + x1) - x0), round(by0 + .35 * bh - y0))
+    else:
+        if not (x0 <= jx < x0 + w and y0 <= jy < y0 + h):
+            return None
+        pivot = (jx - x0, jy - y0)
+        if support is not None:
+            # Map the small connected component back into panel coordinates.
+            local = component.transform((w, h), Image.Transform.AFFINE,
+                (1 / sx, 0, (x0 - ox) / sx, 0, 1 / sy, (y0 - oy) / sy), Image.Resampling.BILINEAR)
+            shape = np.minimum(shape, np.asarray(local, np.float32) / 255.)
+        # The joint, base and tip have the same weight. Only the far edge
+        # of a large support blends out, measured in local axis coordinates.
+        ux, uy = (tx - jx) / length, (ty - jy) / length
+        along = (xs - jx) * ux + (ys - jy) * uy
+        across = abs((xs - jx) * uy - (ys - jy) * ux)
+        weight = _smooth((along / reach + 1.4) / .4) * _smooth((1.5 - across / reach) / .35)
+        if tip_fade:
+            weight *= _smooth((length + 2 * radius - along) / radius)
     head = _smooth(shape * weight * keep)
     if head.max() < .2:
         return None  # Lettering or the panel border covers the figure.
     pool = lambda a: np.round(a.reshape(h // CELL, CELL, w // CELL, CELL).mean(axis=(1, 3)) * 255).astype(np.uint8)
-    pivot = (round(.5 * (x0 + x1) - x0), round(by0 + .35 * bh - y0))
-    scale = int(np.clip(max(bw, bh) / 240, .6, 4.) * 100)
     return (x0, y0, w, h), pool(head), pool(np.zeros_like(head)), pivot, scale
+
+
+def separate_panel_axis(image, chars, silhouette, *, retry_bodies=()):
+    """One independent, base-mounted object in a panel with a detected face.
+
+    Use the panel once, even if several faces share the same detection box.
+    The character segment is an exclusion mask here. Never transfer a face's
+    motion to an object or move part of a character as a separate object.
+    """
+    faces = [c["face"] for c in chars if c.get("seen")]
+    if not faces:
+        return None
+    w, h = image.size
+    result = _detached_rig(image, faces, silhouette, (0, 0, w, h))
+    if result is not None or not retry_bodies or any(c.get("lower") for c in chars):
+        return result
+    # Keep the detected faces and the original segmentation. Only retry one
+    # genuine page-sized box, never a synthetic body inferred from face size.
+    paired = [c["body"] for c in chars if c.get("seen")]
+    cut = h // 4
+    for score, body in sorted(retry_bodies, key=lambda item: -item[0]):
+        if score < .5 or body not in paired:
+            continue
+        l, t, r, b = body
+        area = _overlap((l, t, r-l, b-t), (0, 0, w, h))
+        if area < .45 * w * h or t > cut or b < .975 * h:
+            continue
+        return _cropped_object(image, faces, silhouette, body, cut)
+    return None
+
+
+def _cropped_object(image, faces, silhouette, body, cut):
+    """Recheck the lower three quarters without copying the panel or rerunning a model."""
+    w, h = image.size
+    l, _, r, b = body
+    left, right = max(0, int(l + .38 * (r-l))), min(w, int(r - .38 * (r-l)))
+    hint = _strip_geometry(image, left, right, int(cut + .76 * (b-cut)))
+    if hint is None:
+        return None
+    x, y, _, ty, _ = hint
+    # Foreground is evidence for an attached object, but cannot establish
+    # an independent one. Reject early before doing another contour search.
+    if np.max(silhouette[y:ty+1, x]) >= .5:
+        return None
+    return _detached_rig(image, faces, silhouette, (0, cut, w, h), hint)
+
+
+def _detached_rig(image, faces, silhouette, box, hint=None):
+    w, h = image.size
+    for prop, support in _assemblies(image, box, None, 240, True, bounded=True, detached=True):
+        x, y, tx, ty, radius = prop
+        length = np.hypot(tx - x, ty - y)
+        if length < max(20, .14 * min(w, h)) or radius < max(3, .015 * min(w, h)):
+            continue
+        if hint is not None:
+            # The retry must corroborate the cue, not select a distant shape.
+            dx, dy = hint[0] - x, (hint[1] + hint[3]) * .5 - y
+            if (not 0 <= dx * (tx-x) + dy * (ty-y) <= length**2
+                    or abs(dx * (ty-y) - dy * (tx-x)) > radius * length):
+                continue
+        # Guard the full path, not just the position at rest.
+        (ox, oy, ex, ey), component = support
+        l, t, r, b = component.getbbox()
+        sx, sy = (ex-ox) / component.width, (ey-oy) / component.height
+        pad = int(np.ceil(min(96., .28 * length))) + 8 + CELL
+        left, top = max(0, ox + int(l * sx) - pad), max(0, oy + int(t * sy) - pad)
+        right = min(w, ox + int(np.ceil(r * sx)) + pad)
+        bottom = min(h, oy + int(np.ceil(b * sy)) + pad)
+        rw, rh = right - left, bottom - top
+        rect = left, top, rw, rh
+        if any(_overlap(rect, (a, b, c - a, d - b)) for a, b, c, d in faces):
+            continue
+        if np.max(silhouette[top:bottom, left:right]) >= .5:
+            continue
+        # SceneRender interpolates a grid over the original rectangle. Project
+        # the isolated component directly onto it, even for large displays.
+        cols, rows = min(240, rw // CELL), min(240, rh // CELL)
+        weights = component.transform((cols, rows), Image.Transform.AFFINE,
+            (rw / cols / sx, 0, (left-ox) / sx, 0, rh / rows / sy, (top-oy) / sy), Image.Resampling.BILINEAR)
+        head = np.asarray(weights)
+        if not head.any() or not (left <= x < right and top <= y < bottom):
+            continue
+        scale = int(np.clip(max(w, h) / 240, .6, 4.) * 100)
+        return ("ice_bar", rect, head, np.zeros_like(head), (x - left, y - top), scale, prop)
+    return None
+
+
+def axis_area_clear(axis, rigs, protect):
+    """Check again after lettering arrives. The renderer can extend motion
+    across the entire object rect, including pixels outside its source mask."""
+    x, y, w, h = axis[1]
+    if protect[y:y+h, x:x+w].max() >= .2:
+        return False
+    for _, (l, t, rw, rh), head, body, _, _, *extra in rigs:
+        a, b = max(x, l), max(y, t)
+        c, d = min(x + w, l + rw), min(y + h, t + rh)
+        if a >= c or b >= d:
+            continue
+        if extra and extra[0] is not None:
+            return False  # Other moving props have a swept region as well.
+        rows = slice(max(0, (b - t) // CELL - 1), (d - t + CELL - 1) // CELL + 1)
+        cols = slice(max(0, (a - l) // CELL - 1), (c - l + CELL - 1) // CELL + 1)
+        if head[rows, cols].any() or body[rows, cols].any():
+            return False
+    return True
 
 
 def loose_figures(panels, faces, bodies, width, height, min_area=.01):
@@ -1043,11 +1531,13 @@ def reading_order(boxes, width, height, smallest=.01):
         iy = max(0, min(a[3], b[3]) - max(a[1], b[1]))
         return ix * iy >= .9 * (a[2] - a[0]) * (a[3] - a[1])
 
-    boxes = [b for b in boxes if not any(o is not b and inside(o, b) and o != b for o in boxes)]
+    # Mutually covering detections are duplicates, not two parent frames.
+    # Resolve the tie before suppressing true parents, independent of input order.
     unique = []
-    for b in boxes:
-        if b not in unique:
+    for b in sorted(boxes, key=lambda r: (-(r[2] - r[0]) * (r[3] - r[1]), r)):
+        if not any(inside(o, b) and inside(b, o) for o in unique):
             unique.append(b)
+    unique = [b for b in unique if not any(o != b and inside(o, b) for o in unique)]
     spread = width > 1.25 * height
     out = []
     for side in (0, 1):

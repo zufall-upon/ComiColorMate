@@ -101,6 +101,10 @@ pub struct Shape {
 }
 
 impl Shape {
+    pub fn is_empty(&self) -> bool {
+        self.cells.iter().all(|&cell| cell == 0)
+    }
+
     /// `hex` packs one bit per cell, most significant bit first.
     pub fn parse(cols: &str, rows: &str, hex: &str) -> Option<Self> {
         let cols: u32 = cols.parse().ok()?;

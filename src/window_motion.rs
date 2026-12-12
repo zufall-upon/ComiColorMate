@@ -101,6 +101,7 @@ struct PuppetRender {
     rect: (usize, usize, usize, usize),
     head: Vec<f32>,
     body: Vec<f32>,
+    empty_body: bool,
     pivot: (f32, f32),
     scale: f32,
     kind: Kind,
@@ -224,9 +225,7 @@ impl PuppetRender {
         let shift_x = (advance * ax).round() as isize;
         let shift_y = (advance * ay).round() as isize;
         let feather = (bar.radius * 0.25).clamp(4., 24.);
-        // Evaluate the original predicate on the current rig once per frame.
-        // A full mask scan inside the pixel loop made close-ups quadratic.
-        let empty_body = self.body.iter().all(|&v| v == 0.);
+        let empty_body = self.empty_body;
         rows_in_parallel2(dx, dy, width, y, y + ph, |row, dx_row, dy_row| {
             let ry = row - y;
             let sy = ry as isize - shift_y;
@@ -303,10 +302,15 @@ impl SceneRender {
                 }
                 bar
             });
+            // The interpolated weights are immutable for the life of this rig.
+            // Test the same weights as the renderer, once when they are built.
+            let body = grid(&p.body, rect.2, rect.3);
+            let empty_body = stick.is_some() && body.iter().all(|&v| v == 0.);
             puppets.push(PuppetRender {
                 rect,
                 head,
-                body: grid(&p.body, rect.2, rect.3),
+                body,
+                empty_body,
                 pivot: (p.pivot.0 as f32, p.pivot.1 as f32),
                 scale: p.scale as f32 / 100.,
                 kind: p.kind,
@@ -426,6 +430,21 @@ impl SceneRender {
         for p in self.puppets.iter().filter(|p| matches!(p.kind, Kind::IceBar | Kind::SlideBar)) {
             if let Some(bar) = p.stick {
                 let phase = (seconds - p.delay) / p.kind.length().as_secs_f32();
+                if !(0. ..1.).contains(&phase) {
+                    continue;
+                }
+                // Rigid assemblies run 1.5x faster than the old three cycles per
+                // slot. Finish four trips and rest, so the slot never cuts a
+                // fifth trip off at full extension.
+                let phase = if matches!(p.kind, Kind::IceBar) && p.empty_body {
+                    let cycles = phase * 4.5;
+                    if cycles >= 4. {
+                        continue;
+                    }
+                    cycles.fract()
+                } else {
+                    phase
+                };
                 let travel = (24. * p.scale.min(crate::panel_motion::size_limit())).min(0.28 * bar.length);
                 let advance = travel * ramp * motion_beat(phase, 0., 0.55, 1.);
                 // A slide bar is cut by the panel: the head travels along it and
@@ -1395,6 +1414,67 @@ mod tests {
             assert_eq!(&pixels[grip..grip + 4], &clean[grip..grip + 4]);
             renderer.draw(&clean, &mut pixels, w, h, 2., 1.);
             assert_eq!(pixels, clean);
+        }
+    }
+
+    #[test]
+    fn separate_axis_keeps_expression_and_moves_its_base_in_the_same_frame() {
+        let (w, h) = (240usize, 96usize);
+        let clean = vec![0; w * h * 4];
+        let mut pixels = clean.clone();
+        let expression = "P happy 0 16 64 64 2 2 ffffffff ffffffff 32 32 100 0";
+        let object = "P ice_bar 80 16 160 64 4 2 ffffffffffffffff 0000000000000000 36 32 100 250 36 32 136 32 8";
+        let scene = Scene::parse(&format!("{expression} | {object}"), w as u32, h as u32).unwrap();
+        let mut render = SceneRender::new(&scene, &clean, w, h).unwrap();
+        let face = 48 * w + 32;
+        let base = 48 * w + 104;
+        let rod = 48 * w + 166;
+        render.draw(&clean, &mut pixels, w, h, 0.15, 1.);
+        assert!(render.dy[face] < -2.);
+        assert_eq!(render.dx[rod], 0.);
+        render.draw(&clean, &mut pixels, w, h, 0.25 + 0.55 * (2. / 4.5), 1.);
+        assert!(render.dy[face] < -6.9);
+        assert_eq!(render.dx[face], 0.);
+        for i in [base, rod] {
+            assert!((render.dx[i] - 24.).abs() < 0.001, "sample {i}: {}", render.dx[i]);
+            assert_eq!(render.dy[i], 0.);
+        }
+        render.draw(&clean, &mut pixels, w, h, 2.25, 1.);
+        assert!(render.dx.iter().chain(&render.dy).all(|&v| v == 0.));
+    }
+
+    #[test]
+    fn rigid_axis_runs_four_fast_cycles_then_rests_without_changing_other_slots() {
+        let (w, h) = (160usize, 64usize);
+        let clean = vec![0; w * h * 4];
+        let mut pixels = clean.clone();
+        for (kind, body, cycles, period) in [
+            ("ice_bar", "0000", 4, (2. / 3.) / 1.5),
+            ("ice_bar", "0001", 1, 2.),
+            ("slide_bar", "0000", 1, 2.),
+        ] {
+            let spec = format!("P {kind} 0 0 {w} {h} 2 1 ffff {body} 24 32 100 500 24 32 124 32 8");
+            let scene = Scene::parse(&spec, w as u32, h as u32).unwrap();
+            assert_eq!(scene.duration(), std::time::Duration::from_millis(2500));
+            let mut renderer = SceneRender::new(&scene, &clean, w, h).unwrap();
+            let mut sample = |t| {
+                renderer.draw(&clean, &mut pixels, w, h, t, 1.);
+                renderer.dx[32 * w + 24]
+            };
+            for t in [0.12, 0.5, 2.5, 2.87] {
+                assert!(sample(t).abs() < 0.001);
+            }
+            for i in 0..cycles {
+                let start = 0.5 + i as f32 * period;
+                assert!(sample(start).abs() < 0.001);
+                assert!((sample(start + 0.55 * period) - 24.).abs() < 0.001);
+                assert!(sample(start + period).abs() < 0.001);
+            }
+            if cycles == 4 {
+                for t in [2.30, 2.40, 2.49, 2.499] {
+                    assert!(sample(t).abs() < 0.001);
+                }
+            }
         }
     }
 

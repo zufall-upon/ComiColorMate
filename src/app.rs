@@ -1137,20 +1137,41 @@ impl Reader {
                     Err(e) => self.error(e, Instant::now()),
                 }
             }
-            if events.toggle_head_bob {
-                let on = !self.platform.head_bob_aggressive();
-                match self.settings.save_setting("head_bob_aggressive", if on { "1" } else { "0" }) {
-                    Ok(()) => {
-                        self.platform.set_head_bob_aggressive(on);
-                        self.qwen.set_head_bob_aggressive(on);
-                        crate::record(&self.log, &format!("head_bob aggressive {}", if on { "オン" } else { "オフ" }));
-                        if self.platform.motion_enabled() {
-                            // Read the current page again with the other motion choice.
-                            self.invalidate("head_bob aggressive");
-                            self.next_capture = Instant::now();
-                        }
+            if events.toggle_head_bob || events.toggle_shaft_bob || events.toggle_hip_bob {
+                let previous = (
+                    self.platform.head_bob_aggressive(),
+                    self.platform.shaft_bob_aggressive(),
+                    self.platform.hip_bob_aggressive(),
+                );
+                let (mut head, mut shaft, mut hip) = previous;
+                for (toggle, key, value) in [
+                    (events.toggle_head_bob, "head_bob_aggressive", &mut head),
+                    (events.toggle_shaft_bob, "shaft_bob_aggressive", &mut shaft),
+                    (events.toggle_hip_bob, "hip_bob_aggressive", &mut hip),
+                ] {
+                    if !toggle {
+                        continue;
                     }
-                    Err(e) => self.error(e, Instant::now()),
+                    let on = !*value;
+                    match self.settings.save_setting(key, if on { "1" } else { "0" }) {
+                        Ok(()) => {
+                            *value = on;
+                            crate::record(&self.log, &format!("{key} {}", if on { "オン" } else { "オフ" }));
+                        }
+                        Err(e) => self.error(e, Instant::now()),
+                    }
+                }
+                if (head, shaft, hip) != previous {
+                    self.platform.set_head_bob_aggressive(head);
+                    self.platform.set_shaft_bob_aggressive(shaft);
+                    self.platform.set_hip_bob_aggressive(hip);
+                    self.qwen.set_bob_options(head, shaft, hip);
+                    // A setting change should replay even if repeat is disabled.
+                    self.last_motion_scene = None;
+                    if self.platform.motion_enabled() {
+                        self.invalidate("motion detection settings");
+                        self.next_capture = Instant::now();
+                    }
                 }
             }
             if let Some(pace) = events.pace.filter(|p| *p != self.platform.motion_pace()) {
@@ -1325,6 +1346,8 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
             .unwrap_or(crate::panel_motion::DEFAULT_SIZE),
     );
     platform.set_head_bob_aggressive(settings.setting("head_bob_aggressive")?.as_deref() == Some("1"));
+    platform.set_shaft_bob_aggressive(settings.setting("shaft_bob_aggressive")?.as_deref() == Some("1"));
+    platform.set_hip_bob_aggressive(settings.setting("hip_bob_aggressive")?.as_deref() == Some("1"));
     platform.set_packs(crate::installer::Pack::Motion.ready(data),has_sana);
     platform.load_viewer_setting(&settings.setting("viewer_apps")?.unwrap_or_default());
     if let Some(only) = std::env::args().find_map(|a| a.strip_prefix("--only=").map(str::to_owned)) {
@@ -1355,7 +1378,11 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
     );
     let worker = Worker::start(runtime, data.join("ComiColorMate.sqlite3"), log.clone())?;
     let qwen = crate::qwen::Worker::new(data)?;
-    qwen.set_head_bob_aggressive(platform.head_bob_aggressive());
+    qwen.set_bob_options(
+        platform.head_bob_aggressive(),
+        platform.shaft_bob_aggressive(),
+        platform.hip_bob_aggressive(),
+    );
     qwen.configure(platform.motion_enabled(), &platform.device().key);
     let now = Instant::now();
     let session_tag = format!(

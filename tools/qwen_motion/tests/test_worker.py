@@ -15,6 +15,120 @@ import layout_worker
 from worker import face_action, with_expression, LayoutChild, LAYOUT_IDLE_SECONDS, PageLetters
 
 
+class ShaftOption(unittest.TestCase):
+    def test_contour_search_changes_on_next_page_without_restarting_detector(self):
+        import worker
+        import puppets
+        from types import SimpleNamespace
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / "rtdetr").mkdir()
+            (home / "rtdetr/model.onnx").touch()
+            detector = Mock()
+            detector.detect.return_value = {"frame": [], "body": [], "face": [], "text": []}
+            inference = Mock()
+            inference.PeopleDetector.return_value = detector
+            dxgi = Mock()
+            dxgi.find_adapter.return_value = (0, "test")
+            replies = []
+            wire = BytesIO(b"".join(mode + b" 32 32\n" + bytes(32 * 32 * 3)
+                                    for mode in (b"PAGE", b"PAGE_SHAFT", b"PAGE")))
+            with (patch.dict(sys.modules, {"inference": inference, "dxgi": dxgi}),
+                  patch.object(sys, "argv", ["worker.py", "--luid", "0"]),
+                  patch.object(sys, "stdin", SimpleNamespace(buffer=wire)),
+                  patch.object(worker, "HOME", home),
+                  patch.object(worker, "HEAD_BOB_AGGRESSIVE", False),
+                  patch.object(worker, "configure_dlls"),
+                  patch.object(worker, "log"),
+                  patch.object(worker, "respond", replies.append),
+                  patch.object(puppets, "graphic_assemblies", return_value=[]) as search):
+                worker.main()
+            self.assertEqual(replies, ["READY", "PAGE", "PAGE", "PAGE"])
+            inference.PeopleDetector.assert_called_once()
+            self.assertEqual(detector.detect.call_count, 3)
+            search.assert_called_once()
+
+    def test_page_mode_switch_keeps_wire_alignment(self):
+        from worker import read_panel
+        stream = BytesIO(b"PAGE 1 1\nabcPAGE_SHAFT 1 1\r\ndefFACES 0 0 1 1\nPAGE 1 1\nghi")
+        self.assertEqual(read_panel(stream), ("PAGE", 1, 1, b"abc"))
+        self.assertEqual(read_panel(stream), ("PAGE_SHAFT", 1, 1, b"def"))
+        self.assertEqual(read_panel(stream), ("FACES", 0, 0, 1, 1))
+        self.assertEqual(read_panel(stream), ("PAGE", 1, 1, b"ghi"))
+        self.assertIsNone(read_panel(stream))
+        with self.assertRaises(ValueError):
+            read_panel(BytesIO(b"PAGE_SHAFT 0 5\n"))
+
+
+class HipOption(unittest.TestCase):
+    def test_switch_is_independent_and_lettering_still_blocks_the_join(self):
+        import worker
+        import puppets
+        from types import SimpleNamespace
+        from tempfile import TemporaryDirectory
+
+        w, h = 420, 360
+        y, x = np.ogrid[:h, :w]
+        across, along = abs(y - 180), abs(x - 210)
+        shape = (((along >= 32) & (along <= 165) & (across <= 76))
+                 | ((along < 32) & (across <= 10)))
+        image = Image.fromarray(np.where(shape, 152, 255).astype(np.uint8)).convert("RGB")
+        page = Image.new("RGB", (570, 495), "white")
+        px, py = 79, 63
+        page.paste(image, (px, py))
+        panel = f"{px} {py} {w} {h}"
+        with TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            for name in ("rtdetr/model.onnx", "animeseg/isnetis.onnx"):
+                path = home / name
+                path.parent.mkdir(exist_ok=True)
+                path.touch()
+            for head in (False, True):
+                for hip in (False, True):
+                    for protected in (False, True):
+                        with self.subTest(head=head, hip=hip, protected=protected):
+                            inference = Mock()
+                            inference.PeopleDetector.return_value.detect.return_value = {
+                                "frame": [(.9, (px, py, px + w, py + h))],
+                                "body": [(.9, (px, py, px + w, py + h))],
+                                "face": [(.9, (px + 329, py + 162, px + 365, py + 198))],
+                                "text": [(.9, (px + 195, py + 165, px + 225, py + 195))] if protected else [],
+                            }
+                            inference.Segmenter.return_value.segment.return_value = shape.astype(np.float32)
+                            dxgi = Mock()
+                            dxgi.find_adapter.return_value = (0, "test")
+                            replies = []
+                            argv = ["worker.py", "--luid", "0"]
+                            if head:
+                                argv.append("--head-bob-aggressive")
+                            if hip:
+                                argv.append("--hip-bob-aggressive")
+                            requests = []
+                            for mode in ("PAGE", "PAGE_SHAFT", "PAGE"):
+                                requests.append(f"{mode} 570 495\n".encode() + page.tobytes()
+                                                + f"FACES {panel}\nFINAL {panel}\n".encode())
+                            wire = BytesIO(b"".join(requests))
+                            with (patch.dict(sys.modules, {"inference": inference, "dxgi": dxgi}),
+                                  patch.object(sys, "argv", argv),
+                                  patch.object(sys, "stdin", SimpleNamespace(buffer=wire)),
+                                  patch.object(worker, "HOME", home),
+                                  patch.object(worker, "HEAD_BOB_AGGRESSIVE", False),
+                                  patch.object(worker, "configure_dlls"),
+                                  patch.object(worker, "log"),
+                                  patch.object(worker, "respond", replies.append),
+                                  patch.object(puppets, "_joined_assembly", wraps=puppets._joined_assembly) as search):
+                                worker.main()
+                            self.assertEqual(search.call_count, 3 if hip else 0)
+                            inference.PeopleDetector.assert_called_once()
+                            self.assertEqual(replies[0], "READY")
+                            for start in (1, 4, 7):
+                                self.assertEqual(replies[start], "PAGE " + panel)
+                                kinds = [part.strip().split()[1] for part in replies[start + 1].split("|")[1:]]
+                                self.assertEqual(kinds, ["calm", "ice_bar"] if hip and not protected else ["calm"])
+                                self.assertEqual(replies[start + 2], "NONE")
+
+
 class MouthPropAction(unittest.TestCase):
     face = (40, 25, 110, 125)
 
