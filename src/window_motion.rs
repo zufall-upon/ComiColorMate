@@ -112,7 +112,6 @@ struct PuppetRender {
 struct DecalRender {
     rect: (usize, usize, usize, usize),
     clean: Vec<u8>,
-    buffer: Vec<u8>,
     sticker: Sticker,
     kind: Kind,
     delay: f32,
@@ -225,6 +224,9 @@ impl PuppetRender {
         let shift_x = (advance * ax).round() as isize;
         let shift_y = (advance * ay).round() as isize;
         let feather = (bar.radius * 0.25).clamp(4., 24.);
+        // Evaluate the original predicate on the current rig once per frame.
+        // A full mask scan inside the pixel loop made close-ups quadratic.
+        let empty_body = self.body.iter().all(|&v| v == 0.);
         rows_in_parallel2(dx, dy, width, y, y + ph, |row, dx_row, dy_row| {
             let ry = row - y;
             let sy = ry as isize - shift_y;
@@ -244,7 +246,7 @@ impl PuppetRender {
                 let mut travel = advance * head;
                 // A lower-body rig's shaft has no handle end to hold: the whole
                 // capsule slides along its axis (a thrust), driven by the hips.
-                if self.body.iter().all(|&v| v == 0.) {
+                if empty_body {
                     if across < bar.radius + feather && along > -bar.radius && along < bar.length + 2. * bar.radius {
                         let cover = smooth((bar.radius + feather - across) / feather)
                             * smooth(1. + along / bar.radius)
@@ -332,7 +334,6 @@ impl SceneRender {
                 rect,
                 sticker,
                 fixed_pixels,
-                buffer: sub.clone(),
                 clean: sub,
                 kind: d.kind,
                 delay: d.delay.as_secs_f32(),
@@ -461,20 +462,17 @@ impl SceneRender {
                 }
             });
         }
-        for d in &mut self.decals {
+        for d in &self.decals {
             let length = d.kind.length().as_secs_f32();
             let local = seconds - d.delay;
             if !(0. ..length).contains(&local) {
                 continue;
             }
-            let (x, y, dw, dh) = d.rect;
-            d.sticker.draw(&d.clean, &mut d.buffer, dw, dh, d.kind, local / length);
+            let (x, y, dw, _) = d.rect;
+            d.sticker.draw_over(&d.clean, pixels, width, d.rect, d.kind, local / length);
             for &i in &d.fixed_pixels {
-                d.buffer[4 * i..4 * i + 4].copy_from_slice(&d.clean[4 * i..4 * i + 4]);
-            }
-            for row in 0..dh {
-                let s = 4 * ((y + row) * width + x);
-                pixels[s..s + 4 * dw].copy_from_slice(&d.buffer[4 * row * dw..4 * (row + 1) * dw]);
+                let dst = 4 * ((y + i / dw) * width + x + i % dw);
+                pixels[dst..dst + 4].copy_from_slice(&d.clean[4 * i..4 * i + 4]);
             }
         }
     }
@@ -586,8 +584,10 @@ impl Sticker {
         Self { base, alpha }
     }
 
-    /// Draws the lettering moved by `movement` at progress `t` over the base.
-    fn draw(&self, clean: &[u8], pixels: &mut [u8], width: usize, height: usize, movement: Kind, t: f32) {
+    /// Sample the lettering in its local crop and composite over this frame.
+    fn draw_over(&self, clean: &[u8], pixels: &mut [u8], stride: usize,
+                 rect: (usize, usize, usize, usize), movement: Kind, t: f32) {
+        let (left, top, width, height) = rect;
         let size = width.min(height) as f32;
         let envelope = (PI * t).sin();
         let (scale, dx, dy) = match movement {
@@ -626,11 +626,19 @@ impl Sticker {
                 let sy = (y as f32 + 0.5 - cy - dy) / scale + cy - 0.5;
                 let inside = (0. ..=w).contains(&sx) && (0. ..=h).contains(&sy);
                 let a = if inside { coverage(sx, sy) } else { 0. };
+                // Only the original ink needs the inpainted background. Keep
+                // the moving characters in the spaces between the strokes.
+                let lift = self.alpha[i / 4] >= 0.05;
+                if !lift && a <= 0.001 {
+                    continue;
+                }
+                let dst = 4 * ((top + y) * stride + left + x);
                 for c in 0..3 {
-                    let under = self.base[i + c] as f32;
-                    pixels[i + c] = if a <= 0.001 {
-                        self.base[i + c]
+                    let under = if lift { self.base[i + c] } else { pixels[dst + c] };
+                    pixels[dst + c] = if a <= 0.001 {
+                        under
                     } else {
+                        let under = under as f32;
                         (under + a * (sample(clean, sx, sy, c) - under)).round() as u8
                     };
                 }
@@ -762,7 +770,8 @@ impl Patch {
         let t = time.as_secs_f32() / duration.as_secs_f32();
         if let Some(sticker) = &self.sticker {
             let (w, h) = (self.area.w as usize, self.area.h as usize);
-            sticker.draw(&self.clean, &mut self.pixels, w, h, cue.effect.movement, t);
+            self.pixels.copy_from_slice(&self.clean);
+            sticker.draw_over(&self.clean, &mut self.pixels, w, (0, 0, w, h), cue.effect.movement, t);
             self.animated = true;
             return Some(self.rect());
         }
@@ -993,24 +1002,32 @@ impl Surface {
     }
 
     fn paint_content(&self, dc: Handle, dirty: &Rect) {
-        // Animation ticks only transfer the small, opaque-backed patch. A full
-        // WM_PAINT (for instance after uncovering) also reconstructs the base.
-        for patch in &self.motion.regions {
+        // A larger panel can contain an animated inset. Start at the topmost
+        // active opaque patch covering this repaint and retain later overlays.
+        let regions = &self.motion.regions;
+        let covers = |patch: &Patch| {
             let r = patch.rect();
-            if dirty.left >= r.left
-                && dirty.top >= r.top
-                && dirty.right <= r.right
-                && dirty.bottom <= r.bottom
-            {
-                patch.paint(dc);
-                return;
+            dirty.left >= r.left && dirty.top >= r.top && dirty.right <= r.right && dirty.bottom <= r.bottom
+        };
+        let start = if let Some(i) = regions.iter().rposition(|p| p.animated && covers(p)) {
+            regions[i].paint(dc);
+            i + 1
+        } else if let Some(resting) = regions.iter().find(|p| covers(p)) {
+            // A resting patch contains the original pixels. Use this small
+            // copy instead of a full-page transfer, then draw active patches.
+            resting.paint(dc);
+            0
+        } else {
+            if !self.bgra.is_empty() {
+                paint_bitmap(dc, 0, 0, &self.info, &self.bgra);
             }
-        }
-        if !self.bgra.is_empty() {
-            paint_bitmap(dc, 0, 0, &self.info, &self.bgra);
-        }
-        for patch in &self.motion.regions {
-            patch.paint(dc);
+            0
+        };
+        for patch in regions[start..].iter().filter(|p| p.animated) {
+            let r = patch.rect();
+            if dirty.left < r.right && dirty.right > r.left && dirty.top < r.bottom && dirty.bottom > r.top {
+                patch.paint(dc);
+            }
         }
     }
 }
@@ -1382,6 +1399,23 @@ mod tests {
     }
 
     #[test]
+    fn bar_tip_slides_only_with_an_empty_body_mask() {
+        let (w, h) = (160, 64);
+        let clean = vec![0; w * h * 4];
+        let head = "ff".repeat(16);
+        // Even a small nonzero weight in the last mask cell anchors the tip.
+        for (last_weight, expected_dx) in [("00", 12.), ("01", 0.)] {
+            let body = "00".repeat(15) + last_weight;
+            let rig = format!("P ice_bar 0 0 {w} {h} 4 4 {head} {body} 24 32 100 0 24 32 124 32 8");
+            let scene = Scene::parse(&rig, w as u32, h as u32).unwrap();
+            let mut render = SceneRender::new(&scene, &clean, w, h).unwrap();
+            let p = &render.puppets[0];
+            p.draw_ice_bar(p.stick.unwrap(), &mut render.dx, &mut render.dy, w, 12.);
+            assert_eq!(render.dx[32 * w + 124], expected_dx);
+        }
+    }
+
+    #[test]
     fn slide_bar_plays_the_expression_on_top_and_returns_to_rest() {
         let (w, h) = (224usize, 96usize);
         let mask: String = (0..28 * 12).map(|i| if 8 * (i % 28) + 4 < 72 { "ff" } else { "00" }).collect();
@@ -1447,6 +1481,51 @@ mod tests {
         assert!(moved);
         patch.draw(&cue, cue.end());
         assert_eq!(patch.pixels, patch.clean);
+    }
+
+    #[test]
+    fn lettering_preserves_motion_outside_its_ink() {
+        let clean = striped_surface().bgra;
+        let rig = format!("P calm 0 0 48 32 4 4 {} {} 24 16 200 0", "00".repeat(16), "ff".repeat(16));
+        let draw = |suffix: &str| {
+            let scene = Scene::parse(&(rig.clone() + suffix), 48, 32).unwrap();
+            let mut render = SceneRender::new(&scene, &clean, 48, 32).unwrap();
+            let mut pixels = clean.clone();
+            render.draw(&clean, &mut pixels, 48, 32, 0.3, 1.);
+            pixels
+        };
+        let subject = draw("");
+        let both = draw(" | S hop 4 4 40 24 8 4 00030300 0");
+        // This strip lies inside the sticker rectangle, far from its rightmost ink.
+        let strip = 4 * (16 * 48 + 10)..4 * (16 * 48 + 20);
+        assert_ne!(subject[strip.clone()], clean[strip.clone()]);
+        assert_eq!(both[strip.clone()], subject[strip]);
+    }
+
+    #[test]
+    fn native_inset_motion_survives_parent_repaints_and_rest() {
+        let mut surface = striped_surface();
+        let bitmap = unsafe { CaptureBitmap::new(0, 48, 32) }.expect("memory DIB");
+        let parent = Area { x: 0, y: 0, w: 48, h: 32 };
+        let inset = Area { x: 12, y: 8, w: 24, h: 16 };
+        for (area, color) in [(parent, 77u8), (inset, 211u8)] {
+            let mut patch = Patch::from_surface(&surface, area).unwrap();
+            patch.animated = true;
+            patch.pixels.fill(color);
+            surface.motion.regions.push(patch);
+        }
+        let sample = |surface: &Surface, dirty: Rect| {
+            surface.paint(bitmap.dc, &dirty);
+            unsafe { GdiFlush(); *bitmap.bits.add(4 * (16 * 48 + 24)) }
+        };
+        let full = surface.motion.regions[0].rect();
+        let small = surface.motion.regions[1].rect();
+        assert_eq!(sample(&surface, small), 211);
+        assert_eq!(sample(&surface, full), 211);
+        surface.motion.regions[1].restore();
+        assert_eq!(sample(&surface, small), 77);
+        surface.motion.regions[0].restore();
+        assert_eq!(sample(&surface, full), surface.bgra[4 * (16 * 48 + 24)]);
     }
 
     #[test]

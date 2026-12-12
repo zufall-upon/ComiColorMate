@@ -506,9 +506,13 @@ impl Plan {
     }
 
     fn replay(&self, generation: u64, out: &mpsc::Sender<Event>) {
-        for (i, &panel) in self.panels.iter().enumerate() {
+        // Interrupted in-memory scans can have just a prefix of the faces.
+        // The lettering and answer passes can be shorter still.
+        for (i, &panel) in self.panels.iter().take(self.faces.len()).enumerate() {
             emit(out, generation, i, panel, self.visible_scene(i));
-            emit(out, generation, i, panel, &self.answers[i]);
+            if let Some(answers) = self.answers.get(i) {
+                emit(out, generation, i, panel, answers);
+            }
         }
     }
 
@@ -741,8 +745,8 @@ fn scan(
             plan.faces.push(hits);
             plan.replies.push(format!("F {i} {line}"));
             progress(plan);
+            emit(out, generation, i, panel, plan.visible_scene(i));
         }
-        emit(out, generation, i, panel, plan.visible_scene(i));
         if !letters && plan.finals.len() <= i {
             letters = session.letters_ready(control, revision)?;
             if letters {
@@ -804,8 +808,8 @@ fn scan(
             };
             plan.answers.push(hits);
             progress(plan);
+            emit(out, generation, i, panel, &plan.answers[i]);
         }
-        emit(out, generation, i, panel, &plan.answers[i]);
     }
     crate::record(
         log,
@@ -903,9 +907,6 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                     Err(error) => crate::record(&log, &format!("動きキャッシュを開けません: {error}")),
                 }
             }
-            // A page read before is shown once, complete, rather than panel by
-            // panel with later scenes replacing earlier ones.
-            let mut from_cache = true;
             let mut plan = if let Some(i) = cache
                 .iter()
                 .position(|p| p.page_key == key && p.adapter == adapter)
@@ -937,7 +938,6 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                 );
                 plan
             } else {
-                from_cache = false;
                 Plan {
                     page_key: key,
                     adapter,
@@ -965,24 +965,17 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                     plan.persisted = false;
                 }
             }
+            // Show saved scenes before model startup or lettering. A resumed
+            // scan only emits newly computed results and progress updates.
+            plan.replay(page.generation, &out);
             let status = if plan.finished() {
-                plan.replay(page.generation, &out);
                 Ok(())
             } else {
                 if session.is_none() {
                     session = Some(launch()?);
                 }
                 let worker = session.as_mut().unwrap();
-                if from_cache {
-                    let (quiet, _unused) = mpsc::channel();
-                    let scanned = scan(&page, &mut plan, worker, &control, revision, &quiet, &log);
-                    if scanned.is_ok() && plan.finished() {
-                        plan.replay(page.generation, &out);
-                    }
-                    scanned
-                } else {
-                    scan(&page, &mut plan, worker, &control, revision, &out, &log)
-                }
+                scan(&page, &mut plan, worker, &control, revision, &out, &log)
             };
             // Left before the lettering finished: keep the characters already found.
             if status.is_ok() && !plan.finished() && !plan.saved_faces
@@ -1143,6 +1136,43 @@ mod tests {
         assert!(decode("PANELS 1 2 30 40\nF 1 NONE\n").is_none());
         assert!(decode("PANELS 1 2 30 40\nL 0 NONE\nA 0 NONE\n").is_none());
         assert!(decode("PANELS 4294967290 2 30 40\nF 0 NONE\nL 0 NONE\nA 0 NONE\n").is_none());
+    }
+
+    #[test]
+    fn interrupted_replay_uses_only_available_results_in_reading_order() {
+        let data = "PANELS 0 0 100 80;0 80 100 80;0 160 100 80\nF 0 CUE sway 0 0 10 10\nF 1 CUE bob 2 3 10 10\nF 2 NONE\nL 0 CUE hop 0 0 10 10\nA 0 CUE sway 20 20 10 10\n";
+        let mut plan = Plan::decode(data, "k".into(), 1, 100, 240).unwrap();
+        assert!(!plan.finished());
+        // A memory-only plan may also be missing the last panel's first pass.
+        plan.faces.pop();
+        let (out, input) = mpsc::channel();
+        plan.replay(9, &out);
+        let cues: Vec<_> = input.try_iter().map(|event| match event {
+            Event::Panel(9, cue) => (cue.panel_index, cue.effect.kind()),
+            _ => panic!("only cached cues should replay"),
+        }).collect();
+        assert_eq!(cues, [(0, "hop"), (0, "sway"), (1, "bob")]);
+    }
+
+    #[test]
+    fn partial_cache_replays_before_even_a_failed_model_launch() {
+        let dir = std::env::temp_dir().join(format!("comicolormate-replay-{}-{}",
+            std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&dir).unwrap();
+        let frame = Arc::new(Frame { width: 100, height: 80, rgb: vec![0; 100 * 80 * 3] });
+        let key = scene::pixel_key(frame.width, frame.height, &frame.rgb);
+        let db = crate::store::Store::open(&dir.join("ComiColorMate.sqlite3")).unwrap();
+        db.put_motion(&key, motion_variant(false), b"PANELS 0 0 100 80\nF 0 CUE bob 2 3 10 10\n").unwrap();
+        drop(db);
+        // No model pack in this directory. The saved cue must arrive first.
+        let worker = Worker::new(&dir).unwrap();
+        worker.control.state.lock().unwrap().adapter = Some(7);
+        worker.submit(0, frame, false);
+        let receive = || worker.events.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(matches!(receive(), Event::Panel(0, cue) if cue.effect.kind() == "bob"));
+        assert!(matches!(receive(), Event::Failed(7, Some(0), _)));
+        drop(worker);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -44,6 +44,19 @@ class Puppets(unittest.TestCase):
         self.assertIn("| S hop 30 0 8 8 2 2 f 150", line)
         self.assertIsNone(scene_line([], []))
 
+    def test_bottom_padding_cannot_exceed_the_panel_masks(self):
+        from puppets import lower_body_rig
+        mask = np.ones((self.H, self.W), np.float32)
+        body = (24, 0, 276, 385)
+        for segment in (None, (150, 305, 150, 399, 23)):
+            with self.subTest(segment=segment):
+                rect, head, weights, _, _ = lower_body_rig(
+                    body, self.W, self.H - 60, mask, np.zeros_like(mask), segment)
+                x, y, w, h = rect
+                self.assertLessEqual(y + h, self.H if segment else self.H - 60)
+                self.assertEqual(head.shape, (h // CELL, w // CELL))
+                self.assertEqual(head.shape, weights.shape)
+
 
 class Expressions(unittest.TestCase):
     def test_tags_choose_the_motion(self):

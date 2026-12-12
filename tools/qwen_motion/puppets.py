@@ -847,6 +847,9 @@ def lower_body_rig(body, width, height, silhouette, protect, shaft=None):
     # the tip (the window may run to the bottom of the image); otherwise the page's
     # bottom band stays still.
     y1 = int(min(height, by1 + 10)) if shaft is None else max(height, shaft[3] + max(12, shaft[4]))
+    # Padding can extend past the last row. Keep the grid and both mask slices
+    # the same size so one clipped region cannot abort the rest of the page.
+    y1 = min(y1, silhouette.shape[0], protect.shape[0])
     if shaft is not None:
         # The window reaches from the hips that drive the motion down past the tip.
         y0 = min(y0, int(max(0, by0 + .35 * bh)))
