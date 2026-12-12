@@ -2,7 +2,7 @@
 use crate::{
     layout::Area,
     panel_motion::{Cue, Scene, Shape},
-    panels, scene,
+    panels,
     window::Frame,
 };
 use std::collections::VecDeque;
@@ -25,6 +25,8 @@ use windows::Win32::System::JobObjects::{
 use windows::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent, CREATE_NO_WINDOW};
 
 pub enum Event {
+    /// Transient first breath. Not a completed panel or a cache entry.
+    Preview(u64, Cue),
     Panel(u64, Cue),
     /// Steps done and total while the page's motion is being prepared.
     Progress(u64, u32, u32),
@@ -35,6 +37,11 @@ pub enum Event {
 }
 
 struct Page {
+    book: String,
+    /// Cached scenes can play while NeeView settles. Only native inference
+    /// has to wait for this deadline, including cold model startup.
+    inference_after: Instant,
+    exact: String,
     illustration: bool,
     shaft_bob_aggressive: bool,
     generation: u64,
@@ -51,6 +58,7 @@ struct State {
     revision: u64,
     generation: u64,
     pending: Option<Page>,
+    forget: bool,
     probe: Option<(u64, Arc<Frame>)>,
     /// Includes starting and tearing down the inference process.
     busy: bool,
@@ -65,6 +73,17 @@ struct Control {
 }
 
 impl Control {
+    fn wait_for_inference(&self, page: &Page, revision: u64) -> bool {
+        let mut s = self.state.lock().unwrap();
+        while !s.closed && !s.forget && s.generation == page.generation && s.revision == revision {
+            let remaining = page.inference_after.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return true;
+            }
+            s = self.changed.wait_timeout(s, remaining).unwrap().0;
+        }
+        false
+    }
     fn signal_cancel(&self) {
         unsafe {
             let _ = SetEvent(HANDLE(self.cancel.as_raw_handle()));
@@ -163,13 +182,33 @@ impl Worker {
     /// Nothing is being processed or waiting.
     pub fn idle(&self) -> bool {
         let state = self.control.state.lock().unwrap();
-        !state.busy && state.pending.is_none() && state.probe.is_none()
+        !state.busy && !state.forget && state.pending.is_none() && state.probe.is_none()
     }
 
-    pub fn submit(&self, generation: u64, frame: Arc<Frame>, illustration: bool) {
+    /// Called after invalidation. idle() stays false through the last save
+    /// and until the worker has dropped the decoded (possibly partial) plans.
+    pub fn forget_cache(&self) {
+        let mut state = self.control.state.lock().unwrap();
+        state.forget = true;
+        state.pending = None;
+        state.probe = None;
+        self.control.signal_cancel();
+        self.control.changed.notify_one();
+    }
+
+    #[cfg(test)]
+    fn submit(&self, generation: u64, frame: Arc<Frame>, illustration: bool, exact: &str) {
+        self.submit_page(generation, frame, illustration, exact, "test", Instant::now());
+    }
+
+    pub fn submit_page(&self, generation: u64, frame: Arc<Frame>, illustration: bool, exact: &str,
+                       book: &str, inference_after: Instant) {
         let mut state = self.control.state.lock().unwrap();
         if state.adapter.is_some() && state.generation == generation {
             state.pending = Some(Page {
+                book: book.to_owned(),
+                inference_after,
+                exact: exact.to_owned(),
                 generation, frame, illustration, shaft_bob_aggressive: state.shaft_bob_aggressive,
             });
             self.control.changed.notify_one();
@@ -262,6 +301,7 @@ impl Session {
             .args(head_bob_aggressive.then_some("--head-bob-aggressive"))
             .args(hip_bob_aggressive.then_some("--hip-bob-aggressive"))
             .env("COMICOLORMATE_MOTION_DATA", &home)
+            .env("COMICOLORMATE_PREVIEW", "1")
             .env("PYTHONIOENCODING", "utf-8")
             .current_dir(home)
             .creation_flags(CREATE_NO_WINDOW.0)
@@ -498,22 +538,22 @@ struct Plan {
 fn motion_variant(head: bool, shaft: bool, hip: bool) -> &'static str {
     if hip {
         return match (head, shaft) {
-            (false, false) => "motion-v45-hip",
-            (true, false) => "motion-v45-head-hip",
-            (false, true) => "motion-v45-shaft-hip",
-            (true, true) => "motion-v45-head-shaft-hip",
+            (false, false) => "motion-v49-hip",
+            (true, false) => "motion-v49-head-hip",
+            (false, true) => "motion-v50-shaft-hip",
+            (true, true) => "motion-v50-head-shaft-hip",
         };
     }
     match (head, shaft) {
         (false, false) => "motion-v44",
         (true, false) => "motion-v44-head",
-        (false, true) => "motion-v44-shaft",
-        (true, true) => "motion-v44-head-shaft",
+        (false, true) => "motion-v50-shaft",
+        (true, true) => "motion-v50-head-shaft",
     }
 }
 
-/// Recover only a missing axis. Keep the new panel layout, masks, delay and
-/// lettering. Older plans may contain only FACES if the reader turned early.
+/// Recover only a missing axis. Keep the new layout, masks and timing.
+/// Older plans may contain only FACES if the reader turned early.
 fn recover_axis<'a>(line: &str, hits: &[Hit], panel: Area, previous: impl FnOnce() -> Option<&'a Plan>) -> Option<String> {
     use crate::panel_motion::Kind;
     let [hit] = hits else { return None };
@@ -530,6 +570,7 @@ fn recover_axis<'a>(line: &str, hits: &[Hit], panel: Area, previous: impl FnOnce
     let old_scene = first.scene.as_ref()?;
     let mut fields: Vec<_> = line.split('|').map(str::trim).collect();
     let mut changes = Vec::new();
+    let mut blocked = vec![false; scene.decals.len()];
     let indices = fields.iter().enumerate().filter_map(|(i, s)| s.starts_with("P ").then_some(i));
     for (p, index) in scene.puppets.iter().zip(indices) {
         if !missing(p) {
@@ -561,12 +602,29 @@ fn recover_axis<'a>(line: &str, hits: &[Hit], panel: Area, previous: impl FnOnce
             && (0..i64::from(q.rect.h)).contains(&i64::from(stick.tip.1))
         {
             changes.push((index, format!("{} {a} {b} {c} {d} {}", fields[index], stick.radius)));
+            // A restored axis was not available to the worker when it
+            // selected the final stickers. Exclude only those crossing
+            // its swept bounds, clipped to this puppet in scene coordinates.
+            let length = ((c - a) as f64).hypot((d - b) as f64);
+            let travel = (length * 0.28).min(f64::from(p.scale) * 0.24);
+            let pad = 2 * (i64::from(stick.radius) + 2) + travel.ceil() as i64;
+            let overlaps = |x: u32, w: u32, origin: u32, size: u32, u: i64, v: i64| {
+                let start = i64::from(x) - i64::from(origin);
+                start < (u.max(v) + pad).min(i64::from(size)) && start + i64::from(w) > (u.min(v) - pad).max(0)
+            };
+            for (skip, decal) in blocked.iter_mut().zip(&scene.decals) {
+                let r = decal.rect;
+                *skip |= overlaps(r.x, r.w, p.rect.x, p.rect.w, a, c)
+                    && overlaps(r.y, r.h, p.rect.y, p.rect.h, b, d);
+            }
         }
     }
     if changes.is_empty() { return None; }
     for (index, part) in &changes {
         fields[*index] = part;
     }
+    let mut blocked = blocked.into_iter();
+    fields.retain(|part| !part.starts_with("S ") || !blocked.next().unwrap_or(false));
     Some(fields.join(" | "))
 }
 
@@ -718,9 +776,23 @@ fn ask(
     mode: &str,
     index: usize,
     log: &Path,
+    out: &mpsc::Sender<Event>,
 ) -> Result<Option<(Vec<Hit>, String)>, String> {
     session.request(&page.frame, panel, mode)?;
-    let line = session.reply(control, revision, Duration::from_secs(120))?;
+    let mut line = session.reply(control, revision, Duration::from_secs(120))?;
+    if let Some(preview) = line.strip_prefix("PREVIEW ").filter(|_| mode == "FACES") {
+        if let Ok(hits) = parse_hits(preview, panel) {
+            if let [hit] = hits.as_slice() {
+                if let Some(cue) = Cue::grounded(panel, hit.area, &hit.kind) {
+                    let mut cue = cue.with_scene(hit.scene.clone());
+                    cue.panel_index = index;
+                    let _ = out.send(Event::Preview(page.generation, cue));
+                }
+            }
+        }
+        // Drain the real reply even on cancellation, keeping the pipe aligned.
+        line = session.reply(control, revision, Duration::from_secs(120))?;
+    }
     if line == "CANCELLED" {
         return Ok(None);
     }
@@ -771,7 +843,7 @@ fn scan(
     // Only read the old SQLite record on a miss, at most once across both passes.
     let previous = std::cell::LazyCell::new(previous);
     let request = |session: &mut Session, panel, mode: &str, index| -> Result<Option<(Vec<Hit>, String)>, String> {
-        let Some((hits, line)) = ask(session, control, revision, page, panel, mode, index, log)? else {
+        let Some((hits, line)) = ask(session, control, revision, page, panel, mode, index, log, out)? else {
             return Ok(None);
         };
         if let Some(fixed) = recover_axis(&line, &hits, panel, || previous.as_ref()) {
@@ -889,7 +961,7 @@ fn scan(
         if i == plan.answers.len() {
             let hits = if READ_PANELS && plan.faces[i].is_empty() && plan.finals[i].is_empty() {
                 let Some((hits, line)) =
-                    ask(session, control, revision, page, panel, "PANEL", i, log)?
+                    ask(session, control, revision, page, panel, "PANEL", i, log, out)?
                 else {
                     return Ok(());
                 };
@@ -935,7 +1007,7 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
         // Publish idle only while actually waiting. A pending configuration
         // change must first dispose of the old child and all of its GPU work.
         state.busy = false;
-        while !state.closed && state.revision == revision && state.pending.is_none() && state.probe.is_none() {
+        while !state.closed && !state.forget && state.revision == revision && state.pending.is_none() && state.probe.is_none() {
             state = control.changed.wait(state).unwrap();
         }
         if state.closed {
@@ -945,6 +1017,7 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
         let head_bob_aggressive = state.head_bob_aggressive;
         let hip_bob_aggressive = state.hip_bob_aggressive;
         let changed = revision != state.revision;
+        let forget = std::mem::take(&mut state.forget);
         revision = state.revision;
         let page = state.pending.take();
         let probe = state.probe.take();
@@ -952,7 +1025,9 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
         drop(state);
         if changed {
             session = None;
-            // Plans from another device or motion choice do not apply.
+        }
+        if changed || forget {
+            // No stale RAM replay after a purge. Keep the GPU session warm.
             cache.clear();
         }
         let Some(adapter) = adapter else { continue };
@@ -994,7 +1069,7 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                 return Ok(());
             }
             let variant = motion_variant(head_bob_aggressive, page.shaft_bob_aggressive, hip_bob_aggressive);
-            let key = scene::pixel_key(page.frame.width, page.frame.height, &page.frame.rgb);
+            let key = page.exact.clone();
             if store.is_none() {
                 match crate::store::Store::open(&database) {
                     Ok(opened) => store = Some(opened),
@@ -1062,7 +1137,18 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
             // Show saved scenes before model startup or lettering. A resumed
             // scan only emits newly computed results and progress updates.
             plan.replay(page.generation, &out);
+            if plan.saved_faces || plan.persisted {
+                if let Some(s) = store.as_ref() {
+                    if let Err(e) = s.track_motion(&page.book, &plan.page_key) {
+                        crate::record(&log, &format!("動きの作品情報を保存できません: {e}"));
+                    }
+                }
+            }
             let status = if plan.finished() {
+                Ok(())
+            } else if !control.wait_for_inference(&page, revision) {
+                // The page turned during the CPU-only cache lookup period.
+                // Do not start DirectML, even if this is the first page.
                 Ok(())
             } else {
                 if session.is_none() {
@@ -1087,6 +1173,9 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                 if let Some(s) = store.as_ref() {
                     if s.put_motion(&plan.page_key, variant, plan.encode().as_bytes()).is_ok() {
                         plan.saved_faces = true;
+                        if let Err(e) = s.track_motion(&page.book, &plan.page_key) {
+                            crate::record(&log, &format!("動きの作品情報を保存できません: {e}"));
+                        }
                         crate::record(&log, &format!("動きを途中まで保存 gen={} panels={}", page.generation, plan.panels.len()));
                     }
                 }
@@ -1096,7 +1185,10 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                     Ok(())
                 } else {
                     store.as_ref().ok_or_else(|| "SQLiteを開けません".to_owned())
-                        .and_then(|s| s.put_motion(&plan.page_key, variant, plan.encode().as_bytes()))
+                        .and_then(|s| {
+                            s.put_motion(&plan.page_key, variant, plan.encode().as_bytes())?;
+                            s.track_motion(&page.book, &plan.page_key)
+                        })
                 };
                 match saved {
                     Ok(()) => {
@@ -1115,8 +1207,10 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
             if plan.persisted {
                 cache.retain(|(_, p)| !p.persisted);
             }
-            cache.push_front((variant, plan));
-            cache.truncate(4);
+            if !plan.panels.is_empty() {
+                cache.push_front((variant, plan));
+                cache.truncate(4);
+            }
             status
         })();
         if let Err(error) = result {
@@ -1141,6 +1235,7 @@ fn probe_verdict(reply: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scene;
 
     #[test]
     fn enabling_motion_does_not_start_a_model_until_work_is_requested() {
@@ -1220,6 +1315,10 @@ mod tests {
         let hits = parse_hits(current, panel).unwrap();
         let fixed = recover_axis(current, &hits, panel, || Some(&plan)).unwrap();
         assert_eq!(fixed, current.replace("200 0 |", "200 0 48 42 51 124 6 |"));
+        let mixed = format!("{current} | S shake 45 135 20 24 2 1 c 350 | S hop 98 105 8 4 2 1 c 550");
+        let with_sounds = parse_hits(&mixed, panel).unwrap();
+        let restored = recover_axis(&mixed, &with_sounds, panel, || Some(&plan)).unwrap();
+        assert_eq!(restored, format!("{fixed} | S hop 98 105 8 4 2 1 c 550"));
         let complete = parse_hits(&fixed, panel).unwrap();
         assert!(recover_axis(&fixed, &complete, panel, || panic!("new geometry must win")).is_none());
         assert!(recover_axis(current, &hits, Area { x: 21, ..panel }, || Some(&plan)).is_none());
@@ -1275,6 +1374,63 @@ mod tests {
     }
 
     #[test]
+    fn early_replay_and_clear_across_both_workers() {
+        let dir = std::env::temp_dir().join(format!("comicolormate-clear-{}-{}",
+            std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&dir).unwrap();
+        let frame = Arc::new(Frame { width: 100, height: 80, rgb: vec![0; 100 * 80 * 3] });
+        let key = scene::pixel_key(frame.width, frame.height, &frame.rgb);
+        let path = dir.join("ComiColorMate.sqlite3");
+        let db = crate::store::Store::open(&path).unwrap();
+        let variant = motion_variant(false, false, false);
+        let plan = b"PANELS 0 0 100 80\nF 0 CUE bob 2 3 10 10\nL 0 NONE\nA 0 NONE\n";
+        db.put_motion(&key, variant, plan).unwrap();
+        db.put_motion("other", variant, plan).unwrap();
+        db.track_motion("book:b", "other").unwrap();
+        db.save_setting("test", "keep").unwrap();
+        let colors = crate::jobs::Worker::start(dir.clone(), path, dir.join("test.log")).unwrap();
+        let worker = Worker::new(&dir).unwrap();
+        worker.control.state.lock().unwrap().adapter = Some(7);
+        let wait_idle = |worker: &Worker| {
+            let until = Instant::now() + Duration::from_secs(3);
+            while !worker.idle() {
+                assert!(Instant::now() < until);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let timeout = Duration::from_secs(3);
+        let later = Instant::now() + Duration::from_secs(30);
+        worker.submit_page(0, frame.clone(), false, &key, "book:a", later);
+        assert!(matches!(worker.events.recv_timeout(timeout), Ok(Event::Panel(0, _))));
+        assert!(matches!(worker.events.recv_timeout(timeout), Ok(Event::Complete(0))));
+        worker.invalidate(1);
+        worker.forget_cache();
+        wait_idle(&worker);
+        assert_eq!(colors.clear_cache(Some("book:a".into())).recv_timeout(timeout).unwrap(), Ok(None));
+        assert!(db.motion(&key, variant).unwrap().is_none());
+        assert!(db.motion("other", variant).unwrap().is_some());
+        // A miss must wait, then cancel without trying to load a model.
+        worker.submit_page(1, frame.clone(), false, &key, "book:a", later);
+        assert!(matches!(worker.events.recv_timeout(Duration::from_millis(100)), Err(mpsc::RecvTimeoutError::Timeout)));
+        worker.invalidate(2);
+        wait_idle(&worker);
+        worker.submit(2, frame, false, &key);
+        assert!(matches!(worker.events.recv_timeout(timeout), Ok(Event::Failed(7, Some(2), _))));
+        wait_idle(&worker);
+        assert_eq!(colors.clear_cache(None).recv_timeout(timeout).unwrap(), Ok(None));
+        assert!(db.motion("other", variant).unwrap().is_none());
+        assert_eq!(db.setting("test").unwrap().as_deref(), Some("keep"));
+        drop(worker);
+        drop(colors);
+        drop(db);
+        for _ in 0..40 {
+            if fs::remove_dir_all(&dir).is_ok() { return; }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn partial_cache_replays_before_even_a_failed_model_launch() {
         let dir = std::env::temp_dir().join(format!("comicolormate-replay-{}-{}",
             std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
@@ -1287,7 +1443,7 @@ mod tests {
         // No model pack in this directory. The saved cue must arrive first.
         let worker = Worker::new(&dir).unwrap();
         worker.control.state.lock().unwrap().adapter = Some(7);
-        worker.submit(0, frame, false);
+        worker.submit(0, frame, false, &key);
         let receive = || worker.events.recv_timeout(Duration::from_secs(3)).unwrap();
         assert!(matches!(receive(), Event::Panel(0, cue) if cue.effect.kind() == "bob"));
         assert!(matches!(receive(), Event::Failed(7, Some(0), _)));
@@ -1321,7 +1477,7 @@ mod tests {
                 assert_eq!(worker.control.state.lock().unwrap().revision, revision);
             }
             worker.invalidate(generation);
-            worker.submit(generation, Arc::clone(&frame), false);
+            worker.submit(generation, Arc::clone(&frame), false, &key);
             let receive = || worker.events.recv_timeout(Duration::from_secs(3)).unwrap();
             assert!(matches!(receive(), Event::Panel(g, cue) if g == generation && cue.effect.kind() == expected));
             assert!(matches!(receive(), Event::Complete(g) if g == generation));
@@ -1343,7 +1499,13 @@ mod tests {
         let tags: std::collections::HashSet<_> = variants.iter().map(|&(h, s, p)| motion_variant(h, s, p)).collect();
         assert_eq!(tags.len(), 8);
         assert_eq!(motion_variant(false, false, false), "motion-v44");
-        assert_eq!(motion_variant(true, true, false), "motion-v44-head-shaft");
+        assert_eq!(motion_variant(true, false, false), "motion-v44-head");
+        assert_eq!(motion_variant(false, false, true), "motion-v49-hip");
+        assert_eq!(motion_variant(true, false, true), "motion-v49-head-hip");
+        assert_eq!(motion_variant(false, true, false), "motion-v50-shaft");
+        assert_eq!(motion_variant(true, true, false), "motion-v50-head-shaft");
+        assert_eq!(motion_variant(false, true, true), "motion-v50-shaft-hip");
+        assert_eq!(motion_variant(true, true, true), "motion-v50-head-shaft-hip");
         for &(head, shaft, hip) in &variants {
             let kind = if hip { "hop" } else { "bob" };
             let plan = format!("PANELS 0 0 100 80\nF 0 CUE {kind} 2 3 10 10\nL 0 NONE\nA 0 NONE\n");
@@ -1374,7 +1536,7 @@ mod tests {
             assert_eq!(reopened.setting("hip_bob_aggressive").unwrap().as_deref(), Some(if hip { "1" } else { "0" }));
             let generation = i as u64 + 1;
             worker.invalidate(generation);
-            worker.submit(generation, Arc::clone(&frame), false);
+            worker.submit(generation, Arc::clone(&frame), false, &key);
             let expected = if hip { "hop" } else { "bob" };
             let receive = || worker.events.recv_timeout(Duration::from_secs(3)).unwrap();
             assert!(matches!(receive(), Event::Panel(g, cue) if g == generation && cue.effect.kind() == expected));

@@ -19,6 +19,8 @@ pub struct Job {
     pub generation: u64,
     pub book: String,
     pub frame: Arc<Frame>,
+    /// Pixel hash of the original crop, already computed by the reader.
+    pub exact: String,
     pub scene: scene::Scene,
     /// NeeView's page files on screen and the next ones (see crate::prefetch).
     pub view: Vec<String>,
@@ -49,9 +51,22 @@ pub enum WorkerEvent {
 }
 struct Queue {
     pending: VecDeque<Job>,
+    clear: Option<CacheRequest>,
     /// Runs only when no page on screen is waiting.
     prefetch: VecDeque<Prefetch>,
     closed: bool,
+}
+pub type CacheResponse = Result<Option<String>, String>;
+struct CacheRequest {
+    book: Option<String>,
+    done: mpsc::Sender<CacheResponse>,
+}
+
+/// Use the same original-page decision in the scheduler and the worker.
+/// ColorUNet still needs to learn an eligible cover, even on color pages.
+pub fn needs_color(model: Model, book: &str, info: &scene::Scene, frame: &Frame) -> bool {
+    let mixed = frame.width as f64 / frame.height as f64 >= 1.14 && info.left_color != info.right_color;
+    !info.is_color || mixed || (model == Model::ColorUnet && !book.starts_with("web:") && info.reference_eligible)
 }
 /// Colored pages shown recently, kept decoded so turning back skips the SQLite
 /// read and the JPEG decode. Shared so the reader can skip SETTLE for them.
@@ -97,6 +112,13 @@ impl Recent {
         self.items.retain(|(k, _)| !k.starts_with(prefix));
         self.bytes = self.items.iter().map(|(_, d)| d.len()).sum();
     }
+    fn clear_book(&mut self, book: Option<&str>) {
+        self.items.retain(|(key, _)| {
+            book.is_some_and(|target| key.split_once('\n').and_then(|(_, tail)| tail.rsplit_once('\n'))
+                .is_some_and(|(owner, _)| owner != target))
+        });
+        self.bytes = self.items.iter().map(|(_, d)| d.len()).sum();
+    }
 }
 pub struct Worker {
     generation: Arc<AtomicU64>,
@@ -113,6 +135,7 @@ impl Worker {
         let queue = Arc::new((
             Mutex::new(Queue {
                 pending: VecDeque::new(),
+                clear: None,
                 prefetch: VecDeque::new(),
                 closed: false,
             }),
@@ -147,8 +170,18 @@ impl Worker {
                 loop {
                     let (lock, signal) = &*input;
                     let mut q = lock.lock().unwrap();
-                    while q.pending.is_empty() && q.prefetch.is_empty() && !q.closed {
+                    while q.pending.is_empty() && q.prefetch.is_empty() && q.clear.is_none() && !q.closed {
                         q = signal.wait(q).unwrap();
+                    }
+                    // This runs after the last deferred JPEG write. A page that
+                    // finished just as the menu opened cannot repopulate the DB.
+                    if let Some(clear) = q.clear.take() {
+                        state.store(true, Ordering::Release);
+                        drop(q);
+                        let result = processor.clear_cache(clear.book.as_deref());
+                        state.store(false, Ordering::Release);
+                        let _ = clear.done.send(result);
+                        continue;
                     }
                     if q.closed {
                         break;
@@ -186,8 +219,8 @@ impl Worker {
                         // A finished one-page inference is still useful on return,
                         // but an obsolete full-size image needn't enter the UI queue.
                         drop(image);
-                        processor.store_deferred();
                         state.store(false, Ordering::Release);
+                        processor.store_deferred();
                         continue;
                     }
                     if let Some(reason) = processor.engine.as_ref().and_then(Engine::take_fallback)
@@ -209,8 +242,10 @@ impl Worker {
                     {
                         break;
                     }
-                    processor.store_deferred();
+                    // No more inference for this job. Let motion start while
+                    // this same thread encodes the JPEG and writes SQLite.
                     state.store(false, Ordering::Release);
+                    processor.store_deferred();
                 }
             })
             .map_err(|e| e.to_string())?;
@@ -225,10 +260,22 @@ impl Worker {
             completed: rx,
         })
     }
-    /// Nothing is queued or being processed.
+    /// No queued or in-flight inference. A CPU-only cache write may remain.
     pub fn idle(&self) -> bool {
         let q = self.queue.0.lock().unwrap();
-        q.pending.is_empty() && q.prefetch.is_empty() && !self.running.load(Ordering::Acquire)
+        q.pending.is_empty() && q.prefetch.is_empty() && q.clear.is_none() && !self.running.load(Ordering::Acquire)
+    }
+    pub fn clear_cache(&self, book: Option<String>) -> mpsc::Receiver<CacheResponse> {
+        let (done, rx) = mpsc::channel();
+        let (lock, signal) = &*self.queue;
+        let mut q = lock.lock().unwrap();
+        if q.clear.is_none() && !q.closed {
+            q.clear = Some(CacheRequest { book, done });
+            signal.notify_one();
+        } else {
+            let _ = done.send(Err("キャッシュ処理中です。".into()));
+        }
+        rx
     }
     /// A colored copy of exactly these screen pixels is in memory.
     pub fn remembers(&self, model: Model, book: &str, page: &str) -> bool {
@@ -306,6 +353,18 @@ struct Processor {
     deferred: Option<(String, String, &'static str, Vec<u8>)>,
 }
 impl Processor {
+    fn clear_cache(&mut self, book: Option<&str>) -> CacheResponse {
+        self.store.clear_cache(book)?;
+        self.recent.lock().unwrap().clear_book(book);
+        // Prefetch is temporary, keyed by source file, not by book ID.
+        self.prepared.clear();
+        self.loader = Default::default();
+        if book.is_none() {
+            return Ok(self.store.compact_cache().err());
+        }
+        Ok(None)
+    }
+
     fn open(
         assets: PathBuf,
         db: PathBuf,
@@ -534,7 +593,7 @@ impl Processor {
             ..
         } = job;
         let frame = frame.as_ref();
-        if info.blank || !color_active() {
+        if info.blank || !color_active() || !needs_color(self.selected, book, info, frame) {
             return Ok(None);
         }
         let web = book.starts_with("web:");
@@ -583,7 +642,7 @@ impl Processor {
                 return Err(crate::engine::sana::CANCELLED.into());
             }
         }
-        let mut page = scene::pixel_key(frame.width, frame.height, &frame.rgb);
+        let mut page = job.exact.clone();
         ensure_wanted(&wanted)?;
         if self.selected == Model::Sana {
             page.push_str(&format!("-{}", job.sana.key()));
@@ -748,7 +807,7 @@ mod recent_tests {
             color_epoch: Default::default(),
             prefetch_epoch: Default::default(),
             queue: Arc::new((Mutex::new(Queue {
-                pending: VecDeque::new(), prefetch: VecDeque::new(), closed: false,
+                pending: VecDeque::new(), prefetch: VecDeque::new(), clear: None, closed: false,
             }), Condvar::new())),
             running: Default::default(),
             recent: Default::default(),
@@ -760,7 +819,8 @@ mod recent_tests {
             scene.reference_eligible = cover;
             Job {
                 model: Model::ColorUnet, motion_enabled: false, sana: Default::default(),
-                device: String::new(), generation: 0, book: "book:a".into(), frame, scene,
+                device: String::new(), generation: 0, book: "book:a".into(),
+                exact: scene::pixel_key(frame.width, frame.height, &frame.rgb), frame, scene,
                 view: Vec::new(), upcoming: Vec::new(),
             }
         };
@@ -784,6 +844,34 @@ mod recent_tests {
         assert!(!worker.idle());
         worker.running.store(false, Ordering::Release);
         assert!(worker.idle());
+    }
+
+    #[test]
+    fn fast_original_preserves_mixed_spreads_and_cover_learning() {
+        let frame = Frame { width: 140, height: 100, rgb: vec![127; 140 * 100 * 3] };
+        let mut s = scene::inspect(frame.width, frame.height, &frame.rgb).unwrap();
+        s.is_color = true;
+        s.left_color = true;
+        s.right_color = true;
+        s.reference_eligible = true;
+        assert!(needs_color(Model::ColorUnet, "book:a", &s, &frame));
+        assert!(!needs_color(Model::ColorUnet, "web:a", &s, &frame));
+        assert!(!needs_color(Model::Int8, "book:a", &s, &frame));
+        s.left_color = false;
+        assert!(needs_color(Model::Int8, "book:a", &s, &frame));
+    }
+
+    #[test]
+    fn clear_drops_only_the_selected_books_decoded_images() {
+        let mut recent = Recent::default();
+        for title in ["a", "ab", "a\nb"] {
+            recent.put(Recent::key("m", title, "p"), vec![8; 16]);
+        }
+        recent.clear_book(Some("a"));
+        assert!(recent.get(&Recent::key("m", "a", "p")).is_none());
+        assert_eq!(recent.bytes, 32);
+        recent.clear_book(None);
+        assert_eq!(recent.bytes, 0);
     }
 
     #[test]

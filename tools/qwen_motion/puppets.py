@@ -161,19 +161,33 @@ def _lower_face(xs, ys, fx, fy, sfw, sfh, below=1.):
 
 
 def _grow(seed, allowed, limit):
-    """Pixels of `allowed` 4-connected to `seed`."""
+    """Pixels of allowed within at most limit four-neighbour steps of seed."""
     grown = seed & allowed
+    if limit <= 0 or not grown.any():
+        return grown
+    h, w = grown.shape
+    # One integer for the whole grid. At least one zero bit between rows
+    # keeps horizontal shifts from wrapping into the next scanline.
+    row_bytes = w // 8 + 1
+    stride = 8 * row_bytes
+
+    def pack(mask):
+        rows = np.packbits(mask, axis=1, bitorder="little")
+        if rows.shape[1] < row_bytes:
+            padded = np.zeros((h, row_bytes), np.uint8)
+            padded[:, :-1] = rows
+            rows = padded
+        return int.from_bytes(rows.tobytes(), "little")
+
+    mask = pack(np.broadcast_to(allowed, grown.shape))
+    bits = pack(grown)
     for _ in range(limit):
-        step = grown.copy()
-        step[1:] |= grown[:-1]
-        step[:-1] |= grown[1:]
-        step[:, 1:] |= grown[:, :-1]
-        step[:, :-1] |= grown[:, 1:]
-        step &= allowed
-        if (step == grown).all():
+        step = (bits | bits << 1 | bits >> 1 | bits << stride | bits >> stride) & mask
+        if step == bits:
             break
-        grown = step
-    return grown
+        bits = step
+    rows = np.frombuffer(bits.to_bytes(h * row_bytes, "little"), np.uint8).reshape(h, row_bytes)
+    return np.unpackbits(rows, axis=1, count=w, bitorder="little").view(np.bool_)
 
 
 def mouth_object(image, face, *, sample_width=96):
@@ -319,12 +333,14 @@ def mouth_mass(image, face, **options):
 MASS_READINGS = ("tone", "two-tone", "mosaic")
 
 
-def mouth_mass_detail(image, face, *, sample_width=160, readings=MASS_READINGS, strict=False, blocks=True):
+def mouth_mass_detail(image, face, *, sample_width=160, readings=MASS_READINGS, strict=False, blocks=True,
+                      strict_tone=False):
     """A filled region held at the lips and reaching away from the face, without
     an outline: a bar seen end-on in solid ink, a toned object with hatching
     or highlights on it, or a blur over one ("tone"); a base tone crossed by
     stripes or thick marker bands ("two-tone"); or a mosaic ("mosaic").
     Only the given `readings` run. `strict` asks for a longer, fuller bar.
+    `strict_tone` applies that requirement only to the single-tone pass.
     `blocks=False` accepts a mosaic without checking its block edges.
     Return ((lip x/y, far end x/y, radius) in panel pixels, reading) or
     (None, None)."""
@@ -360,9 +376,9 @@ def mouth_mass_detail(image, face, *, sample_width=160, readings=MASS_READINGS, 
     below_eyes = (ys >= fy + .62 * sfh) & (np.hypot(xs - cx, ys - (fy + .8 * sfh)) <= 1.3 * sfw)
     limit = 2 * (w + h)
 
-    def found(similar, seed, parts=()):
+    def found(similar, seed, parts=(), *, require_strict=strict):
         grown = _close(_grow(seed, similar & below_eyes, limit), 2)
-        prop = _held_shape(grown, seed, xs, ys, edge, cx, cy, sfw, strict=strict)
+        prop = _held_shape(grown, seed, xs, ys, edge, cx, cy, sfw, strict=require_strict)
         if prop is None:
             return None
         lx, ly, tx, ty, radius = prop
@@ -391,7 +407,7 @@ def mouth_mass_detail(image, face, *, sample_width=160, readings=MASS_READINGS, 
     # One tone: solid ink, a flat tone, a blur.
     for tone in (tones if "tone" in readings else ()):
         similar = similar_to(tone)
-        prop = found(similar, candidates & similar)
+        prop = found(similar, candidates & similar, require_strict=strict or strict_tone)
         if prop is not None:
             return prop, "tone"
     # Two tones: a base crossed by stripes or a few thick marker bands. The
@@ -562,22 +578,33 @@ def _locate_shaft(image, face, allow_wide, ice_bar, sample_width, *, clipped=Fal
     min_length = max(12, .16 * fw) if clipped else max(16, .43 * fw)
     min_radius = max(1.5, .015 * fw)
     max_radius = max(3., (.19 if allow_wide else .065) * fw)
+    dx, dy = x - mx, y - my
     for angle in np.deg2rad(np.arange(0, 180, 1.5)):
         ux, uy = np.cos(angle), np.sin(angle)
         vx, vy = -uy, ux
-        distance = (x - mx) * vx + (y - my) * vy
+        distance = dx * vx + dy * vy
         reach = int(np.ceil(abs(vx) * .37 * fw + abs(vy) * .19 * fh + max_radius + 1))
         alignment = nx * vx + ny * vy
         valid = (abs(distance) <= reach) & (abs(alignment) > .87)
-        bins = np.rint(distance[valid]).astype(int) + reach
-        pos = np.bincount(bins[alignment[valid] > 0], minlength=2 * reach + 1)
-        neg = np.bincount(bins[alignment[valid] < 0], minlength=2 * reach + 1)
+        indices, = np.nonzero(valid)
+        bins = np.rint(distance[indices]).astype(int) + reach
+        positive = alignment[indices] > 0
+        pos = np.bincount(bins[positive], minlength=2 * reach + 1)
+        neg = np.bincount(bins[~positive], minlength=2 * reach + 1)
         # One pixel of tolerance absorbs antialiasing and angular quantization.
         p, n = np.convolve(pos, [1, 1, 1], "same"), np.convolve(neg, [1, 1, 1], "same")
-        a, b = np.where(np.minimum(p[:, None], n[None, :]) >= .74 * min_length)
+        # Filter each axis before the Cartesian product. Keep the same row-major
+        # order, including ties, as the full minimum(p, n) matrix.
+        pa, = np.nonzero((p >= .74 * min_length) & (pos > 0))
+        nb, = np.nonzero((n >= .74 * min_length) & (neg > 0))
+        if not pa.size or not nb.size:
+            continue
+        gap = np.abs(nb[None, :] - pa[:, None])
+        ia, ib = np.nonzero((gap >= 2 * min_radius) & (gap <= 2 * max_radius))
+        if not ia.size:
+            continue
+        a, b = pa[ia], nb[ib]
         radius = abs(b - a) * .5
-        keep = (radius >= min_radius) & (radius <= max_radius) & (pos[a] > 0) & (neg[b] > 0)
-        a, b, radius = a[keep], b[keep], radius[keep]
         rank = np.minimum(p[a], n[b]) + .5 * np.minimum(pos[a], neg[b])
         for i in np.argsort(rank)[-4:]:
             hypotheses.append((rank[i], ux, uy, vx, vy, (a[i] + b[i]) * .5 - reach,
@@ -679,6 +706,10 @@ def head_from_body(body):
     return cx - side / 2, y0, cx + side / 2, y0 + side
 
 
+def large_body(body, width, height):
+    return (body[2] - body[0]) * (body[3] - body[1]) >= .45 * width * height
+
+
 def characters(faces, bodies, width, height, face_score=.35, body_score=.5, limit=10):
     """Pair faces with bodies; bodies without a face get an estimated head.
     Boxes are (x0, y0, x1, y1) in panel pixels. Returns reading-ordered
@@ -709,7 +740,7 @@ def characters(faces, bodies, width, height, face_score=.35, body_score=.5, limi
         char = {"face": head_from_body(body), "body": body, "seen": False}
         # A figure filling most of the reading area (a full-page illustration) is
         # judged as a whole: when its head is missing, only its lower part moves.
-        char["lower"] = (body[2] - body[0]) * (body[3] - body[1]) >= .45 * width * height
+        char["lower"] = large_body(body, width, height)
         chars.append(char)
     chars.sort(key=lambda c: (round(c["face"][1] / max(1, .25 * height)), -c["face"][0]))
     return chars[:limit]
@@ -827,59 +858,190 @@ def _supported_axis(mask, mid, direction, radius, *, joined=False):
     return None
 
 
-def _contact_point(image, faces, bodies, *, sample_width=192):
-    """Find a visible link between two broad supports in one panel.
-
-    Return the face-side endpoint and the direction away from the face. The
-    face determines the sign only; a box or an offset face is not an axis.
-    """
-    if len(faces) != 1 or len(bodies) != 1:
-        return None
-    score, (x0, y0, x1, y1) = bodies[0]
-    fs, (l, t, r, b) = faces[0]
+def _panel_links(image, sample_width):
+    """Read the outline once per panel, even if several people share a box."""
     w, h = image.size
-    face = np.array([(l + r) / 2, (t + b) / 2])
-    if (score < .5 or fs < .35 or (x1 - x0) * (y1 - y0) < .45 * w * h
-            or not (x0 <= face[0] < x1 and y0 <= face[1] < y1)):
-        return None
     scale = min(1., sample_width / max(w, h))
     size = (round(w * scale), round(h * scale))
     if min(size) < 12:
-        return None
+        return
     lum = np.asarray(image.resize(size, Image.Resampling.BOX).convert("L"), np.int16)
     background = int(np.bincount(lum.ravel()).argmax())
     outline = _close(abs(lum - background) > 20, 1)
     factors = np.array([w, h]) / size
-    best = None
     for candidate in _straight_runs(outline):
         fit = _supported_axis(outline, *candidate, joined=True)
         if fit is None:
             continue
         quality, start, end, _ = fit
-        start, end = (start + .5) * factors - .5, (end + .5) * factors - .5
-        if np.linalg.norm(start - face) < np.linalg.norm(end - face):
-            start, end = end, start
-        length = np.linalg.norm(end - start)
-        axis = (end - start) / length
-        # Keep both the link and the receiving shoulder clear of the face.
-        beyond = (face - end) @ axis
-        extent = abs(axis) @ [(r - l) / 2, (b - t) / 2]
-        if beyond < extent + length or beyond < .65 * np.linalg.norm(face - end):
+        yield quality, (start + .5) * factors - .5, (end + .5) * factors - .5
+
+
+def _contact_point(image, faces, bodies, *, sample_width=192, links=None):
+    """Match one detected body to a link. A face only determines direction."""
+    if not bodies or bodies[0][0] < .5:
+        return None
+    x0, y0, x1, y1 = bodies[0][1]
+    if links is None:
+        links = _panel_links(image, sample_width)
+    best = None
+    for quality, a, b in links:
+        mid = (a + b) / 2
+        if not (x0 <= mid[0] < x1 and y0 <= mid[1] < y1):
             continue
-        if best is None or quality > best[0]:
-            best = quality, (*map(int, np.rint(end)), tuple(-axis))
+        length = np.linalg.norm(b - a)
+        if length < 1:
+            continue
+        for score, (l, t, r, bottom) in faces:
+            face = np.array([(l + r) / 2, (t + bottom) / 2])
+            if score < .35 or not (x0 <= face[0] < x1 and y0 <= face[1] < y1):
+                continue
+            start, end = (a, b) if (face - mid) @ (b - a) >= 0 else (b, a)
+            axis = (end - start) / length
+            beyond = (face - end) @ axis
+            extent = abs(axis) @ [(r - l) / 2, (bottom - t) / 2]
+            distance = np.linalg.norm(face - end)
+            if beyond < extent + length or beyond < .65 * distance:
+                continue
+            rank = (quality, -distance)
+            if best is None or rank > best[0]:
+                best = rank, (*map(int, np.rint(end)), tuple(-axis))
     return best[1] if best else None
 
 
-def _joined_assembly(image, faces, bodies, silhouette):
-    contact = _contact_point(image, faces, bodies)
+def _joined_assembly(image, faces, bodies, silhouette, *, links=None, sample_width=192):
+    contact = _contact_point(image, faces, bodies, links=links)
     if contact is None:
         return None
-    return next(_assemblies(image, bodies[0][1], silhouette, 192, True, contact=contact), None)
+    return next(_assemblies(image, bodies[0][1], silhouette, sample_width, True, contact=contact), None)
+
+
+def body_axis(image, body, silhouette, *, contours, colour, retry=False):
+    """Use the same evidence for a detected body whether its face is visible or not."""
+    if contours:
+        assembly = lower_shaft(image, body, silhouette, with_support=True, retry=retry)
+        if assembly:
+            return assembly
+    if colour:
+        prop = colour_strip_axis(image, body, silhouette)
+        if prop:
+            return prop, None
+    return None
+
+
+def assign_joins(image, chars, faces, bodies, silhouette, check, *, allow_joins=True,
+                 contours=False, colour=False, occupied=()):
+    """Reuse face/body matches and segmentation. Never use an estimated body."""
+    detected = {tuple(b): score for score, b in bodies if score >= .5}
+    scores = {tuple(f): score for score, f in faces if score >= .35}
+    groups = {}
+    for char in chars:
+        if not char.get("seen"):
+            continue
+        box, face = tuple(char["body"]), tuple(char["face"])
+        if box in detected and face in scores:
+            groups.setdefault(box, []).append(char)
+    if not groups:
+        return
+    check()
+    # A single shared scan. Give wide and tall panels more
+    # samples along their long edge so adjacent figures remain distinguishable.
+    size = 192
+    if len(groups) > 1:
+        size = min(512, max(256, int(192 * np.sqrt(max(image.size) / min(image.size)))))
+    # Shaft-only mode keeps the open-ended contour search, never the
+    # additional two-support motion enabled by the separate hip option.
+    links = tuple(_panel_links(image, size)) if allow_joins else ()
+    # Keep the mask grid budget bounded even in a crowd. No new model passes.
+    grid = min(192, int(384 / np.sqrt(len(groups))))
+    claimed = []
+    unmatched = []
+    # Lettering never masks these priority motions. Fit the compact grid
+    # once for both FACES and FINAL and discard the full-size work arrays.
+    no_guard = np.broadcast_to(np.float32(0), silhouette.shape)
+
+    def place(char, motion, *, joined):
+        axis, support = motion
+        ax, ay, bx, by, radius = axis
+        cx, cy = (ax + bx) / 2, (ay + by) / 2
+        if any(np.hypot(cx - x, cy - y) <= max(radius, r) for x, y, r in claimed):
+            return
+        fit = _joined_body_rig if joined else lower_body_rig
+        pair = fit(char["body"], *image.size, silhouette, no_guard, axis, support)
+        if not pair:
+            return
+        if not joined and any(overlaps_motion((x, y, r-x, b-y), pair, axis) for x, y, r, b in scores):
+            return
+        char["joined" if joined else "independent"] = (pair, axis)
+        claimed.append((cx, cy, radius))
+
+    for body, group in groups.items():
+        check()
+        own = [(scores[tuple(c["face"])], c["face"]) for c in group]
+        match = links and _joined_assembly(image, own, [(detected[body], body)], silhouette,
+                                           links=links, sample_width=grid)
+        if match:
+            place(group[0], match, joined=True)
+        elif contours or (colour and large_body(body, *image.size)):
+            unmatched.append(group[0])
+
+    # A face should not disable an independent motion that was available
+    # before it entered the crop. Keep confirmed joins and existing props.
+    for ax, ay, bx, by, radius in occupied:
+        claimed.append(((ax + bx) / 2, (ay + by) / 2, radius))
+
+    def area(char):
+        x, y, r, b = char["body"]
+        return (r - x) * (b - y)
+
+    # Bound additional contour work in crowded panels. No unanchored sway
+    # on a normal portrait when neither detector has found anything.
+    for char in sorted(unmatched, key=area, reverse=True)[:2]:
+        check()
+        body = char["body"]
+        large = large_body(body, *image.size)
+        motion = body_axis(image, body, silhouette, contours=contours, colour=colour and large,
+                           retry=not colour and not large and len(unmatched) == 1)
+        if motion:
+            place(char, motion, joined=False)
 
 
 def _joined_body_rig(body, width, height, silhouette, protect, shaft, support):
     return _lower_body_rig(body, width, height, silhouette, protect, shaft, support, tip_fade=False)
+
+
+def overlaps_motion(rect, fitted, axis):
+    """Check face or final sticker bounds against the full moving area."""
+    box, weights, _, _, scale = fitted
+    if not _overlap(rect, box):
+        return False
+    x, y, w, h = rect
+    left, top, width, height = box
+    rows, cols = weights.shape
+    # SceneRender interpolates the weights and softens them over twice the
+    # travel distance. The destination can extend one more travel distance.
+    pad = max(CELL, int(np.ceil(max(width / cols, height / rows))))
+    if axis is not None:
+        ax, ay, bx, by, radius = axis
+        length = np.hypot(bx - ax, by - ay)
+        travel = min(.24 * scale, .28 * length)
+        pad += int(np.ceil(2 * travel))
+        # Trace the destination back along the actual shift. Padding both
+        # axes equally here would discard lettering off to the side.
+        dx = round(travel * (bx - ax) / max(1., length))
+        dy = round(travel * (by - ay) / max(1., length))
+        # The renderer also covers the link itself, even over zero weights.
+        margin = 2 * (radius + 2)
+        if _overlap(rect, (min(ax, bx) - margin, min(ay, by) - margin,
+                           abs(ax - bx) + 2 * margin, abs(ay - by) + 2 * margin)):
+            return True
+        x, y = x - max(0, dx), y - max(0, dy)
+        w, h = w + abs(dx), h + abs(dy)
+    # Detached objects may use a downsampled grid. Map the panel bounds
+    # to actual cells, rounding fractional detector coordinates outwards.
+    ys = slice(max(0, int((y - top - pad) * rows / height)), int(np.ceil((y + h - top + pad) * rows / height)))
+    xs = slice(max(0, int((x - left - pad) * cols / width)), int(np.ceil((x + w - left + pad) * cols / width)))
+    return bool(weights[ys, xs].any())
 
 
 def lower_shaft(image, body, silhouette=None, *, sample_width=192, with_support=False, retry=False):
@@ -1255,7 +1417,8 @@ def _lower_body_rig(body, width, height, silhouette, protect, shaft, support, *,
     if head.max() < .2:
         return None  # Lettering or the panel border covers the figure.
     pool = lambda a: np.round(a.reshape(h // CELL, CELL, w // CELL, CELL).mean(axis=(1, 3)) * 255).astype(np.uint8)
-    return (x0, y0, w, h), pool(head), pool(np.zeros_like(head)), pivot, scale
+    pooled = pool(head)
+    return (x0, y0, w, h), pooled, np.zeros_like(pooled), pivot, scale
 
 
 def separate_panel_axis(image, chars, silhouette, *, retry_bodies=()):
@@ -1349,13 +1512,16 @@ def axis_area_clear(axis, rigs, protect):
     x, y, w, h = axis[1]
     if protect[y:y+h, x:x+w].max() >= .2:
         return False
-    for _, (l, t, rw, rh), head, body, _, _, *extra in rigs:
+    for rig in rigs:
+        _, (l, t, rw, rh), head, body, _, _, *extra = rig
         a, b = max(x, l), max(y, t)
         c, d = min(x + w, l + rw), min(y + h, t + rh)
         if a >= c or b >= d:
             continue
-        if extra and extra[0] is not None:
-            return False  # Other moving props have a swept region as well.
+        # A face can have a panel-sized body box even though its own prop
+        # moves only near the head. Check the path, not just the boxes.
+        if extra and extra[0] is not None and overlaps_motion(axis[1], rig[1:6], extra[0]):
+            return False
         rows = slice(max(0, (b - t) // CELL - 1), (d - t + CELL - 1) // CELL + 1)
         cols = slice(max(0, (a - l) // CELL - 1), (c - l + CELL - 1) // CELL + 1)
         if head[rows, cols].any() or body[rows, cols].any():
@@ -1484,15 +1650,19 @@ def protection(instances, panel, size):
     (score, (x, y, w, h), mask) instances."""
     px, py = panel[:2]
     width, height = size
-    out = np.zeros((height, width), np.float32)
+    out = None
     for _, (x, y, w, h), mask in instances:
         ax0, ay0 = max(x, px), max(y, py)
         ax1, ay1 = min(x + w, px + width), min(y + h, py + height)
         if ax1 <= ax0 or ay1 <= ay0:
             continue
+        if out is None:
+            out = np.zeros((height, width), np.float32)
         sub = mask[ay0 - y:ay1 - y, ax0 - x:ax1 - x]
         region = out[ay0 - py:ay1 - py, ax0 - px:ax1 - px]
         np.maximum(region, sub, out=region)
+    if out is None:
+        return np.zeros((height, width), np.float32)
     return np.clip(blur(out, 4) * 3, 0, 1)
 
 
@@ -1563,7 +1733,8 @@ def outside_bubbles(sounds, bubbles):
     """Onomatopoeia whose center is not inside a speech balloon; '!' and
     lettering inside balloons belong to the dialogue."""
     kept = []
-    for score, (x, y, w, h), mask in sounds:
+    for sound in sounds:
+        x, y, w, h = sound[1]
         cx, cy = round(x + w / 2), round(y + h / 2)
         inside = False
         for _, (bx, by, bw, bh), bmask in bubbles:
@@ -1571,7 +1742,7 @@ def outside_bubbles(sounds, bubbles):
                 inside = True
                 break
         if not inside:
-            kept.append((score, (x, y, w, h), mask))
+            kept.append(sound)
     return kept
 
 

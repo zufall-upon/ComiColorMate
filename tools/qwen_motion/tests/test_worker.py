@@ -62,7 +62,9 @@ class ShaftOption(unittest.TestCase):
 
 
 class HipOption(unittest.TestCase):
-    def test_switch_is_independent_and_lettering_still_blocks_the_join(self):
+    def _panel_replies(self, *, hip, head=False, protected=False, connected=True,
+                       layout=None, modes=("PAGE",), count=1, duplicate_face=False, body_only=False,
+                       blocks=None, body_score=.9, previews=None):
         import worker
         import puppets
         from types import SimpleNamespace
@@ -71,62 +73,323 @@ class HipOption(unittest.TestCase):
         w, h = 420, 360
         y, x = np.ogrid[:h, :w]
         across, along = abs(y - 180), abs(x - 210)
-        shape = (((along >= 32) & (along <= 165) & (across <= 76))
-                 | ((along < 32) & (across <= 10)))
+        shape = (along >= 32) & (along <= 165) & (across <= 76)
+        if connected:
+            shape |= (along < 32) & (across <= 10)
+        shape = np.tile(shape, (1, count))
+        w *= count
         image = Image.fromarray(np.where(shape, 152, 255).astype(np.uint8)).convert("RGB")
-        page = Image.new("RGB", (570, 495), "white")
+        if blocks:
+            # Same pixels and same detector box whether the upper square
+            # is reported as a face or not. Lower shape has one open end.
+            rgb = np.full((h, w, 3), 255, np.uint8)
+            rgb[32:76, 185:235] = 100
+            if blocks == "detached":
+                rgb[200:270, 158:260] = 140
+                rgb[270:345, 200:220] = 140
+            else:
+                rgb[160:285, 140:280] = (65, 100, 185) if blocks == "colour" else 140
+                rgb[285:360 if blocks == "colour" else 346, 200:220] = (230, 155, 65) if blocks == "colour" else 140
+            shape = rgb[:, :, 0] < 255
+            if blocks == "detached":
+                shape[100:] = False
+            image = Image.fromarray(rgb)
+        page = Image.new("RGB", (w + 150, 495), "white")
         px, py = 79, 63
         page.paste(image, (px, py))
         panel = f"{px} {py} {w} {h}"
         with TemporaryDirectory() as tmp:
             home = Path(tmp)
-            for name in ("rtdetr/model.onnx", "animeseg/isnetis.onnx"):
+            models = ["rtdetr/model.onnx", "animeseg/isnetis.onnx"]
+            if blocks:
+                models.append("wd-tagger/model.onnx")
+            if layout is not None:
+                models.append("koharu-layout/koharu-layout-highres.onnx")
+            for name in models:
                 path = home / name
                 path.parent.mkdir(exist_ok=True)
                 path.touch()
-            for head in (False, True):
+            inference = Mock()
+            inference.LayoutDetector.TEXT, inference.LayoutDetector.SOUND, inference.LayoutDetector.BUBBLE = range(3)
+            starts = range(px, px + w, 420)
+            faces = [(.9, (x + 329, py + 162, x + 365, py + 198)) for x in starts]
+            if blocks:
+                faces = [(.9, (px+190.5, py+34.5, px+230.5, py+74.5))]
+                inference.Tagger.return_value.scores.return_value = [{"smile": .99}]
+            if duplicate_face:
+                faces.append((.8, (px + 327, py + 160, px + 363, py + 196)))
+            inference.PeopleDetector.return_value.detect.return_value = {
+                "frame": [(.9, (px, py, px + w, py + h))],
+                "body": [(body_score, (x, py, x + 420, py + h)) for x in starts],
+                "face": [] if body_only else faces,
+                "text": [(.9, (px + 195, py + 165, px + 225, py + 195))] if protected else [],
+            }
+            inference.Segmenter.return_value.segment.return_value = shape.astype(np.float32)
+            dxgi = Mock()
+            dxgi.find_adapter.return_value = (0, "test")
+            replies = []
+            argv = ["worker.py", "--luid", "0"]
+            if head:
+                argv.append("--head-bob-aggressive")
+            if hip:
+                argv.append("--hip-bob-aggressive")
+            wire = BytesIO(b"".join(f"{mode} {page.width} {page.height}\n".encode() + page.tobytes()
+                                    + f"FACES {panel}\nFINAL {panel}\n".encode() for mode in modes))
+            with (patch.dict(sys.modules, {"inference": inference, "dxgi": dxgi}),
+                  patch.object(sys, "argv", argv),
+                  patch.object(sys, "stdin", SimpleNamespace(buffer=wire)),
+                  patch.object(worker, "HOME", home),
+                  patch.object(worker, "HEAD_BOB_AGGRESSIVE", False),
+                  patch.object(worker, "configure_dlls"),
+                  patch.object(worker, "log"),
+                  patch.object(worker, "respond", replies.append),
+                  patch.object(worker, "Letters") as letters,
+                  patch.object(puppets, "assign_joins", wraps=puppets.assign_joins) as search):
+                # Layout arrives after FACES, without starting any background thread.
+                if layout is not None:
+                    letters.return_value.ready.side_effect = [None, layout(px, py)] * len(modes)
+                worker.main()
+            self.assertEqual(search.call_count, sum(hip or mode == "PAGE_SHAFT" for mode in modes))
+            inference.PeopleDetector.assert_called_once()
+            self.assertEqual(inference.Segmenter.return_value.segment.call_count, len(modes))
+            self.assertEqual(replies[0], "READY")
+            if previews is not None:
+                previews.extend(r for r in replies if r.startswith("PREVIEW "))
+                replies = [r for r in replies if not r.startswith("PREVIEW ")]
+            self.assertEqual(replies[1::3], ["PAGE " + panel] * len(modes))
+            self.assertEqual(len(replies), 1 + 3 * len(modes))
+            return list(zip(replies[2::3], replies[3::3]))
+
+    def test_preview_does_not_change_the_full_replies_or_repeat_segmentation(self):
+        import os
+        args = dict(hip=False, blocks="detached", modes=("PAGE", "PAGE"))
+        before = self._panel_replies(**args)
+        previews = []
+        with patch.dict(os.environ, {"COMICOLORMATE_PREVIEW": "1"}):
+            after = self._panel_replies(**args, previews=previews)
+            self._panel_replies(hip=False, body_only=True, previews=previews)
+        self.assertEqual(len(previews), 2)
+        self.assertTrue(all(p.startswith("PREVIEW SCENE ") and "P calm " in p for p in previews))
+        self.assertEqual(before, after)
+
+    def test_multiple_figures_share_a_scan_and_keep_their_expressions(self):
+        for count in (2, 3, 4):
+            for hip in (True, False):
+                with self.subTest(count=count, hip=hip):
+                    [(first, final)] = self._panel_replies(hip=hip, count=count)
+                    self.assertEqual(first.count("| P calm "), count)
+                    self.assertEqual(first.count("| P ice_bar "), count if hip else 0)
+                    self.assertEqual(final, "NONE")
+
+    def test_duplicate_face_cannot_move_the_same_region_twice(self):
+        [(first, _)] = self._panel_replies(hip=True, duplicate_face=True)
+        self.assertEqual(first.count("| P ice_bar "), 1)
+
+    def test_face_detection_preserves_independent_body_motion(self):
+        def layout(px, py):
+            return {0: [], 1: [(.98, (px+200, py+295, 24, 24), np.ones((24, 24), bool))], 2: []}
+
+        def body(line):
+            header, *parts = (p.split() for p in line.split("|"))
+            selected = [p for p in parts if p[:2] == ["P", "ice_bar"]]
+            self.assertEqual(len(selected), 1)
+            p = selected[0]
+            self.assertEqual(len(p), 19)
+            return (int(header[1])+int(p[2]), int(header[2])+int(p[3]), p[4:13], p[14:])
+
+        for blocks, mode in (("colour", "PAGE"), ("grey", "PAGE_SHAFT"), ("colour", "PAGE_SHAFT")):
+            with self.subTest(blocks=blocks, mode=mode):
+                args = dict(blocks=blocks, modes=(mode,), layout=layout)
+                [(reference, _)] = self._panel_replies(hip=True, body_only=True, **args)
+                expected = body(reference)
                 for hip in (False, True):
-                    for protected in (False, True):
-                        with self.subTest(head=head, hip=hip, protected=protected):
-                            inference = Mock()
-                            inference.PeopleDetector.return_value.detect.return_value = {
-                                "frame": [(.9, (px, py, px + w, py + h))],
-                                "body": [(.9, (px, py, px + w, py + h))],
-                                "face": [(.9, (px + 329, py + 162, px + 365, py + 198))],
-                                "text": [(.9, (px + 195, py + 165, px + 225, py + 195))] if protected else [],
-                            }
-                            inference.Segmenter.return_value.segment.return_value = shape.astype(np.float32)
-                            dxgi = Mock()
-                            dxgi.find_adapter.return_value = (0, "test")
-                            replies = []
-                            argv = ["worker.py", "--luid", "0"]
-                            if head:
-                                argv.append("--head-bob-aggressive")
-                            if hip:
-                                argv.append("--hip-bob-aggressive")
-                            requests = []
-                            for mode in ("PAGE", "PAGE_SHAFT", "PAGE"):
-                                requests.append(f"{mode} 570 495\n".encode() + page.tobytes()
-                                                + f"FACES {panel}\nFINAL {panel}\n".encode())
-                            wire = BytesIO(b"".join(requests))
-                            with (patch.dict(sys.modules, {"inference": inference, "dxgi": dxgi}),
-                                  patch.object(sys, "argv", argv),
-                                  patch.object(sys, "stdin", SimpleNamespace(buffer=wire)),
-                                  patch.object(worker, "HOME", home),
-                                  patch.object(worker, "HEAD_BOB_AGGRESSIVE", False),
-                                  patch.object(worker, "configure_dlls"),
-                                  patch.object(worker, "log"),
-                                  patch.object(worker, "respond", replies.append),
-                                  patch.object(puppets, "_joined_assembly", wraps=puppets._joined_assembly) as search):
-                                worker.main()
-                            self.assertEqual(search.call_count, 3 if hip else 0)
-                            inference.PeopleDetector.assert_called_once()
-                            self.assertEqual(replies[0], "READY")
-                            for start in (1, 4, 7):
-                                self.assertEqual(replies[start], "PAGE " + panel)
-                                kinds = [part.strip().split()[1] for part in replies[start + 1].split("|")[1:]]
-                                self.assertEqual(kinds, ["calm", "ice_bar"] if hip and not protected else ["calm"])
-                                self.assertEqual(replies[start + 2], "NONE")
+                    [(first, final)] = self._panel_replies(hip=hip, **args)
+                    for plan in (first, final):
+                        self.assertIn("| P happy ", plan)
+                        if hip or mode == "PAGE_SHAFT":
+                            self.assertEqual(body(plan), expected)
+                            self.assertNotIn("| S ", plan)
+                        else:
+                            self.assertNotIn("| P ice_bar ", plan)
+                            self.assertIn("| S ", final)
+                for options in (dict(hip=False, body_score=.4), dict(hip=True, body_score=.4)):
+                    [(first, _)] = self._panel_replies(**options, **args)
+                    self.assertIn("| P happy ", first)
+                    self.assertNotIn("| P ice_bar ", first)
+
+    def test_shaft_only_keeps_axis_and_distant_lettering_across_switches(self):
+        import puppets
+
+        def layout(px, py):
+            def glyph(x, y):
+                return .98, (px+x, py+y, 24, 24), np.ones((24, 24), bool)
+            return {0: [glyph(200, 263)], 1: [glyph(200, 295), glyph(20, 25)], 2: [glyph(200, 320)]}
+
+        def axes(line):
+            return [p.split()[4:] for p in line.split("|")
+                    if p.strip().startswith("P ice_bar ") and len(p.split()) == 19]
+
+        for blocks, body_only in (("grey", False), ("grey", True), ("detached", False)):
+            with self.subTest(blocks=blocks, body_only=body_only), patch.object(
+                    puppets, "_panel_links", wraps=puppets._panel_links) as links:
+                off, on, again = self._panel_replies(hip=False, head=True, blocks=blocks,
+                    body_only=body_only, layout=layout, modes=("PAGE", "PAGE_SHAFT", "PAGE"))
+                links.assert_not_called()
+                self.assertEqual(off, again)
+                self.assertEqual(axes(off[0]), [])
+                self.assertEqual(off[1].count("| S "), 2)
+                self.assertEqual(len(axes(on[0])), 1)
+                self.assertEqual(axes(on[0]), axes(on[1]))
+                self.assertEqual(on[1].count("| S "), 1)
+                if not body_only:
+                    self.assertIn("| P happy ", on[1])
+
+    def test_detached_axis_checks_the_other_path_inside_a_shared_box(self):
+        import worker
+        for tip, expected in (((225, 75), 1), ((205, 300), 0)):
+            with patch.object(worker, "face_action", return_value=("sip", (210, 53, *tip, 3))):
+                [(first, _)] = self._panel_replies(hip=False, blocks="detached", modes=("PAGE_SHAFT",))
+                self.assertIn("| P sip ", first)
+                self.assertEqual(first.count("| P ice_bar "), expected)
+
+    def test_decals_check_scaled_cells_on_large_detached_axis(self):
+        import puppets
+        mask = np.zeros((100, 240), np.uint8)
+        mask[50, 200] = 255
+        fitted = ((10, 20, 1920, 800), mask, np.zeros_like(mask), (0, 0), 100)
+        axis = (1510, 420, 1570, 420, 6)
+        self.assertTrue(puppets.overlaps_motion((1610, 420, 20, 20), fitted, axis))
+        self.assertFalse(puppets.overlaps_motion((810, 220, 20, 20), fitted, axis))
+
+    def test_independent_motion_requires_a_clear_region_and_a_real_body(self):
+        import puppets
+        image = Image.new("RGB", (420, 360), "white")
+        silhouette = np.ones((360, 420), np.float32)
+        bodies = [(.9, (0, 0, 420, 360))]
+        face = (.9, (185.1, 32., 235.1, 76.))
+        other = (.8, (195.5, 272., 225.5, 308.))
+        axis = (210, 282, 210, 345, 10)
+        for people, boxes, occupied, expected in (
+                ([face], bodies, [], 1), ([face, face], bodies, [], 1),
+                ([face, other], bodies, [], 0), ([face], bodies, [axis], 0),
+                ([face], [], [], 0)):
+            chars = puppets.characters(people, boxes, *image.size)
+            with patch.object(puppets, "body_axis", return_value=(axis, None)) as search:
+                puppets.assign_joins(image, chars, people, boxes, silhouette, lambda: None,
+                                     colour=True, occupied=occupied)
+                self.assertEqual(search.call_count, int(bool(boxes)))
+            self.assertEqual(sum("independent" in c for c in chars), expected)
+
+    def test_dialogue_does_not_cancel_either_join(self):
+        [(first, _)] = self._panel_replies(hip=True, protected=True, count=2)
+        self.assertEqual(first.count("| P calm "), 2)
+        self.assertEqual(first.count("| P ice_bar "), 2)
+
+    def test_only_the_join_ignores_dialogue_weights(self):
+        # Cover part of the support as well as the expression. Compare the
+        # actual serialized weights, not just the presence of a motion.
+        for layer in (0, 2):  # TEXT, BUBBLE
+            def layout(px, py):
+                found = {0: [], 1: [], 2: []}
+                found[layer] = [(.96, (px+100, py+140, 253, 72), np.ones((72, 253), bool))]
+                return found
+
+            def parts(line):
+                return {p.split()[1]: p.split()[8:10] for p in line.split("|")[1:]}
+
+            with self.subTest(layer=layer):
+                [(first, final)] = self._panel_replies(hip=True, layout=layout)
+                [(off_first, off_final)] = self._panel_replies(hip=False, layout=layout)
+                self.assertEqual(parts(first)["ice_bar"], parts(final)["ice_bar"])
+                self.assertNotEqual(parts(first)["calm"], parts(final)["calm"])
+                self.assertEqual(parts(final)["calm"], parts(off_final)["calm"])
+                self.assertEqual(parts(first)["calm"], parts(off_first)["calm"])
+                self.assertNotIn("ice_bar", parts(off_final))
+
+    def test_switch_is_independent_of_first_pass_text_and_other_options(self):
+        for head in (False, True):
+            for hip in (False, True):
+                for protected in (False, True):
+                    with self.subTest(head=head, hip=hip, protected=protected):
+                        results = self._panel_replies(head=head, hip=hip, protected=protected,
+                                                      modes=("PAGE", "PAGE_SHAFT", "PAGE"))
+                        for first, final in results:
+                            kinds = [part.strip().split()[1] for part in first.split("|")[1:]]
+                            self.assertEqual(kinds, ["calm", "ice_bar"] if hip else ["calm"])
+                            self.assertEqual(final, "NONE")
+
+    def test_only_a_fitted_join_takes_priority_over_overlapping_sound(self):
+        # Detections use page coordinates, but the renderer receives scene-local
+        # rectangles. Check the location, not just the number of surviving glyphs.
+        near, far = (210, 180), (45, 42)
+        for hip, connected, blocker, joined, expected in (
+                (True, True, None, True, [far]),
+                (False, True, None, False, [near, far]),
+                (True, False, None, False, [near, far]),
+                (True, True, "TEXT", True, [far]),
+                (True, True, "BUBBLE", True, [far])):
+            with self.subTest(hip=hip, connected=connected, blocker=blocker):
+                def layout(px, py):
+                    def glyph(center):
+                        x, y = center
+                        return .95, (px + x - 15, py + y - 15, 30, 30), np.ones((30, 30), bool)
+
+                    # The sound detector can also label ink inside a balloon.
+                    return {0: [glyph(near)] if blocker == "TEXT" else [],
+                            1: [glyph(far)] if blocker == "TEXT" else [glyph(near), glyph(far)],
+                            2: [glyph(near)] if blocker == "BUBBLE" else []}
+
+                [(first, final)] = self._panel_replies(hip=hip, connected=connected, layout=layout)
+                self.assertEqual(" | P ice_bar " in first, hip and connected)
+                header, *parts = (part.split() for part in final.split("|"))
+                self.assertEqual(header[0], "SCENE")
+                kinds = [p[1] for p in parts if p[0] == "P"]
+                self.assertEqual(kinds, ["calm", "ice_bar"] if joined else ["calm"])
+                ox, oy = map(int, header[1:3])
+                sounds = []
+                for part in parts:
+                    if part[0] == "S":
+                        x, y, w, h = map(int, part[2:6])
+                        sounds.append((ox + x, oy + y, w, h))
+                self.assertEqual(len(sounds), len(expected))
+                for cx, cy in expected:
+                    self.assertTrue(any(x <= cx < x + w and y <= cy < y + h for x, y, w, h in sounds))
+
+    def test_priority_preserves_body_motion_after_lettering_without_a_face(self):
+        import worker
+        import puppets
+
+        def layout(px, py):
+            sounds = [(.95, (px+x, py+y, 24, 24), np.ones((24, 24), bool))
+                      for x, y in [(102, 164), (20, 22)]]
+            return {0: [], 1: sounds, 2: []}
+
+        def weights(line):
+            return next(p.split()[8:10] for p in line.split("|") if p.strip().startswith("P ice_bar "))
+
+        for axis in (None, (180, 180, 240, 180, 10)):
+            with (self.subTest(axis=axis), patch.object(worker, "colourful", return_value=True),
+                  patch.object(puppets, "colour_strip_axis", return_value=axis)):
+                [(first, final)] = self._panel_replies(hip=True, body_only=True, layout=layout)
+                [(off_first, off_final)] = self._panel_replies(hip=False, body_only=True, layout=layout)
+                self.assertEqual(first, off_first)
+                self.assertEqual(final.count("| S "), 1)
+                self.assertEqual(off_final.count("| S "), 2)
+                self.assertEqual(weights(first), weights(final))
+                self.assertNotEqual(weights(off_first), weights(off_final))
+
+    def test_sound_travel_cannot_reach_a_priority_rig(self):
+        # Ink at y=93..100 starts outside the raw support. The expanded
+        # lettering rectangle and the moving support can still coincide.
+        def layout(px, py):
+            return {0: [], 1: [(.9, (px+140, py+93, 20, 8), np.ones((8, 20), bool))], 2: []}
+
+        [(first, final)] = self._panel_replies(hip=True, layout=layout)
+        self.assertIn("| P ice_bar ", first)
+        self.assertIn("| P ice_bar ", final)
+        self.assertNotIn("| S ", final)
+        [(_, off)] = self._panel_replies(hip=False, layout=layout)
+        self.assertIn("| S ", off)
 
 
 class MouthPropAction(unittest.TestCase):
@@ -211,12 +474,12 @@ class MouthPropAction(unittest.TestCase):
         # Monochrome, without a sign at the mouth: a clearer one-tone bar...
         clipped.return_value, mass.return_value = None, ((80, 100, 20, 149, 30), "tone")
         self.assertEqual(face_action(image, self.face, tags, detail), ("slide_bar", (80, 100, 20, 149, 30)))
-        mass.assert_called_with(image, self.face, readings=("tone",), strict=True)
+        mass.assert_called_with(image, self.face, readings=("tone", "mosaic"), strict_tone=True)
         # ...then a mosaic, as loosely as anywhere else; nothing else.
         mass.return_value = (None, None)
         outlined.return_value = geometry
         self.assertEqual(face_action(image, self.face, tags, detail), ("happy", None))
-        mass.assert_called_with(image, self.face, readings=("mosaic",))
+        mass.assert_called_with(image, self.face, readings=("tone", "mosaic"), strict_tone=True)
         outlined.assert_not_called()
         # A weak sign at the mouth, or a colour page, allows every reading.
         hinted = {**tags, "mouth_hold": .12}
@@ -226,7 +489,11 @@ class MouthPropAction(unittest.TestCase):
         # Without a sign, a clear expression beats a shape; with one, it does not.
         mass.return_value = ((80, 100, 20, 149, 30), "tone")
         laughing = {"smile": .90}
+        clipped.reset_mock()
+        mass.reset_mock()
         self.assertEqual(face_action(image, self.face, laughing, detail), ("happy", None))
+        clipped.assert_not_called()
+        mass.assert_not_called()
         self.assertEqual(face_action(image, self.face, {**laughing, "mouth_hold": .12}, detail)[0], "slide_bar")
         self.assertEqual(face_action(image, self.face, laughing, detail, colour=True)[0], "slide_bar")
         # A blush often comes with a held object and does not count.
@@ -234,6 +501,8 @@ class MouthPropAction(unittest.TestCase):
         # A region-based bar off the characters' silhouette is the background.
         mass.return_value = ((80, 100, 20, 149, 30), "tone")
         outside = np.zeros((150, 160), np.float32)
+        self.assertEqual(face_action(image, self.face, tags, detail, silhouette=outside), ("happy", None))
+        mass.assert_called_with(image, self.face, readings=("mosaic",))
         self.assertEqual(face_action(image, self.face, tags, detail, colour=True, silhouette=outside), ("happy", None))
         self.assertEqual(face_action(image, self.face, tags, detail, colour=True, silhouette=outside + 1)[0],
                          "slide_bar")

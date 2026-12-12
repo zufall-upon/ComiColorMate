@@ -23,7 +23,8 @@ $files = [ordered]@{}
 foreach ($relative in @('LICENSE','Install-NeeView.cmd','tools/install-neeview.ps1','tools/neeview-profile.ps1','tools/neeview-scripts-install.ps1')) {
     $files[$relative] = Join-Path $root $relative
 }
-foreach ($name in @('ComiColorMate-On.nvjs', 'ComiColorMate-Off.nvjs', 'ComiColorMate-Toggle.nvjs', 'ComiColorMate-Quit.nvjs', 'OnPageChanged.nvjs', 'ComiColorMateMenu.nvjs')) {
+foreach ($name in @('ComiColorMate-On.nvjs', 'ComiColorMate-Off.nvjs', 'ComiColorMate-Toggle.nvjs', 'ComiColorMate-Quit.nvjs', 'OnPageChanged.nvjs', 'ComiColorMateMenu.nvjs',
+                    'ComiColorMate-RecordGif.nvjs', 'Record-ComiColorMateGif.ps1', 'Start-ComiColorMateRecording.ps1')) {
     $relative = "neeview-scripts/$name"
     $files[$relative] = Join-Path $root $relative
 }

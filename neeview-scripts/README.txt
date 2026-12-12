@@ -1,7 +1,7 @@
 NeeView から ComiColorMate を操作するスクリプト
 
-かんたん登録（ComiColorMate v0.3.15）
-1. 追加ZIPをすべて展開し、Install-NeeView.cmd をダブルクリックします。
+かんたん登録（ComiColorMate v0.3.16）
+1. 本体または追加ZIPをすべて展開し、Install-NeeView.cmd をダブルクリックします。
 2. 普段使う ComiColorMate.exe を選びます。NeeViewのスクリプトフォルダーを確認し、「登録する」を押します。
    空欄なら、NeeViewの「オプション → スクリプト フォルダーを開く」で表示される場所を選んでください。
 3. NeeViewの設定でスクリプトを有効にして、本を開くかページをめくります。
@@ -17,6 +17,30 @@ ComiColorMate.exe and NeeView script folder, then click Install. Enable scripts 
 settings and open a book or turn a page. In NeeView 46.3, open the File menu's external-app
 submenu and choose 再開 (Resume), 一時停止 (Pause) or 終了 (Quit). In 40.8, use Command Settings
 to assign a shortcut. Page prefetch is configured at the same time.
+
+NeeViewからComiColorMateの動きをGIFに保存する
+
+準備
+
+1. WindowsでNeeViewとComiColorMateを起動し、録りたいページで着色やアニメが見えることを確認します。
+2. NeeViewの「スクリプト フォルダーを開く」で表示される場所に、次の3ファイルを一緒にコピーします。かんたん登録を済ませた場合はこの手順を省けます。
+   neeview-scripts 内の ComiColorMate-RecordGif.nvjs、Record-ComiColorMateGif.ps1、Start-ComiColorMateRecording.ps1
+   同名のファイルをカスタマイズした場合は、変更内容を控えてから手動で更新してください。
+3. NeeViewでスクリプトを有効にし、設定のコマンド一覧で「GIF」を検索して「ComiColorMate 表示中の動きをGIFに保存」を選び、お好みのキーを割り当てます。一覧に出てこない場合はNeeViewを起動し直します。
+4. Windows用の ffmpeg.exe を用意します。録画コマンドを初めて使うときに場所を選べます。同じフォルダーに置いた場合やPATHに登録済みの場合は自動で見つけます。
+   Windows版FFmpegの入手先 https://ffmpeg.org/download.html#build-windows
+
+録画
+
+録りたいページを手前にしたまま、割り当てたキーを押します。通常のComiColorMateは効果を画面キャプチャから除外します。録画用に起動し直すか聞かれたら「はい」を選びます。NeeViewは開いたままです。以後、同じ起動中はキーを押すだけで録画できます。
+
+漫画の表示領域を6秒間、毎秒12コマ、長辺最大800ピクセルで録画します。保存先はWindowsの「ビデオ」内の ComiColorMate フォルダーです。完了すると保存したGIFがエクスプローラーで選択されます。
+
+録画中は同じページとウィンドウ位置を保ってください。表示領域には画面に重なる通知なども映ります。画面の変化がなければ保存せず知らせます。そのときはトレイの「動きをリピート」をオンにして、動きが見えるところで試してください。録画用に起動している間はOBSの「画面キャプチャ」にも効果が映ります。普段の方法でComiColorMateを起動し直すと通常の状態に戻ります。
+
+Screen recording from NeeView
+
+Run Install-NeeView.cmd or copy ComiColorMate-RecordGif.nvjs and the two .ps1 files from neeview-scripts into your NeeView script folder. Enable scripts and search for “GIF” in Command Settings and bind the recording command to a key. Start ComiColorMate, open the page in NeeView, then press the key. If prompted, select your Windows ffmpeg.exe and allow ComiColorMate to restart for capture. Keep NeeView in front until the GIF is saved in Videos\ComiColorMate. The add-on uses the visible screen region, including any windows or notifications covering it.
 
 ComiColorMate.exe は、起動中の ComiColorMate を次のコマンドで操作できます。
 すでに起動中ならコマンドを送って終了します。未起動から起動する操作では、本体の準備を待ってから送信します。
@@ -42,7 +66,7 @@ ComiColorMate を起動します（このとき toggle は再開として扱い�
 1. NeeView の設定で、スクリプトを有効にします。
 2. NeeView のメニュー「スクリプト フォルダーを開く」で開いたフォルダーに、ComiColorMate- で始まる4本の .nvjs をコピーします。
 3. コピーした .nvjs をメモ帳で開き、exe の行を ComiColorMate.exe の場所に書き換えます。
-   フォルダーの区切りは / で書きます。例: var exe = "M:/_work/ComiColorMate/ComiColorMate.exe"
+   フォルダーの区切りは / で書きます。例: var exe = "C:/Tools/ComiColorMate/ComiColorMate.exe"
    \ を1つだけで書くと消えてしまい、「指定されたファイルが見つかりません」になります（使うときは \\ と2つ重ねます）。
 4. NeeView のコマンド一覧にスクリプトが追加されるので、ショートカットキーやメニュー、マウスジェスチャーに割り当てます。
 

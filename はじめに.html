@@ -2,22 +2,27 @@
 <html lang="ja">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>ComiColorMate 0.3.15 の使い方</title>
+<title>ComiColorMate 0.3.16 の使い方</title>
 <style>
 *{box-sizing:border-box}body{max-width:58rem;margin:auto;padding:clamp(1rem,4vw,3.5rem);background:#f6f4ef;color:#262824;font:1rem/1.8 "Yu Gothic UI",Meiryo,sans-serif}h1,h2{line-height:1.35}h1{font-size:clamp(2.2rem,7vw,4rem);letter-spacing:-.04em;margin:.3em 0}h2{font-size:1.38rem;margin:1.8em 0 .5em}p{margin:.55em 0}figure{margin:1.5rem 0}img{display:block;width:100%;height:auto}figcaption{font-size:.88rem;color:#484e48}a{color:#135e57}ol{padding-left:1.5em}li{margin:.5em 0}kbd,code{font-family:Consolas,monospace;background:#eae7df;padding:.1em .3em;border-radius:.2em}footer{margin-top:2.4em;padding-top:1em;border-top:1px solid #ccc8be;font-size:.9em}
 </style>
 <main>
 <h1>ComiColorMate</h1>
-<p>Windows x64 ポータブル版 0.3.15</p>
+<p>Windows x64 ポータブル版 0.3.16</p>
 <p>NeeViewやブラウザで白黒漫画を読むと、線や網点を残したまま淡い色が浮かびます。</p>
 <figure><img src="docs/hokusai-comparison.jpg" alt="北斎が描いた笠姿の旅人と馬。左が着色オフ、右が着色オンの実画面"><figcaption>同じページで着色を切り替えた例。右は標準モデルの推定色を45%重ねた状態です。</figcaption></figure>
 <h2>読み始める</h2>
 <ol><li>ZIPを展開して、<code>ComiColorMate.exe</code> をダブルクリックします。初回は隣にモデルと実行用ファイルが展開されます。</li><li>NeeView、Chrome、Edge、Firefoxのどれかで白黒漫画を開き、そのウィンドウを手前にします。表紙を開かずに読み始められます。</li><li>ページを止めると推論が始まり、結果ができてから色が浮かびます。ページをめくると前の色が消え、戻ったページはキャッシュから復元されます。</li></ol>
 <h2>旧版から更新する</h2>
-<p>トレイからComiColorMateを終了し、v0.3.15の通常版ZIPの中身を、今のexeがあるフォルダーに上書きコピーします。<code>ComiColorMate-data</code> を残すと、作品ごとの設定と着色キャッシュを引き継げます。以前の版で保存した動きは、そのページを開いたときに作り直します。</p>
-<p><b>v0.3.14の動きのパックはそのまま使えます。</b> v0.3.13以前のパックは、犬アイコンを右クリックして「アニメーション用モデルをダウンロード」から更新してください。オフラインの場合は、起動前にv0.3.15のGPUアニメ同梱ZIPを元の名前でexeの隣に置き、<code>Install-Motion.cmd</code> を実行します。</p>
+<p>トレイからComiColorMateを終了し、v0.3.16の通常版ZIPの中身を、今のexeがあるフォルダーに上書きコピーします。<code>ComiColorMate-data</code> を残すと、作品ごとの設定と着色キャッシュを引き継げます。以前の版で保存した動きは、そのページを開いたときに作り直します。</p>
+<p><b>v0.3.14・v0.3.15の動きのパックはそのまま使えます。</b> v0.3.13以前のパックは、犬アイコンを右クリックして「アニメーション用モデルをダウンロード」から更新してください。オフラインの場合は、起動前にv0.3.16のGPUアニメ同梱ZIPを元の名前でexeの隣に置き、<code>Install-Motion.cmd</code> を実行します。</p>
 <h2>NeeViewから一時停止・再開する</h2>
-<p><a href="https://github.com/zufall-upon/ComiColorMate/releases/download/v0.3.15/ComiColorMate-v0.3.15-NeeView-Setup.zip">NeeView用の追加ZIP</a>を展開して <code>Install-NeeView.cmd</code> を開き、普段使う <code>ComiColorMate.exe</code> を選んで「登録する」を押します。NeeViewの設定でスクリプトを有効にし、本を開くかページをめくってください。46.3では「ファイル → 外部アプリで開く」から再開・一時停止・終了を選べます。40.8ではコマンド設定でショートカットキーを割り当てます。<a href="neeview-scripts/README.txt">登録手順とコマンド一覧</a></p>
+<p><a href="https://github.com/zufall-upon/ComiColorMate/releases/download/v0.3.16/ComiColorMate-v0.3.16-NeeView-Setup.zip">NeeView用の追加ZIP</a>を展開して <code>Install-NeeView.cmd</code> を開き、普段使う <code>ComiColorMate.exe</code> を選んで「登録する」を押します。NeeViewの設定でスクリプトを有効にし、本を開くかページをめくってください。46.3では「ファイル → 外部アプリで開く」から再開・一時停止・終了を選べます。40.8ではコマンド設定でショートカットキーを割り当てます。<a href="neeview-scripts/README.txt">登録手順とコマンド一覧</a></p>
+<h2>NeeViewでGIF録画</h2>
+<p>同梱の <code>Install-NeeView.cmd</code> で登録し、スクリプトを有効にして、コマンド設定で「GIF」を検索しキーを割り当てます。以前に登録した方も再登録してください。<a href="https://ffmpeg.org/download.html#build-windows">Windows用FFmpeg</a> は別途必要です。</p>
+<p>ComiColorMateを起動し、ページを手前にして録画キーを押します。必要に応じて ffmpeg.exe を選び、録画用の再起動を確認します。6秒間のGIFを「ビデオ」内の ComiColorMate に保存します。通知が映り込むことがあります。通常起動に戻すまで、ほかの画面録画にも効果が映ります。</p>
+<h2>キャッシュを削除する</h2>
+<p>犬アイコンを右クリックし、「データ管理 → キャッシュ削除」で「個別」か「全体」を選びます。対象を確認して「はい」を押すと着色とアニメのキャッシュを消します。設定や表紙から覚えた配色は残ります。</p>
 <h2>NeeViewで次のページを先読みする</h2>
 <p>上の導入ツールで先読みも設定されます。着色オンで画面が落ち着くと、次の2画面分を空き時間に先に着色します。画像フォルダー・ZIP・CBZに対応します。<a href="neeview-scripts/README.txt">既存スクリプトとの併用と対応形式</a></p>
 <h2>GPUでコマを動かす</h2>

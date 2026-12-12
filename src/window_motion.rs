@@ -756,9 +756,13 @@ impl Patch {
     }
 
     fn draw(&mut self, cue: &Cue, elapsed: Duration) -> Option<Rect> {
+        self.draw_scaled(cue, elapsed, 1.)
+    }
+
+    fn draw_scaled(&mut self, cue: &Cue, elapsed: Duration, strength: f32) -> Option<Rect> {
         // The first movement fades in over FADE_IN so a page whose scenes arrive
         // at once (from the cache) does not jump into motion.
-        const FADE_IN: f32 = 0.8;
+        const FADE_IN: f32 = 0.20;
         let since = elapsed.saturating_sub(cue.delay).as_secs_f32();
         let ramp = {
             let x = (since / FADE_IN).clamp(0., 1.);
@@ -782,7 +786,7 @@ impl Patch {
 
         if let Some(scene) = &mut self.scene {
             let (w, h) = (self.area.w as usize, self.area.h as usize);
-            scene.draw(&self.clean, &mut self.pixels, w, h, time.as_secs_f32(), ramp);
+            scene.draw(&self.clean, &mut self.pixels, w, h, time.as_secs_f32(), ramp * strength);
             self.animated = true;
             return Some(self.rect());
         }
@@ -1158,7 +1162,7 @@ impl Platform {
         self.repaint_patches(dirty);
         !self.surface.motion.regions.is_empty()
     }
-    pub fn draw_motion(&mut self, cues: &[Cue], elapsed: Duration) {
+    pub fn draw_motion(&mut self, cues: &[Cue], elapsed: Duration, strength: f32) {
         if self.color_owner == 0 || self.surface.reference_border {
             return;
         }
@@ -1175,7 +1179,7 @@ impl Platform {
             .zip(cues)
             .filter_map(|(p, c)| {
                 let was_active = p.animated;
-                let rect = p.draw(c, elapsed);
+                let rect = if strength == 1. { p.draw(c, elapsed) } else { p.draw_scaled(c, elapsed, strength) };
                 changed_shape |= p.animated != was_active;
                 rect
             })

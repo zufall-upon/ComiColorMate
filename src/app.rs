@@ -13,6 +13,9 @@ const ONE: Duration = Duration::from_secs(1);
 // A NeeView turn often yields a transition frame before the final spread.
 // Starting CPU inference on that frame delays even an already cached spread.
 const SETTLE: Duration = Duration::from_millis(240);
+const NEEVIEW_SETTLE: Duration = Duration::from_millis(155);
+const REPLAY_CHECK: Duration = Duration::from_millis(95);
+const TURN_TRANSITION: Duration = Duration::from_millis(350);
 /// NeeView draws a page quickly and repaints it with its resize filter a moment
 /// later; the sparse change test sees the same view. Exact pixels decide:
 /// before processing, a repaint within this time replaces the frame and restarts
@@ -46,6 +49,22 @@ fn page_work(color_idle: bool, motion_idle: bool, ready: bool, motion_waiting: b
 
 fn page_settle(recent_pages: usize, color_cached: bool) -> Duration {
     if recent_pages >= 3 { CHURN_SETTLE } else if color_cached { Duration::ZERO } else { SETTLE }
+}
+
+fn page_delays(neeview: bool, recent: usize, cached: bool, original_motion: bool) -> (Duration, Duration) {
+    let mut inference = page_settle(recent, cached);
+    if neeview && inference == SETTLE {
+        inference = NEEVIEW_SETTLE;
+    }
+    // A stored motion may replay before the native inference deadline.
+    let dispatch = if neeview && original_motion { inference.min(REPLAY_CHECK) } else { inference };
+    (dispatch, inference)
+}
+
+fn count_turn(neeview: bool, same_turn: bool, elapsed: Option<Duration>) -> bool {
+    // A CLI page event, new title or submitted page breaks this group.
+    // Do not slide the deadline on every transition frame.
+    !(neeview && same_turn && elapsed.is_some_and(|age| age < TURN_TRANSITION))
 }
 
 fn reader_pages(pages: &crate::prefetch::Pages, view: &View, book: &str) -> bool {
@@ -90,6 +109,7 @@ struct Candidate {
     illustration: bool,
     frame: Option<Frame>,
     observed: Instant,
+    inference_after: Instant,
     /// When this view first appeared, its exact pixels, and whether a late
     /// repaint already caused a redo.
     first_seen: Instant,
@@ -98,11 +118,29 @@ struct Candidate {
     motion_after: Option<Instant>,
     motion_paper: Option<Arc<Frame>>,
     pending_motion: Option<Arc<Frame>>,
+    preview: Option<Preview>,
     waiting_cues: Vec<crate::panel_motion::Cue>,
     scan_complete: bool,
     gauge_until: Option<Instant>,
     area: Area,
     scene: scene::Scene,
+}
+/// One short, non-looping movement while the first expression is computed.
+/// It never enters the playlist or changes the once-per-page setting.
+struct Preview {
+    cue: crate::panel_motion::Cue,
+    start: Instant,
+    release: Option<Instant>,
+}
+impl Preview {
+    fn strength(&mut self, now: Instant, resolved: bool) -> f32 {
+        if resolved {
+            self.release.get_or_insert(now);
+        }
+        // Return to rest before the fitted scene replaces the preview.
+        let decay = self.release.map_or(0., |at| now.duration_since(at).as_secs_f32() / 0.065);
+        0.55 * (1. - decay).clamp(0., 1.)
+    }
 }
 struct Playback {
     cues: Vec<crate::panel_motion::Cue>,
@@ -127,7 +165,13 @@ fn at_rest(cue: &crate::panel_motion::Cue, elapsed: Duration) -> bool {
         _ => local >= duration,
     }
 }
+enum CacheClear {
+    Draining(Option<String>),
+    Deleting(std::sync::mpsc::Receiver<crate::jobs::CacheResponse>),
+}
+
 struct Reader {
+    cache_clear: Option<CacheClear>,
     installer: Option<(crate::installer::Pack, std::process::Child)>,
     settings: crate::store::Store,
     platform: Platform,
@@ -140,6 +184,8 @@ struct Reader {
     identity_check: Instant,
     session_tag: String,
     scope_title: String,
+    /// Last confirmed reader, separate from windows inspected by auto-detection.
+    cache_target: Option<(String, String)>,
     candidate: Option<Candidate>,
     generation: u64,
     fade_started: Option<Instant>,
@@ -279,6 +325,16 @@ impl Reader {
         let color_allowed = self.color_enabled && reader_allowed;
         let motion_allowed = self.qwen.adapter().is_some() && reader_allowed;
         let active = (color_allowed || motion_allowed) && !self.paused;
+        // Keep the menu tied to the displayed title even when both effects
+        // are off. This only reads the reader identity, never the page pixels.
+        if !active {
+            if let Some(v) = target.as_ref().filter(|v| !self.platform.probing(v)) {
+                if self.scope_title != v.title || now.duration_since(self.identity_check) >= ONE {
+                    self.select_book(v, now);
+                }
+                self.remember_cache_target();
+            }
+        }
         let target = target.filter(|_| active);
         let Some(v) = target else {
             if let Some(previous) = self.view.take() {
@@ -299,6 +355,7 @@ impl Reader {
             }
             return;
         };
+        let neeview = v.kind == crate::browser::ReaderKind::NeeView;
         let geom_change = self.view.as_ref().is_none_or(|p| {
             p.pid != v.pid
                 || p.hwnd != v.hwnd
@@ -323,6 +380,9 @@ impl Reader {
             self.select_book(&v, now);
         }
         self.view = Some(v.clone());
+        if !self.platform.probing(&v) {
+            self.remember_cache_target();
+        }
         if self.capture_resume.is_some_and(|resume| now < resume) {
             return;
         }
@@ -333,7 +393,7 @@ impl Reader {
         if now >= self.next_capture {
             self.next_capture = now
                 + Duration::from_millis(
-                    if self.candidate.as_ref().is_some_and(|c| c.frame.is_none()) {
+                    if self.candidate.as_ref().is_some_and(|c| c.frame.is_none() && now >= c.inference_after) {
                         225
                     } else {
                         55
@@ -382,23 +442,27 @@ impl Reader {
                             .candidate
                             .as_ref()
                             .is_none_or(|c| c.area != area || !c.scene.same_view(&info));
-                        let exact = scene::pixel_key(image.width, image.height, &image.rgb);
+                        let check_repaint = self.candidate.as_ref().is_some_and(|c| {
+                            let age = now.duration_since(c.first_seen);
+                            if c.frame.is_some() { age < REPAINT_WAIT } else { !c.redone && age < REPAINT_REDO }
+                        });
                         let mut redone = false;
+                        // Once the repaint window closes only a scene change needs a hash.
+                        let exact = (changed || check_repaint)
+                            .then(|| scene::pixel_key(image.width, image.height, &image.rgb));
                         if !changed {
-                            if let Some(c) = self.candidate.as_mut() {
-                                if c.exact != exact {
-                                    if c.frame.is_some() && now.duration_since(c.first_seen) < REPAINT_WAIT {
+                            if let (Some(c), Some(exact)) = (self.candidate.as_mut(), exact.as_ref()) {
+                                if &c.exact != exact {
+                                    if c.frame.is_some() {
                                         c.frame = Some(image);
                                         c.observed = now;
-                                        c.exact = exact;
+                                        c.exact.clone_from(exact);
                                         return;
                                     }
-                                    if c.frame.is_none() && !c.redone
-                                        && now.duration_since(c.first_seen) < REPAINT_REDO
-                                    {
-                                        changed = true;
-                                        redone = true;
-                                    }
+                                    changed = true;
+                                    // An early cache lookup does not consume the
+                                    // final-resize retry before inference starts.
+                                    redone = now >= c.inference_after;
                                 }
                             }
                         }
@@ -410,7 +474,10 @@ impl Reader {
                             return;
                         }
                         if changed {
-                            if !info.blank && !redone {
+                            let transition = self.candidate.as_ref().is_some_and(|prev|
+                                !prev.scene.blank && (prev.frame.is_some() || now < prev.inference_after));
+                            if !info.blank && !redone && count_turn(neeview, transition,
+                                self.recent_pages.back().map(|t| now.saturating_duration_since(*t))) {
                                 self.recent_pages.push_back(now);
                             }
                             self.invalidate(if redone { "repaint" } else { "frame" });
@@ -433,12 +500,14 @@ impl Reader {
                                 illustration,
                                 frame: Some(image),
                                 observed: now,
+                                inference_after: now,
                                 first_seen: now,
-                                exact,
+                                exact: exact.expect("new pages and repaints have a pixel key"),
                                 redone,
                                 motion_after: None,
                                 motion_paper: None,
                                 pending_motion: None,
+                                preview: None,
                                 waiting_cues: Vec::new(),
                                 scan_complete: false,
                                 gauge_until: None,
@@ -457,7 +526,10 @@ impl Reader {
             }
         }
         if self.platform.capture_pending() {
-            self.next_capture = self.next_capture.min(now + Duration::from_millis(25));
+            let poll_ms = if neeview && self.candidate.as_ref().is_none_or(|c| c.frame.is_some()) {
+                12
+            } else { 25 };
+            self.next_capture = self.next_capture.min(now + Duration::from_millis(poll_ms));
         }
         self.platform.keep_above(&v);
         while self.recent_pages.front().is_some_and(|t| now.duration_since(*t) > CHURN_WINDOW) {
@@ -467,18 +539,17 @@ impl Reader {
             let cached = c.frame.is_some()
                 && color_allowed
                 && self.worker.remembers(self.platform.model(), &self.book, &c.exact);
-            let settle = page_settle(self.recent_pages.len(), cached);
+            let needs_color = color_allowed && c.frame.as_ref().is_some_and(|frame|
+                crate::jobs::needs_color(self.platform.model(), &self.book, &c.scene, frame));
+            let (dispatch, settle) = page_delays(neeview, self.recent_pages.len(), cached,
+                motion_allowed && !needs_color);
             let work = page_work(self.worker.idle(), self.qwen.idle(),
-                c.frame.is_some() && now.duration_since(c.observed) >= settle,
+                c.frame.is_some() && now.duration_since(c.observed) >= dispatch,
                 c.pending_motion.is_some());
-            if work == PageWork::StartMotion {
-                if let Some(frame) = c.pending_motion.take() {
-                    crate::record(&self.log, &format!("motion start gen={} color idle", self.generation));
-                    self.qwen.submit(self.generation, frame, c.illustration);
-                }
-            } else if work == PageWork::StartPage {
+            if work == PageWork::StartPage {
                 if let Some(frame) = c.frame.take() {
                     if !c.scene.blank {
+                        c.inference_after = c.observed + settle;
                         if self.last_motion_scene.as_ref().is_some_and(|(book, page)| {
                             *book != self.book || !page.same_view(&c.scene)
                         }) {
@@ -486,7 +557,8 @@ impl Reader {
                         }
                         crate::record(
                             &self.log,
-                            &format!("submit gen={} settle={}ms", self.generation, settle.as_millis()),
+                            &format!("submit gen={} settle={}ms dispatch={}ms", self.generation,
+                                settle.as_millis(), dispatch.as_millis()),
                         );
                         let choice = self.platform.device().clone();
                         self.platform
@@ -497,7 +569,7 @@ impl Reader {
                         if motion_enabled {
                             c.pending_motion = Some(Arc::clone(&frame));
                         }
-                        if color_allowed {
+                        if needs_color {
                             self.worker.submit(Job {
                                 model: self.platform.model(),
                                 sana: self.platform.sana_options(),
@@ -505,6 +577,7 @@ impl Reader {
                                 device: choice.key,
                                 generation: self.generation,
                                 book: self.book.clone(),
+                                exact: c.exact.clone(),
                                 frame,
                                 scene: c.scene.clone(),
                                 view: self
@@ -522,8 +595,20 @@ impl Reader {
                             });
                         } else if motion_enabled {
                             c.motion_paper = Some(frame);
+                        } else {
+                            self.platform.status("原稿の色を表示中 / Showing the original colors");
                         }
                     }
+                }
+            }
+            // Animation-only pages already own the inference slot. Avoid
+            // waiting an extra reader polling interval to dispatch them.
+            if work == PageWork::StartMotion || (work == PageWork::StartPage && !needs_color) {
+                if let Some(frame) = c.pending_motion.take() {
+                    crate::record(&self.log, &format!("motion start gen={} color idle elapsed={}ms",
+                        self.generation, c.first_seen.elapsed().as_millis()));
+                    self.qwen.submit_page(self.generation, frame, c.illustration, &c.exact,
+                        &self.book, c.inference_after);
                 }
             }
         }
@@ -591,7 +676,7 @@ impl Reader {
                     }
                 }
                 let drawn = Instant::now();
-                self.platform.draw_motion(&play.cues, elapsed);
+                self.platform.draw_motion(&play.cues, elapsed, 1.);
                 if drawn.elapsed() >= Duration::from_millis(40) {
                     crate::record(
                         &self.log,
@@ -732,6 +817,17 @@ impl Reader {
         }
         while let Ok(event) = self.qwen.events.try_recv() {
             match event {
+                crate::qwen::Event::Preview(gen, cue) if gen == self.generation && self.playback.is_none() => {
+                    if let Some(c) = self.candidate.as_mut().filter(|c|
+                        c.motion_after.is_some() && c.waiting_cues.is_empty() && c.preview.is_none())
+                    {
+                        if self.platform.prepare_motion(std::slice::from_ref(&cue), &[]) {
+                            c.preview = Some(Preview { cue, start: Instant::now(), release: None });
+                            crate::record(&self.log, &format!("motion preview gen={} elapsed={}ms",
+                                self.generation, c.first_seen.elapsed().as_millis()));
+                        }
+                    }
+                }
                 crate::qwen::Event::Panel(gen, cue) if gen == self.generation => {
                     if let Some(c) = &mut self.candidate {
                         c.waiting_cues.push(cue);
@@ -783,6 +879,21 @@ impl Reader {
         let Some(earliest_start) = c.motion_after else {
             return;
         };
+        if let Some(preview) = &mut c.preview {
+            let now = Instant::now();
+            let elapsed = now.duration_since(preview.start);
+            let resolved = !c.waiting_cues.is_empty() || c.scan_complete;
+            let strength = preview.strength(now, resolved);
+            // A result arriving in the same tick skips the preview entirely.
+            if !(resolved && elapsed < Duration::from_millis(45)) && strength > 0.
+                && elapsed < preview.cue.end()
+            {
+                self.platform.draw_motion(std::slice::from_ref(&preview.cue), elapsed, strength);
+                return;
+            }
+            self.platform.finish_motion();
+            c.preview = None;
+        }
         if c.waiting_cues.is_empty() {
             return;
         }
@@ -888,9 +999,10 @@ impl Reader {
                 crate::record(
                     &self.log,
                     &format!(
-                        "motion ready gen={} Qwen cues={}",
+                        "motion ready gen={} Qwen cues={} elapsed={}ms",
                         self.generation,
-                        play.cues.len()
+                        play.cues.len(),
+                        c.first_seen.elapsed().as_millis()
                     ),
                 );
             } else {
@@ -1008,17 +1120,88 @@ impl Reader {
             }]);
         }
     }
-    fn run(&mut self) {
-        loop {
-            let events = self.platform.poll(self.color_enabled);
-            if events.quit {
-                break;
+    fn remember_cache_target(&mut self) {
+        if self.book.is_empty() || self.scope_title.trim().is_empty() {
+            self.cache_target = None;
+        } else if self.cache_target.as_ref().is_none_or(|(book, title)|
+            book != &self.book || title != &self.scope_title)
+        {
+            self.cache_target = Some((self.book.clone(), self.scope_title.clone()));
+        }
+    }
+    fn request_cache_clear(&mut self, all: bool) {
+        if self.cache_clear.is_some() { return; }
+        // Snapshot the target before showing a modal dialog: the tray itself
+        // already took focus from the last reader.
+        let (book, title) = if all {
+            (None, None)
+        } else {
+            let Some((book, title)) = self.cache_target.as_ref() else { return };
+            (Some(book.clone()), Some(title.as_str()))
+        };
+        if !self.platform.confirm_cache_clear(title) {
+            return;
+        }
+        self.worker.stop_color_jobs();
+        self.invalidate("clear cache");
+        self.qwen.forget_cache();
+        self.last_motion_scene = None;
+        self.prefetch_queue.clear();
+        self.platform.suspend_capture();
+        self.platform.status("キャッシュを削除中 / Clearing cache");
+        self.cache_clear = Some(CacheClear::Draining(book));
+    }
+    fn poll_cache_clear(&mut self) {
+        use std::sync::mpsc::TryRecvError;
+        match &self.cache_clear {
+            None => return,
+            Some(CacheClear::Draining(book)) => {
+                // No pending motion write can land after this barrier. The
+                // color thread also serializes the deletion with JPEG saves.
+                if self.qwen.idle() {
+                    self.cache_clear = Some(CacheClear::Deleting(self.worker.clear_cache(book.clone())));
+                }
+                return;
             }
-            if self.platform.caller_exited() {
-                crate::record(&self.log, "呼び出し元のアプリが終了したので終了");
-                break;
+            Some(CacheClear::Deleting(rx)) => {
+                let result = match rx.try_recv() {
+                    Err(TryRecvError::Empty) => return,
+                    Err(TryRecvError::Disconnected) => Err("処理が中断されました。".to_string()),
+                    Ok(result) => result,
+                };
+                let text = match result {
+                    Ok(None) => "着色・アニメのキャッシュを削除しました。 / Cache cleared.".to_owned(),
+                    Ok(Some(e)) => format!("削除しました。空き領域は再利用されます。 / Cache cleared.\n容量の回収を完了できませんでした。{e}"),
+                    Err(e) => format!("キャッシュを削除できませんでした。 / Clear failed.\n{e}"),
+                };
+                self.platform.status(&text);
+                self.platform.cache_notice(&text);
+            }
+        }
+        self.cache_clear = None;
+        self.next_capture = Instant::now();
+    }
+    fn run(&mut self) {
+        let mut closing = false;
+        loop {
+            self.platform.set_can_clear_title(self.cache_clear.is_none() && self.cache_target.is_some());
+            let events = self.platform.poll(self.color_enabled);
+            if !closing && (events.quit || self.platform.caller_exited()) {
+                if !events.quit {
+                    crate::record(&self.log, "呼び出し元のアプリが終了したので終了");
+                }
+                closing = true;
+            }
+            if closing {
+                if self.cache_clear.is_none() { break; }
+                self.poll_cache_clear();
+                std::thread::sleep(Duration::from_millis(35));
+                continue;
             }
             self.poll_install(events.install);
+            if let Some(all) = events.clear_cache {
+                self.request_cache_clear(all);
+            }
             if events.menu_closed {
                 self.invalidate("tray menu");
                 self.platform.suspend_capture();
@@ -1265,10 +1448,17 @@ impl Reader {
             if let Some(pages) = events.pages.as_deref().and_then(crate::prefetch::Pages::parse) {
                 self.request_prefetch(pages);
             }
+            if self.cache_clear.is_some() {
+                self.poll_cache_clear();
+                std::thread::sleep(Duration::from_millis(35));
+                continue;
+            }
             self.track(Instant::now());
             self.feed_prefetch(Instant::now());
             std::thread::sleep(Duration::from_millis(
-                if self.fade_started.is_some() || self.reference_fade.is_some() {
+                if self.candidate.as_ref().is_some_and(|c| c.preview.is_some()) {
+                    24
+                } else if self.fade_started.is_some() || self.reference_fade.is_some() {
                     15
                 } else if self
                     .playback
@@ -1276,6 +1466,9 @@ impl Reader {
                     .is_some_and(|p| Instant::now() >= p.start)
                 {
                     if self.view.as_ref().is_some_and(|v| u64::from(v.width) * u64::from(v.height) > 2_000_000) { 40 } else { 24 }
+                } else if self.view.as_ref().is_some_and(|v| v.kind == crate::browser::ReaderKind::NeeView)
+                    && self.platform.capture_pending() && self.candidate.as_ref().is_none_or(|c| c.frame.is_some()) {
+                    12
                 } else if self.view.is_some() {
                     35
                 } else {
@@ -1394,6 +1587,7 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
             .as_secs()
     );
     let mut app = Reader {
+        cache_clear: None,
         installer: None,
         settings,
         platform,
@@ -1406,6 +1600,7 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         identity_check: now,
         session_tag,
         scope_title: String::new(),
+        cache_target: None,
         pages: None,
         prefetch_queue: Default::default(),
         page_changed: Instant::now(),
@@ -1431,6 +1626,37 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
 #[cfg(test)]
 mod scheduling_tests {
     use super::*;
+    #[test]
+    fn temporary_motion_releases_once_without_extending_the_handoff() {
+        let t = Instant::now();
+        let panel = Area { x: 0, y: 0, w: 200, h: 200 };
+        let cue = crate::panel_motion::Cue::grounded(panel, panel, "bob").unwrap();
+        let mut preview = Preview { cue, start: t, release: None };
+        assert_eq!(preview.strength(t, false), 0.55);
+        let resolved = t + Duration::from_millis(190);
+        assert_eq!(preview.strength(resolved, true), 0.55);
+        let half = preview.strength(resolved + Duration::from_millis(32), true);
+        assert!(half > 0.25 && half < 0.30);
+        assert_eq!(preview.strength(resolved + Duration::from_millis(66), true), 0.);
+    }
+    #[test]
+    fn intermediate_neeview_frames_do_not_count_as_separate_turns() {
+        let age = Some(Duration::from_millis(111));
+        assert!(!count_turn(true, true, age));
+        assert!(count_turn(true, false, age));
+        assert!(count_turn(false, true, age));
+        assert!(count_turn(true, true, Some(TURN_TRANSITION)));
+        assert!(count_turn(true, true, None));
+    }
+
+    #[test]
+    fn cached_motion_can_replay_early_but_churn_still_blocks_inference() {
+        assert_eq!(page_delays(true, 1, false, true), (REPLAY_CHECK, NEEVIEW_SETTLE));
+        assert_eq!(page_delays(true, 4, false, true), (REPLAY_CHECK, CHURN_SETTLE));
+        assert_eq!(page_delays(false, 4, false, true), (CHURN_SETTLE, CHURN_SETTLE));
+        assert_eq!(page_delays(true, 4, false, false), (CHURN_SETTLE, CHURN_SETTLE));
+        assert_eq!(page_delays(false, 1, false, true), (SETTLE, SETTLE));
+    }
 
     #[test]
     fn rapid_turns_wait_for_stillness_even_on_a_color_cache_hit() {

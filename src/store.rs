@@ -96,9 +96,15 @@ impl Store {
         store.exec("CREATE TABLE IF NOT EXISTS book_references(book TEXT PRIMARY KEY, source TEXT NOT NULL, data BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS page_cache(book TEXT NOT NULL, page TEXT NOT NULL, variant TEXT NOT NULL, data BLOB NOT NULL, UNIQUE(book,page,variant));
             CREATE TABLE IF NOT EXISTS settings(name TEXT PRIMARY KEY, value BLOB NOT NULL);
-            CREATE TABLE IF NOT EXISTS motion_cache(page TEXT NOT NULL, variant TEXT NOT NULL, data BLOB NOT NULL, used INTEGER NOT NULL, UNIQUE(page,variant));")?;
+            CREATE TABLE IF NOT EXISTS motion_cache(page TEXT NOT NULL, variant TEXT NOT NULL, data BLOB NOT NULL, used INTEGER NOT NULL, UNIQUE(page,variant));
+            CREATE TABLE IF NOT EXISTS motion_books(book TEXT NOT NULL, page TEXT NOT NULL, PRIMARY KEY(book,page)) WITHOUT ROWID;
+            CREATE INDEX IF NOT EXISTS motion_by_page ON motion_books(page);")?;
         store.upgrade_cache()?;
         store.upgrade_motion()?;
+        // "used" follows the JPEG blob in the legacy table. Even MAX(used)
+        // can walk the overflow pages of every image on each hit and insert.
+        // Cover both the global counter and per-model eviction in usage order.
+        store.exec("CREATE INDEX IF NOT EXISTS page_cache_lru ON page_cache(used, variant)")?;
         Ok(store)
     }
 
@@ -267,6 +273,52 @@ impl Store {
         })
     }
 
+    /// Motion plans are shared by pixel key across books and devices.
+    /// Call after a successful save or hit. A racing eviction must not leave
+    /// a permanent reference to a screen with no plan.
+    pub fn track_motion(&self, book: &str, page: &str) -> Result<(), String> {
+        self.stmt(
+            "INSERT OR IGNORE INTO motion_books(book,page)
+             SELECT ?1,?2 WHERE EXISTS (SELECT 1 FROM motion_cache WHERE page=?2)",
+            &[book, page],
+        )?.step()?;
+        Ok(())
+    }
+
+    /// Remove derived images and motion together. Keep user preferences and
+    /// cover palettes in both modes. Only a full clear removes unowned plans.
+    pub fn clear_cache(&self, book: Option<&str>) -> Result<(), String> {
+        self.transaction(|| {
+            if let Some(book) = book {
+                // Older releases did not track books for motion. Recover all
+                // known owners before deleting any images, including other
+                // books with the same screen. pixel_key ends at the sixteenth
+                // hex digit after the first dash, before any Sana options.
+                self.exec("INSERT OR IGNORE INTO motion_books(book,page)
+                    SELECT c.book,m.page FROM page_cache c JOIN motion_cache m
+                    ON m.page=substr(c.page,1,instr(c.page,'-')+16)")?;
+                self.stmt("DELETE FROM motion_cache WHERE page IN (
+                    SELECT b.page FROM motion_books b WHERE b.book=?1 AND NOT EXISTS (
+                        SELECT 1 FROM motion_books other
+                        WHERE other.page=b.page AND other.book<>?1))", &[book])?.step()?;
+                self.stmt("DELETE FROM motion_books WHERE book=?1", &[book])?.step()?;
+                self.stmt("DELETE FROM page_cache WHERE book=?1", &[book])?.step()?;
+            } else {
+                self.exec("DELETE FROM page_cache; DELETE FROM motion_books; DELETE FROM motion_cache;")?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Run on an idle background worker after a full clear. A failed
+    /// compaction does not undo the deletion and SQLite can reuse the space.
+    pub fn compact_cache(&self) -> Result<(), String> {
+        if self.scalar("PRAGMA freelist_count")? > 0 {
+            self.exec("VACUUM")?;
+        }
+        Ok(())
+    }
+
     pub fn cached(&self, book: &str, page: &str, variant: &str) -> Result<Option<Vec<u8>>, String> {
         let keys = [book, page, variant];
         let mut rowid = self.get(
@@ -388,7 +440,14 @@ impl Store {
                 excess -= unsafe { sqlite3_column_int64(stmt.stmt, 1) };
             }
         }
-        self.stmt("DELETE FROM motion_cache WHERE used<=?1", &[&cutoff.to_string()])?.step()?;
+        // Remove ownership only when evicting the last variant of a screen.
+        // Do not use a delete trigger: replacing one plan must keep its owners.
+        let cutoff = cutoff.to_string();
+        self.stmt("DELETE FROM motion_books
+            WHERE page IN (SELECT page FROM motion_cache WHERE used<=?1)
+              AND NOT EXISTS (SELECT 1 FROM motion_cache m
+                              WHERE m.page=motion_books.page AND m.used>?1)", &[&cutoff])?.step()?;
+        self.stmt("DELETE FROM motion_cache WHERE used<=?1", &[&cutoff])?.step()?;
         Ok(())
     }
 
@@ -439,6 +498,111 @@ impl Statement<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn clear_book_removes_its_variants_and_preserves_shared_and_legacy_plans() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let rgb = [72; 16 * 16 * 3];
+        let book = "web:Title_10%";
+        let other = "web:Title_10% extra";
+        let legacy = "16x16-1234567890abcdef";
+        let shared = "16x16-ffffffffffffffff";
+        store.put_cached(book, &format!("{legacy}-0-0-0-3-0"), "sana", &rgb).unwrap();
+        store.put_cached(book, shared, "color", &rgb).unwrap();
+        store.put_cached(other, shared, "color", &rgb).unwrap();
+        for page in [legacy, shared, "unknown", "motion-only", "shared-motion"] {
+            store.put_motion(page, "current", b"plan").unwrap();
+        }
+        store.track_motion(book, "motion-only").unwrap();
+        store.put_motion("motion-only", "older", b"legacy").unwrap();
+        store.track_motion(book, "shared-motion").unwrap();
+        store.track_motion(other, "shared-motion").unwrap();
+        store.clear_cache(Some(book)).unwrap();
+        assert_eq!(store.scalar("SELECT COUNT(*) FROM page_cache").unwrap(), 1);
+        assert!(store.cached(other, shared, "color").unwrap().is_some());
+        assert_eq!(store.scalar("SELECT COUNT(*) FROM motion_cache").unwrap(), 3);
+        for page in [shared, "shared-motion", "unknown"] {
+            assert!(store.motion(page, "current").unwrap().is_some());
+        }
+        store.clear_cache(Some(other)).unwrap();
+        assert_eq!(store.scalar("SELECT COUNT(*) FROM motion_cache").unwrap(), 1);
+        assert!(store.motion("unknown", "current").unwrap().is_some());
+        assert_eq!(store.scalar("SELECT COUNT(*) FROM motion_books").unwrap(), 0);
+    }
+
+    #[test]
+    fn track_motion_survives_replacement_until_the_last_variant_is_evicted() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        store.track_motion("book", "missing").unwrap();
+        store.put_motion("p", "a", b"plan").unwrap();
+        store.track_motion("book", "p").unwrap();
+        store.track_motion("book", "p").unwrap();
+        store.put_motion("p", "a", b"plan").unwrap();
+        store.put_motion("p", "b", b"plan").unwrap();
+        let size = store.scalar("SELECT length(data) FROM motion_cache LIMIT 1").unwrap();
+        store.trim_motion(size).unwrap();
+        assert_eq!(store.scalar("SELECT COUNT(*) FROM motion_books").unwrap(), 1);
+        store.trim_motion(0).unwrap();
+        assert_eq!(store.scalar("SELECT COUNT(*) FROM motion_books").unwrap(), 0);
+    }
+
+    #[test]
+    fn clear_all_preserves_settings_and_cover_references() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        store.save_setting("reading-modes/default", "01").unwrap();
+        store.save_setting("reading-modes/book", "11").unwrap();
+        store.put_reference("book", "cover", b"palette").unwrap();
+        store.put_cached("book", "16x16-a", "color", &[91; 16 * 16 * 3]).unwrap();
+        store.put_motion("16x16-b", "motion", b"plan").unwrap();
+        store.track_motion("book", "16x16-b").unwrap();
+        store.put_motion("unknown", "older", b"plan").unwrap();
+        store.clear_cache(None).unwrap();
+        store.compact_cache().unwrap();
+        assert_eq!(store.scalar("SELECT COUNT(*) FROM page_cache").unwrap(), 0);
+        assert_eq!(store.scalar("SELECT COUNT(*) FROM motion_cache").unwrap(), 0);
+        assert_eq!(store.scalar("SELECT COUNT(*) FROM motion_books").unwrap(), 0);
+        assert_eq!(store.setting("reading-modes/default").unwrap().as_deref(), Some("01"));
+        assert_eq!(store.setting("reading-modes/book").unwrap().as_deref(), Some("11"));
+        assert_eq!(store.reference("book").unwrap().unwrap(), b"palette");
+        assert_eq!(store.reference_key("book").unwrap().as_deref(), Some("cover"));
+    }
+
+    #[test]
+    fn clear_cache_rolls_back_both_tables_on_failure() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let key = "16x16-a";
+        store.put_cached("book", key, "color", &[91; 16 * 16 * 3]).unwrap();
+        store.put_motion(key, "motion", b"plan").unwrap();
+        store.track_motion("book", key).unwrap();
+        store.exec("CREATE TEMP TRIGGER reject_clear BEFORE DELETE ON motion_books
+                    BEGIN SELECT RAISE(ABORT,'test failure'); END;").unwrap();
+        for scope in [Some("book"), None] {
+            assert!(store.clear_cache(scope).is_err());
+            assert!(store.cached("book", key, "color").unwrap().is_some());
+            assert_eq!(store.motion(key, "motion").unwrap().unwrap(), b"plan");
+            assert_eq!(store.scalar("SELECT COUNT(*) FROM motion_books").unwrap(), 1);
+        }
+    }
+
+    #[test]
+    fn existing_cache_gets_usage_index_without_reencoding() {
+        let path = std::env::temp_dir().join(format!("ccm-lru-{}.sqlite3", std::process::id()));
+        let page = "16x16-cache";
+        let before = {
+            let store = Store::open(&path).unwrap();
+            store.exec("DROP INDEX page_cache_lru").unwrap();
+            store.put_cached("book", page, "model", &[91; 16 * 16 * 3]).unwrap();
+            store.get("SELECT data FROM page_cache WHERE page=?1", &[page]).unwrap().unwrap()
+        };
+        {
+            let store = Store::open(&path).unwrap();
+            let last = store.scalar("SELECT MAX(used) FROM page_cache INDEXED BY page_cache_lru").unwrap();
+            assert!(store.cached("book", page, "model").unwrap().is_some());
+            assert_eq!(store.scalar("SELECT MAX(used) FROM page_cache").unwrap(), last + 1);
+            assert_eq!(store.get("SELECT data FROM page_cache WHERE page=?1", &[page]).unwrap(), Some(before));
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn motion_cache_migrates_and_evicts_by_compressed_bytes() {
         let store = Store::open(Path::new(":memory:")).unwrap();

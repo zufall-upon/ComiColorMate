@@ -75,6 +75,25 @@ function Install-ComiNeeViewScripts {
         Add-Change $name $old ($header + "// ComiColorMate command $(Script-Hash $code)`r`n" + (Set-Exe $statements))
     }
 
+    # These three scripts work as a unit. They take no application path and
+    # the .ps1 files need their UTF-8 BOM for Windows PowerShell 5.1.
+    $gifReady = $true
+    $gifFiles = [ordered]@{}
+    foreach ($name in 'Record-ComiColorMateGif.ps1','Start-ComiColorMateRecording.ps1','ComiColorMate-RecordGif.nvjs') {
+        $template = Read-Script (Join-Path $source $name)
+        if (!$template) { throw "Missing template: $name" }
+        $old = Read-Script (Join-Path $dir $name)
+        if ($null -eq $old) {
+            $gifFiles[$name] = $template
+        } elseif ($old.Replace("`r`n","`n") -cne $template.Replace("`r`n","`n")) {
+            # Preserve custom shortcuts, FFmpeg paths, and hand-edited helpers.
+            $gifReady = $false
+        }
+    }
+    if ($gifReady) {
+        foreach ($name in $gifFiles.Keys) { Add-Change $name $null $gifFiles[$name] }
+    }
+
     $event = 'OnPageChanged.nvjs'
     $template = Read-Script (Join-Path $source $event)
     $body = Code-WithoutPath $template
@@ -180,5 +199,5 @@ function Install-ComiNeeViewScripts {
             }
         }
     }
-    [pscustomobject]@{ ScriptDirectory=$dir; Changed=$changes.Count; EventMode=$mode }
+    [pscustomobject]@{ ScriptDirectory=$dir; Changed=$changes.Count; EventMode=$mode; GifReady=$gifReady }
 }

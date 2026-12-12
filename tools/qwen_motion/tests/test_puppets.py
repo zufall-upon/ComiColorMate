@@ -12,6 +12,26 @@ from puppets import CELL, characters, expression, loose_figures, first_row, outs
 class Puppets(unittest.TestCase):
     W, H = 300, 400
 
+    def test_packed_growth_matches_four_neighbours_with_boundaries_and_limits(self):
+        from puppets import _grow
+        rng = np.random.default_rng(381)
+        for w in (1, 7, 8, 9, 15, 16, 17, 96, 129):
+            allowed = (rng.random((20, w)) > .28)[::2, ::-1]
+            seed = np.zeros_like(allowed)
+            seed[0, -1] = True
+            allowed[0, -1] = True
+            allowed[1, 0] = True
+            for limit in (0, 1, 7, w + 19):
+                expected = seed & allowed
+                for _ in range(limit):
+                    step = expected.copy()
+                    step[1:] |= expected[:-1]
+                    step[:-1] |= expected[1:]
+                    step[:, 1:] |= expected[:, :-1]
+                    step[:, :-1] |= expected[:, 1:]
+                    expected = step & allowed
+                np.testing.assert_array_equal(_grow(seed, allowed, limit), expected)
+
     def test_secondary_region_cannot_replace_the_normal_pairing(self):
         from puppets import secondary_region
         small = (24, 70, 155, 170)

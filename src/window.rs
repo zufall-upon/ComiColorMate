@@ -221,6 +221,7 @@ unsafe extern "system" {
         rect: *const Rect,
     ) -> i32;
     fn DestroyMenu(menu: Handle) -> Bool;
+    fn MessageBoxW(hwnd: Handle, text: *const u16, title: *const u16, flags: u32) -> i32;
     fn SetForegroundWindow(hwnd: Handle) -> Bool;
 }
 #[link(name = "gdi32")]
@@ -311,6 +312,8 @@ const TARGET_SELECTED: isize = 2;
 const MODEL_FIRST: usize = 20;
 const FADE_FIRST: usize = 30;
 const STRENGTH_FIRST: usize = 40;
+const CLEAR_TITLE_CACHE: usize = 50;
+const CLEAR_ALL_CACHE: usize = 51;
 const SANA_FIRST: usize = 1000;
 const OPTION_STRIDE: usize = 32;
 const DEVICE_FIRST: usize = 100;
@@ -508,6 +511,8 @@ pub fn send_command(name: &str) -> Result<bool, String> {
 #[derive(Default)]
 pub struct Events {
     pub install: Option<crate::installer::Pack>,
+    /// A tray request awaiting confirmation. False means the selected title only.
+    pub clear_cache: Option<bool>,
     pub strength: Option<u8>,
     pub sana_option: Option<(usize, u8)>,
     pub menu_closed: bool,
@@ -736,6 +741,7 @@ unsafe extern "system" fn overlay_proc(hwnd: Handle, msg: u32, wp: usize, lp: is
 }
 struct TrayState {
     has_motion: bool,
+    can_clear_title: bool,
     installing: Option<crate::installer::Pack>,
     strength: u8,
     has_sana: bool,
@@ -987,7 +993,7 @@ fn tray_menu(state: &TrayState) -> Handle {
                 sizes,
                 if state.hip_bob_aggressive { MF_CHECKED } else { 0 },
                 HIP_BOB,
-                utf16("接続部の動き / hip_bob_aggressive").as_ptr(),
+                utf16("hip_bob_aggressive").as_ptr(),
             );
             AppendMenuW(
                 menu,
@@ -995,6 +1001,28 @@ fn tray_menu(state: &TrayState) -> Handle {
                 sizes as usize,
                 utf16("動きの大きさ / Motion size").as_ptr(),
             );
+            AppendMenuW(menu, 0x800, 0, null());
+            let data = CreatePopupMenu();
+            if data != 0 {
+                let clear = CreatePopupMenu();
+                if clear != 0 {
+                    AppendMenuW(
+                        clear,
+                        u32::from(!state.can_clear_title),
+                        CLEAR_TITLE_CACHE,
+                        utf16("個別（作品・ページタイトル） / This title…").as_ptr(),
+                    );
+                    AppendMenuW(clear, 0, CLEAR_ALL_CACHE, utf16("全体（すべての作品） / All titles…").as_ptr());
+                    if AppendMenuW(data, 0x10, clear as usize, utf16("キャッシュ削除 / Clear cache").as_ptr()) == 0 {
+                        DestroyMenu(clear);
+                        DestroyMenu(data);
+                    } else if AppendMenuW(menu, 0x10, data as usize, utf16("データ管理 / Data management").as_ptr()) == 0 {
+                        DestroyMenu(data);
+                    }
+                } else {
+                    DestroyMenu(data);
+                }
+            }
             AppendMenuW(menu, 0, QUIT, utf16("終了 / Exit").as_ptr());
         }
         menu
@@ -1168,6 +1196,7 @@ impl Platform {
         let mut platform = Self {
             menu: Box::new(TrayState {
                 has_motion: true,
+                can_clear_title: false,
                 installing: None,
                 strength,
                 has_sana,
@@ -1241,6 +1270,53 @@ impl Platform {
     }
     pub fn set_web(&mut self, on: bool) {
         self.menu.web = on;
+    }
+    pub fn set_can_clear_title(&mut self, available: bool) {
+        self.menu.can_clear_title = available;
+    }
+    /// These dialogs are explicitly requested from the tray, even in caller mode.
+    fn cache_dialog(&self, message: &str, flags: u32) -> i32 {
+        const MB_SETFOREGROUND: u32 = 0x10000;
+        unsafe {
+            MessageBoxW(
+                self.tray,
+                utf16(message).as_ptr(),
+                utf16("ComiColorMate — キャッシュ削除 / Clear cache").as_ptr(),
+                flags | MB_SETFOREGROUND,
+            )
+        }
+    }
+    pub fn confirm_cache_clear(&self, title: Option<&str>) -> bool {
+        const MB_YESNO: u32 = 0x04;
+        const MB_ICONWARNING: u32 = 0x30;
+        const MB_DEFBUTTON2: u32 = 0x100;
+        const IDYES: i32 = 6;
+        let question = if let Some(title) = title {
+            if !self.menu.can_clear_title || title.trim().is_empty() {
+                return false;
+            }
+            let name = title.replace(char::is_control, " ");
+            format!(
+                "「{name}」\n\nこの作品で記録した着色・アニメのキャッシュを削除しますか？\n\
+                 旧版で作品情報がないアニメのキャッシュは「全体」でのみ削除できます。\n\n\
+                 Clear the coloring and animation caches for this title?\n\
+                 Older animations without title information can only be cleared with “All titles”."
+            )
+        } else {
+            String::from(
+                "すべての作品の着色・アニメのキャッシュを削除しますか？\n\
+                 旧版で作品情報がないアニメのキャッシュも削除します。\n\n\
+                 Clear all coloring and animation caches, including older animations without title information?"
+            )
+        };
+        let message = format!(
+            "{question}\n\n原稿、設定、表紙から記憶した配色、モデルは残ります。再表示すると再解析します。\n\
+             Originals, settings, cover palettes and models are kept. Cleared pages will be processed again."
+        );
+        self.cache_dialog(&message, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES
+    }
+    pub fn cache_notice(&self, message: &str) {
+        self.cache_dialog(message, 0x40); // MB_OK | MB_ICONINFORMATION
     }
     pub fn set_installing(&mut self, pack: Option<crate::installer::Pack>) {
         self.menu.installing = pack;
@@ -1455,6 +1531,8 @@ impl Platform {
             if msg.hwnd == self.tray && (msg.msg == WM_USER_ACTION || msg.msg == 0x0312) {
                 match msg.wparam {
                     QUIT => events.quit = true,
+                    CLEAR_TITLE_CACHE if self.menu.can_clear_title => events.clear_cache = Some(false),
+                    CLEAR_ALL_CACHE => events.clear_cache = Some(true),
                     WEB => events.toggle_web = !events.toggle_web,
                     MOTION => events.toggle_motion = !events.toggle_motion,
                     COLOR_ON | COLOR_OFF => events.set_color = Some(msg.wparam == COLOR_ON),
@@ -1975,6 +2053,7 @@ mod tests {
     #[link(name = "user32")]
     unsafe extern "system" {
         fn GetMenuState(menu: Handle, id: u32, flags: u32) -> u32;
+        fn GetMenuItemCount(menu: Handle) -> i32;
         fn GetSubMenu(menu: Handle, pos: i32) -> Handle;
         fn GetMenuItemID(menu: Handle, pos: i32) -> u32;
     }
@@ -1984,6 +2063,7 @@ mod tests {
         for state in 0..128 {
             let menu = tray_menu(&TrayState {
                 has_motion: true,
+                can_clear_title: state & 1 != 0,
                 installing: None,
                 strength: 45,
                 has_sana: true,
@@ -2012,6 +2092,15 @@ mod tests {
             assert_ne!(menu, 0);
             assert_eq!(unsafe { GetMenuItemID(menu, 0) }, TOGGLE as u32);
             assert_eq!(unsafe { GetMenuItemID(menu, 1) }, MOTION as u32);
+            let data = unsafe { GetSubMenu(menu, GetMenuItemCount(menu) - 2) };
+            assert_ne!(data, 0);
+            let clear = unsafe { GetSubMenu(data, 0) };
+            assert_eq!(unsafe { GetMenuItemCount(clear) }, 2);
+            assert_eq!(unsafe { GetMenuItemID(clear, 0) }, CLEAR_TITLE_CACHE as u32);
+            assert_eq!(unsafe { GetMenuItemID(clear, 1) }, CLEAR_ALL_CACHE as u32);
+            let flags = unsafe { GetMenuState(clear, CLEAR_TITLE_CACHE as u32, 0) };
+            assert_eq!(flags & 1 != 0, state & 1 == 0);
+            assert_eq!(unsafe { GetMenuState(clear, CLEAR_ALL_CACHE as u32, 0) } & 1, 0);
             for (item, bit) in [
                 (TOGGLE, COLOR_ENABLED),
                 (GENERIC, TARGET_SELECTED),
@@ -2048,6 +2137,7 @@ mod tests {
         let keys = ["auto", "cpu", "first-gpu", "second-gpu"];
         let mut state = TrayState {
             has_motion: true,
+            can_clear_title: false,
             installing: None,
             strength: 80,
             has_sana: true,
