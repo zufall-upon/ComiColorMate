@@ -98,7 +98,9 @@ impl Store {
             CREATE TABLE IF NOT EXISTS settings(name TEXT PRIMARY KEY, value BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS motion_cache(page TEXT NOT NULL, variant TEXT NOT NULL, data BLOB NOT NULL, used INTEGER NOT NULL, UNIQUE(page,variant));
             CREATE TABLE IF NOT EXISTS motion_books(book TEXT NOT NULL, page TEXT NOT NULL, PRIMARY KEY(book,page)) WITHOUT ROWID;
-            CREATE INDEX IF NOT EXISTS motion_by_page ON motion_books(page);")?;
+            CREATE INDEX IF NOT EXISTS motion_by_page ON motion_books(page);
+            CREATE TABLE IF NOT EXISTS page_signs(page TEXT PRIMARY KEY, book TEXT NOT NULL, sig BLOB NOT NULL);
+            CREATE INDEX IF NOT EXISTS page_signs_by_book ON page_signs(book);")?;
         store.upgrade_cache()?;
         store.upgrade_motion()?;
         // "used" follows the JPEG blob in the legacy table. Even MAX(used)
@@ -245,6 +247,23 @@ impl Store {
         )
     }
 
+    pub fn delete_setting(&self, name: &str) -> Result<(), String> {
+        self.stmt("DELETE FROM settings WHERE name=?1", &[name])?.step().map(|_| ())
+    }
+    /// Setting names starting with `prefix`, sorted.
+    pub fn setting_names(&self, prefix: &str) -> Result<Vec<String>, String> {
+        let s = self.stmt("SELECT CAST(name AS BLOB) FROM settings WHERE substr(name,1,length(?1))=?1 ORDER BY name", &[prefix])?;
+        let mut out = Vec::new();
+        while s.step()? {
+            let count = unsafe { sqlite3_column_bytes(s.stmt, 0) } as usize;
+            let data = unsafe { sqlite3_column_blob(s.stmt, 0) }.cast::<u8>();
+            if !data.is_null() {
+                out.push(String::from_utf8_lossy(unsafe { slice::from_raw_parts(data, count) }).into_owned());
+            }
+        }
+        Ok(out)
+    }
+
     pub fn reference_key(&self, book: &str) -> Result<Option<String>, String> {
         self.get(
             "SELECT CAST(source AS BLOB) FROM book_references WHERE book=?1",
@@ -303,8 +322,9 @@ impl Store {
                         WHERE other.page=b.page AND other.book<>?1))", &[book])?.step()?;
                 self.stmt("DELETE FROM motion_books WHERE book=?1", &[book])?.step()?;
                 self.stmt("DELETE FROM page_cache WHERE book=?1", &[book])?.step()?;
+                self.stmt("DELETE FROM page_signs WHERE book=?1", &[book])?.step()?;
             } else {
-                self.exec("DELETE FROM page_cache; DELETE FROM motion_books; DELETE FROM motion_cache;")?;
+                self.exec("DELETE FROM page_cache; DELETE FROM motion_books; DELETE FROM motion_cache; DELETE FROM page_signs;")?;
             }
             Ok(())
         })
@@ -479,6 +499,70 @@ impl Store {
             )?;
             self.trim_motion(MOTION_BYTES)
         })
+    }
+}
+
+/// Signatures kept for near matches; about 3 KB each.
+const SIGNS: usize = 30_000;
+
+impl Store {
+    fn texts(&self, sql: &str, args: &[&str]) -> Result<Vec<Vec<u8>>, String> {
+        let s = self.stmt(sql, args)?;
+        let mut out = Vec::new();
+        while s.step()? {
+            let count = unsafe { sqlite3_column_bytes(s.stmt, 0) } as usize;
+            let data = unsafe { sqlite3_column_blob(s.stmt, 0) }.cast::<u8>();
+            out.push(if data.is_null() || count == 0 {
+                Vec::new()
+            } else {
+                unsafe { slice::from_raw_parts(data, count) }.to_vec()
+            });
+        }
+        Ok(out)
+    }
+    /// Remembers what a saved screen looked like, so a capture that differs
+    /// only by a few resampled pixels can still find it.
+    pub fn put_sign(&self, book: &str, page: &str, sig: &[u8]) -> Result<(), String> {
+        if sig.is_empty() {
+            return Ok(());
+        }
+        self.insert("INSERT OR REPLACE INTO page_signs(page,book,sig) VALUES(?1,?2,?3)", &[page, book], sig)?;
+        let limit = SIGNS.to_string();
+        self.stmt("DELETE FROM page_signs WHERE rowid IN (SELECT rowid FROM page_signs
+            ORDER BY rowid DESC LIMIT -1 OFFSET ?1)", &[&limit])?.step()?;
+        Ok(())
+    }
+    /// Saved screens of the same book and size as `page` ("WxH-hash"), other than `page`.
+    pub fn similar_pages(&self, book: &str, page: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
+        let size = match page.split_once('-') {
+            Some((size, _)) => format!("{size}-"),
+            None => return Ok(Vec::new()),
+        };
+        let pages = self.texts("SELECT CAST(page AS BLOB) FROM page_signs WHERE book=?1
+            AND substr(page,1,length(?2))=?2 AND page<>?3 ORDER BY rowid DESC", &[book, &size, page])?;
+        let mut out = Vec::new();
+        for name in pages {
+            let name = String::from_utf8_lossy(&name).into_owned();
+            if let Some(sig) = self.get("SELECT sig FROM page_signs WHERE page=?1", &[&name])? {
+                out.push((name, sig));
+            }
+        }
+        Ok(out)
+    }
+    /// Models with a saved coloring of this screen, for the log.
+    pub fn cached_variants(&self, book: &str, page: &str) -> Result<Vec<String>, String> {
+        Ok(self.texts("SELECT DISTINCT CAST(variant AS BLOB) FROM page_cache WHERE page=?2 AND ?1=?1", &[book, page])?
+            .into_iter().map(|v| String::from_utf8_lossy(&v).into_owned()).collect())
+    }
+    pub fn cached_count(&self, book: &str, variant: &str) -> Result<i64, String> {
+        let s = self.stmt("SELECT COUNT(*) FROM page_cache WHERE book=?1 AND variant=?2", &[book, variant])?;
+        s.step()?;
+        Ok(unsafe { sqlite3_column_int64(s.stmt, 0) })
+    }
+    /// Motion settings with a saved reading of this screen, for the log.
+    pub fn motion_variants(&self, page: &str) -> Result<Vec<String>, String> {
+        Ok(self.texts("SELECT CAST(variant AS BLOB) FROM motion_cache WHERE page=?1", &[page])?
+            .into_iter().map(|v| String::from_utf8_lossy(&v).into_owned()).collect())
     }
 }
 

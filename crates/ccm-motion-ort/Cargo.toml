@@ -1,0 +1,9 @@
+[package]
+name = "ccm-motion-ort"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Stage 2 person detector: runs the INT8 RT-DETR through ONNX Runtime (loaded at run time)"
+
+[dependencies]
+ccm-motion-core = { path = "../ccm-motion-core" }

@@ -2,43 +2,116 @@
 <html lang="ja">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>ComiColorMate 0.3.16 の使い方</title>
+<title>ComiColorMate 0.4.0 — はじめに / Getting started / 入门</title>
 <style>
-*{box-sizing:border-box}body{max-width:58rem;margin:auto;padding:clamp(1rem,4vw,3.5rem);background:#f6f4ef;color:#262824;font:1rem/1.8 "Yu Gothic UI",Meiryo,sans-serif}h1,h2{line-height:1.35}h1{font-size:clamp(2.2rem,7vw,4rem);letter-spacing:-.04em;margin:.3em 0}h2{font-size:1.38rem;margin:1.8em 0 .5em}p{margin:.55em 0}figure{margin:1.5rem 0}img{display:block;width:100%;height:auto}figcaption{font-size:.88rem;color:#484e48}a{color:#135e57}ol{padding-left:1.5em}li{margin:.5em 0}kbd,code{font-family:Consolas,monospace;background:#eae7df;padding:.1em .3em;border-radius:.2em}footer{margin-top:2.4em;padding-top:1em;border-top:1px solid #ccc8be;font-size:.9em}
+*{box-sizing:border-box}body{max-width:58rem;margin:auto;padding:clamp(1rem,4vw,3.5rem);background:#f6f4ef;color:#262824;font:1rem/1.8 "Yu Gothic UI",Meiryo,"Microsoft YaHei UI","Segoe UI",sans-serif}h1,h2,h3{line-height:1.35}h1{font-size:clamp(2.2rem,7vw,4rem);letter-spacing:-.04em;margin:.3em 0}h2{font-size:1.6rem;margin:2.2em 0 .4em;padding-top:.6em;border-top:2px solid #ccc8be}h3{font-size:1.2rem;margin:1.6em 0 .4em}p{margin:.55em 0}figure{margin:1.5rem 0}img{display:block;width:100%;height:auto}figcaption{font-size:.88rem;color:#484e48}a{color:#135e57}ol,ul{padding-left:1.5em}li{margin:.45em 0}kbd,code{font-family:Consolas,monospace;background:#eae7df;padding:.1em .3em;border-radius:.2em}nav{font-size:1.1rem}nav a{margin-right:1.2em}footer{margin-top:2.4em;padding-top:1em;border-top:1px solid #ccc8be;font-size:.9em}
 </style>
 <main>
 <h1>ComiColorMate</h1>
-<p>Windows x64 ポータブル版 0.3.16</p>
-<p>NeeViewやブラウザで白黒漫画を読むと、線や網点を残したまま淡い色が浮かびます。</p>
-<figure><img src="docs/hokusai-comparison.jpg" alt="北斎が描いた笠姿の旅人と馬。左が着色オフ、右が着色オンの実画面"><figcaption>同じページで着色を切り替えた例。右は標準モデルの推定色を45%重ねた状態です。</figcaption></figure>
-<h2>読み始める</h2>
-<ol><li>ZIPを展開して、<code>ComiColorMate.exe</code> をダブルクリックします。初回は隣にモデルと実行用ファイルが展開されます。</li><li>NeeView、Chrome、Edge、Firefoxのどれかで白黒漫画を開き、そのウィンドウを手前にします。表紙を開かずに読み始められます。</li><li>ページを止めると推論が始まり、結果ができてから色が浮かびます。ページをめくると前の色が消え、戻ったページはキャッシュから復元されます。</li></ol>
-<h2>旧版から更新する</h2>
-<p>トレイからComiColorMateを終了し、v0.3.16の通常版ZIPの中身を、今のexeがあるフォルダーに上書きコピーします。<code>ComiColorMate-data</code> を残すと、作品ごとの設定と着色キャッシュを引き継げます。以前の版で保存した動きは、そのページを開いたときに作り直します。</p>
-<p><b>v0.3.14・v0.3.15の動きのパックはそのまま使えます。</b> v0.3.13以前のパックは、犬アイコンを右クリックして「アニメーション用モデルをダウンロード」から更新してください。オフラインの場合は、起動前にv0.3.16のGPUアニメ同梱ZIPを元の名前でexeの隣に置き、<code>Install-Motion.cmd</code> を実行します。</p>
-<h2>NeeViewから一時停止・再開する</h2>
-<p><a href="https://github.com/zufall-upon/ComiColorMate/releases/download/v0.3.16/ComiColorMate-v0.3.16-NeeView-Setup.zip">NeeView用の追加ZIP</a>を展開して <code>Install-NeeView.cmd</code> を開き、普段使う <code>ComiColorMate.exe</code> を選んで「登録する」を押します。NeeViewの設定でスクリプトを有効にし、本を開くかページをめくってください。46.3では「ファイル → 外部アプリで開く」から再開・一時停止・終了を選べます。40.8ではコマンド設定でショートカットキーを割り当てます。<a href="neeview-scripts/README.txt">登録手順とコマンド一覧</a></p>
-<h2>NeeViewでGIF録画</h2>
-<p>同梱の <code>Install-NeeView.cmd</code> で登録し、スクリプトを有効にして、コマンド設定で「GIF」を検索しキーを割り当てます。以前に登録した方も再登録してください。<a href="https://ffmpeg.org/download.html#build-windows">Windows用FFmpeg</a> は別途必要です。</p>
-<p>ComiColorMateを起動し、ページを手前にして録画キーを押します。必要に応じて ffmpeg.exe を選び、録画用の再起動を確認します。6秒間のGIFを「ビデオ」内の ComiColorMate に保存します。通知が映り込むことがあります。通常起動に戻すまで、ほかの画面録画にも効果が映ります。</p>
-<h2>キャッシュを削除する</h2>
-<p>犬アイコンを右クリックし、「データ管理 → キャッシュ削除」で「個別」か「全体」を選びます。対象を確認して「はい」を押すと着色とアニメのキャッシュを消します。設定や表紙から覚えた配色は残ります。</p>
-<h2>NeeViewで次のページを先読みする</h2>
-<p>上の導入ツールで先読みも設定されます。着色オンで画面が落ち着くと、次の2画面分を空き時間に先に着色します。画像フォルダー・ZIP・CBZに対応します。<a href="neeview-scripts/README.txt">既存スクリプトとの併用と対応形式</a></p>
-<h2>GPUでコマを動かす</h2>
-<p>これまでのGPUアニメーションの実機確認にはAMD・64 GBのPCを使用しました。擬音の解析に使うメモリは物理メモリの20%までです。18 GB未満では擬音の動きを省くのが目安です。NVIDIA・IntelのGPUや16～32 GBのPCでの動作はベータ扱いです。</p>
-<ol><li>時計の横（隠れている場合は「∧」の中）の犬アイコンを右クリックし、上から2番目の「アニメーション用モデルをダウンロード」を押します。通常版からの追加ダウンロードは約1.12 GBです。導入時は約3 GBの空きを用意してください。GPUアニメ同梱版ではこの手順を省けます。</li><li>犬アイコンのメニューで「推論デバイス」でGPUを選び、「アニメーション」をオンにします。</li><li>漫画を開くと検出した人物や擬音が動きます。グレーの枠ゲージが一周すると保存完了です。「動きの大きさ」は控えめ・ふつう・大きめの3段階です。「繰り返し頻度」で再生間隔も変えられます。</li></ol>
-<figure><img src="docs/animation-demo.gif" alt="花屋の漫画をNeeViewで動かした画面"><figcaption>オリジナル漫画『鉢植えの新入り』の再生例。</figcaption></figure>
-<h2>白黒のまま動かす</h2>
-<p>作品を前面にして、トレイの「推論デバイス」でGPUを選びます。「アニメーション（選択したGPU）」をオン、「自動着色」をオフにすると、原画の線と色のままでアニメーションを楽しめます。ブラウザで使うときは「ブラウザでも着色・アニメーション」もオンにしてください。掲示板の単色背景に大きく表示されたカラーイラストにも対応します。動きは全作品合計4 GBまで圧縮保存します。表情モデルはアニメ同梱版に含まれます。オフラインでも、同梱版を展開してその中のexeを起動できます。旧版からの更新手順はREADME.mdをご覧ください。</p>
-<p>2つのチェックはNeeViewの作品名やブラウザのページタイトルごとに記憶します。ページ番号が変わっても引き継ぎ、アプリを再起動して読み直すと復元します。同じ表示タイトルでは同じ設定を使います。<a href="docs/animation-original.gif">白黒のまま動く実画面（GIF）</a></p>
-<h2>読みながら調整する</h2>
-<p><b>着色の濃さ</b>は45%・80%・100%から選べます。下は同じ原稿をChromeで開いた実画面です。</p>
-<figure><img src="docs/flower-shop-80.jpg" alt="花屋に子猫が現れる漫画。左は白黒、右は標準モデルで80%の着色"><figcaption>オリジナル作例『鉢植えの新入り』。葉や人物の肌にColorUNetが推定した色が浮かびます。</figcaption></figure>
-<p>ColorUNetがNeeViewのカラー原稿から配色を取り込んでいる間は、ウィンドウの縁がグレーの明暗による細いグラデーションになります。保存後は自然に消えます。</p>
-<p>標準モデルはオフラインで使えます。追加モデルのSanaを使いたい場合だけ、犬アイコンを右クリックし、<b>着色モデル → Sana Manga Coloring をダウンロード</b>を押してください（約2.7 GB）。完了通知が出たら、<b>着色モデル → Sana Manga Coloring → このモデルを使う</b>を選ぶと、彩度や配色も調整できます。<a href="docs/flower-shop-sana-80.jpg">Sanaで「明るい原色」を選んだ実画面</a></p>
-<p>通知領域の犬アイコンを右クリックします。<b>フェード時間</b>では0.375秒と0.188秒を選べます。左のチェックが現在の設定です。</p>
-<p><b>推論デバイス</b>でCPUやGPUを選べます。「自動」はRadeon 780Mを優先し、使用できないときはCPUを使います。着色の一時停止・再開は <kbd>Ctrl + Alt + C</kbd> です。</p>
-<footer>作例は葛飾北斎『北斎漫画』初編。The Metropolitan Museum of Art, Rogers Fund, 1931, JIB81.1。画像はCC0で公開されています。<a href="https://www.metmuseum.org/art/collection/search/57679">作品と原画像</a> · <a href="https://www.metmuseum.org/about-the-met/policies-and-documents/open-access">画像の利用条件</a> · <a href="https://github.com/zufall-upon/ComiColorMate">リポジトリ</a></footer>
+<p>Windows x64 portable 0.4.0</p>
+<nav><a href="#ja">日本語</a><a href="#en">English</a><a href="#zh">简体中文</a></nav>
+<figure><img src="docs/hokusai-comparison.jpg" alt="北斎の旅人と馬。左が着色オフ、右が着色オン / Hokusai's traveler and horse, color off and on / 北斋的旅人与马，左为未上色，右为上色"><figcaption>葛飾北斎『北斎漫画』 / Katsushika Hokusai, Hokusai Manga / 葛饰北斋《北斋漫画》</figcaption></figure>
+
+<section id="ja" lang="ja">
+<h2>日本語</h2>
+<p>NeeViewやブラウザで白黒漫画を読むと、線や網点を残したまま淡い色が浮かび、コマの人物や擬音が動きます。処理はすべてこのPCの中で行い、原本は書き換えません。</p>
+<h3>読み始める</h3>
+<ol>
+<li>ZIPを展開して <code>ComiColorMate.exe</code> をダブルクリックします。通知領域（時計の横、隠れている場合は「∧」の中）に犬のアイコンが出ます。<code>motion-lite</code> フォルダーはexeの隣に置いたままにしてください。</li>
+<li>NeeView、Chrome、Edge、Firefoxのどれかで白黒漫画を開き、そのウィンドウを手前にします。ページを止めると色がつき、コマが動きます。オフラインで使えます。</li>
+<li>着色や解析の途中は、画面の右上に小さなゲージと数字が出ます（橙: このページの着色、水色: 動きの解析、灰色: 先読みで残っているページ数）。</li>
+</ol>
+<h3>設定ウィンドウ</h3>
+<p>犬アイコンを左クリックで開きます（右クリック →「設定…」でも開けます）。開いたままでも着色とアニメーションは動き、変更はすぐ反映されます。位置は次回も同じ場所に出ます。いまの状態は一番上に1行で出ます。</p>
+<ul>
+<li><b>この作品</b>: この作品だけ着色・アニメを止める、この作品だけの動きの設定を使う。「GIFに保存」で、読んでいるページを着色と動きごと6秒のGIFにします（下の「GIFに保存」）。</li>
+<li><b>動き</b>: 方式（自動・軽量・高品質）、頻度、大きさ、スピード、表情・擬音、head_slide・shaft_bob・hip_bob_aggressive（自動／オン／オフと大きさ）、検出の調整。各項目の下に何が動くかの説明があり、マウスを重ねると詳しい説明が出ます。</li>
+<li><b>着色</b>: モデル、着色の濃さ、推論デバイス、ブラウザでも使うか、Sanaの設定。</li>
+<li><b>セットアップ</b>: GPUパック・Sanaのダウンロードと削除、NeeViewへの登録、表示言語。</li>
+<li><b>保存データ</b>: 「この作品の保存データを消す」はすぐ消します。「すべての保存データを消す」は、押すと出る「本当にすべて消す」で消します。設定や表紙から覚えた配色は残ります。</li>
+</ul>
+<p>着色とアニメーションのオン・オフ（トレイ）は全作品共通です。表示言語はWindowsに合わせるのが既定で、トレイの「言語 / Language / 语言」でも切り替えられます。</p>
+<h3>検出の調整と判定表示</h3>
+<p>「動き」タブの検出の調整は軽量アニメのときだけ使います。スライダーを動かすと、読んでいるページの上に人物の判定が数秒だけ薄く出て、自動で消えます。水色が顔、緑が体の枠で、数字は確からしさです。点線はしきい値に届かず使われない候補です。H（head_slide）・S（shaft_bob）・P（hip_bob_aggressive）の○は「自動」で動かす対象、×は自動では動かさない対象です。</p>
+<h3>表紙の色</h3>
+<p>本の表紙ファイル（またはカラーページ）の色を覚えて、どの着色モデルでも塗ったあとに色味を表紙へ寄せます。全体の色味をそろえ、髪や服などは表紙に近い色があるときだけ弱めに寄せます。近い色がないところは変えません。表紙が見つかると、保存済みのページにもすぐ反映されます。</p>
+<h3>GPUでより細かく動かす</h3>
+<p>「セットアップ」タブでGPUパックをダウンロードし（導入時は約3 GBの空きが必要）、「着色」タブの推論デバイスでGPUを選びます。方式が「自動」なら高品質（GPU）で動きます。GPUで解析済みのページはその結果を優先して使います。高品質も軽量と同じ解析をアプリ内で行うので、検出の調整や判定表示も使えます。</p>
+<h3>NeeView</h3>
+<p>「セットアップ」タブの「NeeViewに登録…」で、ページ送り・メニュー（再開・一時停止・終了）・先読み・GIF録画を登録します。NeeViewの設定でスクリプトを有効にしてください。GIF録画には別途 <a href="https://ffmpeg.org/download.html#build-windows">Windows用FFmpeg</a> が必要です。<a href="neeview-scripts/README.txt">登録手順とコマンド一覧</a></p>
+<h3>GIFに保存</h3>
+<p>漫画を手前に表示し、アニメが見えている状態で「この作品」タブの「GIFに保存」を押します。6秒間録画して、「ビデオ」内の <code>ComiColorMate</code> にループGIFを保存します。進み具合と結果はボタンの下に出て、「保存先を開く」でフォルダーを開けます。FFmpegや再起動は不要で、NeeView以外のビューアやブラウザでも使えます。録画中は右上のゲージを隠し、設定ウィンドウもGIFに映りません。ページの上にほかのウィンドウや通知が重なると、それも映ります。</p>
+<h3>前の版</h3>
+<p>前の動きのほうがよい場合は v0.3.16 をお使いください。<code>ComiColorMate-data</code> はどちらの版でもそのまま使えます。</p>
+</section>
+
+<section id="en" lang="en">
+<h2>English</h2>
+<p>Read black-and-white manga in NeeView or a browser, and soft colors appear while the lines and screentones stay, and characters and sound effects in the panels move. Everything runs on this PC, and your files are never changed.</p>
+<h3>Getting started</h3>
+<ol>
+<li>Extract the ZIP and double-click <code>ComiColorMate.exe</code>. A dog icon appears in the notification area (next to the clock, or under "∧" if hidden). Keep the <code>motion-lite</code> folder next to the EXE.</li>
+<li>Open a black-and-white manga in NeeView, Chrome, Edge or Firefox and bring its window to the front. When the page stays still, it is colored and its panels move. No internet connection is needed.</li>
+<li>While coloring or analysis runs, a small gauge with numbers appears at the top right (orange: coloring this page, light blue: motion analysis, gray: pages left to color ahead).</li>
+</ol>
+<h3>The settings window</h3>
+<p>Left-click the dog icon to open it (or right-click and choose Settings…). Coloring and animation keep running while it is open, and changes apply at once. It opens where you left it. The top line shows the current state.</p>
+<ul>
+<li><b>This title</b>: stop coloring or animation for this title only, or give this title its own motion settings. Save GIF turns the page on screen into a six-second GIF with its colors and motion (see Save GIF below).</li>
+<li><b>Motion</b>: method (Auto, light, high quality), frequency, size, speed, expressions and sound effects, head_slide, shaft_bob and hip_bob_aggressive (Auto / On / Off and a size), and detection tuning. Each mode has a short description below it and a longer one when you hover.</li>
+<li><b>Coloring</b>: model, strength, device, whether to work in browsers, and Sana options.</li>
+<li><b>Setup</b>: download or remove the GPU pack and Sana, register with NeeView, and the display language.</li>
+<li><b>Saved data</b>: "Clear this title's saved data" clears at once. "Clear all saved data" asks you to confirm in the window. Your settings and the colors learned from covers are kept.</li>
+</ul>
+<p>The tray's color and animation switches apply to all titles. The display language follows Windows by default; you can also switch it under "言語 / Language / 语言" in the tray menu.</p>
+<h3>Detection tuning and the detection check</h3>
+<p>Detection tuning on the Motion tab is used in light mode only. When you move a slider, faint boxes appear over the page for a few seconds and then fade out by themselves. Light blue boxes are faces, green boxes are bodies, and the numbers are scores. Dashed boxes are candidates below the threshold that are not used. For H (head_slide), S (shaft_bob) and P (hip_bob_aggressive), a ring means Auto moves that person and a cross means Auto leaves them still.</p>
+<h3>Cover colors</h3>
+<p>The app remembers the colors of the book's cover file (or a color page) and, with every coloring model, nudges each colored page toward them. The overall color balance is matched, and hair, clothes and the like move only a little, and only when the cover has a close color. Colors with no close match on the cover are left alone. Once a cover is found, pages colored earlier show the change right away.</p>
+<h3>Finer motion on the GPU</h3>
+<p>Download the GPU pack on the Setup tab (about 3 GB of free space is needed while installing), then choose your GPU under Device on the Coloring tab. With the method on Auto, motion uses high quality (GPU). Pages already analysed on the GPU keep that result. High quality runs the same analysis as light inside the app, so detection tuning and its overlay work there too.</p>
+<h3>NeeView</h3>
+<p>Use Register… on the Setup tab to add page turning, a menu (resume, pause, exit), prefetch and GIF recording to NeeView, then enable scripts in NeeView's settings. GIF recording also needs <a href="https://ffmpeg.org/download.html#build-windows">FFmpeg for Windows</a>. <a href="neeview-scripts/README.txt">Setup steps and commands (Japanese)</a></p>
+<h3>Save GIF</h3>
+<p>Bring the manga to the front with its motion playing, then press Save GIF on the This title tab. The app records six seconds and saves a looping GIF in <code>Videos\ComiColorMate</code>. Progress and the result appear under the button, and Open folder shows the folder. No FFmpeg or restart is needed, and it works with any supported viewer or browser. The gauge at the top right is hidden while recording, and the settings window does not appear in the GIF. Other windows or notifications over the page will appear.</p>
+<h3>Previous version</h3>
+<p>If you prefer the previous motion, keep using v0.3.16. The <code>ComiColorMate-data</code> folder works with both versions.</p>
+</section>
+
+<section id="zh" lang="zh-CN">
+<h2>简体中文</h2>
+<p>在 NeeView 或浏览器中阅读黑白漫画时，会在保留线条和网点的同时浮现淡淡的颜色，分格中的人物和拟声词也会动起来。所有处理都在这台电脑上完成，不会修改原文件。</p>
+<h3>开始阅读</h3>
+<ol>
+<li>解压 ZIP 并双击 <code>ComiColorMate.exe</code>。通知区域（时钟旁边，若被隐藏则在"∧"中）会出现小狗图标。请把 <code>motion-lite</code> 文件夹保留在 exe 旁边。</li>
+<li>在 NeeView、Chrome、Edge 或 Firefox 中打开黑白漫画，并把窗口放到前台。页面停留时会上色，分格也会动起来。无需联网。</li>
+<li>上色或分析进行中时，画面右上角会显示小进度条和数字（橙色：本页上色，浅蓝：动画分析，灰色：预读剩余页数）。</li>
+</ol>
+<h3>设置窗口</h3>
+<p>左键单击小狗图标即可打开（也可右键单击并选择"设置…"）。窗口打开时上色和动画照常运行，修改立即生效。下次会在相同位置打开。最上方一行显示当前状态。</p>
+<ul>
+<li><b>此作品</b>：只对此作品停止上色或动画，或为此作品使用单独的动画设置。"保存 GIF"可把正在阅读的页面连同上色和动画保存为 6 秒 GIF（见下方"保存 GIF"）。</li>
+<li><b>动画</b>：方式（自动、轻量、高质量）、频率、幅度、速度、表情和拟声词、head_slide・shaft_bob・hip_bob_aggressive（自动／开／关 和幅度）、检测调整。每项下方有简短说明，鼠标悬停时显示详细说明。</li>
+<li><b>上色</b>：模型、上色浓度、推理设备、是否在浏览器中使用、Sana 设置。</li>
+<li><b>安装</b>：下载或删除 GPU 包和 Sana、注册到 NeeView、显示语言。</li>
+<li><b>保存数据</b>："删除此作品的保存数据"会立即删除。"删除所有保存数据"需要在窗口中再次确认。设置和从封面记住的配色会保留。</li>
+</ul>
+<p>托盘中的上色和动画开关对所有作品通用。显示语言默认跟随 Windows，也可以在托盘菜单的"言語 / Language / 语言"中切换。</p>
+<h3>检测调整与判定显示</h3>
+<p>"动画"标签页的检测调整仅在轻量动画时使用。移动滑块后，页面上会淡淡显示几秒人物的判定，然后自动消失。浅蓝色框是脸，绿色框是身体，数字是可信度。虚线框是未达到阈值、不会使用的候选。H（head_slide）、S（shaft_bob）、P（hip_bob_aggressive）后面的 ○ 表示"自动"会让此人物动起来，× 表示"自动"不会让其动。</p>
+<h3>封面配色</h3>
+<p>应用会记住本书封面文件（或彩页）的颜色，并在任何上色模型上色后，把颜色往封面方向调整。整体色调会对齐，头发、衣服等只有在封面上有相近颜色时才会轻微靠近；封面上没有相近颜色的部分保持不变。找到封面后，已保存的页面也会立即反映。</p>
+<h3>用 GPU 获得更细致的动画</h3>
+<p>在"安装"标签页下载 GPU 包（安装时需要约 3 GB 空闲空间），再在"上色"标签页的"推理设备"中选择 GPU。方式为"自动"时会使用高质量（GPU）。已用 GPU 分析过的页面会优先使用该结果。高质量与轻量在应用内进行相同的分析，因此检测调整及其显示也可使用。</p>
+<h3>NeeView</h3>
+<p>使用"安装"标签页中的"注册…"，可在 NeeView 中注册翻页、菜单（继续、暂停、退出）、预读和 GIF 录制。请在 NeeView 的设置中启用脚本。GIF 录制还需要另外下载 <a href="https://ffmpeg.org/download.html#build-windows">Windows 版 FFmpeg</a>。<a href="neeview-scripts/README.txt">注册步骤与命令一览（日语）</a></p>
+<h3>保存 GIF</h3>
+<p>把漫画放到前台并在动画播放时，按"此作品"标签页中的"保存 GIF"。应用会录制 6 秒，并把循环 GIF 保存到"视频"中的 <code>ComiColorMate</code>。进度和结果显示在按钮下方，"打开保存位置"可打开文件夹。无需 FFmpeg 或重启，NeeView 以外的阅读器和浏览器也能用。录制时右上角的进度条会隐藏，设置窗口也不会出现在 GIF 中。页面上方叠加的其他窗口或通知会被录进去。</p>
+<h3>上一版本</h3>
+<p>如果更喜欢之前的动画，请继续使用 v0.3.16。<code>ComiColorMate-data</code> 文件夹两个版本都能直接使用。</p>
+</section>
+
+<figure><img src="docs/flower-shop-80.jpg" alt="花屋に子猫が現れる漫画。左は白黒、右は標準モデルで80% / A florist and a kitten, black and white and colored at 80% / 花店与小猫的漫画，左为黑白，右为 80% 上色"><figcaption>オリジナル作例『鉢植えの新入り』 / Original example "The New Arrival in a Pot" / 原创示例《花盆里的新来客》</figcaption></figure>
+<footer>作例は葛飾北斎『北斎漫画』初編。The Metropolitan Museum of Art, Rogers Fund, 1931, JIB81.1 (CC0). <a href="https://www.metmuseum.org/art/collection/search/57679">作品と原画像 / Artwork</a> · <a href="https://www.metmuseum.org/about-the-met/policies-and-documents/open-access">利用条件 / Terms</a> · <a href="https://github.com/zufall-upon/ComiColorMate">GitHub</a></footer>
 </main>
 </html>

@@ -550,7 +550,15 @@ def main():
     parser.add_argument("--cancel-event")
     parser.add_argument("--head-bob-aggressive", action="store_true")
     parser.add_argument("--hip-bob-aggressive", action="store_true")
+    # Settings "auto": a mode runs only for people the detector is sure of,
+    # with the same score limit as the bundled light analysis.
+    parser.add_argument("--head-auto", action="store_true")
+    parser.add_argument("--shaft-auto", action="store_true")
+    parser.add_argument("--hip-auto", action="store_true")
+    parser.add_argument("--auto-score", type=float, default=.6)
     args = parser.parse_args()
+    sure_face = lambda char: not args.head_auto or char.get("score", 0.) >= args.auto_score
+    sure_body = lambda char: char.get("body_score", 0.) >= args.auto_score
     global HEAD_BOB_AGGRESSIVE
     HEAD_BOB_AGGRESSIVE = args.head_bob_aggressive
     dlls = configure_dlls()  # Keep the DLL search locations registered.
@@ -617,7 +625,8 @@ def main():
         page, page_id, page_people, rigs_cache = None, 0, None, {}
         page_colour = False
         shaft_bob_aggressive = False
-        log(f"接続部の動き: {'オン' if args.hip_bob_aggressive else 'オフ'}")
+        log(f"接続部の動き: {'オン' if args.hip_bob_aggressive else 'オフ'}"
+            f" auto: head={int(args.head_auto)} shaft={int(args.shaft_auto)} hip={int(args.hip_auto)} score={args.auto_score}")
 
         text_guards = []
 
@@ -721,7 +730,7 @@ def main():
                     retry = retry_available and not char.get("lower")
                     # Standard mode keeps the ordinary colour cue and sway.
                     assembly = puppets.body_axis(image, char["body"], silhouette,
-                                                 contours=shaft_bob_aggressive,
+                                                 contours=shaft_bob_aggressive and (not args.shaft_auto or sure_body(char)),
                                                  colour=page_colour and char.get("lower"), retry=retry)
                     if retry:
                         retry_available = False
@@ -738,7 +747,9 @@ def main():
                 elif has_tagger and char["seen"]:
                     face_scores = next(scores)
                     actions.append(with_expression(face_action(image, char["face"], face_scores, score_ice_detail,
-                                                               page_colour, silhouette), face_scores))
+                                                               page_colour, silhouette,
+                                                               aggressive=HEAD_BOB_AGGRESSIVE and sure_face(char)),
+                                                   face_scores))
                 else:
                     actions.append(("calm", None))
                 if actions[-1][0].startswith("slide_bar") and slide_source:
@@ -797,7 +808,8 @@ def main():
 
                     # A page detector can split a drawing across panel boxes,
                     # or detect no people at all. Search the uncut drawing once.
-                    if shaft_bob_aggressive and page_people and not page_people["face"] and not page_people["body"]:
+                    if (shaft_bob_aggressive and not args.shaft_auto
+                            and page_people and not page_people["face"] and not page_people["body"]):
                         cancel.check()
                         standalone = puppets.graphic_assemblies(page)
                         if standalone:
@@ -885,9 +897,18 @@ def main():
                                                          allow_joins=args.hip_bob_aggressive,
                                                          contours=shaft_bob_aggressive, colour=page_colour,
                                                          occupied=[prop for _, prop in actions if prop is not None])
+                                    strict = ((args.hip_auto or not args.hip_bob_aggressive)
+                                              and (args.shaft_auto or not shaft_bob_aggressive))
+                                    if strict:
+                                        for char in chars:
+                                            if not sure_body(char):
+                                                dropped = [char.pop(k, None) for k in ("joined", "independent")]
+                                                if any(dropped):
+                                                    log("Auto: join skipped (unsure body)")
                                 # Only test secondary boxes on panels already segmented.
                                 # Weak detections without independent support stay inactive.
-                                if shaft_bob_aggressive and page_colour and panel not in face_only_panels:
+                                if (shaft_bob_aggressive and not args.shaft_auto
+                                        and page_colour and panel not in face_only_panels):
                                     candidate = puppets.secondary_region(bodies, chars, width, height)
                                     if candidate is not None:
                                         cancel.check()
@@ -898,7 +919,7 @@ def main():
                                             log("Axis: secondary region confirmed")
                                 cancel.check()
                                 separate = None
-                                if shaft_bob_aggressive:
+                                if shaft_bob_aggressive and not args.shaft_auto:
                                     retry_bodies = bodies if page_colour and panel not in face_only_panels else ()
                                     separate = puppets.separate_panel_axis(image, chars, silhouette,
                                                                           retry_bodies=retry_bodies)

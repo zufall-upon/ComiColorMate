@@ -2,5 +2,6 @@
   "tag": "v0.3.16",
   "name": "ComiColorMate-v0.3.16-windows-x64-motion.zip",
   "manifest_sha256": "220867f889d4477bae281ee7c17c3efe0caed5cc8c808c4518dd932a174eb4c0",
-  "payload_bytes": 1218227486
+  "payload_bytes": 1218227486,
+  "zip_bytes": 1116493672
 }

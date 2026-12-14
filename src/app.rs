@@ -1,3 +1,4 @@
+use crate::i18n::{tr, trf};
 use crate::{
     jobs::{Job, Worker, WorkerEvent},
     layout::Area,
@@ -91,20 +92,66 @@ impl FadeTime {
         }
     }
 
-    fn from_setting(saved: Option<&str>) -> Self {
-        let ms = saved.and_then(|s| s.parse::<u64>().ok());
-        Self::ALL
-            .into_iter()
-            .find(|f| Some(f.millis()) == ms)
-            .unwrap_or(Self::Standard)
-    }
-
     pub fn label(self) -> String {
-        format!("0.{ms:03}秒 / 0.{ms:03} s", ms = self.millis())
+        crate::i18n::trf("{}秒", &[&format!("0.{:03}", self.millis())])
     }
 }
 
 pub const STRENGTHS: [u8; 3] = [45, 80, 100];
+
+/// The global motion settings. Before v0.4.0 they were separate tray
+/// settings; carry those over once. New installs start in light mode, and
+/// installs that already have the GPU pack keep using it.
+fn load_global_profile(
+    settings: &crate::store::Store,
+    _data: &std::path::Path,
+    platform: &Platform,
+) -> Result<crate::settings::MotionProfile, String> {
+    use crate::settings::{Mode, MotionProfile, GLOBAL_KEY};
+    if let Some(profile) = settings.setting(GLOBAL_KEY)?.and_then(|v| MotionProfile::decode(&v)) {
+        return Ok(profile);
+    }
+    let mut profile = MotionProfile::default();
+    profile.lite = !platform.has_motion_pack();
+    if let Some(repeat) = settings.setting("motion_repeat")? {
+        profile.frequency = if repeat == "0" { 0 } else { platform.motion_pace().min(4) + 1 };
+    }
+    if settings.setting("motion_size")?.is_some() {
+        profile.size = platform.motion_size();
+    }
+    for (i, key) in ["head_bob_aggressive", "shaft_bob_aggressive", "hip_bob_aggressive"].iter().enumerate() {
+        if settings.setting(key)?.as_deref() == Some("1") {
+            profile.modes[i] = Mode::On;
+        }
+    }
+    settings.save_setting(GLOBAL_KEY, &profile.encode())?;
+    Ok(profile)
+}
+
+/// Puts a motion profile into effect: engine, frequency, sizes, speed and analysis options.
+fn apply_profile_to(
+    platform: &mut Platform,
+    qwen: &crate::qwen::Worker,
+    profile: &crate::settings::MotionProfile,
+    lite_ready: bool,
+) {
+    let lite = profile.engine_lite(platform.gpu_motion_possible());
+    platform.set_motion_lite(lite, lite_ready);
+    platform.set_motion_repeat(profile.repeat());
+    platform.set_motion_pace(profile.pace());
+    platform.set_motion_size(profile.size);
+    crate::panel_motion::set_speed(profile.speed);
+    for (mode, size) in profile.mode_sizes.iter().enumerate() {
+        crate::panel_motion::set_mode_size(mode, *size);
+    }
+    let (head, shaft, hip) = profile.bob_options();
+    platform.set_head_bob_aggressive(head);
+    platform.set_shaft_bob_aggressive(shaft);
+    platform.set_hip_bob_aggressive(hip);
+    qwen.set_bob_options(head, shaft, hip);
+    qwen.set_lite_options(profile.lite_options());
+    qwen.configure(platform.motion_enabled(), &platform.device().key, platform.motion_lite());
+}
 struct Candidate {
     illustration: bool,
     frame: Option<Frame>,
@@ -172,7 +219,16 @@ enum CacheClear {
 
 struct Reader {
     cache_clear: Option<CacheClear>,
-    installer: Option<(crate::installer::Pack, std::process::Child)>,
+    /// Started from the settings window: report there, not in a dialog box.
+    cache_quiet: bool,
+    /// Index in i18n::SETTINGS.
+    language: usize,
+    cache_message: String,
+    /// A GIF being recorded from the settings window, and what to show for it.
+    gif: Option<GifJob>,
+    gif_message: String,
+    gif_path: Option<std::path::PathBuf>,
+    installer: Option<(crate::installer::Pack, std::process::Child, crate::install_progress::Tracker)>,
     settings: crate::store::Store,
     platform: Platform,
     worker: Worker,
@@ -192,6 +248,25 @@ struct Reader {
     reference_fade: Option<Instant>,
     playback: Option<Playback>,
     last_motion_scene: Option<(String, scene::Scene)>,
+    /// The motion settings in use, and whether they are the open book's own.
+    motion_profile: crate::settings::MotionProfile,
+    own_profile: bool,
+    /// The book key the motion settings were loaded for ("" for the global ones).
+    profile_loaded_for: Option<String>,
+    /// Books with their own motion settings (refreshed when they change).
+    profile_books: Option<Vec<(String, String)>>,
+    settings_view_at: Instant,
+    /// The top-right meter: progress estimates and the pages queued ahead.
+    color_estimate: crate::meter::Estimate,
+    motion_estimate: crate::meter::Estimate,
+    /// The light analysis's last faces and bodies, when a detection slider
+    /// last moved, and when the boxes for it appeared.
+    judged: Option<crate::judge::Judged>,
+    judge_asked: Option<Instant>,
+    judge_shown: Option<Instant>,
+    prefetch_total: usize,
+    prefetch_seen: Option<Instant>,
+    cache_bytes: (u64, Instant),
     /// Paused by `--command=off` / `toggle`: nothing is captured or shown,
     /// and every book keeps its modes. Not saved.
     paused: bool,
@@ -221,22 +296,411 @@ impl Reader {
         }
         self.color_enabled = modes.color;
         self.platform.set_motion_enabled(modes.motion);
-        self.qwen.configure(self.platform.motion_enabled(), &self.platform.device().key);
+        self.qwen.configure(self.platform.motion_enabled(), &self.platform.device().key, self.platform.motion_lite());
         self.last_motion_scene = None;
         self.invalidate("reader modes");
         self.next_capture = Instant::now();
     }
     fn select_profile(&mut self, view: &View, now: Instant) -> bool {
         match self.profiles.select(&self.settings, view.kind, &view.title) {
-            Ok(Some(modes)) => {
-                self.apply_modes(modes);
+            Ok(selected) => {
+                self.load_motion_profile(false);
+                if let Some(modes) = selected {
+                    self.apply_modes(modes);
+                }
                 true
             }
-            Ok(None) => true,
             Err(e) => {
                 self.error(e, now);
                 false
             }
+        }
+    }
+    fn book_profile_key(&self) -> Option<String> {
+        self.profiles.key().and_then(crate::settings::book_key)
+    }
+    /// The open book's own motion settings, or the global ones.
+    fn load_motion_profile(&mut self, force: bool) {
+        use crate::settings::{MotionProfile, GLOBAL_KEY};
+        let key = self.book_profile_key();
+        let tag = key.clone().unwrap_or_default();
+        if !force && self.profile_loaded_for.as_deref() == Some(tag.as_str()) {
+            return;
+        }
+        self.profile_loaded_for = Some(tag);
+        let read = |k: &str| self.settings.setting(k).ok().flatten().and_then(|v| MotionProfile::decode(&v));
+        let own = key.as_deref().and_then(read);
+        let profile = own.or_else(|| read(GLOBAL_KEY)).unwrap_or(self.motion_profile);
+        self.own_profile = own.is_some();
+        self.apply_motion_profile(profile, force);
+    }
+    fn apply_motion_profile(&mut self, profile: crate::settings::MotionProfile, force: bool) {
+        let previous = self.motion_profile;
+        self.motion_profile = profile;
+        let data = self.log.parent().unwrap().to_path_buf();
+        let was_on = self.platform.motion_enabled();
+        apply_profile_to(&mut self.platform, &self.qwen, &profile, crate::lite::installed(&data));
+        if !force && previous == profile {
+            return;
+        }
+        let analysis = previous.lite != profile.lite || previous.auto_engine != profile.auto_engine
+            || previous.bob_options() != profile.bob_options()
+            || previous.lite_options() != profile.lite_options();
+        crate::record(&self.log, &format!("動きの設定 {}", profile.encode()));
+        if analysis || was_on != self.platform.motion_enabled() || previous.speed != profile.speed
+            || previous.mode_sizes != profile.mode_sizes || previous.size != profile.size
+        {
+            self.last_motion_scene = None;
+            if self.platform.motion_enabled() || was_on {
+                self.invalidate("motion settings");
+                self.next_capture = Instant::now();
+            }
+        }
+    }
+    fn save_motion_profile(&mut self, key: &str, profile: &crate::settings::MotionProfile) -> bool {
+        match self.settings.save_setting(key, &profile.encode()) {
+            Ok(()) => true,
+            Err(e) => {
+                self.error(e, Instant::now());
+                false
+            }
+        }
+    }
+    fn handle_profile_change(&mut self, change: crate::settings_window::Change) {
+        use crate::settings::GLOBAL_KEY;
+        use crate::settings_window::Change;
+        let book = self.book_profile_key();
+        match change {
+            Change::Language(i) => self.set_language(i),
+            Change::Position(x, y) => {
+                if let Err(e) = self.settings.save_setting("settings_window_pos", &format!("{x},{y}")) {
+                    self.error(e, Instant::now());
+                }
+            }
+            Change::Profile(profile) => {
+                let (a, b) = (self.motion_profile.lite_options(), profile.lite_options());
+                if (a.face_score, a.body_score, a.face_in_body, a.head_up, a.auto_score) != (b.face_score, b.body_score, b.face_in_body, b.head_up, b.auto_score) {
+                    // A detection slider moved: show where people are found, then fade.
+                    self.judge_asked = Some(Instant::now());
+                    self.judge_shown = None;
+                }
+                let key = if self.own_profile { book.clone() } else { None }.unwrap_or_else(|| GLOBAL_KEY.into());
+                if self.save_motion_profile(&key, &profile) {
+                    self.apply_motion_profile(profile, false);
+                }
+            }
+            Change::Own(on) => {
+                let Some(key) = book else { return };
+                if on {
+                    let current = self.motion_profile;
+                    if self.save_motion_profile(&key, &current) {
+                        self.own_profile = true;
+                    }
+                } else if let Err(e) = self.settings.delete_setting(&key) {
+                    self.error(e, Instant::now());
+                }
+                self.profile_books = None;
+                self.load_motion_profile(true);
+            }
+            Change::ToGlobal => {
+                let current = self.motion_profile;
+                self.save_motion_profile(GLOBAL_KEY, &current);
+            }
+            Change::RecordGif => self.start_gif(),
+            Change::RevealGif => match &self.gif_path {
+                Some(path) if path.exists() => crate::gif_record::reveal(path),
+                _ => {
+                    let dir = crate::gif_record::folder();
+                    let _ = std::fs::create_dir_all(&dir);
+                    let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
+                }
+            },
+            Change::OpenLog => {
+                let _ = std::process::Command::new("notepad.exe").arg(&self.log).spawn();
+            }
+            Change::DeleteBook(key) => {
+                if let Err(e) = self.settings.delete_setting(&key) {
+                    self.error(e, Instant::now());
+                }
+                self.profile_books = None;
+                if book.as_deref() == Some(key.as_str()) {
+                    self.load_motion_profile(true);
+                }
+            }
+            _ => {}
+        }
+    }
+    /// From the settings window or the tray: saved, and the window and the
+    /// tray come back in the new language.
+    fn set_language(&mut self, i: usize) {
+        let Some(value) = crate::i18n::SETTINGS.get(i) else { return };
+        if let Err(e) = self.settings.save_setting("ui_language", value) {
+            self.error(e, Instant::now());
+        }
+        self.language = i;
+        crate::i18n::set(crate::i18n::choose(Some(value)));
+        self.platform.set_language(i);
+        if crate::settings_window::hwnd() != 0 {
+            crate::settings_window::close();
+            let view = self.settings_view();
+            crate::settings_window::open(view);
+            self.settings_view_at = Instant::now();
+        }
+    }
+    fn settings_view(&mut self) -> crate::settings_window::View {
+        use crate::engine::Model;
+        let now = Instant::now();
+        let data = self.log.parent().unwrap().to_path_buf();
+        if self.profile_books.is_none() {
+            let names = self.settings.setting_names("motion-profile/").unwrap_or_default();
+            self.profile_books = Some(
+                names
+                    .into_iter()
+                    .filter(|k| k != crate::settings::GLOBAL_KEY)
+                    .map(|k| {
+                        let label = crate::settings::book_label(&k);
+                        (k, label)
+                    })
+                    .collect(),
+            );
+        }
+        if now.duration_since(self.cache_bytes.1) > Duration::from_secs(3) {
+            let size = |name: &str| std::fs::metadata(data.join(name)).map_or(0, |m| m.len());
+            self.cache_bytes = (size("ComiColorMate.sqlite3") + size("ComiColorMate.sqlite3-wal"), now);
+        }
+        let book = self.book_profile_key().map(|k| crate::settings::book_label(&k));
+        let modes = self.modes();
+        let skip = self.profiles.skip();
+        let lite = self.platform.motion_lite();
+        let on = |b: bool| tr(if b { "オン" } else { "オフ" });
+        let mut summary = trf(
+            "いま: 着色{}・アニメ{}",
+            &[&on(modes.color), &tr(if modes.motion { if lite { "オン（軽量）" } else { "オン（高品質）" } } else { "オフ" })],
+        );
+        if book.is_some() && (skip.color || skip.motion) {
+            summary += tr("・この作品は例外あり");
+        }
+        crate::settings_window::View {
+            book,
+            own: self.own_profile,
+            skip_color: skip.color,
+            skip_motion: skip.motion,
+            summary,
+            engine_lite: lite,
+            books: self.profile_books.clone().unwrap_or_default(),
+            profile: self.motion_profile,
+            lite_ready: crate::lite::installed(&data),
+            gpu_ready: self.platform.has_motion_pack(),
+            models: Model::ALL
+                .iter()
+                .map(|m| (m.name().to_owned(), self.platform.model_available(*m)))
+                .collect(),
+            model: Model::ALL.iter().position(|m| *m == self.platform.model()).unwrap_or(0),
+            strengths: STRENGTHS.to_vec(),
+            strength: STRENGTHS.iter().position(|s| *s == self.platform.strength()).unwrap_or(0),
+            devices: self.platform.devices().iter().map(|d| d.name.clone()).collect(),
+            device: self.platform.device_index(),
+            web: self.platform.web(),
+            generic: self.platform.generic_selected(),
+            sana_fields: crate::engine::sana::FIELDS
+                .iter()
+                .map(|(name, options)| (name.to_string(), options.iter().map(|o| o.to_string()).collect()))
+                .collect(),
+            sana: self.platform.sana_options().0,
+            sana_ready: self.platform.has_sana(),
+            sana_selected: self.platform.model() == Model::Sana,
+            installing: self.platform.installing(),
+            install_progress: self.installer.as_ref().map(|(pack, _, t)| {
+                let p = t.progress();
+                (p.text(*pack == crate::installer::Pack::Motion), p.permille())
+            }),
+            cache_bytes: self.cache_bytes.0,
+            can_clear_book: self.cache_clear.is_none() && self.cache_target.is_some(),
+            cache_busy: self.cache_clear.is_some(),
+            language: self.language,
+            position: self.settings.setting("settings_window_pos").ok().flatten().and_then(|v| {
+                let (x, y) = v.split_once(',')?;
+                Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
+            }),
+            cache_message: self.cache_message.clone(),
+            gif_busy: self.gif.is_some(),
+            gif_message: self.gif_message.clone(),
+        }
+    }
+    /// Records the page on screen (colors and motion included) for a few
+    /// seconds and saves a GIF. The colors are normally hidden from screen
+    /// capture; they are shown to it only while this records, and the settings
+    /// window is hidden from it instead.
+    fn start_gif(&mut self) {
+        if self.gif.is_some() {
+            return;
+        }
+        let Some(v) = self.view.as_ref().filter(|_| !self.paused) else {
+            self.gif_message = tr("読んでいる画面が見つかりません。漫画を手前に表示してから押してください。").into();
+            return;
+        };
+        let area = (v.x, v.y, v.width, v.height);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.platform.set_recordable(true);
+        crate::gif_record::exclude_from_capture(crate::settings_window::hwnd(), true);
+        crate::gif_record::start(area, stop.clone(), tx);
+        self.gif = Some(GifJob { rx, stop, area, capturing: true });
+        self.gif_message = trf("録画中… {}/{}秒", &[&0, &crate::gif_record::SECONDS]);
+        crate::record(&self.log, &format!("GIF録画開始 {}x{}", area.2, area.3));
+    }
+    fn end_gif_capture(&mut self) {
+        if let Some(job) = self.gif.as_mut().filter(|j| j.capturing) {
+            job.capturing = false;
+            self.platform.set_recordable(false);
+            crate::gif_record::exclude_from_capture(crate::settings_window::hwnd(), false);
+        }
+    }
+    fn poll_gif(&mut self) {
+        use crate::gif_record::Progress;
+        let Some(job) = &self.gif else { return };
+        if job.capturing && self.view.as_ref().map(|v| (v.x, v.y, v.width, v.height)) != Some(job.area) {
+            job.stop.store(true, std::sync::atomic::Ordering::Release);
+        }
+        let mut done = None;
+        while let Ok(p) = self.gif.as_ref().unwrap().rx.try_recv() {
+            match p {
+                Progress::Recording(s) => {
+                    self.gif_message = trf("録画中… {}/{}秒", &[&s, &crate::gif_record::SECONDS]);
+                }
+                Progress::Encoding => {
+                    self.end_gif_capture();
+                    self.gif_message = tr("GIFを作成中…").into();
+                }
+                Progress::Done(result) => done = Some(result),
+            }
+        }
+        if let Some(result) = done {
+            self.end_gif_capture();
+            self.gif = None;
+            match result {
+                Ok(path) => {
+                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    self.gif_message = trf("保存しました: {}", &[&name]);
+                    crate::record(&self.log, &format!("GIF保存 {}", path.display()));
+                    self.gif_path = Some(path);
+                }
+                Err(e) => {
+                    self.gif_message = trf("GIFを保存できませんでした: {}", &[&e]);
+                    crate::record(&self.log, &format!("GIF保存失敗 {e}"));
+                }
+            }
+        }
+    }
+    /// The faint meter at the reader's top right: the page on screen being
+    /// colored and analysed (percent), and the pages left to color ahead.
+    fn update_meter(&mut self) {
+        use crate::meter::{Row, AHEAD, COLOR, MOTION};
+        let now = Instant::now();
+        let (current, ahead) = self.worker.activity();
+        let color = self.color_estimate.update(current && self.color_enabled && !self.paused, now);
+        let motion_busy = self.platform.motion_enabled() && !self.paused && !self.qwen.idle();
+        let motion = self.motion_estimate.update(motion_busy, now);
+        if ahead {
+            self.prefetch_seen = Some(now);
+        }
+        let mut rows = Vec::new();
+        if let Some(f) = color {
+            rows.push(Row { color: COLOR, fraction: Some(f), number: (f * 100.) as u32 });
+        }
+        if let Some(f) = motion {
+            rows.push(Row { color: MOTION, fraction: Some(f), number: (f * 100.) as u32 });
+        }
+        let left = self.prefetch_queue.len() + usize::from(ahead);
+        if self.prefetch_seen.is_some_and(|t| now.duration_since(t) < Duration::from_millis(1500))
+            && left > 0 && self.prefetch_total > 0
+        {
+            let total = self.prefetch_total.max(left);
+            rows.push(Row { color: AHEAD, fraction: Some((total - left) as f32 / total as f32), number: left as u32 });
+        }
+        // Nothing of ours but the colors may show in a GIF being recorded.
+        let recording = self.gif.as_ref().is_some_and(|j| j.capturing);
+        let target = self.view.as_ref()
+            .filter(|v| !self.paused && !recording && crate::window::is_front(v.hwnd))
+            .map(|v| (v.hwnd, v.x, v.y, v.width, v.height));
+        crate::meter::show(target, &rows, 0.);
+        self.update_judge(now, target);
+    }
+    /// After a detection slider moves (either method), the page's faces and
+    /// bodies appear for a few seconds with their scores, then fade out.
+    fn update_judge(&mut self, now: Instant, target: Option<(isize, i32, i32, u32, u32)>) {
+        let lite = self.qwen.adapter().is_some();
+        let page = self.candidate.as_ref().map(|c| c.exact.as_str());
+        let ready = self.judged.as_ref().is_some_and(|j| Some(j.exact.as_str()) == page);
+        if let Some(asked) = self.judge_asked {
+            if !lite || now.duration_since(asked) > Duration::from_secs(30) {
+                self.judge_asked = None;
+            } else if ready {
+                self.judge_asked = None;
+                self.judge_shown = Some(now);
+            }
+        }
+        let opacity = self
+            .judge_shown
+            .filter(|_| lite && ready)
+            .and_then(|t| crate::judge::opacity(now.duration_since(t).as_secs_f32()));
+        if opacity.is_none() {
+            self.judge_shown = None;
+        }
+        let o = self.motion_profile.lite_options();
+        let limits = crate::judge::Limits { face_score: o.face_score, body_score: o.body_score, auto_score: o.auto_score };
+        crate::judge::show(
+            target.filter(|_| opacity.is_some()),
+            self.judged.as_ref().map(|j| (j, limits)),
+            opacity.unwrap_or(0.),
+        );
+    }
+    fn register_neeview(&mut self) {
+        let data = self.log.parent().unwrap().to_path_buf();
+        let Some(app) = data.parent() else { return };
+        let script = app.join("tools").join("install-neeview.ps1");
+        let ps = std::path::Path::new(&std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()))
+            .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+        use std::os::windows::process::CommandExt;
+        let started = std::process::Command::new(ps)
+            .args(["-NoLogo", "-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(&script)
+            .current_dir(app)
+            .creation_flags(0x0800_0000)
+            .spawn();
+        if let Err(e) = started {
+            self.error(trf("NeeView登録を開けませんでした: {}", &[&e]), Instant::now());
+        }
+    }
+    fn uninstall(&mut self, pack: crate::installer::Pack) {
+        use crate::installer::Pack;
+        let data = self.log.parent().unwrap().to_path_buf();
+        if pack == Pack::Motion {
+            // Stop the Python worker before its files go away.
+            self.qwen.configure(false, &self.platform.device().key, true);
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        if pack == Pack::Sana && self.platform.model() == crate::engine::Model::Sana {
+            self.platform.select_model(crate::engine::Model::ColorUnet);
+            let _ = self.settings.save_setting("model", crate::engine::Model::ColorUnet.id());
+            self.invalidate("model");
+        }
+        let result = pack.remove(&data);
+        self.platform.set_packs(Pack::Motion.ready(&data), Pack::Sana.ready(&data));
+        if pack == Pack::Motion && !self.platform.has_motion_pack() && !self.motion_profile.auto_engine && !self.motion_profile.lite {
+            let mut profile = self.motion_profile;
+            profile.lite = true;
+            self.handle_profile_change(crate::settings_window::Change::Profile(profile));
+        }
+        let profile = self.motion_profile;
+        apply_profile_to(&mut self.platform, &self.qwen, &profile, crate::lite::installed(&data));
+        match result {
+            Ok(()) => {
+                let info = trf("削除しました：{}", &[&pack.label()]);
+                self.platform.status(&info);
+                crate::record(&self.log, &info);
+            }
+            Err(e) => self.error(trf("{}（ComiColorMateを終了してからフォルダーを消してください）", &[&e]), Instant::now()),
         }
     }
     fn invalidate(&mut self, reason: &str) {
@@ -253,9 +717,9 @@ impl Reader {
         self.reference_fade = None;
         self.playback = None;
         self.platform.status(if self.color_enabled || self.qwen.adapter().is_some() {
-            "待機中 / Waiting（ページを確認中 / checking the page）"
+            tr("待機中（ページを確認中）")
         } else {
-            "着色・アニメーションは停止中 / Color and animation are off"
+            tr("着色・アニメーションは停止中")
         });
         self.candidate = None;
         self.worker.discard_unseen(self.generation);
@@ -268,7 +732,7 @@ impl Reader {
             return;
         }
         crate::record(&self.log, &msg);
-        self.platform.status(&format!("エラー / Error：{msg}"));
+        self.platform.status(&trf("エラー：{}", &[&msg]));
         self.platform.notify(&msg);
         self.last_err = Some((msg, now));
     }
@@ -345,11 +809,11 @@ impl Reader {
                 };
                 self.invalidate(&reason);
                 self.platform.status(if active {
-                    "待機中 / Waiting（リーダーを前面に / bring a reader to the front）"
+                    tr("待機中（リーダーを前面に）")
                 } else if self.paused {
-                    "一時停止中 / Paused"
+                    tr("一時停止中")
                 } else {
-                    "着色・アニメーションは停止中 / Color and animation are off"
+                    tr("着色・アニメーションは停止中")
                 });
                 self.platform.suspend_capture();
             }
@@ -406,7 +870,7 @@ impl Reader {
                 self.platform.restart_page_capture();
                 self.next_capture = now + Duration::from_secs(10);
                 self.capture_resume = Some(self.next_capture);
-                self.platform.status("画面取り込みエラーのため10秒休止 / Capture error, waiting 10 seconds");
+                self.platform.status(tr("画面取り込みエラーのため10秒休止"));
                 crate::record(&self.log, &format!("capture fault; suspending inference and prefetch for 10s: {reason}"));
                 return;
             }
@@ -482,7 +946,7 @@ impl Reader {
                             }
                             self.invalidate(if redone { "repaint" } else { "frame" });
                             if info.blank {
-                                self.platform.status("待機中 / Waiting（白紙 / blank page）");
+                                self.platform.status(tr("待機中（白紙）"));
                             }
                             crate::record(
                                 &self.log,
@@ -562,7 +1026,7 @@ impl Reader {
                         );
                         let choice = self.platform.device().clone();
                         self.platform
-                            .status(&format!("ページ処理中 / Processing（{}）", choice.name));
+                            .status(&trf("ページ処理中（{}）", &[&crate::i18n::tr_str(&choice.name)]));
                         let motion_enabled = motion_allowed
                             && (self.platform.motion_repeat() || self.last_motion_scene.is_none());
                         let frame = Arc::new(frame);
@@ -596,7 +1060,7 @@ impl Reader {
                         } else if motion_enabled {
                             c.motion_paper = Some(frame);
                         } else {
-                            self.platform.status("原稿の色を表示中 / Showing the original colors");
+                            self.platform.status(tr("原稿の色を表示中"));
                         }
                     }
                 }
@@ -680,7 +1144,8 @@ impl Reader {
                 if drawn.elapsed() >= Duration::from_millis(40) {
                     crate::record(
                         &self.log,
-                        &format!("slow motion frame {}ms cues={}", drawn.elapsed().as_millis(), play.cues.len()),
+                        &format!("slow motion frame {}ms (warp {}ms) cues={}", drawn.elapsed().as_millis(),
+                                 crate::window::last_warp_ms(), play.cues.len()),
                     );
                 }
                 if !continuous && elapsed >= play.duration
@@ -712,7 +1177,7 @@ impl Reader {
                         if active {
                             self.reference_fade = None;
                             match self.platform.show_reference_border(&v) {
-                                Ok(()) => self.platform.status("カラー原稿の配色を取り込み中 / Learning colors from a color page"),
+                                Ok(()) => self.platform.status(tr("カラー原稿の配色を取り込み中")),
                                 Err(e) => crate::record(&self.log, &e),
                             }
                         } else {
@@ -801,7 +1266,7 @@ impl Reader {
                     match self.platform.present_original_region(&v, c.area.x, c.area.y, &frame) {
                         Ok(()) => {
                             c.motion_after = Some(Instant::now());
-                            self.platform.status("原稿の色でアニメーション / Animating the original page");
+                            self.platform.status(tr("原稿の色でアニメーション"));
                             crate::record(&self.log, &format!("present original gen={} motion", self.generation));
                         }
                         Err(e) => self.error(e, now),
@@ -855,6 +1320,9 @@ impl Reader {
                         }
                     }
                 }
+                crate::qwen::Event::Judged(judged) => {
+                    self.judged = Some(judged);
+                }
                 crate::qwen::Event::Failed(adapter, generation, error)
                     if self.qwen.adapter() == Some(adapter) =>
                 {
@@ -865,7 +1333,7 @@ impl Reader {
                     if let Some(c) = &mut self.candidate {
                         c.scan_complete = true;
                     }
-                    self.error(format!("Qwen：{error}"), now);
+                    self.error(trf("アニメーション：{}", &[&error]), now);
                 }
                 _ => {}
             }
@@ -1014,13 +1482,17 @@ impl Reader {
     fn poll_install(&mut self, requested: Option<crate::installer::Pack>) {
         use crate::installer::Pack;
         let data = self.log.parent().unwrap();
-        if let Some((pack, child)) = &mut self.installer {
+        if let Some((pack, child, tracker)) = &mut self.installer {
             let ended = match child.try_wait() {
                 Ok(Some(status)) => status.success(),
-                Ok(None) => return,
+                Ok(None) => {
+                    tracker.poll();
+                    return;
+                }
                 Err(_) => false,
             };
             let pack = *pack;
+            let _ = std::fs::remove_file(tracker.path());
             self.installer = None;
             self.platform.set_installing(None);
             let motion = Pack::Motion.ready(data);
@@ -1030,18 +1502,24 @@ impl Reader {
                 Pack::Sana => sana,
             };
             self.platform.set_packs(motion, sana);
+            if ended && pack == Pack::Motion && motion {
+                // "自動" switches to the GPU pack now.
+                let profile = self.motion_profile;
+                self.apply_motion_profile(profile, true);
+            }
             if ended && pack == Pack::Motion && motion && self.platform.motion_enabled() {
-                self.qwen.configure(true, &self.platform.device().key);
+                self.qwen.configure(true, &self.platform.device().key, self.platform.motion_lite());
                 self.invalidate("motion pack installed");
                 self.next_capture = Instant::now();
             }
             let info = if ended && ready {
                 match pack {
-                    Pack::Motion => "導入完了。「推論デバイス」でGPUを選び、「アニメーション」をオンにしてください。 / Installed. Choose a GPU in Inference device, then turn on Animation.",
-                    Pack::Sana => "導入完了。「着色モデル」→「Sana Manga Coloring」→「このモデルを使う」で選べます。 / Installed. Choose Coloring model > Sana Manga Coloring > Use this model.",
+                    Pack::Motion if self.motion_profile.auto_engine && !self.platform.motion_lite() => tr("導入完了。アニメは高品質（GPU）に切り替わりました。"),
+                    Pack::Motion => tr("導入完了。設定の「動き」タブで方式を「自動」か「高品質（GPU）」にすると使えます。"),
+                    Pack::Sana => tr("導入完了。設定の「着色」タブのモデルで選べます。"),
                 }
             } else {
-                "導入できませんでした。空き容量と通信を確認して再度お試しください。 / Installation failed. Check free space and the connection, then try again. (ComiColorMate-data/model-install.log)"
+                tr("導入できませんでした。空き容量と通信を確認して再度お試しください。（ComiColorMate-data/model-install.log）")
             };
             self.platform.notify(info);
             self.platform.status(info);
@@ -1049,18 +1527,16 @@ impl Reader {
             return;
         }
         if let Some(pack) = requested {
+            let tracker = crate::install_progress::Tracker::new(Pack::progress_file(data));
             match pack.start(data) {
                 Ok(child) => {
-                    self.installer = Some((pack, child));
+                    self.installer = Some((pack, child, tracker));
                     self.platform.set_installing(Some(pack));
-                    let info = format!(
-                        "取得・展開中 / Downloading：{}。完了するとお知らせします。 / You will be notified when it is done.",
-                        pack.label()
-                    );
+                    let info = trf("取得・展開中：{}。完了するとお知らせします。", &[&pack.label()]);
                     self.platform.notify(&info);
                     self.platform.status(&info);
                 }
-                Err(e) => self.error(format!("導入 / Install（{}）：{e}", pack.label()), Instant::now()),
+                Err(e) => self.error(trf("導入（{}）：{}", &[&pack.label(), &e]), Instant::now()),
             }
         }
     }
@@ -1091,6 +1567,7 @@ impl Reader {
         }
         self.worker.prefetch(Vec::new());
         self.prefetch_queue = pages.next.iter().cloned().collect();
+        self.prefetch_total = self.prefetch_queue.len();
         self.pages = Some(pages);
     }
     /// Colors one page ahead only when nothing else uses the GPU: the view has been
@@ -1129,7 +1606,7 @@ impl Reader {
             self.cache_target = Some((self.book.clone(), self.scope_title.clone()));
         }
     }
-    fn request_cache_clear(&mut self, all: bool) {
+    fn request_cache_clear(&mut self, all: bool, confirmed: bool) {
         if self.cache_clear.is_some() { return; }
         // Snapshot the target before showing a modal dialog: the tray itself
         // already took focus from the last reader.
@@ -1139,16 +1616,20 @@ impl Reader {
             let Some((book, title)) = self.cache_target.as_ref() else { return };
             (Some(book.clone()), Some(title.as_str()))
         };
-        if !self.platform.confirm_cache_clear(title) {
+        // The settings window asks for "all" itself and clears one book
+        // at once (its owner asked for no question there).
+        if !confirmed && !self.platform.confirm_cache_clear(title) {
             return;
         }
+        self.cache_quiet = confirmed;
+        self.cache_message = tr(if all { "すべての保存データを消しています…" } else { "この作品の保存データを消しています…" }).to_owned();
         self.worker.stop_color_jobs();
         self.invalidate("clear cache");
         self.qwen.forget_cache();
         self.last_motion_scene = None;
         self.prefetch_queue.clear();
         self.platform.suspend_capture();
-        self.platform.status("キャッシュを削除中 / Clearing cache");
+        self.platform.status(tr("キャッシュを削除中"));
         self.cache_clear = Some(CacheClear::Draining(book));
     }
     fn poll_cache_clear(&mut self) {
@@ -1166,16 +1647,23 @@ impl Reader {
             Some(CacheClear::Deleting(rx)) => {
                 let result = match rx.try_recv() {
                     Err(TryRecvError::Empty) => return,
-                    Err(TryRecvError::Disconnected) => Err("処理が中断されました。".to_string()),
+                    Err(TryRecvError::Disconnected) => Err(tr("処理が中断されました。").to_string()),
                     Ok(result) => result,
                 };
-                let text = match result {
-                    Ok(None) => "着色・アニメのキャッシュを削除しました。 / Cache cleared.".to_owned(),
-                    Ok(Some(e)) => format!("削除しました。空き領域は再利用されます。 / Cache cleared.\n容量の回収を完了できませんでした。{e}"),
-                    Err(e) => format!("キャッシュを削除できませんでした。 / Clear failed.\n{e}"),
+                let text = match &result {
+                    Ok(None) => tr("着色・アニメのキャッシュを削除しました。").to_owned(),
+                    Ok(Some(e)) => trf("削除しました。空き領域は再利用されます。\n容量の回収を完了できませんでした。{}", &[e]),
+                    Err(e) => trf("キャッシュを削除できませんでした。\n{}", &[e]),
                 };
                 self.platform.status(&text);
-                self.platform.cache_notice(&text);
+                self.cache_message = match &result {
+                    Ok(None) => tr("消しました。").to_owned(),
+                    Ok(Some(e)) => trf("消しました（容量の回収はできませんでした: {}）。", &[e]),
+                    Err(e) => trf("消せませんでした: {}", &[e]),
+                };
+                if !self.cache_quiet {
+                    self.platform.cache_notice(&text);
+                }
             }
         }
         self.cache_clear = None;
@@ -1183,6 +1671,9 @@ impl Reader {
     }
     fn run(&mut self) {
         let mut closing = false;
+        // When the last frame started, so playback keeps its pace when a frame
+        // itself takes a while (a fixed sleep after a 45 ms frame halved the rate).
+        let mut tick = Instant::now();
         loop {
             self.platform.set_can_clear_title(self.cache_clear.is_none() && self.cache_target.is_some());
             let events = self.platform.poll(self.color_enabled);
@@ -1199,8 +1690,36 @@ impl Reader {
                 continue;
             }
             self.poll_install(events.install);
+            if let Some(pack) = events.uninstall {
+                self.uninstall(pack);
+            }
+            if events.register_neeview {
+                self.register_neeview();
+            }
+            for change in events.profile {
+                self.handle_profile_change(change);
+            }
+            if events.open_settings {
+                if self.cache_clear.is_none() {
+                    self.cache_message.clear();
+                }
+                let view = self.settings_view();
+                crate::settings_window::open(view);
+                self.settings_view_at = Instant::now();
+            } else if crate::settings_window::hwnd() != 0
+                && Instant::now().duration_since(self.settings_view_at) > Duration::from_millis(200)
+            {
+                let view = self.settings_view();
+                crate::settings_window::refresh(&view);
+                self.settings_view_at = Instant::now();
+            }
+            self.poll_gif();
+            self.update_meter();
+            if let Some(i) = events.language {
+                self.set_language(i);
+            }
             if let Some(all) = events.clear_cache {
-                self.request_cache_clear(all);
+                self.request_cache_clear(all, events.clear_cache_confirmed);
             }
             if events.menu_closed {
                 self.invalidate("tray menu");
@@ -1212,7 +1731,10 @@ impl Reader {
                     match self.settings.save_setting("device", &choice.key) {
                         Ok(()) => {
                             self.platform.select_device(&choice.key);
-                            self.qwen.configure(self.platform.motion_enabled(), &choice.key);
+                            // "自動" may switch between light and GPU with the device.
+                            let profile = self.motion_profile;
+                            self.apply_motion_profile(profile, true);
+                            self.qwen.configure(self.platform.motion_enabled(), &choice.key, self.platform.motion_lite());
                             self.invalidate("device");
                             self.platform.suspend_capture();
                             self.next_capture = Instant::now();
@@ -1260,28 +1782,50 @@ impl Reader {
                 self.paused = paused;
                 crate::record(&self.log, if paused { "一時停止" } else { "再開" });
                 if paused {
-                    self.platform.status("一時停止中 / Paused");
+                    self.platform.status(tr("一時停止中"));
                 } else {
                     self.next_capture = Instant::now();
                 }
             }
-            // Menu, hotkey and `--command` (absolute or toggled) settings per book.
+            // Menu, hotkey and `--command` (absolute or toggled): for every
+            // book. Turning one on also drops the open book's opt-out of it.
             let (color_now, motion_now) = (self.color_enabled, self.platform.motion_enabled());
             let color = events.set_color.unwrap_or(color_now ^ events.toggle);
             let motion = events.set_motion.unwrap_or(motion_now ^ events.toggle_motion);
-            if color != color_now || motion != motion_now {
+            if events.skip_color.is_some() || events.skip_motion.is_some() {
+                let now = Instant::now();
+                let mut skip = self.profiles.skip();
+                skip.color = events.skip_color.unwrap_or(skip.color);
+                skip.motion = events.skip_motion.unwrap_or(skip.motion);
+                match self.profiles.save_skip(&self.settings, skip) {
+                    Ok(()) => self.apply_modes(self.profiles.effective()),
+                    Err(e) => self.error(e, now),
+                }
+            } else if color != color_now || motion != motion_now {
                 // Hotkeys can arrive immediately after switching books. A tray
                 // menu may own focus, in which case keep the last reader title.
                 let now = Instant::now();
                 let selected = self.platform.view().is_none_or(|v| self.select_profile(&v, now));
                 if selected {
-                    let modes = Modes { color, motion };
-                    match self.profiles.save(&self.settings, modes) {
+                    let mut global = self.profiles.defaults();
+                    let mut skip = self.profiles.skip();
+                    if color != color_now {
+                        global.color = color;
+                        skip.color &= !color;
+                    }
+                    if motion != motion_now {
+                        global.motion = motion;
+                        skip.motion &= !motion;
+                    }
+                    let saved = self.profiles.save(&self.settings, global).and_then(|()| {
+                        if skip != self.profiles.skip() { self.profiles.save_skip(&self.settings, skip) } else { Ok(()) }
+                    });
+                    match saved {
                         Ok(()) => {
+                            let modes = self.profiles.effective();
                             self.apply_modes(modes);
-                            let status = format!("着色 / Color：{}　アニメーション / Animation：{}",
-                                if modes.color { "オン / On" } else { "オフ / Off" },
-                                if modes.motion { "オン / On" } else { "オフ / Off" });
+                            let on = |b: bool| tr(if b { "オン" } else { "オフ" });
+                            let status = trf("着色：{}　アニメーション：{}", &[&on(modes.color), &on(modes.motion)]);
                             self.platform.notify(&status);
                             crate::record(&self.log, &status);
                         }
@@ -1465,7 +2009,9 @@ impl Reader {
                     .as_ref()
                     .is_some_and(|p| Instant::now() >= p.start)
                 {
-                    if self.view.as_ref().is_some_and(|v| u64::from(v.width) * u64::from(v.height) > 2_000_000) { 40 } else { 24 }
+                    let period: u64 = if self.view.as_ref().is_some_and(|v| u64::from(v.width) * u64::from(v.height) > 2_000_000) { 40 } else { 24 };
+                    let spent = u64::try_from(tick.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    period.saturating_sub(spent).max(4)
                 } else if self.view.as_ref().is_some_and(|v| v.kind == crate::browser::ReaderKind::NeeView)
                     && self.platform.capture_pending() && self.candidate.as_ref().is_none_or(|c| c.frame.is_some()) {
                     12
@@ -1475,6 +2021,7 @@ impl Reader {
                     180
                 },
             ));
+            tick = Instant::now();
         }
         self.platform.hide();
     }
@@ -1499,7 +2046,8 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         })
         .unwrap_or(crate::engine::Model::ColorUnet);
     let web = settings.setting("web")?.as_deref() != Some("0");
-    let fade = FadeTime::from_setting(settings.setting("fade_ms")?.as_deref());
+    // v0.4.0: the fade is fixed at 0.375 s.
+    let fade = FadeTime::Standard;
     let strength = settings
         .setting("strength_percent")?
         .and_then(|v| v.parse().ok())
@@ -1510,6 +2058,8 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         .and_then(|v| crate::engine::sana::Options::parse(&v))
         .unwrap_or_default();
     let defaults = Profiles::load_defaults(&settings)?;
+    let language = settings.setting("ui_language")?.unwrap_or_default();
+    crate::i18n::set(crate::i18n::choose(Some(&language)));
     let mut platform = Platform::new(
         compare_display,
         &key,
@@ -1524,6 +2074,7 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         defaults.motion,
         settings.setting("motion_repeat")?.as_deref() != Some("0"),
     )?;
+    platform.set_language(crate::i18n::SETTINGS.iter().position(|s| *s == language).unwrap_or(0));
     platform.set_motion_pace(
         settings
             .setting("motion_pace")?
@@ -1571,12 +2122,8 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
     );
     let worker = Worker::start(runtime, data.join("ComiColorMate.sqlite3"), log.clone())?;
     let qwen = crate::qwen::Worker::new(data)?;
-    qwen.set_bob_options(
-        platform.head_bob_aggressive(),
-        platform.shaft_bob_aggressive(),
-        platform.hip_bob_aggressive(),
-    );
-    qwen.configure(platform.motion_enabled(), &platform.device().key);
+    let motion_profile = load_global_profile(&settings, data, &platform)?;
+    apply_profile_to(&mut platform, &qwen, &motion_profile, crate::lite::installed(data));
     let now = Instant::now();
     let session_tag = format!(
         "{}-{}",
@@ -1588,6 +2135,12 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
     );
     let mut app = Reader {
         cache_clear: None,
+        cache_quiet: false,
+        language: crate::i18n::SETTINGS.iter().position(|s| *s == language).unwrap_or(0),
+        cache_message: String::new(),
+        gif: None,
+        gif_message: String::new(),
+        gif_path: None,
         installer: None,
         settings,
         platform,
@@ -1611,14 +2164,28 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         reference_fade: None,
         playback: None,
         last_motion_scene: None,
+        motion_profile,
+        own_profile: false,
+        profile_loaded_for: None,
+        profile_books: None,
+        settings_view_at: now,
+        color_estimate: crate::meter::Estimate::new(4.),
+        motion_estimate: crate::meter::Estimate::new(3.),
+        judged: None,
+        judge_asked: None,
+        judge_shown: None,
+        prefetch_total: 0,
+        prefetch_seen: None,
+        cache_bytes: (0, now - Duration::from_secs(60)),
         paused: false,
         recent_pages: std::collections::VecDeque::new(),
         log,
         next_capture: now,
         last_err: None,
     };
+    app.load_motion_profile(true);
     app.platform
-        .notify("NeeViewや対応ブラウザを前面にすると、作品ごとの設定で着色やアニメーションを表示します。 / Bring NeeView or a supported browser to the front to color and animate it with each book's settings.");
+        .notify(tr("NeeViewや対応ブラウザを前面にすると、作品ごとの設定で着色やアニメーションを表示します。"));
     app.run();
     Ok(())
 }
@@ -1697,4 +2264,13 @@ mod scheduling_tests {
         view.kind = ReaderKind::Chrome;
         assert!(!reader_pages(&pages, &view, "title:a.cbz"));
     }
+}
+
+struct GifJob {
+    rx: std::sync::mpsc::Receiver<crate::gif_record::Progress>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The page area being recorded (screen pixels).
+    area: (i32, i32, u32, u32),
+    /// Still taking pictures (the colors are visible to capture meanwhile).
+    capturing: bool,
 }

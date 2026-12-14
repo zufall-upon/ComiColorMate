@@ -1,4 +1,4 @@
-//! One resident GPU worker. Each request contains a single original comic panel.
+//! One resident motion analysis (light: CPU, high quality: DirectML). Each request contains a single original comic panel.
 use crate::{
     layout::Area,
     panel_motion::{Cue, Scene, Shape},
@@ -6,23 +6,14 @@ use crate::{
     window::Frame,
 };
 use std::collections::VecDeque;
-use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::os::windows::process::CommandExt;
 use std::path::Path;
-use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use windows::core::HSTRING;
 use windows::Win32::Foundation::HANDLE;
-use windows::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-};
-use windows::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent, CREATE_NO_WINDOW};
+use windows::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent};
 
 pub enum Event {
     /// Transient first breath. Not a completed panel or a cache entry.
@@ -34,6 +25,8 @@ pub enum Event {
     Failed(u64, Option<u64>, String),
     /// Whether an unknown program's window shows manga (id, verdict).
     Probe(u64, bool),
+    /// The light analysis's raw faces and bodies for a page.
+    Judged(crate::judge::Judged),
 }
 
 struct Page {
@@ -44,6 +37,8 @@ struct Page {
     exact: String,
     illustration: bool,
     shaft_bob_aggressive: bool,
+    /// The light analysis's values for this page's book.
+    lite: crate::lite::Options,
     generation: u64,
     frame: Arc<Frame>,
 }
@@ -55,6 +50,7 @@ struct State {
     head_bob_aggressive: bool,
     shaft_bob_aggressive: bool,
     hip_bob_aggressive: bool,
+    lite: crate::lite::Options,
     revision: u64,
     generation: u64,
     pending: Option<Page>,
@@ -68,6 +64,7 @@ struct State {
 struct Control {
     state: Mutex<State>,
     changed: Condvar,
+    #[allow(dead_code)]
     cancel_name: String,
     cancel: OwnedHandle,
 }
@@ -142,8 +139,10 @@ impl Worker {
         })
     }
 
-    pub fn configure(&self, enabled: bool, key: &str) {
-        let adapter = enabled.then(|| crate::gpu::inference_luid(key)).flatten();
+    /// `lite` picks the bundled CPU analysis; otherwise the GPU pack runs on
+    /// the inference device `key`.
+    pub fn configure(&self, enabled: bool, key: &str, lite: bool) {
+        let adapter = if lite { enabled.then_some(LITE) } else { enabled.then(|| crate::gpu::inference_luid(key)).flatten() };
         let mut state = self.control.state.lock().unwrap();
         if state.adapter != adapter {
             state.adapter = adapter;
@@ -172,6 +171,17 @@ impl Worker {
             state.revision = state.revision.wrapping_add(1);
             state.busy = true;
             self.control.changed.notify_one();
+        }
+    }
+
+    /// The light analysis's values; they travel with each page.
+    pub fn set_lite_options(&self, options: crate::lite::Options) {
+        let mut state = self.control.state.lock().unwrap();
+        if state.lite != options {
+            // Both modes take the values with each page; no restart.
+            state.lite = options;
+            state.pending = None;
+            self.control.signal_cancel();
         }
     }
 
@@ -210,6 +220,7 @@ impl Worker {
                 inference_after,
                 exact: exact.to_owned(),
                 generation, frame, illustration, shaft_bob_aggressive: state.shaft_bob_aggressive,
+                lite: state.lite,
             });
             self.control.changed.notify_one();
         }
@@ -248,175 +259,71 @@ impl Drop for Worker {
     }
 }
 
-struct Session {
-    child: Child,
-    _job: OwnedHandle,
-    input: ChildStdin,
-    lines: mpsc::Receiver<String>,
-}
+/// Sentinel adapter for the bundled CPU analysis (no GPU, no Python).
+pub const LITE: u64 = u64::MAX;
+
+/// The resident analysis behind the line protocol. Both modes run the same
+/// Rust analysis: the light mode with the bundled small models on the CPU,
+/// the high-quality mode with the GPU pack's full-size models on DirectML
+/// (each model falls back to the CPU on its own).
+struct Session(Box<crate::lite::LiteSession>);
 
 impl Session {
-    fn launch(data: &Path, luid: u64, cancel: &str, head_bob_aggressive: bool, hip_bob_aggressive: bool) -> Result<Self, String> {
-        let data = std::path::absolute(data).map_err(|e| e.to_string())?;
-        let home = data.join("qwen-motion");
-        let exe = home.join("runtime/python.exe");
-        let script = data.join("runtime-0.1/motion/worker.py");
-        if !exe.is_file() {
-            return Err("ComiColorMate-data/qwen-motion にQwen実行ファイルがありません".into());
-        }
-        if !script.is_file() {
-            return Err(format!("同梱のアニメーションスクリプトがありません: {}", script.display()));
-        }
-        let stderr = data.join("Qwen.log");
-        if fs::metadata(&stderr).is_ok_and(|m| m.len() > 1024 * 1024) {
-            let _ = fs::rename(&stderr, stderr.with_extension("previous.log"));
-        }
-        let stderr = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(stderr)
-            .map_err(|e| e.to_string())?;
-        // Windows closes this handle even if the desktop app exits abruptly.
-        let job = unsafe {
-            let raw = CreateJobObjectW(None, None).map_err(|e| e.to_string())?;
-            let job = OwnedHandle::from_raw_handle(raw.0);
-            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            SetInformationJobObject(
-                raw,
-                JobObjectExtendedLimitInformation,
-                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-                std::mem::size_of_val(&limits) as _,
-            )
-            .map_err(|e| e.to_string())?;
-            job
+    fn launch(data: &Path, adapter: u64, head_bob_aggressive: bool, hip_bob_aggressive: bool,
+              lite: crate::lite::Options) -> Result<Self, String> {
+        let session = if adapter == LITE {
+            crate::lite::LiteSession::launch(data, head_bob_aggressive, hip_bob_aggressive, lite)?
+        } else {
+            let device = match crate::gpu::adapter_index(adapter) {
+                Some(index) => ccm_motion_ort::Device::Dml(index),
+                None => ccm_motion_ort::Device::Cpu,
+            };
+            crate::lite::LiteSession::launch_gpu(data, device, head_bob_aggressive, hip_bob_aggressive, lite)?
         };
-        let mut child = Command::new(exe)
-            .args(["-B", "-u"])
-            .arg(script)
-            .arg("--luid")
-            .arg(format!("{luid:#x}"))
-            .arg("--cancel-event")
-            .arg(cancel)
-            .args(head_bob_aggressive.then_some("--head-bob-aggressive"))
-            .args(hip_bob_aggressive.then_some("--hip-bob-aggressive"))
-            .env("COMICOLORMATE_MOTION_DATA", &home)
-            .env("COMICOLORMATE_PREVIEW", "1")
-            .env("PYTHONIOENCODING", "utf-8")
-            .current_dir(home)
-            .creation_flags(CREATE_NO_WINDOW.0)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(stderr)
-            .spawn()
-            .map_err(|e| e.to_string())?;
-        if let Err(e) = unsafe {
-            AssignProcessToJobObject(HANDLE(job.as_raw_handle()), HANDLE(child.as_raw_handle()))
-        } {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(e.to_string());
-        }
-        let input = child.stdin.take().unwrap();
-        let stdout = child.stdout.take().unwrap();
-        let (write, lines) = mpsc::channel();
-        thread::Builder::new()
-            .name("qwen-replies".into())
-            .spawn(move || {
-                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                    if write.send(line).is_err() {
-                        break;
-                    }
-                }
-            })
-            .map_err(|e| e.to_string())?;
-        Ok(Self {
-            child,
-            _job: job,
-            input,
-            lines,
-        })
+        Ok(Self(Box::new(session)))
     }
-
-    fn reply(&self, control: &Control, revision: u64, timeout: Duration) -> Result<String, String> {
-        let until = Instant::now() + timeout;
-        loop {
-            if !control.current(revision) {
-                return Err("Qwen設定変更".into());
-            }
-            match self.lines.recv_timeout(Duration::from_millis(60)) {
-                Ok(line) if line.starts_with("ERROR ") => return Err(line[6..].to_owned()),
-                Ok(line) => return Ok(line),
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err("Qwen終了。Qwen.log を確認してください".into())
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() >= until => {
-                    return Err("Qwenの応答がタイムアウトしました".into())
-                }
-                Err(_) => {}
-            }
-        }
+    fn describe(&self) -> String {
+        self.0.describe()
     }
-
-    /// PANEL sends the crop to the reader. FACES only names the panel of the
-    /// page sent before with `page`; the breathing pass detects on the page.
-    fn request(&mut self, frame: &Frame, panel: Area, mode: &str) -> Result<(), String> {
-        if mode == "FACES" || mode == "FINAL" {
-            return writeln!(self.input, "{mode} {} {} {} {}", panel.x, panel.y, panel.w, panel.h)
-                .and_then(|_| self.input.flush())
-                .map_err(|e| e.to_string());
-        }
-        let crop = panel.extract(frame);
-        writeln!(self.input, "{mode} {} {}", crop.width, crop.height)
-            .and_then(|_| self.input.write_all(&crop.rgb))
-            .and_then(|_| self.input.flush())
-            .map_err(|e| e.to_string())
+    /// Models that left DirectML for the CPU since the last call.
+    fn fallbacks(&mut self) -> Vec<String> {
+        self.0.take_fallbacks()
     }
-}
-
-impl Session {
-    /// Whether the page's lettering is already known, without waiting.
-    fn letters_ready(&mut self, control: &Control, revision: u64) -> Result<bool, String> {
-        writeln!(self.input, "LETTERS?")
-            .and_then(|_| self.input.flush())
-            .map_err(|e| e.to_string())?;
-        match self.reply(control, revision, Duration::from_secs(30))?.as_str() {
-            "LETTERS" => Ok(true),
-            "PENDING" | "CANCELLED" => Ok(false),
-            other => Err(format!("Qwenの文字応答が不正です: {other}")),
+    fn reply(&mut self, control: &Control, revision: u64, _timeout: Duration) -> Result<String, String> {
+        if !control.current(revision) {
+            return Err("Qwen設定変更".into());
         }
+        self.0.reply()
     }
-    /// Waits until the page's lettering has been detected in the background.
-    fn letters(&mut self, control: &Control, revision: u64) -> Result<bool, String> {
-        writeln!(self.input, "LETTERS")
-            .and_then(|_| self.input.flush())
-            .map_err(|e| e.to_string())?;
-        match self.reply(control, revision, Duration::from_secs(180))?.as_str() {
-            "LETTERS" => Ok(true),
-            "CANCELLED" => Ok(false),
-            other => Err(format!("Qwenの文字応答が不正です: {other}")),
-        }
+    fn request(&mut self, _frame: &Frame, panel: Area, mode: &str) -> Result<(), String> {
+        self.0.request(panel, mode)
+    }
+    // The analysis finds lettering with everything else.
+    fn letters_ready(&mut self, _control: &Control, _revision: u64) -> Result<bool, String> {
+        Ok(true)
+    }
+    fn letters(&mut self, _control: &Control, _revision: u64) -> Result<bool, String> {
+        Ok(true)
     }
     fn probe(&mut self, frame: &Frame) -> Result<(), String> {
-        writeln!(self.input, "PROBE {} {}", frame.width, frame.height)
-            .and_then(|_| self.input.write_all(&frame.rgb))
-            .and_then(|_| self.input.flush())
-            .map_err(|e| e.to_string())
+        self.0.probe(frame)
+    }
+    fn take_notes(&mut self) -> Vec<String> {
+        self.0.take_notes()
+    }
+
+    fn take_judged(&mut self, exact: &str) -> Option<crate::judge::Judged> {
+        self.0.take_judged().map(|(width, height, faces, bodies)| crate::judge::Judged {
+            exact: exact.to_owned(),
+            width,
+            height,
+            faces,
+            bodies,
+        })
     }
     fn page(&mut self, page: &Page) -> Result<(), String> {
-        let frame = &page.frame;
-        let mode = if page.shaft_bob_aggressive { "PAGE_SHAFT" } else { "PAGE" };
-        writeln!(self.input, "{mode} {} {}", frame.width, frame.height)
-            .and_then(|_| self.input.write_all(&frame.rgb))
-            .and_then(|_| self.input.flush())
-            .map_err(|e| e.to_string())
-    }
-}
-
-impl Drop for Session {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.0.set_options(page.lite);
+        self.0.page(&page.frame, page.shaft_bob_aggressive)
     }
 }
 
@@ -429,7 +336,7 @@ struct Hit {
 }
 
 fn parse_hit(line: &str, panel: Area) -> Result<Option<Hit>, String> {
-    let bad = || "Qwenの応答または領域が不正です".to_owned();
+    let bad = || crate::i18n::tr("アニメ解析の応答または領域が不正です").to_owned();
     if line == "NONE" {
         return Ok(None);
     }
@@ -479,14 +386,14 @@ fn parse_hits(line: &str, panel: Area) -> Result<Vec<Hit>, String> {
     }
     line.split(';')
         .map(|part| {
-            parse_hit(part.trim(), panel)?.ok_or_else(|| "Qwenの応答または領域が不正です".to_owned())
+            parse_hit(part.trim(), panel)?.ok_or_else(|| crate::i18n::tr("アニメ解析の応答または領域が不正です").to_owned())
         })
         .collect()
 }
 
 /// `x y w h | part | part ...`, the area relative to the panel.
 fn parse_scene(rest: &str, panel: Area) -> Result<Hit, String> {
-    let bad = || "Qwenのシーン応答が不正です".to_owned();
+    let bad = || crate::i18n::tr("アニメ解析のシーン応答が不正です").to_owned();
     let (head, spec) = rest.split_once('|').ok_or_else(bad)?;
     let fields: Vec<_> = head.split_ascii_whitespace().collect();
     let [x, y, w, h] = fields.as_slice() else {
@@ -532,6 +439,9 @@ struct Plan {
     /// The characters of every panel are saved (a page left before its
     /// lettering came back still shows them at once and resumes the rest).
     saved_faces: bool,
+    /// Made by the bundled light analysis. Saved with a "LITE" first line,
+    /// which the GPU pack treats as a miss and replaces with its own result.
+    lite: bool,
 }
 
 /// Memory, partial scans and SQLite use the same three independent switches.
@@ -658,7 +568,8 @@ impl Plan {
             .iter()
             .map(|p| format!("{} {} {} {}", p.x, p.y, p.w, p.h))
             .collect();
-        let mut out = format!("PANELS {}\n", panels.join(";"));
+        let mut out = if self.lite { "LITE\n".to_owned() } else { String::new() };
+        out += &format!("PANELS {}\n", panels.join(";"));
         for reply in &self.replies {
             out += reply;
             out.push('\n');
@@ -669,6 +580,12 @@ impl Plan {
     /// A plan saved by `encode`, finished or with every panel's characters;
     /// None if anything does not parse.
     fn decode(text: &str, page_key: String, adapter: u64, width: u32, height: u32) -> Option<Self> {
+        // The GPU pack prefers its own reading; the light mode accepts both.
+        let (text, lite) = match text.strip_prefix("LITE\n") {
+            Some(rest) if adapter == LITE => (rest, true),
+            Some(_) => return None,
+            None => (text, false),
+        };
         // The old worker recorded both ice bars and straws as "P straw".
         // Reinspect only those pages; other v17 motion plans are still current.
         if text.contains("| P straw ") {
@@ -685,6 +602,7 @@ impl Plan {
             replies: Vec::new(),
             persisted: true,
             saved_faces: true,
+            lite,
             panels,
         };
         for line in lines {
@@ -867,12 +785,18 @@ fn scan(
             return Ok(());
         }
         session.page(page)?;
+        for note in session.take_notes() {
+            crate::record(log, &format!("動き: {note} gen={generation}"));
+        }
+        if let Some(judged) = session.take_judged(&page.exact) {
+            let _ = out.send(Event::Judged(judged));
+        }
         let reply = session.reply(control, revision, Duration::from_secs(120))?;
         if reply == "CANCELLED" {
             return Ok(());
         }
         let detected = page_panels(&reply, &page.frame)
-            .ok_or_else(|| format!("Qwenのページ応答が不正です: {reply}"))?;
+            .ok_or_else(|| crate::i18n::trf("アニメ解析のページ応答が不正です: {}", &[&reply]))?;
         // The page detector finds panels that gutter analysis of the screen misses.
         if plan.panels.is_empty() {
             // Scanning the full raster for gutters is only needed if the GPU
@@ -998,7 +922,7 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
     let log = data.join("ComiColorMate.log");
     let mut revision = 0;
     let mut session = None;
-    let mut cache = VecDeque::<(&'static str, Plan)>::new();
+    let mut cache = VecDeque::<(String, Plan)>::new();
     // Finished plans persist across launches; the cache is optional.
     let database = data.join("ComiColorMate.sqlite3");
     let mut store = None;
@@ -1016,6 +940,7 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
         let adapter = state.adapter;
         let head_bob_aggressive = state.head_bob_aggressive;
         let hip_bob_aggressive = state.hip_bob_aggressive;
+        let lite_options = state.lite;
         let changed = revision != state.revision;
         let forget = std::mem::take(&mut state.forget);
         revision = state.revision;
@@ -1034,17 +959,20 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
         let request_generation = page.as_ref().map(|p| p.generation);
         let result = (|| -> Result<(), String> {
             let launch = || -> Result<Session, String> {
-                let fresh = Session::launch(data, adapter, &control.cancel_name, head_bob_aggressive, hip_bob_aggressive)?;
+                let mut fresh = Session::launch(data, adapter, head_bob_aggressive, hip_bob_aggressive, lite_options)?;
                 crate::record(
                     &log,
-                    &format!("Qwen 起動 pid={} luid={adapter:#x}", fresh.child.id()),
+                    &format!("Qwen 起動 {} luid={adapter:#x}", fresh.describe()),
                 );
                 // A page turn cannot cancel DirectML model initialization.
                 // Keep the GPU reserved until READY, then check the generation.
                 if fresh.reply(&control, revision, Duration::from_secs(180))? != "READY" {
-                    return Err("Qwenの起動応答が不正です".into());
+                    return Err(crate::i18n::tr("アニメ解析の起動応答が不正です").into());
                 }
                 crate::record(&log, &format!("Qwen 準備完了 luid={adapter:#x}"));
+                for f in fresh.fallbacks() {
+                    crate::record(&log, &format!("アニメ解析: DirectMLで動かないためCPUで実行 {f}"));
+                }
                 Ok(fresh)
             };
             if let Some((id, frame)) = probe {
@@ -1068,8 +996,18 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
             if !control.begin_panel(revision, page.generation) {
                 return Ok(());
             }
-            let variant = motion_variant(head_bob_aggressive, page.shaft_bob_aggressive, hip_bob_aggressive);
+            let base = motion_variant(head_bob_aggressive, page.shaft_bob_aggressive, hip_bob_aggressive);
+            // Changed light values make results of their own; the defaults
+            // share the GPU pack's record (its reading wins when present).
+            // Both modes share the values and the record; a GPU reading
+            // wins over a light one when both exist (see Plan::decode).
+            // "-hb2": hip_bob moves every detected body (up and down unless it
+            // lies), so readings made before that are not reused.
+            let variant = format!("{base}{}{}", page.lite.tag(), if hip_bob_aggressive { "-hb2" } else { "" });
+            let variant = variant.as_str();
             let key = page.exact.clone();
+            let mut sign: Option<Vec<u8>> = None;
+            let mut nearest: Option<(f32, u8)> = None;
             if store.is_none() {
                 match crate::store::Store::open(&database) {
                     Ok(opened) => store = Some(opened),
@@ -1078,7 +1016,7 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
             }
             let mut plan = if let Some(i) = cache
                 .iter()
-                .position(|(tag, p)| *tag == variant && p.page_key == key && p.adapter == adapter)
+                .position(|(tag, p)| tag == variant && p.page_key == key && p.adapter == adapter)
             {
                 let (_, mut plan) = cache.remove(i).unwrap();
                 if plan.persisted {
@@ -1087,7 +1025,8 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                 crate::record(
                     &log,
                     &format!(
-                        "Qwen cache hit gen={} panels={}+{}/{} variant={variant}",
+                        "動き: {}（メモリ） gen={} panels={}+{}/{} variant={variant}",
+                        if plan.finished() { "保存から表示" } else { "途中から再開" },
                         page.generation,
                         plan.faces.len(),
                         plan.answers.len(),
@@ -1095,18 +1034,63 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                     ),
                 );
                 plan
-            } else if let Some(plan) = store
-                .as_ref()
-                .and_then(|s| s.motion(&key, variant).ok().flatten())
-                .and_then(|data| Plan::decode(&String::from_utf8_lossy(&data), key.clone(), adapter,
-                                               page.frame.width, page.frame.height))
-            {
+            } else if let Some((plan, from)) = {
+                let usable = |data: Vec<u8>| Plan::decode(&String::from_utf8_lossy(&data), key.clone(), adapter,
+                                                           page.frame.width, page.frame.height)
+                    // A GPU reading left unfinished has the GPU's panels; the light
+                    // mode reads the page again rather than mixing the two.
+                    .filter(|plan| adapter != LITE || plan.lite || plan.finished());
+                let exact = store.as_ref().and_then(|s| s.motion(&key, variant).ok().flatten()).and_then(usable);
+                match exact {
+                    Some(plan) => Some((plan, "ディスク".to_owned())),
+                    None => {
+                        // The reader may resample a page a little differently on return.
+                        let sig = sign.get_or_insert_with(|| crate::scene::signature(
+                            page.frame.width, page.frame.height, &page.frame.rgb)).clone();
+                        let mut best: Option<(f32, u8)> = None;
+                        let mut hit = None;
+                        if let Some(s) = store.as_ref() {
+                            let mut found: Vec<_> = s.similar_pages(&page.book, &key).unwrap_or_default()
+                                .into_iter()
+                                .filter_map(|(other, saved)| {
+                                    let d = crate::scene::sign_distance(&sig, &saved)?;
+                                    if best.is_none_or(|b| d.0 < b.0) { best = Some(d); }
+                                    crate::scene::near(d).then_some((d, other))
+                                })
+                                .collect();
+                            found.sort_by(|a, b| a.0 .0.total_cmp(&b.0 .0));
+                            for (d, other) in found {
+                                if let Some(plan) = s.motion(&other, variant).ok().flatten().and_then(usable) {
+                                    hit = Some((plan, format!("ほぼ同じ画面の保存・差 平均{:.1}/最大{}", d.0, d.1)));
+                                    break;
+                                }
+                            }
+                        }
+                        if hit.is_none() {
+                            nearest = best;
+                        }
+                        hit
+                    }
+                }
+            } {
+                let state = if plan.finished() { "保存から表示" } else { "途中まで保存から再開" };
                 crate::record(
                     &log,
-                    &format!("Qwen motion restored gen={} panels={} variant={variant}", page.generation, plan.panels.len()),
+                    &format!("動き: {state}（{from}） gen={} panels={} variant={variant} page={key}",
+                             page.generation, plan.panels.len()),
                 );
                 plan
             } else {
+                let others = store.as_ref().and_then(|s| s.motion_variants(&key).ok()).unwrap_or_default();
+                let reason = if !others.is_empty() {
+                    format!("この画面は別の設定でだけ保存済み（{}）。しきい値・自動・大きさ・方式などを変えると別の保存になります",
+                            others.join("・"))
+                } else if let Some(d) = nearest {
+                    format!("この画面の保存なし。一番近い保存画面との差は平均{:.1}・最大{}（同じページとみなすのは平均1.5・最大12まで）", d.0, d.1)
+                } else {
+                    "この画面の保存なし（同じ作品・同じ大きさの保存画面もなし）".to_owned()
+                };
+                crate::record(&log, &format!("動き: 新しく解析（{reason}） gen={} variant={variant} page={key}", page.generation));
                 Plan {
                     page_key: key,
                     adapter,
@@ -1117,6 +1101,7 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                     replies: Vec::new(),
                     persisted: false,
                     saved_faces: false,
+                    lite: adapter == LITE,
                 }
             };
             // A negative plan from an earlier version (or another reader) may
@@ -1158,7 +1143,7 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                 let old_key = plan.page_key.clone();
                 scan(&page, &mut plan, worker, &control, revision, &out, &log, || {
                     // Old scans cannot supply geometry for the new independent option.
-                    if !page.shaft_bob_aggressive || hip_bob_aggressive {
+                    if adapter == LITE || !page.shaft_bob_aggressive || hip_bob_aggressive || !page.lite.auto_tag().is_empty() {
                         return None;
                     }
                     let old_variant = if head_bob_aggressive { "motion-v32-aggressive" } else { "motion-v32" };
@@ -1166,6 +1151,11 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                     Plan::decode(std::str::from_utf8(&bytes).ok()?, old_key, adapter, page.frame.width, page.frame.height)
                 })
             };
+            if let Some(worker) = session.as_mut() {
+                for f in worker.fallbacks() {
+                    crate::record(&log, &format!("アニメ解析: DirectMLで動かないためCPUで実行 {f}"));
+                }
+            }
             // Left before the lettering finished: keep the characters already found.
             if status.is_ok() && !plan.finished() && !plan.saved_faces
                 && !plan.panels.is_empty() && plan.faces.len() == plan.panels.len()
@@ -1173,6 +1163,9 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                 if let Some(s) = store.as_ref() {
                     if s.put_motion(&plan.page_key, variant, plan.encode().as_bytes()).is_ok() {
                         plan.saved_faces = true;
+                        let sig = sign.get_or_insert_with(|| crate::scene::signature(
+                            page.frame.width, page.frame.height, &page.frame.rgb));
+                        let _ = s.put_sign(&page.book, &plan.page_key, sig);
                         if let Err(e) = s.track_motion(&page.book, &plan.page_key) {
                             crate::record(&log, &format!("動きの作品情報を保存できません: {e}"));
                         }
@@ -1184,9 +1177,14 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                 let saved = if plan.persisted {
                     Ok(())
                 } else {
-                    store.as_ref().ok_or_else(|| "SQLiteを開けません".to_owned())
+                    store.as_ref().ok_or_else(|| crate::i18n::tr("SQLiteを開けません").to_owned())
                         .and_then(|s| {
                             s.put_motion(&plan.page_key, variant, plan.encode().as_bytes())?;
+                            let sig = sign.get_or_insert_with(|| crate::scene::signature(
+                                page.frame.width, page.frame.height, &page.frame.rgb));
+                            if let Err(e) = s.put_sign(&page.book, &plan.page_key, sig) {
+                                crate::record(&log, &format!("画面の目印を保存できません: {e}"));
+                            }
                             s.track_motion(&page.book, &plan.page_key)
                         })
                 };
@@ -1196,7 +1194,7 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                         let _ = out.send(Event::Complete(page.generation));
                     }
                     Err(error) => {
-                        let detail = format!("動きの保存に失敗しました。再表示時に保存を再試行します：{error}");
+                        let detail = crate::i18n::trf("動きの保存に失敗しました。再表示時に保存を再試行します：{}", &[&error]);
                         crate::record(&log, &detail);
                         let _ = out.send(Event::Failed(adapter, Some(page.generation), detail));
                     }
@@ -1208,8 +1206,9 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                 cache.retain(|(_, p)| !p.persisted);
             }
             if !plan.panels.is_empty() {
-                cache.push_front((variant, plan));
-                cache.truncate(4);
+                cache.push_front((variant.to_owned(), plan));
+                // Unfinished readings of pages left early, for paging back.
+                cache.truncate(32);
             }
             status
         })();
@@ -1236,6 +1235,7 @@ fn probe_verdict(reply: &str) -> bool {
 mod tests {
     use super::*;
     use crate::scene;
+    use std::fs;
 
     #[test]
     fn enabling_motion_does_not_start_a_model_until_work_is_requested() {
@@ -1341,6 +1341,7 @@ mod tests {
             replies: vec!["F 0 NONE".into(), format!("L 0 {scene}"), "A 0 NONE".into()],
             persisted: false,
             saved_faces: false,
+            lite: false,
         };
         let decode = |data: &str| Plan::decode(data, "k".into(), 1, 128, 128);
         let back = decode(&plan.encode()).unwrap();

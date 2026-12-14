@@ -126,6 +126,8 @@ pub struct Worker {
     prefetch_epoch: Arc<AtomicU64>,
     queue: Arc<(Mutex<Queue>, Condvar)>,
     running: Arc<AtomicBool>,
+    /// The running inference colors a page ahead, not the page on screen.
+    prefetching: Arc<AtomicBool>,
     recent: Arc<Mutex<Recent>>,
     pub completed: mpsc::Receiver<WorkerEvent>,
 }
@@ -154,6 +156,8 @@ impl Worker {
         let shared = Arc::clone(&recent);
         let running = Arc::new(AtomicBool::new(false));
         let state = Arc::clone(&running);
+        let prefetching = Arc::new(AtomicBool::new(false));
+        let ahead_flag = Arc::clone(&prefetching);
         thread::Builder::new()
             .name("manga-colorizer".into())
             .spawn(move || {
@@ -190,12 +194,14 @@ impl Worker {
                         let item = q.prefetch.pop_front().unwrap();
                         let epoch = current_epoch.load(Ordering::Acquire);
                         let ahead = current_prefetch.load(Ordering::Acquire);
+                        ahead_flag.store(true, Ordering::Release);
                         state.store(true, Ordering::Release);
                         drop(q);
                         let color_active = || current_epoch.load(Ordering::Acquire) == epoch;
                         let wanted = || color_active() && current_prefetch.load(Ordering::Acquire) == ahead;
                         processor.prefetch(&item, &wanted, &color_active);
                         state.store(false, Ordering::Release);
+                        ahead_flag.store(false, Ordering::Release);
                         continue;
                     }
                     let job = q.pending.pop_front().unwrap();
@@ -257,6 +263,7 @@ impl Worker {
             queue,
             recent,
             running,
+            prefetching,
             completed: rx,
         })
     }
@@ -264,6 +271,13 @@ impl Worker {
     pub fn idle(&self) -> bool {
         let q = self.queue.0.lock().unwrap();
         q.pending.is_empty() && q.prefetch.is_empty() && q.clear.is_none() && !self.running.load(Ordering::Acquire)
+    }
+    /// (coloring the page on screen, coloring a page ahead).
+    pub fn activity(&self) -> (bool, bool) {
+        let pending = !self.queue.0.lock().unwrap().pending.is_empty();
+        let running = self.running.load(Ordering::Acquire);
+        let ahead = self.prefetching.load(Ordering::Acquire);
+        (pending || (running && !ahead), running && ahead)
     }
     pub fn clear_cache(&self, book: Option<String>) -> mpsc::Receiver<CacheResponse> {
         let (done, rx) = mpsc::channel();
@@ -273,7 +287,7 @@ impl Worker {
             q.clear = Some(CacheRequest { book, done });
             signal.notify_one();
         } else {
-            let _ = done.send(Err("キャッシュ処理中です。".into()));
+            let _ = done.send(Err(crate::i18n::tr("キャッシュ処理中です。").into()));
         }
         rx
     }
@@ -345,12 +359,14 @@ struct Processor {
     assets: PathBuf,
     log: PathBuf,
     last_cover_probe: Option<String>,
+    /// The book's cover colors as read last: (book, stored text, palette).
+    palette: Option<(String, String, Option<crate::palette::Palette>)>,
     recent: Arc<Mutex<Recent>>,
     loader: crate::prefetch::Loader,
     /// Pages colored ahead, keyed by model id and page path; oldest first.
     prepared: VecDeque<(String, Arc<crate::prefetch::Prepared>)>,
     /// A finished page to save once its result is on the way (book, page, variant, rgb).
-    deferred: Option<(String, String, &'static str, Vec<u8>)>,
+    deferred: Option<(String, String, &'static str, Vec<u8>, String, Vec<u8>)>,
 }
 impl Processor {
     fn clear_cache(&mut self, book: Option<&str>) -> CacheResponse {
@@ -380,6 +396,7 @@ impl Processor {
             assets,
             log,
             last_cover_probe: None,
+            palette: None,
             recent,
             loader: Default::default(),
             prepared: VecDeque::new(),
@@ -405,16 +422,26 @@ impl Processor {
         ensure_wanted(wanted)?;
         Ok(self.engine.as_ref().unwrap())
     }
-    fn learn(&mut self, book: &str, frame: &Frame, color_active: &dyn Fn() -> bool, learning: &dyn Fn(bool)) -> Result<(), String> {
+    /// Saves the book's color reference. One read from the book's cover file
+    /// stays: a color page shown later (a frontispiece, an ad) no longer
+    /// replaces it.
+    fn learn(&mut self, book: &str, frame: &Frame, color_active: &dyn Fn() -> bool, learning: &dyn Fn(bool),
+             from_cover: bool) -> Result<(), String> {
         if !color_active() {
             return Ok(());
         }
         let key = format!(
-            "{}:{}",
+            "{}:{}{}",
             MODEL_ID,
+            if from_cover { "cover:" } else { "" },
             scene::pixel_key(frame.width, frame.height, &frame.rgb)
         );
-        if self.store.reference_key(book)?.as_deref() == Some(&key) {
+        let current = self.store.reference_key(book)?;
+        // A new reference drops the book's saved ColorUNet pages. Keep the
+        // first color page: only the cover file may replace it, once.
+        if current.as_deref() == Some(&key)
+            || (!from_cover && current.as_ref().is_some_and(|k| k.starts_with(&format!("{MODEL_ID}:"))))
+        {
             return Ok(());
         }
         learning(true);
@@ -433,25 +460,132 @@ impl Processor {
             .unwrap()
             .forget(&Recent::key(MODEL_ID, book, ""));
         if color_active() {
-            crate::record(&self.log, "カラー原稿の参照を保存");
+            crate::record(
+                &self.log,
+                &format!(
+                    "カラー原稿の参照を保存（{}）。この作品のColorUNetの着色保存は作り直しになります",
+                    if from_cover { "表紙ファイル" } else { "カラーページ" }
+                ),
+            );
         }
         Ok(())
     }
+    /// Saves the book's cover colors for the color matching every model uses.
+    /// As with the ColorUNet reference, the cover file wins over color pages.
+    fn learn_palette(&mut self, book: &str, frame: &Frame, from_cover: bool) -> Result<(), String> {
+        let name = format!("cover-palette:{book}");
+        let source = format!(
+            "{}{}",
+            if from_cover { "cover:" } else { "" },
+            scene::pixel_key(frame.width, frame.height, &frame.rgb)
+        );
+        let current = self.store.setting(&name)?;
+        let current_source = current.as_deref().and_then(|v| v.split_once('\n')).map(|(s, _)| s);
+        if current_source == Some(source.as_str())
+            || (!from_cover && current_source.is_some_and(|s| s.starts_with("cover:")))
+        {
+            return Ok(());
+        }
+        let Some(palette) = crate::palette::Palette::learn(frame) else {
+            return Ok(());
+        };
+        self.store.save_setting(&name, &format!("{source}\n{}", palette.to_text()))?;
+        self.palette = None;
+        crate::record(&self.log, if from_cover { "表紙の配色を保存" } else { "カラーページの配色を保存" });
+        Ok(())
+    }
+    fn palette_from_cover(&self, book: &str) -> bool {
+        self.store
+            .setting(&format!("cover-palette:{book}"))
+            .ok()
+            .flatten()
+            .is_some_and(|v| v.starts_with("cover:"))
+    }
+    fn book_palette(&mut self, book: &str) -> Option<crate::palette::Palette> {
+        let value = self.store.setting(&format!("cover-palette:{book}")).ok().flatten()?;
+        if let Some((b, v, p)) = &self.palette {
+            if b == book && *v == value {
+                return p.clone();
+            }
+        }
+        let palette = value
+            .split_once('\n')
+            .and_then(|(_, text)| crate::palette::Palette::from_text(text));
+        self.palette = Some((book.to_owned(), value, palette.clone()));
+        palette
+    }
     /// The JPEG encode and SQLite write take about 0.4 s for a 2400x1700 spread:
     /// keep the page now and save it after the result has been sent.
-    fn defer_store(&mut self, book: &str, page: &str, result: &Frame) {
+    fn defer_store(&mut self, book: &str, page: &str, result: &Frame, exact: &str, sig: Vec<u8>) {
         self.deferred = Some((
             book.to_owned(),
             page.to_owned(),
             self.selected.id(),
             result.rgb.clone(),
+            exact.to_owned(),
+            sig,
         ));
     }
     fn store_deferred(&mut self) {
-        if let Some((book, page, variant, rgb)) = self.deferred.take() {
-            if let Err(e) = self.store.put_cached(&book, &page, variant, &rgb) {
-                crate::record(&self.log, &format!("ページキャッシュを保存できません: {e}"));
+        if let Some((book, page, variant, rgb, exact, sig)) = self.deferred.take() {
+            match self.store.put_cached(&book, &page, variant, &rgb) {
+                Ok(()) => {
+                    if let Err(e) = self.store.put_sign(&book, &exact, &sig) {
+                        crate::record(&self.log, &format!("画面の目印を保存できません: {e}"));
+                    }
+                }
+                Err(e) => crate::record(&self.log, &format!("着色: 保存できません（次に開くと作り直し）: {e}")),
             }
+        }
+    }
+    /// A saved coloring of a screen that looks the same as this capture (the
+    /// reader may resample a page a little differently on return), and the
+    /// closest distance seen, for the log.
+    #[allow(clippy::type_complexity)]
+    fn near_cached(&self, book: &str, exact: &str, suffix: &str, sig: &[u8])
+        -> Result<(Option<(Vec<u8>, (f32, u8))>, Option<(f32, u8)>), String> {
+        let id = self.selected.id();
+        let mut best: Option<(f32, u8)> = None;
+        let mut found = Vec::new();
+        for (other, saved) in self.store.similar_pages(book, exact)? {
+            let Some(d) = scene::sign_distance(sig, &saved) else { continue };
+            if best.is_none_or(|b| d.0 < b.0) {
+                best = Some(d);
+            }
+            if scene::near(d) {
+                found.push((d, other));
+            }
+        }
+        found.sort_by(|a, b| a.0 .0.total_cmp(&b.0 .0));
+        for (d, other) in found {
+            let page = format!("{other}{suffix}");
+            if let Some(data) = self.recent.lock().unwrap().get(&Recent::key(id, book, &page)) {
+                return Ok((Some((data.as_ref().clone(), d)), best));
+            }
+            if let Some(data) = self.store.cached(book, &page, id)? {
+                return Ok((Some((data, d)), best));
+            }
+        }
+        Ok((None, best))
+    }
+    /// Why a page is colored again, in words the log reader can act on.
+    fn miss_reason(&self, book: &str, page: &str, nearest: Option<(f32, u8)>) -> String {
+        let id = self.selected.id();
+        let others: Vec<String> = self.store.cached_variants(book, page).unwrap_or_default()
+            .into_iter().filter(|v| v != id).collect();
+        if !others.is_empty() {
+            return format!("この画面は別のモデル（{}）でだけ保存済み", others.join("・"));
+        }
+        let count = self.store.cached_count(book, id).unwrap_or(0);
+        match nearest {
+            Some(d) => format!(
+                "この画面の保存なし。一番近い保存画面との差は平均{:.1}・最大{}（同じページとみなすのは平均1.5・最大12まで）。この作品の保存{count}ページ",
+                d.0, d.1
+            ),
+            None if count > 0 => format!(
+                "この画面の保存なし。この作品の保存{count}ページに同じ大きさの画面がない（ウィンドウの大きさや拡大率が変わると別画面になります）"
+            ),
+            None => "この作品にはこのモデルの保存がまだない".into(),
         }
     }
     fn prepared(&self, page: &str) -> Option<Arc<crate::prefetch::Prepared>> {
@@ -568,7 +702,43 @@ impl Processor {
         }
         None
     }
+    /// Colors a page, then nudges it toward the book's cover colors. The saved
+    /// page stays as the model painted it, so a new cover applies at once.
     fn process(
+        &mut self,
+        job: &Job,
+        cancelled: &dyn Fn() -> bool,
+        color_active: &dyn Fn() -> bool,
+        learning: &dyn Fn(bool),
+    ) -> Result<Option<Frame>, String> {
+        let Some(mut result) = self.process_raw(job, cancelled, color_active, learning)? else {
+            return Ok(None);
+        };
+        if job.book.starts_with("web:") {
+            return Ok(Some(result));
+        }
+        if let Some(palette) = self.book_palette(&job.book) {
+            let source = job.frame.as_ref();
+            let info = &job.scene;
+            let wide = source.width as f64 / source.height as f64 >= 1.14;
+            let area = if wide && info.left_color != info.right_color {
+                layout::halves(source)[if info.left_color { 1 } else { 0 }]
+            } else {
+                layout::Area::full(source)
+            };
+            // ColorUNet already painted with the cover in mind: nudge it less.
+            let strength = if self.selected == Model::ColorUnet { 0.6 } else { 1.0 };
+            let start = std::time::Instant::now();
+            if palette.apply(&mut result, area, strength) {
+                crate::record(
+                    &self.log,
+                    &format!("表紙の色合わせ {}ms", start.elapsed().as_millis()),
+                );
+            }
+        }
+        Ok(Some(result))
+    }
+    fn process_raw(
         &mut self,
         job: &Job,
         cancelled: &dyn Fn() -> bool,
@@ -585,7 +755,7 @@ impl Processor {
             self.engine = None;
             self.device = job.device.clone();
         }
-        self.status = "原稿の色を表示中 / Showing the original colors".into();
+        self.status = crate::i18n::tr("原稿の色を表示中").into();
         let Job {
             book,
             frame,
@@ -601,39 +771,55 @@ impl Processor {
         let wide = frame.width as f64 / frame.height as f64 >= 1.14;
         let mixed = wide && (info.left_color != info.right_color);
         if info.is_color && !mixed {
+            if !web && info.reference_eligible {
+                if let Err(e) = self.learn_palette(book, frame, false) {
+                    crate::record(&self.log, &format!("配色を保存できません: {e}"));
+                }
+            }
             if use_reference && info.reference_eligible {
-                self.learn(book, frame, &reference_active, learning)?;
+                self.learn(book, frame, &reference_active, learning, false)?;
             }
             return Ok(None);
         }
         let side = layout::halves(frame);
-        if use_reference && mixed {
+        if !web && mixed {
             let original = side[if info.left_color { 0 } else { 1 }].extract(frame);
             if scene::inspect(original.width, original.height, &original.rgb)
                 .is_some_and(|s| s.reference_eligible)
             {
-                self.learn(book, &original, &reference_active, learning)?;
+                if let Err(e) = self.learn_palette(book, &original, false) {
+                    crate::record(&self.log, &format!("配色を保存できません: {e}"));
+                }
+                if use_reference {
+                    self.learn(book, &original, &reference_active, learning, false)?;
+                }
             }
         }
         ensure_wanted(&wanted)?;
         let model_prefix = format!("{MODEL_ID}:");
-        let mut current_reference = use_reference
-            && self
-                .store
-                .reference_key(book)?
-                .is_some_and(|key| key.starts_with(&model_prefix));
-        if use_reference
-            && !current_reference
+        let reference_key = if use_reference { self.store.reference_key(book)? } else { None };
+        let mut current_reference = reference_key.as_ref().is_some_and(|key| key.starts_with(&model_prefix));
+        // Look for the cover file even after a color page was learned: the cover wins.
+        let from_cover = reference_key.is_some_and(|key| key.starts_with(&format!("{model_prefix}cover:")));
+        let needs_reference = use_reference && !from_cover;
+        if (needs_reference || !self.palette_from_cover(book))
             && book.starts_with("book:")
             && self.last_cover_probe.as_deref() != Some(book.as_str())
         {
             self.last_cover_probe = Some(book.clone());
             match crate::cover::candidate(book) {
-                Ok(Some(original)) => match self.learn(book, &original, &wanted, &|_| {}) {
-                    Ok(()) => current_reference = wanted(),
-                    Err(e) if e == crate::engine::sana::CANCELLED => {}
-                    Err(e) => crate::record(&self.log, &format!("表紙の参照を保存できません: {e}")),
-                },
+                Ok(Some(original)) => {
+                    if let Err(e) = self.learn_palette(book, &original, true) {
+                        crate::record(&self.log, &format!("表紙の配色を保存できません: {e}"));
+                    }
+                    if needs_reference {
+                        match self.learn(book, &original, &wanted, &|_| {}, true) {
+                            Ok(()) => current_reference = wanted(),
+                            Err(e) if e == crate::engine::sana::CANCELLED => {}
+                            Err(e) => crate::record(&self.log, &format!("表紙の参照を保存できません: {e}")),
+                        }
+                    }
+                }
                 Ok(None) => {}
                 Err(e) => crate::record(&self.log, &format!("表紙を読み出せません: {e}")),
             }
@@ -647,29 +833,43 @@ impl Processor {
         if self.selected == Model::Sana {
             page.push_str(&format!("-{}", job.sana.key()));
         }
+        let suffix = page[job.exact.len()..].to_owned();
         let memory_key = Recent::key(self.selected.id(), book, &page);
         let remembered = self.recent.lock().unwrap().get(&memory_key);
-        let cached = match &remembered {
+        let mut source = if remembered.is_some() { "メモリ".to_owned() } else { "ディスク".to_owned() };
+        let mut cached = match &remembered {
             Some(data) => Some(data.as_ref().clone()),
             None => self.store.cached(book, &page, self.selected.id())?,
         };
+        let mut sig = None;
+        let mut nearest = None;
+        if cached.is_none() {
+            let s = scene::signature(frame.width, frame.height, &frame.rgb);
+            match self.near_cached(book, &job.exact, &suffix, &s) {
+                Ok((Some((bytes, d)), _)) => {
+                    source = format!("ほぼ同じ画面の保存・差 平均{:.1}/最大{}", d.0, d.1);
+                    cached = Some(bytes);
+                }
+                Ok((None, best)) => nearest = best,
+                Err(e) => crate::record(&self.log, &format!("着色: 似た画面を探せません: {e}")),
+            }
+            sig = Some(s);
+        }
         ensure_wanted(&wanted)?;
+        let mut odd_size = false;
         if let Some(mut bytes) = cached {
             if bytes.len() == frame.rgb.len() {
-                if remembered.is_none() {
-                    self.recent.lock().unwrap().put(memory_key.clone(), bytes.clone());
-                }
+                self.recent.lock().unwrap().put(memory_key.clone(), bytes.clone());
                 if web {
                     preserve_web_pixels(&frame.rgb, &mut bytes);
                 }
-                self.status = "着色表示中 / Colored（キャッシュ / cache）".into();
+                self.status = crate::i18n::tr("着色表示中（キャッシュ）").into();
                 crate::record(
                     &self.log,
                     &format!(
-                        "cache hit gen={} page={page} model={} memory={}",
+                        "着色: 保存から表示（{source}） gen={} page={page} model={}",
                         job.generation,
                         self.selected.id(),
-                        remembered.is_some()
                     ),
                 );
                 return Ok(Some(Frame {
@@ -678,15 +878,27 @@ impl Processor {
                     rgb: bytes,
                 }));
             }
+            odd_size = true;
         }
+        let sig = sig.unwrap_or_else(|| scene::signature(frame.width, frame.height, &frame.rgb));
         if !mixed && !web {
             if let Some(result) = self.from_prefetched(job, frame) {
-                self.status = "着色表示中 / Colored（先読み / prefetched）".into();
-                self.defer_store(book, &page, &result);
+                self.status = crate::i18n::tr("着色表示中（先読み）").into();
+                crate::record(&self.log, &format!("着色: 先読みから表示 gen={} page={page}", job.generation));
+                self.defer_store(book, &page, &result, &job.exact, sig);
                 self.recent.lock().unwrap().put(memory_key, result.rgb.clone());
                 return Ok(Some(result));
             }
         }
+        let reason = if odd_size {
+            "保存はあるが画像の大きさが合わない".to_owned()
+        } else {
+            self.miss_reason(book, &page, nearest)
+        };
+        crate::record(
+            &self.log,
+            &format!("着色: 新しく生成（{reason}） gen={} page={page} model={}", job.generation, self.selected.id()),
+        );
         let ref_data = if current_reference {
             self.store.reference(book)?
         } else {
@@ -720,9 +932,9 @@ impl Processor {
             preserve_web_pixels(&frame.rgb, &mut result.rgb);
         }
         let device = engine.device().to_owned();
-        self.status = format!(
-            "着色表示中 / Colored（{device}・{:.2}s）",
-            start.elapsed().as_secs_f64()
+        self.status = crate::i18n::trf(
+            "着色表示中（{}・{}秒）",
+            &[&crate::i18n::tr_str(&device), &format!("{:.2}", start.elapsed().as_secs_f64())],
         );
         crate::record(
             &self.log,
@@ -738,7 +950,7 @@ impl Processor {
         if !color_active() {
             return Ok(None);
         }
-        self.defer_store(book, &page, &result);
+        self.defer_store(book, &page, &result, &job.exact, sig);
         self.recent.lock().unwrap().put(memory_key, result.rgb.clone());
         Ok(Some(result))
     }
@@ -810,6 +1022,7 @@ mod recent_tests {
                 pending: VecDeque::new(), prefetch: VecDeque::new(), clear: None, closed: false,
             }), Condvar::new())),
             running: Default::default(),
+            prefetching: Default::default(),
             recent: Default::default(),
             completed: mpsc::channel().1,
         };

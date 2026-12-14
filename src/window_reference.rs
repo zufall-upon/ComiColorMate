@@ -64,7 +64,7 @@ impl Platform {
     pub(super) fn clear_original_shape(&mut self) -> Result<(), String> {
         if self.surface.original_only {
             if unsafe { SetWindowRgn(self.overlay, 0, 0) } == 0 {
-                return Err("原画のアニメ表示範囲を解除できません".into());
+                return Err(crate::i18n::tr("原画のアニメ表示範囲を解除できません").into());
             }
             self.surface.original_only = false;
         }
@@ -112,7 +112,7 @@ impl Platform {
                 if ring != 0 {
                     DeleteObject(ring);
                 }
-                return Err("配色取り込み枠の形状を設定できません".into());
+                return Err(crate::i18n::tr("配色取り込み枠の形状を設定できません").into());
             }
             // Windows owns the ring after SetWindowRgn succeeds. The hole also
             // excludes the entire reader interior from painting and hit testing.
@@ -142,7 +142,7 @@ impl Platform {
         if self.surface.reference_border {
             self.hide();
             if unsafe { SetWindowRgn(self.overlay, 0, 0) } == 0 {
-                return Err("配色取り込み枠を解除できません".into());
+                return Err(crate::i18n::tr("配色取り込み枠を解除できません").into());
             }
             self.surface.reference_border = false;
         }

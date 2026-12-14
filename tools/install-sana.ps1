@@ -2,8 +2,19 @@
 [CmdletBinding()]
 param(
     [string]$Destination,
-    [string]$SourceDirectory
+    [string]$SourceDirectory,
+    [string]$ProgressFile
 )
+# The app reads this file to show the progress bar: the stage, and either the
+# file being downloaded (whose size it measures) or the bytes done so far.
+function Set-Progress([hashtable]$Fields) {
+    if (-not $ProgressFile) { return }
+    try {
+        $text = ($Fields.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join "`n"
+        [IO.File]::WriteAllText($ProgressFile, $text)
+    } catch { }
+}
+
 function Get-ModelHash([string]$Path) {
     $stream = [IO.File]::OpenRead($Path)
     try {
@@ -26,24 +37,41 @@ $hashes=[ordered]@{
     'decode.onnx.data'='2774d47d643e4c0c4ca7088c723e264c1e5332cf87134e65ca3284a08847fc58'
     'blocks.onnx'='a8d97706ad9dfdb57e3f3b72f31cad64fa2fa303faaa5682a848105c6ae2477a'
 }
+# Download sizes at the pinned revision, for the progress bar.
+$sizes=@{
+    'encode.onnx'=1684246; 'decode.onnx'=1652808; 'out.onnx'=153479; 'head.onnx'=63090112
+    'encode.onnx.data'=619772608; 'decode.onnx.data'=636892672; 'blocks.onnx'=1377207205
+}
 $null=New-Item -ItemType Directory -Force -Path $Destination
 $lock=[IO.File]::Open((Join-Path $Destination 'install.lock'),'OpenOrCreate','ReadWrite','None')
 try {
 $compat=Get-Content -LiteralPath (Join-Path $PSScriptRoot 'sana-directml.json') -Raw | ConvertFrom-Json
-foreach ($file in $hashes.Keys) {
+Set-Progress @{ stage = 'check' }
+$needed=@(foreach ($file in $hashes.Keys) {
     $target=Join-Path $Destination $file
     $entry=$compat.PSObject.Properties[$file]
     $expected=if ($entry) { $entry.Value.sha256 } else { $hashes[$file] }
-    if ((Test-Path -LiteralPath $target) -and (Get-ModelHash $target) -eq $expected) { continue }
+    if (-not ((Test-Path -LiteralPath $target) -and (Get-ModelHash $target) -eq $expected)) { $file }
+})
+$total=[int64]0
+foreach ($file in $needed) { $total+=[int64]$sizes[$file] }
+$doneBytes=[int64]0
+foreach ($file in $needed) {
+    $target=Join-Path $Destination $file
+    $entry=$compat.PSObject.Properties[$file]
+    $expected=if ($entry) { $entry.Value.sha256 } else { $hashes[$file] }
     $temp=$target+'.'+[guid]::NewGuid().ToString('N')+'.part'
     try {
         if ($SourceDirectory) {
             Copy-Item -LiteralPath (Join-Path $SourceDirectory $file) -Destination $temp
         } else {
             Write-Output "Downloading $file"
+            Set-Progress @{ stage = 'download'; file = $temp; base = $doneBytes; total = $total }
             & curl.exe --fail --location --silent --show-error --retry 3 --output $temp "$base/$file"
             if ($LASTEXITCODE -ne 0) {throw "Download failed for $file"}
         }
+        $doneBytes+=[int64]$sizes[$file]
+        Set-Progress @{ stage = 'verify'; done = $doneBytes; total = $total }
         if ((Get-ModelHash $temp) -ne $hashes[$file]) { throw "Upstream digest mismatch for $file" }
         if ($entry) {
             # Each offset is the ONNX Reshape allowzero attribute in this exact
@@ -63,6 +91,7 @@ foreach ($file in $hashes.Keys) {
         Move-Item -LiteralPath $temp -Destination $target -Force
     } finally { if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp } }
 }
+Set-Progress @{ stage = 'finish' }
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'sana-NOTICE.txt') -Destination $Destination -Force
 Write-Output "Sana Manga Coloring is ready in $Destination"
 

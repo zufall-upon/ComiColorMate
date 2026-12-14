@@ -725,19 +725,22 @@ def characters(faces, bodies, width, height, face_score=.35, body_score=.5, limi
         cx, cy = (fx0 + fx1) / 2, (fy0 + fy1) / 2
         own = [(i, b) for i, (_, b) in enumerate(bodies)
                if b[0] <= cx <= b[2] and b[1] <= cy <= b[3]]
+        body_conf = 0.
         if own:
             i, body = min(own, key=lambda ib: (ib[1][2] - ib[1][0]) * (ib[1][3] - ib[1][1]))
             used.add(i)
+            body_conf = bodies[i][0]
         else:
             fw, fh = fx1 - fx0, fy1 - fy0
             body = (fx0 - fw, fy0, fx1 + fw, fy1 + 2.5 * fh)
-        chars.append({"face": face, "body": body, "seen": True})
+        # The detector's confidence, for the settings' "auto" modes.
+        chars.append({"face": face, "body": body, "seen": True, "score": score, "body_score": body_conf})
     for i, (score, body) in enumerate(bodies):
         if i in used or score < body_score:
             continue
         if any(c["body"] == body for c in chars):
             continue
-        char = {"face": head_from_body(body), "body": body, "seen": False}
+        char = {"face": head_from_body(body), "body": body, "seen": False, "score": 0., "body_score": score}
         # A figure filling most of the reading area (a full-page illustration) is
         # judged as a whole: when its head is missing, only its lower part moves.
         char["lower"] = large_body(body, width, height)

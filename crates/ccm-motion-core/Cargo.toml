@@ -1,0 +1,8 @@
+[package]
+name = "ccm-motion-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Light, model-free panel motion for ComiColorMate (Windows and Android share this crate)"
+
+[dependencies]

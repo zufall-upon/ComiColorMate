@@ -14,6 +14,9 @@ unsafe extern "system" {
     fn SetWindowRgn(hwnd: Handle, region: Handle, redraw: Bool) -> i32;
 }
 
+/// Time the last frame spent moving pixels (the rest is painting), for the log.
+pub static LAST_WARP_MS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 #[derive(Default)]
 pub(super) struct Patches {
     regions: Vec<Patch>,
@@ -72,6 +75,8 @@ fn puppet_motion(kind: Kind, u: f32, k: f32) -> (f32, f32, f32) {
             4. * k * (11. * TAU * u).sin() * env,
             0.,
         ),
+        // hip_bob with no axis: three bounces of the hips, straight up and down.
+        Kind::HipBob => (0., 0., -7. * k * (3. * PI * u).sin().abs()),
         // The head droops and recovers.
         Kind::Sad => (4f32.to_radians() * env, 0., 3. * k * env),
         // A small, quick fidget with a tiny bob.
@@ -108,6 +113,26 @@ struct PuppetRender {
     also: Option<Kind>,
     delay: f32,
     stick: Option<StickGuard>,
+    /// The part of `rect` (rect-local x, y, w, h) a frame can move: where the
+    /// weights are not zero, or all of it for a held or lower-body bar.
+    active: (usize, usize, usize, usize),
+}
+
+/// Bounding box of the weights a frame uses, rect-local.
+fn active_box(head: &[f32], body: &[f32], w: usize, h: usize) -> (usize, usize, usize, usize) {
+    let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            if head[i] + body[i] >= 0.002 {
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x + 1);
+                y1 = y1.max(y + 1);
+            }
+        }
+    }
+    if x1 <= x0 || y1 <= y0 { (0, 0, 0, 0) } else { (x0, y0, x1 - x0, y1 - y0) }
 }
 
 struct DecalRender {
@@ -188,6 +213,33 @@ struct SceneRender {
     dx: Vec<f32>,
     dy: Vec<f32>,
     sticks: Vec<StickGuard>,
+    /// The puppets' moving parts in panel pixels, overlapping ones merged so
+    /// a pixel is cleared and resampled once per frame, not once per rig.
+    warp: Vec<(usize, usize, usize, usize)>,
+}
+
+/// Merges overlapping boxes (x, y, w, h) until none overlap.
+fn merge_boxes(boxes: impl IntoIterator<Item = (usize, usize, usize, usize)>) -> Vec<(usize, usize, usize, usize)> {
+    let mut out: Vec<(usize, usize, usize, usize)> = boxes.into_iter().filter(|b| b.2 > 0 && b.3 > 0).collect();
+    loop {
+        let mut merged = false;
+        'outer: for i in 0..out.len() {
+            for j in i + 1..out.len() {
+                let (a, b) = (out[i], out[j]);
+                if a.0 < b.0 + b.2 && b.0 < a.0 + a.2 && a.1 < b.1 + b.3 && b.1 < a.1 + a.3 {
+                    let (x0, y0) = (a.0.min(b.0), a.1.min(b.1));
+                    let (x1, y1) = ((a.0 + a.2).max(b.0 + b.2), (a.1 + a.3).max(b.1 + b.3));
+                    out[i] = (x0, y0, x1 - x0, y1 - y0);
+                    out.swap_remove(j);
+                    merged = true;
+                    break 'outer;
+                }
+            }
+        }
+        if !merged {
+            return out;
+        }
+    }
 }
 
 fn sub_rect(area: Area, width: usize, height: usize) -> Option<(usize, usize, usize, usize)> {
@@ -226,11 +278,12 @@ impl PuppetRender {
         let shift_y = (advance * ay).round() as isize;
         let feather = (bar.radius * 0.25).clamp(4., 24.);
         let empty_body = self.empty_body;
-        rows_in_parallel2(dx, dy, width, y, y + ph, |row, dx_row, dy_row| {
+        let (ox, oy, ow, oh) = self.active;
+        rows_in_parallel2(dx, dy, width, y + oy, y + oy + oh, |row, dx_row, dy_row| {
             let ry = row - y;
             let sy = ry as isize - shift_y;
             let v = row as f32 - bar.mouth.1;
-            for rx in 0..pw {
+            for rx in ox..ox + ow {
                 let gx = x + rx;
                 let sx = rx as isize - shift_x;
                 let mut head = self.head[ry * pw + rx];
@@ -306,7 +359,28 @@ impl SceneRender {
             // Test the same weights as the renderer, once when they are built.
             let body = grid(&p.body, rect.2, rect.3);
             let empty_body = stick.is_some() && body.iter().all(|&v| v == 0.);
+            let mut active = active_box(&head, &body, rect.2, rect.3);
+            if let (Some(bar), true) = (stick, matches!(p.kind, Kind::IceBar | Kind::SlideBar)) {
+                // A held bar also moves the head by up to its travel and the
+                // bar's own capsule; take both with a margin.
+                let reach = (0.4 * bar.length + 8.).ceil() as usize;
+                let (ax, ay, aw, ah) = active;
+                let (mut x0, mut y0) = (ax.saturating_sub(reach), ay.saturating_sub(reach));
+                let (mut x1, mut y1) = ((ax + aw + reach).min(rect.2), (ay + ah + reach).min(rect.3));
+                if aw == 0 {
+                    (x0, y0, x1, y1) = (rect.2, rect.3, 0, 0);
+                }
+                let pad = bar.radius + (bar.radius * 0.25).clamp(4., 24.) + 2.;
+                let (l, t, r, bt) = bar.bounds;
+                let local = |v: f32, o: usize, max: usize| ((v - o as f32).max(0.) as usize).min(max);
+                x0 = x0.min(local(l - pad, rect.0, rect.2));
+                y0 = y0.min(local(t - pad, rect.1, rect.3));
+                x1 = x1.max(local(r + pad + 1., rect.0, rect.2));
+                y1 = y1.max(local(bt + pad + 1., rect.1, rect.3));
+                active = if x1 > x0 && y1 > y0 { (x0, y0, x1 - x0, y1 - y0) } else { (0, 0, rect.2, rect.3) };
+            }
             puppets.push(PuppetRender {
+                active,
                 rect,
                 head,
                 body,
@@ -343,13 +417,29 @@ impl SceneRender {
                 delay: d.delay.as_secs_f32(),
             });
         }
+        let warp = merge_boxes(puppets.iter().map(|p| (p.rect.0 + p.active.0, p.rect.1 + p.active.1, p.active.2, p.active.3)));
         Some(Self {
             puppets,
             decals,
             sticks,
+            warp,
             dx: vec![0.; width * height],
             dy: vec![0.; width * height],
         })
+    }
+
+    /// The part of the panel a frame can change: its characters and lettering.
+    fn bounds(&self) -> Option<(usize, usize, usize, usize)> {
+        let mut it = self.puppets.iter().map(|p| p.rect).chain(self.decals.iter().map(|d| d.rect));
+        let (x, y, w, h) = it.next()?;
+        let (mut x0, mut y0, mut x1, mut y1) = (x, y, x + w, y + h);
+        for (x, y, w, h) in it {
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x + w);
+            y1 = y1.max(y + h);
+        }
+        Some((x0, y0, x1, y1))
     }
 
     /// `ramp` (0..1) scales the characters' motion as it first fades in.
@@ -363,12 +453,11 @@ impl SceneRender {
                 pixels[s..s + 4 * dw].copy_from_slice(&clean[s..s + 4 * dw]);
             }
         }
-        for p in &self.puppets {
-            let (x, y, pw, ph) = p.rect;
-            for row in y..y + ph {
+        for &(x, y, aw, ah) in &self.warp {
+            for row in y..y + ah {
                 let s = row * width + x;
-                self.dx[s..s + pw].fill(0.);
-                self.dy[s..s + pw].fill(0.);
+                self.dx[s..s + aw].fill(0.);
+                self.dy[s..s + aw].fill(0.);
             }
         }
         // Both passes work row by row on several cores: a panel-sized close-up
@@ -388,34 +477,45 @@ impl SceneRender {
             if !(0. ..length).contains(&local) {
                 continue;
             }
-            let scale = p.scale.min(crate::panel_motion::size_limit()) * weight;
+            let mut scale = p.scale.min(crate::panel_motion::size_limit()) * weight;
+            if kind == Kind::HipBob {
+                scale *= crate::panel_motion::mode_size(crate::panel_motion::HIP);
+            }
             let phase = local / length;
             // A lower-body rig ("ice_bar" with no shaft) sways on its own.
             let swaying = matches!(p.kind, Kind::IceBar) && p.stick.is_none();
             let (angle, mx, my, head_x, head_y) = if let (Kind::Straw, Some(stick)) = (p.kind, p.stick) {
                 let (ax, ay) = stick.axis;
-                let distance = 4. * scale * motion_beat(phase, 0., 0.55, 1.);
+                let distance = 4. * scale * crate::panel_motion::mode_size(crate::panel_motion::HEAD) * motion_beat(phase, 0., 0.55, 1.);
                 (0., 0., 0., ax * distance * ramp, ay * distance * ramp)
             } else {
                 let (angle, mx, my) = if swaying {
                     // An unhurried side-to-side sway with a slight bob.
                     let wave = (TAU * phase).sin();
-                    (2.5f32.to_radians() * wave, 3. * scale * wave, -2. * scale * wave.abs())
+                    let hip = crate::panel_motion::mode_size(crate::panel_motion::HIP);
+                    (2.5f32.to_radians() * wave * hip, 3. * scale * hip * wave, -2. * scale * hip * wave.abs())
                 } else {
                     puppet_motion(kind, phase, scale)
                 };
-                (angle * weight, mx, my, 0., 0.)
+                if kind == Kind::HipBob {
+                    // A lower-body rig carries its mask as head weights: move
+                    // that area straight up and down.
+                    (0., 0., 0., 0., my * ramp)
+                } else {
+                    (angle * weight, mx, my, 0., 0.)
+                }
             };
             let (angle, mx, my) = (angle * ramp, mx * ramp, my * ramp);
             // The head mask also has body weight. Lower the chin relative to the
             // rising shoulders so a shy shrug does not lift the entire face.
             let chin_drop = if kind == Kind::Shy { -1.8 * my } else { 0. };
             let (sin, cos) = angle.sin_cos();
-            let (x, y, pw, ph) = p.rect;
+            let (x, y, pw, _) = p.rect;
+            let (ax, ay, aw, ah) = p.active;
             let (head, body, pivot) = (&p.head, &p.body, p.pivot);
-            rows_in_parallel2(&mut self.dx, &mut self.dy, width, y, y + ph, |row, dx_row, dy_row| {
+            rows_in_parallel2(&mut self.dx, &mut self.dy, width, y + ay, y + ay + ah, |row, dx_row, dy_row| {
                 let ry = row - y;
-                for rx in 0..pw {
+                for rx in ax..ax + aw {
                     let i = ry * pw + rx;
                     let (hw, bw) = (head[i], body[i]);
                     if hw + bw < 0.002 {
@@ -445,7 +545,9 @@ impl SceneRender {
                 } else {
                     phase
                 };
-                let travel = (24. * p.scale.min(crate::panel_motion::size_limit())).min(0.28 * bar.length);
+                // The head travels along a held bar; a lower-body rig thrusts along it.
+                let mode = crate::panel_motion::mode_size(if p.empty_body { crate::panel_motion::SHAFT } else { crate::panel_motion::HEAD });
+                let travel = (24. * mode * p.scale.min(crate::panel_motion::size_limit())).min(0.28 * mode.min(1.4) * bar.length);
                 let advance = travel * ramp * motion_beat(phase, 0., 0.55, 1.);
                 // A slide bar is cut by the panel: the head travels along it and
                 // the visible part compresses toward the cut end, as for an ice bar.
@@ -453,17 +555,32 @@ impl SceneRender {
             }
         }
         let (dxs, dys) = (&self.dx, &self.dy);
-        for p in &self.puppets {
-            let (x, y, pw, _) = p.rect;
-            rows_in_parallel(pixels, 4 * width, y, y + p.rect.3, |gy, row| {
-                for gx in x..x + pw {
+        // Clean page pixels as 0xAABBGGRR words for the bilinear lookups.
+        let px = |i: usize| u32::from_le_bytes([clean[4 * i], clean[4 * i + 1], clean[4 * i + 2], clean[4 * i + 3]]);
+        // Two channels per lane pair in fixed point (f in 0..=256): each 16-bit
+        // lane holds at most 255 * 256 + 128, so the channels never mix.
+        let lerp = |a: u32, b: u32, f: u32| -> u32 {
+            let lo = (((a & 0x00ff_00ff) * (256 - f) + (b & 0x00ff_00ff) * f + 0x0080_0080) >> 8) & 0x00ff_00ff;
+            let hi = (((a >> 8) & 0x00ff_00ff) * (256 - f) + ((b >> 8) & 0x00ff_00ff) * f + 0x0080_0080) & 0xff00_ff00;
+            lo | hi
+        };
+        for &(x, y, aw, ah) in &self.warp {
+            // Only the moving part: outside it nothing is displaced, so the
+            // page stays as `clean` (this pass was most of a frame's time).
+            rows_in_parallel(pixels, 4 * width, y, y + ah, |gy, row| {
+                for gx in x..x + aw {
                     let g = gy * width + gx;
                     let (mut dx, mut dy) = (dxs[g], dys[g]);
+                    let o = 4 * gx;
+                    // A twentieth of a pixel does not show.
+                    if dx.abs() < 0.05 && dy.abs() < 0.05 {
+                        row[o..o + 3].copy_from_slice(&clean[4 * g..4 * g + 3]);
+                        continue;
+                    }
                     for stick in &self.sticks {
                         stick.limit(gx as f32, gy as f32, &mut dx, &mut dy);
                     }
-                    let o = 4 * gx;
-                    if dx.abs() < 0.01 && dy.abs() < 0.01 {
+                    if dx.abs() < 0.05 && dy.abs() < 0.05 {
                         row[o..o + 3].copy_from_slice(&clean[4 * g..4 * g + 3]);
                         continue;
                     }
@@ -471,13 +588,11 @@ impl SceneRender {
                     let sy = (gy as f32 - dy).clamp(0., h);
                     let (x0, y0) = (sx as usize, sy as usize);
                     let (x1, y1) = ((x0 + 1).min(width - 1), (y0 + 1).min(height - 1));
-                    let (fx, fy) = (sx - x0 as f32, sy - y0 as f32);
-                    for c in 0..3 {
-                        let at = |xx: usize, yy: usize| clean[4 * (yy * width + xx) + c] as f32;
-                        let top = at(x0, y0) + fx * (at(x1, y0) - at(x0, y0));
-                        let bottom = at(x0, y1) + fx * (at(x1, y1) - at(x0, y1));
-                        row[o + c] = (top + fy * (bottom - top)).round() as u8;
-                    }
+                    let fx = ((sx - x0 as f32) * 256.) as u32;
+                    let fy = ((sy - y0 as f32) * 256.) as u32;
+                    let top = lerp(px(y0 * width + x0), px(y0 * width + x1), fx);
+                    let bottom = lerp(px(y1 * width + x0), px(y1 * width + x1), fx);
+                    row[o..o + 3].copy_from_slice(&lerp(top, bottom, fy).to_le_bytes()[..3]);
                 }
             });
         }
@@ -500,7 +615,7 @@ impl SceneRender {
 /// Worker threads for one frame: enough to split a close-up, few enough to
 /// leave cores to the reader and the GPU driver.
 fn frame_threads(rows: usize) -> (usize, usize) {
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 8);
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 16);
     let per = rows.div_ceil(threads).max(32);
     (rows.div_ceil(per), per)
 }
@@ -787,7 +902,22 @@ impl Patch {
         if let Some(scene) = &mut self.scene {
             let (w, h) = (self.area.w as usize, self.area.h as usize);
             scene.draw(&self.clean, &mut self.pixels, w, h, time.as_secs_f32(), ramp * strength);
+            let first = !self.animated;
             self.animated = true;
+            // Only the characters and lettering change; repainting the whole
+            // panel every frame (a million pixels for a close-up) made frames
+            // take 50-60 ms. The first frame still covers the whole panel.
+            if !first {
+                if let Some((x0, y0, x1, y1)) = scene.bounds() {
+                    let r = self.rect();
+                    return Some(Rect {
+                        left: (r.left + x0 as i32 - 2).max(r.left),
+                        top: (r.top + y0 as i32 - 2).max(r.top),
+                        right: (r.left + x1 as i32 + 2).min(r.right),
+                        bottom: (r.top + y1 as i32 + 2).min(r.bottom),
+                    });
+                }
+            }
             return Some(self.rect());
         }
         let t = time.as_secs_f32() / duration.as_secs_f32();
@@ -849,7 +979,7 @@ impl Patch {
                     Kind::Glint => unreachable!(),
                     Kind::Calm | Kind::Happy | Kind::Surprised | Kind::Angry | Kind::Sad | Kind::Nervous
                     | Kind::Flushed | Kind::Twitch | Kind::Shy | Kind::Laugh | Kind::Straw | Kind::IceBar
-                    | Kind::SlideBar | Kind::Scene => {
+                    | Kind::SlideBar | Kind::HipBob | Kind::Scene => {
                         (0., -step)
                     }
                 };
@@ -1090,7 +1220,7 @@ impl Platform {
         unsafe {
             let union = CreateRectRgn(0, 0, 0, 0);
             if union == 0 {
-                return Err("アニメーションの表示領域を作成できません".into());
+                return Err(crate::i18n::tr("アニメーションの表示領域を作成できません").into());
             }
             for rect in self.surface.original_rects() {
                 let part = CreateRectRgn(rect.left, rect.top, rect.right, rect.bottom);
@@ -1098,14 +1228,14 @@ impl Platform {
                 if part != 0 { DeleteObject(part); }
                 if !ok {
                     DeleteObject(union);
-                    return Err("アニメーションの表示領域を結合できません".into());
+                    return Err(crate::i18n::tr("アニメーションの表示領域を結合できません").into());
                 }
             }
             // Redraw: a newly exposed part was shown unpainted (black) until the
             // next patch transfer, which read as rectangles popping in.
             if SetWindowRgn(self.overlay, union, 1) == 0 {
                 DeleteObject(union);
-                return Err("アニメーションの表示領域を変更できません".into());
+                return Err(crate::i18n::tr("アニメーションの表示領域を変更できません").into());
             }
         }
         Ok(())
@@ -1171,6 +1301,7 @@ impl Platform {
             return;
         }
         let mut changed_shape = false;
+        let warp = std::time::Instant::now();
         let dirty: Vec<_> = self
             .surface
             .motion
@@ -1184,6 +1315,7 @@ impl Platform {
                 rect
             })
             .collect();
+        LAST_WARP_MS.store(warp.elapsed().as_millis() as u32, std::sync::atomic::Ordering::Relaxed);
         if changed_shape && self.update_original_shape().is_err() {
             self.hide();
             return;
@@ -1206,11 +1338,15 @@ impl Platform {
         self.surface.motion = Default::default();
     }
     fn repaint_patches(&self, dirty: Vec<Rect>) {
-        for rect in dirty {
-            unsafe {
-                InvalidateRect(self.overlay, &rect, 0);
-                UpdateWindow(self.overlay);
+        // Collect every changed area, then paint once.
+        if dirty.is_empty() {
+            return;
+        }
+        unsafe {
+            for rect in &dirty {
+                InvalidateRect(self.overlay, rect, 0);
             }
+            UpdateWindow(self.overlay);
         }
     }
 }
@@ -1480,6 +1616,13 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn overlapping_moving_parts_are_warped_once() {
+        let mut boxes = merge_boxes([(0, 0, 10, 10), (5, 5, 10, 10), (40, 0, 5, 5), (0, 0, 0, 3)]);
+        boxes.sort();
+        assert_eq!(boxes, vec![(0, 0, 15, 15), (40, 0, 5, 5)]);
     }
 
     #[test]

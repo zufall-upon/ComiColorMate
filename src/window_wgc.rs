@@ -154,13 +154,13 @@ impl Source {
     }
     pub(super) fn next(&mut self, view: &View) -> Option<Result<Option<Frame>, String>> {
         match &mut self.mode {
-            Mode::Denied => Some(Err("対象ウィンドウのキャプチャが許可されていません".into())),
+            Mode::Denied => Some(Err(crate::i18n::tr("対象ウィンドウのキャプチャが許可されていません").into())),
             Mode::SourcePaint { .. } => None,
             Mode::Live(stream) => match stream.next(view) {
                 Ok(result) => Some(Ok(result)),
                 Err(error) if error.code() == E_ACCESSDENIED => {
                     self.mode = Mode::Denied;
-                    Some(Err("対象ウィンドウのキャプチャが許可されていません".into()))
+                    Some(Err(crate::i18n::tr("対象ウィンドウのキャプチャが許可されていません").into()))
                 }
                 Err(e) => {
                     self.mode = Self::source_paint("frame", e);

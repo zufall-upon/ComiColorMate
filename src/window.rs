@@ -317,20 +317,37 @@ const CLEAR_ALL_CACHE: usize = 51;
 const SANA_FIRST: usize = 1000;
 const OPTION_STRIDE: usize = 32;
 const DEVICE_FIRST: usize = 100;
+const SETTINGS: usize = 80;
+const LANG_FIRST: usize = 90;
 const HWND_TOPMOST: Handle = -1;
 const HWND_NOTOPMOST: Handle = -2;
 
 /// The calling program's window that the caller's mode (`--only`) keeps
 /// following after it loses the focus; 0 otherwise.
 static FOLLOWED: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+/// The reader that was in front before the settings window took the focus.
+static LAST_READER: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// The foreground window, where the settings window (and its dialogs) count
+/// as the reader behind them, so coloring and motion go on while it is open.
+fn foreground() -> Handle {
+    let hwnd = unsafe { GetForegroundWindow() };
+    if crate::settings_window::is_settings(hwnd) {
+        let reader = LAST_READER.load(std::sync::atomic::Ordering::Relaxed);
+        if reader != 0 && unsafe { IsWindowVisible(reader) } != 0 {
+            return reader;
+        }
+    }
+    hwnd
+}
 
 /// The window is in front for capture, presentation and motion: the
 /// foreground window, or in the caller's mode its followed window while it is
 /// visible and not minimized. Other windows may then cover it; the overlay
 /// stays directly above it in the z-order (Platform::place_above).
-fn is_front(hwnd: Handle) -> bool {
+pub(crate) fn is_front(hwnd: Handle) -> bool {
     unsafe {
-        GetForegroundWindow() == hwnd
+        foreground() == hwnd
             || (hwnd != 0
                 && FOLLOWED.load(std::sync::atomic::Ordering::Relaxed) == hwnd
                 && IsWindowVisible(hwnd) != 0
@@ -511,8 +528,17 @@ pub fn send_command(name: &str) -> Result<bool, String> {
 #[derive(Default)]
 pub struct Events {
     pub install: Option<crate::installer::Pack>,
+    pub uninstall: Option<crate::installer::Pack>,
+    pub open_settings: bool,
+    pub register_neeview: bool,
+    /// Motion profile edits from the settings window, in order.
+    pub profile: Vec<crate::settings_window::Change>,
     /// A tray request awaiting confirmation. False means the selected title only.
     pub clear_cache: Option<bool>,
+    /// The settings window asked and confirmed it there.
+    pub clear_cache_confirmed: bool,
+    /// A language picked in the tray (index in i18n::SETTINGS).
+    pub language: Option<usize>,
     pub strength: Option<u8>,
     pub sana_option: Option<(usize, u8)>,
     pub menu_closed: bool,
@@ -533,6 +559,9 @@ pub struct Events {
     /// Absolute settings from the command line; None leaves the mode as is.
     pub set_color: Option<bool>,
     pub set_motion: Option<bool>,
+    /// "この作品では着色しない／アニメしない" (true = opt out).
+    pub skip_color: Option<bool>,
+    pub skip_motion: Option<bool>,
     /// Pause (true) or resume the whole app without touching any book's modes.
     pub set_paused: Option<bool>,
     pub toggle_paused: bool,
@@ -634,7 +663,7 @@ impl CaptureBitmap {
         if *probe == Self::PROBE {
             probe.fill(0);
             if raw.iter().all(|&byte| byte == 0) {
-                return Err(std::io::Error::other("ウィンドウから空の画像が返りました"));
+                return Err(std::io::Error::other(crate::i18n::tr("ウィンドウから空の画像が返りました")));
             }
         }
         // A stable page is polled several times a second. Keep one source
@@ -741,6 +770,9 @@ unsafe extern "system" fn overlay_proc(hwnd: Handle, msg: u32, wp: usize, lp: is
 }
 struct TrayState {
     has_motion: bool,
+    /// Animation runs on the bundled CPU models instead of the GPU pack.
+    motion_lite: bool,
+    lite_ready: bool,
     can_clear_title: bool,
     installing: Option<crate::installer::Pack>,
     strength: u8,
@@ -762,11 +794,16 @@ struct TrayState {
     overlay: Handle,
     flags: isize,
     devices: Vec<crate::gpu::Choice>,
+    /// Index in i18n::SETTINGS.
+    language: usize,
     selected: usize,
     status: String,
 }
 
 impl TrayState {
+    fn motion_available(&self) -> bool {
+        if self.motion_lite { self.lite_ready } else { self.has_motion && self.motion_gpu_selected() }
+    }
     fn motion_gpu_selected(&self) -> bool {
         self.devices
             .get(self.selected)
@@ -782,248 +819,42 @@ fn tray_menu(state: &TrayState) -> Handle {
     unsafe {
         let menu = CreatePopupMenu();
         if menu != 0 {
-            let checked = |bit| {
-                if state.flags & bit != 0 {
-                    MF_CHECKED
-                } else {
-                    0
-                }
-            };
+            let checked = |on: bool| if on { MF_CHECKED } else { 0 };
             AppendMenuW(
                 menu,
-                checked(COLOR_ENABLED),
+                checked(state.flags & COLOR_ENABLED != 0),
                 TOGGLE,
-                utf16("自動着色 / Auto color\tCtrl+Alt+C").as_ptr(),
+                utf16(&format!("{}\tCtrl+Alt+C", crate::i18n::tr("自動着色"))).as_ptr(),
             );
-            let gpu_selected = state.motion_gpu_selected();
-            let motion_flags = if !gpu_selected {
-                1 // MF_GRAYED
-            } else if state.motion_enabled {
-                MF_CHECKED
-            } else {
-                0
-            };
-            if state.has_motion {
-                AppendMenuW(menu, motion_flags, MOTION, utf16(if gpu_selected {
-                    "アニメーション / Animation（選択したGPU / selected GPU）"
-                } else {
-                    "アニメーション / Animation（GPUを選択 / choose a GPU）"
-                }).as_ptr());
-            } else {
-                let label = if state.installing == Some(crate::installer::Pack::Motion) {
-                    "アニメーション用モデルを導入中… / Installing the animation model…"
-                } else {
-                    "アニメーション用モデルをダウンロード / Download the animation model（1.12 GB・GPU）"
-                };
-                AppendMenuW(menu, u32::from(state.installing.is_some()), INSTALL_MOTION, utf16(label).as_ptr());
-            }
+            let available = state.motion_available();
+            AppendMenuW(
+                menu,
+                if available { checked(state.motion_enabled) } else { 1 },
+                MOTION,
+                utf16(crate::i18n::tr(match (state.motion_lite, available) {
+                    (true, true) => "アニメーション（軽量）",
+                    (false, true) => "アニメーション（高品質）",
+                    (true, false) => "アニメーション（軽量モデルなし）",
+                    (false, false) if state.has_motion => "アニメーション（推論デバイスでGPUを選択）",
+                    (false, false) => "アニメーション（GPUパック未導入）",
+                }))
+                .as_ptr(),
+            );
             AppendMenuW(menu, 0x800, 0, null());
             AppendMenuW(menu, 1, 0, utf16(&state.status).as_ptr());
-            AppendMenuW(
-                menu,
-                checked(TARGET_SELECTED),
-                GENERIC,
-                utf16("直前のウィンドウのアプリを対象にする / Follow the previous window's app").as_ptr(),
-            );
             AppendMenuW(menu, 0x800, 0, null());
-            let devices = CreatePopupMenu();
-            if devices != 0 {
-                for (i, device) in state.devices.iter().enumerate() {
-                    let check = if i == state.selected { MF_CHECKED } else { 0 };
-                    AppendMenuW(
-                        devices,
-                        check,
-                        DEVICE_FIRST + i,
-                        utf16(&device.name.replace('&', "&&")).as_ptr(),
-                    );
+            AppendMenuW(menu, 0, SETTINGS, utf16(crate::i18n::tr("設定…")).as_ptr());
+            // Named in all three languages, so anyone can find it.
+            let languages = CreatePopupMenu();
+            if languages != 0 {
+                let mut names = vec![crate::i18n::tr("Windowsに合わせる")];
+                names.extend(crate::i18n::NATIVE);
+                for (i, name) in names.iter().enumerate() {
+                    AppendMenuW(languages, checked(state.language == i), LANG_FIRST + i, utf16(name).as_ptr());
                 }
-                AppendMenuW(menu, 0x10, devices as usize, utf16("推論デバイス / Inference device").as_ptr());
+                AppendMenuW(menu, 0x10, languages as usize, utf16("言語 / Language / 语言").as_ptr()); // MF_POPUP
             }
-            let models = CreatePopupMenu();
-            if models != 0 {
-                for (i, m) in Model::ALL.iter().enumerate() {
-                    if *m == Model::Sana {
-                        if !state.has_sana {
-                            AppendMenuW(
-                                models,
-                                u32::from(state.installing.is_some()),
-                                INSTALL_SANA,
-                                utf16(if state.installing == Some(crate::installer::Pack::Sana) {
-                                    "Sana Manga Coloring を導入中… / Installing…"
-                                } else {
-                                    "Sana Manga Coloring をダウンロード / Download（2.7 GB）"
-                                }).as_ptr(),
-                            );
-                            continue;
-                        }
-                        let sana = CreatePopupMenu();
-                        if sana == 0 {
-                            continue;
-                        }
-                        let checked = if state.model == *m { MF_CHECKED } else { 0 };
-                        AppendMenuW(
-                            sana,
-                            checked,
-                            MODEL_FIRST + i,
-                            utf16("このモデルを使う / Use this model").as_ptr(),
-                        );
-                        AppendMenuW(sana, 0x800, 0, null());
-                        for (field, (name, options)) in
-                            crate::engine::sana::FIELDS.iter().enumerate()
-                        {
-                            let list = CreatePopupMenu();
-                            if list == 0 {
-                                continue;
-                            }
-                            let selected = usize::from(state.sana.0[field]);
-                            for (id, label) in options.iter().enumerate() {
-                                AppendMenuW(
-                                    list,
-                                    if id == selected { MF_CHECKED } else { 0 },
-                                    SANA_FIRST + field * OPTION_STRIDE + id,
-                                    utf16(label).as_ptr(),
-                                );
-                            }
-                            AppendMenuW(
-                                sana,
-                                0x10,
-                                list as usize,
-                                utf16(&format!("{name}（{}）", options[selected])).as_ptr(),
-                            );
-                        }
-                        AppendMenuW(
-                            models,
-                            0x10 | checked,
-                            sana as usize,
-                            utf16(m.name()).as_ptr(),
-                        );
-                        continue;
-                    }
-                    if *m == Model::LightV6 && !state.has_light {
-                        continue;
-                    }
-                    let missing = *m == Model::Int8 && !state.has_int8;
-                    let name = if missing {
-                        format!("{}（未導入 / not installed）", m.name())
-                    } else {
-                        m.name().into()
-                    };
-                    let flags = if missing {
-                        1
-                    } else if *m == state.model {
-                        MF_CHECKED
-                    } else {
-                        0
-                    };
-                    AppendMenuW(models, flags, MODEL_FIRST + i, utf16(&name).as_ptr());
-                }
-                AppendMenuW(menu, 0x10, models as usize, utf16("着色モデル / Coloring model").as_ptr());
-            }
-            let fades = CreatePopupMenu();
-            if fades != 0 {
-                for (i, fade) in FadeTime::ALL.into_iter().enumerate() {
-                    let flags = if state.fade == fade { MF_CHECKED } else { 0 };
-                    AppendMenuW(fades, flags, FADE_FIRST + i, utf16(&fade.label()).as_ptr());
-                }
-                AppendMenuW(menu, 0x10, fades as usize, utf16("フェード時間 / Fade time").as_ptr());
-            }
-            let strengths = CreatePopupMenu();
-            if strengths != 0 {
-                for (i, v) in crate::app::STRENGTHS.into_iter().enumerate() {
-                    AppendMenuW(
-                        strengths,
-                        if v == state.strength { MF_CHECKED } else { 0 },
-                        STRENGTH_FIRST + i,
-                        utf16(&format!("{v}%")).as_ptr(),
-                    );
-                }
-                AppendMenuW(menu, 0x10, strengths as usize, utf16("着色の濃さ / Color strength").as_ptr());
-            }
-            AppendMenuW(
-                menu,
-                if state.web { MF_CHECKED } else { 0 },
-                WEB,
-                utf16("ブラウザでも着色・アニメーション / Also color and animate browsers").as_ptr(),
-            );
-            AppendMenuW(
-                menu,
-                (if state.motion_repeat { MF_CHECKED } else { 0 })
-                    | (if gpu_selected && state.motion_enabled {
-                        0
-                    } else {
-                        1
-                    }),
-                MOTION_REPEAT,
-                utf16("Qwenの動きをリピート / Repeat Qwen motion").as_ptr(),
-            );
-            let paces = CreatePopupMenu();
-            for (i, (label, ..)) in crate::panel_motion::PACES.iter().enumerate() {
-                let flags = if usize::from(state.motion_pace) == i { MF_CHECKED } else { 0 };
-                AppendMenuW(paces, flags, PACE_FIRST + i, utf16(label).as_ptr());
-            }
-            AppendMenuW(
-                menu,
-                0x10 | (if gpu_selected && state.motion_enabled && state.motion_repeat {
-                    0
-                } else {
-                    1
-                }),
-                paces as usize,
-                utf16("繰り返し頻度 / Repeat pace").as_ptr(),
-            );
-            let sizes = CreatePopupMenu();
-            for (i, (label, _)) in crate::panel_motion::SIZES.iter().enumerate() {
-                let flags = if usize::from(state.motion_size) == i { MF_CHECKED } else { 0 };
-                AppendMenuW(sizes, flags, SIZE_FIRST + i, utf16(label).as_ptr());
-            }
-            AppendMenuW(sizes, 0x800, 0, std::ptr::null()); // MF_SEPARATOR
-            AppendMenuW(
-                sizes,
-                if state.head_bob_aggressive { MF_CHECKED } else { 0 },
-                HEAD_BOB,
-                utf16("head_slide_aggressive mode").as_ptr(),
-            );
-            AppendMenuW(
-                sizes,
-                if state.shaft_bob_aggressive { MF_CHECKED } else { 0 },
-                SHAFT_BOB,
-                utf16("shaft_bob_aggressive").as_ptr(),
-            );
-            AppendMenuW(
-                sizes,
-                if state.hip_bob_aggressive { MF_CHECKED } else { 0 },
-                HIP_BOB,
-                utf16("hip_bob_aggressive").as_ptr(),
-            );
-            AppendMenuW(
-                menu,
-                0x10 | (if gpu_selected && state.motion_enabled { 0 } else { 1 }),
-                sizes as usize,
-                utf16("動きの大きさ / Motion size").as_ptr(),
-            );
-            AppendMenuW(menu, 0x800, 0, null());
-            let data = CreatePopupMenu();
-            if data != 0 {
-                let clear = CreatePopupMenu();
-                if clear != 0 {
-                    AppendMenuW(
-                        clear,
-                        u32::from(!state.can_clear_title),
-                        CLEAR_TITLE_CACHE,
-                        utf16("個別（作品・ページタイトル） / This title…").as_ptr(),
-                    );
-                    AppendMenuW(clear, 0, CLEAR_ALL_CACHE, utf16("全体（すべての作品） / All titles…").as_ptr());
-                    if AppendMenuW(data, 0x10, clear as usize, utf16("キャッシュ削除 / Clear cache").as_ptr()) == 0 {
-                        DestroyMenu(clear);
-                        DestroyMenu(data);
-                    } else if AppendMenuW(menu, 0x10, data as usize, utf16("データ管理 / Data management").as_ptr()) == 0 {
-                        DestroyMenu(data);
-                    }
-                } else {
-                    DestroyMenu(data);
-                }
-            }
-            AppendMenuW(menu, 0, QUIT, utf16("終了 / Exit").as_ptr());
+            AppendMenuW(menu, 0, QUIT, utf16(crate::i18n::tr("終了")).as_ptr());
         }
         menu
     }
@@ -1032,8 +863,8 @@ unsafe extern "system" fn tray_proc(hwnd: Handle, msg: u32, wp: usize, lp: isize
     unsafe {
         match msg {
             WM_TRAY if lp as u32 == 0x0202 => {
-                // WM_LBUTTONUP
-                PostMessageW(hwnd, WM_USER_ACTION, TOGGLE, 0);
+                // WM_LBUTTONUP: the settings window (coloring is toggled by hotkey or the menu).
+                PostMessageW(hwnd, WM_USER_ACTION, SETTINGS, 0);
                 0
             }
             WM_TRAY if lp as u32 == 0x0205 => {
@@ -1155,7 +986,8 @@ pub struct Platform {
     /// Unknown programs' windows being checked by the manga detector:
     /// None while asked, then the verdict, with the time it was set.
     probes: RefCell<Vec<(Handle, Option<bool>, std::time::Instant)>>,
-
+    /// The colors are hidden from screen capture (not --verify-display).
+    excluded: bool,
 }
 impl Platform {
     pub fn new(
@@ -1195,7 +1027,10 @@ impl Platform {
         let selected = devices.iter().position(|d| d.key == saved).unwrap_or(0);
         let mut platform = Self {
             menu: Box::new(TrayState {
+                language: 0,
                 has_motion: true,
+                motion_lite: true,
+                lite_ready: false,
                 can_clear_title: false,
                 installing: None,
                 strength,
@@ -1217,10 +1052,11 @@ impl Platform {
                 flags: COLOR_ENABLED,
                 devices,
                 selected,
-                status: "待機中 / Waiting（リーダーを前面に / bring a reader to the front）".into(),
+                status: crate::i18n::tr("待機中（リーダーを前面に）").into(),
             }),
             tray,
             overlay,
+            excluded: !compare_display,
             color_owner: 0,
             surface: Box::new(Surface::new()),
             taskbar_created: unsafe { RegisterWindowMessageW(utf16("TaskbarCreated").as_ptr()) },
@@ -1278,10 +1114,13 @@ impl Platform {
     fn cache_dialog(&self, message: &str, flags: u32) -> i32 {
         const MB_SETFOREGROUND: u32 = 0x10000;
         unsafe {
+            // Owned by the settings window when it is open: it stays on top,
+            // and a box owned by the hidden tray window went behind it.
+            let settings = crate::settings_window::hwnd();
             MessageBoxW(
-                self.tray,
+                if settings != 0 { settings } else { self.tray },
                 utf16(message).as_ptr(),
-                utf16("ComiColorMate — キャッシュ削除 / Clear cache").as_ptr(),
+                utf16(&format!("ComiColorMate — {}", crate::i18n::tr("キャッシュ削除"))).as_ptr(),
                 flags | MB_SETFOREGROUND,
             )
         }
@@ -1296,22 +1135,16 @@ impl Platform {
                 return false;
             }
             let name = title.replace(char::is_control, " ");
-            format!(
-                "「{name}」\n\nこの作品で記録した着色・アニメのキャッシュを削除しますか？\n\
-                 旧版で作品情報がないアニメのキャッシュは「全体」でのみ削除できます。\n\n\
-                 Clear the coloring and animation caches for this title?\n\
-                 Older animations without title information can only be cleared with “All titles”."
+            crate::i18n::trf(
+                "「{}」\n\nこの作品で記録した着色・アニメのキャッシュを削除しますか？\n旧版で作品情報がないアニメのキャッシュは「すべて」でのみ削除できます。",
+                &[&name],
             )
         } else {
-            String::from(
-                "すべての作品の着色・アニメのキャッシュを削除しますか？\n\
-                 旧版で作品情報がないアニメのキャッシュも削除します。\n\n\
-                 Clear all coloring and animation caches, including older animations without title information?"
-            )
+            crate::i18n::tr("すべての作品の着色・アニメのキャッシュを削除しますか？\n旧版で作品情報がないアニメのキャッシュも削除します。").to_owned()
         };
         let message = format!(
-            "{question}\n\n原稿、設定、表紙から記憶した配色、モデルは残ります。再表示すると再解析します。\n\
-             Originals, settings, cover palettes and models are kept. Cleared pages will be processed again."
+            "{question}\n\n{}",
+            crate::i18n::tr("原稿、設定、表紙から記憶した配色、モデルは残ります。再表示すると再解析します。")
         );
         self.cache_dialog(&message, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES
     }
@@ -1326,7 +1159,41 @@ impl Platform {
         self.menu.has_sana = sana;
     }
     pub fn motion_enabled(&self) -> bool {
-        self.menu.has_motion && self.menu.motion_enabled
+        self.menu.motion_available() && self.menu.motion_enabled
+    }
+    pub fn motion_lite(&self) -> bool {
+        self.menu.motion_lite
+    }
+    pub fn set_motion_lite(&mut self, lite: bool, ready: bool) {
+        self.menu.motion_lite = lite;
+        self.menu.lite_ready = ready;
+    }
+    pub fn has_motion_pack(&self) -> bool {
+        self.menu.has_motion
+    }
+    /// The GPU pack is installed and the selected device is a GPU.
+    pub fn gpu_motion_possible(&self) -> bool {
+        self.menu.has_motion && self.menu.motion_gpu_selected()
+    }
+    pub fn has_sana(&self) -> bool {
+        self.menu.has_sana
+    }
+    pub fn installing(&self) -> Option<crate::installer::Pack> {
+        self.menu.installing
+    }
+    pub fn generic_selected(&self) -> bool {
+        self.menu.flags & TARGET_SELECTED != 0
+    }
+    pub fn devices(&self) -> &[crate::gpu::Choice] {
+        &self.menu.devices
+    }
+    pub fn device_index(&self) -> usize {
+        self.menu.selected
+    }
+    pub fn model_available(&self, m: Model) -> bool {
+        (m != Model::Int8 || self.menu.has_int8)
+            && (m != Model::Sana || self.menu.has_sana)
+            && (m != Model::LightV6 || self.menu.has_light)
     }
     pub fn motion_repeat(&self) -> bool {
         self.menu.motion_repeat
@@ -1365,7 +1232,7 @@ impl Platform {
         let mut data = self.icon();
         data.flags = 2 | 4; // NIF_ICON | NIF_TIP
         data.icon = self.tray_image();
-        write_wide(&mut data.tip, &format!("{} ｜ 左クリック：着色切替 / Left-click: color on/off　右クリック：設定 / Right-click: settings", self.tray_name()));
+        write_wide(&mut data.tip, &self.tip());
         unsafe {
             Shell_NotifyIconW(1, &mut data);
         }
@@ -1379,8 +1246,21 @@ impl Platform {
     }
     fn tray_name(&self) -> String {
         match &self.only_exe {
-            Some(exe) => format!("ComiColorMate（{exe} 専用 / only）"),
+            Some(exe) => crate::i18n::trf("ComiColorMate（{} 専用）", &[exe]),
             None => "ComiColorMate".into(),
+        }
+    }
+    fn tip(&self) -> String {
+        format!("{} ｜ {}", self.tray_name(), crate::i18n::tr("クリック：設定"))
+    }
+    /// After a language change: the menu is built when opened, the tip now.
+    pub fn set_language(&mut self, i: usize) {
+        self.menu.language = i;
+        let mut data = self.icon();
+        data.flags = 4; // NIF_TIP
+        write_wide(&mut data.tip, &self.tip());
+        unsafe {
+            Shell_NotifyIconW(1, &mut data);
         }
     }
     fn tray_image(&self) -> Handle {
@@ -1473,7 +1353,7 @@ impl Platform {
         data.flags = 1 | 2 | 4;
         data.callback = WM_TRAY;
         data.icon = self.tray_image();
-        write_wide(&mut data.tip, &format!("{} ｜ 左クリック：着色切替 / Left-click: color on/off　右クリック：設定 / Right-click: settings", self.tray_name()));
+        write_wide(&mut data.tip, &self.tip());
         unsafe {
             Shell_NotifyIconW(0, &mut data);
         }
@@ -1493,7 +1373,11 @@ impl Platform {
     }
     pub fn poll(&mut self, enabled: bool) -> Events {
         let foreground = unsafe { GetForegroundWindow() };
-        if foreground != 0 && foreground != self.tray && foreground != self.overlay {
+        if foreground != 0
+            && foreground != self.tray
+            && foreground != self.overlay
+            && !crate::settings_window::is_settings(foreground)
+        {
             let mut class = [0u16; 64];
             let len = unsafe { GetClassNameW(foreground, class.as_mut_ptr(), class.len() as i32) };
             let class = String::from_utf16_lossy(&class[..len.max(0) as usize]);
@@ -1531,6 +1415,9 @@ impl Platform {
             if msg.hwnd == self.tray && (msg.msg == WM_USER_ACTION || msg.msg == 0x0312) {
                 match msg.wparam {
                     QUIT => events.quit = true,
+                    id if (LANG_FIRST..LANG_FIRST + crate::i18n::SETTINGS.len()).contains(&id) => {
+                        events.language = Some(id - LANG_FIRST);
+                    }
                     CLEAR_TITLE_CACHE if self.menu.can_clear_title => events.clear_cache = Some(false),
                     CLEAR_ALL_CACHE => events.clear_cache = Some(true),
                     WEB => events.toggle_web = !events.toggle_web,
@@ -1552,6 +1439,7 @@ impl Platform {
                     INSTALL_MOTION => events.install = Some(crate::installer::Pack::Motion),
                     INSTALL_SANA => events.install = Some(crate::installer::Pack::Sana),
                     MENU_CLOSED => events.menu_closed = true,
+                    SETTINGS => events.open_settings = true,
                     id if (STRENGTH_FIRST..STRENGTH_FIRST + crate::app::STRENGTHS.len())
                         .contains(&id) =>
                     {
@@ -1597,6 +1485,39 @@ impl Platform {
             }
         }
         events.pages = PAGES.lock().ok().and_then(|mut slot| slot.take());
+        use crate::settings_window::Change;
+        for change in crate::settings_window::take_changes() {
+            match change {
+                Change::BookColor(skip) => events.skip_color = Some(skip),
+                Change::BookMotion(skip) => events.skip_motion = Some(skip),
+                Change::Model(i) => {
+                    if let Some(m) = Model::ALL.get(i).copied().filter(|m| self.model_available(*m)) {
+                        events.model = Some(m);
+                    }
+                }
+                Change::Strength(i) => events.strength = crate::app::STRENGTHS.get(i).copied(),
+                Change::Device(i) => events.device = self.menu.devices.get(i).cloned(),
+                Change::Web(on) => events.toggle_web = on != self.menu.web,
+                Change::Generic => events.generic = !events.generic,
+                Change::Sana(field, option) => {
+                    if self.menu.has_sana
+                        && crate::engine::sana::FIELDS.get(field).is_some_and(|(_, v)| usize::from(option) < v.len())
+                    {
+                        events.sana_option = Some((field, option));
+                    }
+                }
+                Change::Install(pack) => events.install = Some(pack),
+                Change::Uninstall(pack) => events.uninstall = Some(pack),
+                Change::RegisterNeeView => events.register_neeview = true,
+                Change::ClearCache(all) => {
+                    if all || self.menu.can_clear_title {
+                        events.clear_cache = Some(all);
+                        events.clear_cache_confirmed = true;
+                    }
+                }
+                other => events.profile.push(other),
+            }
+        }
         events
     }
     /// Toggles the last reader window. A viewer program (anything but NeeView
@@ -1727,7 +1648,7 @@ impl Platform {
     }
     fn front_view(&self) -> Option<View> {
         unsafe {
-            let mut hwnd = GetForegroundWindow();
+            let mut hwnd = foreground();
             if let Some(only) = &self.only_exe {
                 // The caller's mode keeps its window after the focus moves elsewhere.
                 let mut pid = 0;
@@ -1740,6 +1661,7 @@ impl Platform {
             if hwnd == 0
                 || hwnd == self.tray
                 || hwnd == self.overlay
+                || crate::settings_window::is_settings(hwnd)
                 || IsWindowVisible(hwnd) == 0
                 || IsIconic(hwnd) != 0
                 || IsHungAppWindow(hwnd) != 0
@@ -1780,6 +1702,7 @@ impl Platform {
             }
             let mut title = [0u16; 1024];
             let len = GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32);
+            LAST_READER.store(hwnd, std::sync::atomic::Ordering::Relaxed);
             Some(View {
                 hwnd,
                 pid,
@@ -1794,7 +1717,7 @@ impl Platform {
     }
     pub fn tracking_stop_reason(&self, previous: &View) -> String {
         unsafe {
-            let hwnd = GetForegroundWindow();
+            let hwnd = foreground();
             let mut pid = 0;
             let thread = GetWindowThreadProcessId(hwnd, &mut pid);
             if hwnd != previous.hwnd {
@@ -1810,6 +1733,14 @@ impl Platform {
                 IsHungAppWindow(hwnd),
                 gui.flags
             )
+        }
+    }
+    /// Lets screen capture see the colors and motion while a GIF is recorded.
+    pub fn set_recordable(&self, on: bool) {
+        if self.excluded {
+            unsafe {
+                SetWindowDisplayAffinity(self.overlay, if on { 0 } else { 0x11 });
+            }
         }
     }
     pub fn suspend_capture(&self) {
@@ -1854,11 +1785,11 @@ impl Platform {
             || top.saturating_add(frame.height) > view.height
             || frame.rgb.len() != frame.width as usize * frame.height as usize * 3
         {
-            return Err("着色画像と表示範囲のサイズが一致しません".into());
+            return Err(crate::i18n::tr("着色画像と表示範囲のサイズが一致しません").into());
         }
         if self.view().as_ref() != Some(view) {
             self.hide();
-            return Err("対象画面が変わりました".into());
+            return Err(crate::i18n::tr("対象画面が変わりました").into());
         }
         self.clear_reference_shape()?;
         // Never show the whole window before its new content is painted: a
@@ -1885,7 +1816,7 @@ impl Platform {
             self.set_opacity(initial_opacity)?;
             if !is_front(view.hwnd) {
                 self.hide();
-                return Err("対象画面が変わりました".into());
+                return Err(crate::i18n::tr("対象画面が変わりました").into());
             }
             let caller_mode = self.only_exe.is_some();
             if SetWindowPos(
@@ -1903,6 +1834,8 @@ impl Platform {
             }
             if caller_mode {
                 self.place_above(view.hwnd);
+            } else {
+                crate::settings_window::keep_on_top();
             }
             InvalidateRect(self.overlay, null(), 0);
             UpdateWindow(self.overlay);
@@ -1957,6 +1890,7 @@ impl Platform {
                 0,
                 0x0200 | 0x0010 | 0x0003,
             );
+            crate::settings_window::keep_on_top();
         }
     }
     pub fn hide(&mut self) {
@@ -2059,62 +1993,51 @@ mod tests {
     }
 
     #[test]
-    fn menu_shows_current_settings_independently() {
-        for state in 0..128 {
-            let menu = tray_menu(&TrayState {
-                has_motion: true,
-                can_clear_title: state & 1 != 0,
-                installing: None,
-                strength: 45,
-                has_sana: true,
-                sana: Default::default(),
-                fade: FadeTime::Standard,
-                model: Model::ColorUnet,
-                has_int8: true,
-                has_light: true,
-                web: true,
-                motion_enabled: state & 4 != 0,
-                motion_repeat: state & 8 != 0,
-                motion_pace: 1,
-                motion_size: crate::panel_motion::DEFAULT_SIZE,
-                head_bob_aggressive: state & 16 != 0,
-                shaft_bob_aggressive: state & 32 != 0,
-                hip_bob_aggressive: state & 64 != 0,
-                overlay: 0,
-                flags: state,
-                devices: vec![crate::gpu::Choice {
-                    key: "gpu1".into(),
-                    name: "GPU".into(),
-                }],
-                selected: 0,
-                status: String::new(),
-            });
+    fn tray_menu_keeps_only_the_switches_and_settings() {
+        let mut state = TrayState {
+            language: 0,
+            has_motion: true,
+            motion_lite: true,
+            lite_ready: true,
+            can_clear_title: false,
+            installing: None,
+            strength: 45,
+            has_sana: true,
+            sana: Default::default(),
+            fade: FadeTime::Standard,
+            model: Model::ColorUnet,
+            has_int8: true,
+            has_light: true,
+            web: true,
+            motion_enabled: false,
+            motion_repeat: false,
+            motion_pace: 1,
+            motion_size: crate::panel_motion::DEFAULT_SIZE,
+            head_bob_aggressive: false,
+            shaft_bob_aggressive: false,
+            hip_bob_aggressive: false,
+            overlay: 0,
+            flags: 0,
+            devices: vec![crate::gpu::Choice { key: "cpu".into(), name: "CPU".into() }],
+            selected: 0,
+            status: String::new(),
+        };
+        for bits in 0..8 {
+            state.flags = if bits & 1 != 0 { COLOR_ENABLED } else { 0 };
+            state.motion_enabled = bits & 2 != 0;
+            state.lite_ready = bits & 4 != 0;
+            let menu = tray_menu(&state);
             assert_ne!(menu, 0);
             assert_eq!(unsafe { GetMenuItemID(menu, 0) }, TOGGLE as u32);
             assert_eq!(unsafe { GetMenuItemID(menu, 1) }, MOTION as u32);
-            let data = unsafe { GetSubMenu(menu, GetMenuItemCount(menu) - 2) };
-            assert_ne!(data, 0);
-            let clear = unsafe { GetSubMenu(data, 0) };
-            assert_eq!(unsafe { GetMenuItemCount(clear) }, 2);
-            assert_eq!(unsafe { GetMenuItemID(clear, 0) }, CLEAR_TITLE_CACHE as u32);
-            assert_eq!(unsafe { GetMenuItemID(clear, 1) }, CLEAR_ALL_CACHE as u32);
-            let flags = unsafe { GetMenuState(clear, CLEAR_TITLE_CACHE as u32, 0) };
-            assert_eq!(flags & 1 != 0, state & 1 == 0);
-            assert_eq!(unsafe { GetMenuState(clear, CLEAR_ALL_CACHE as u32, 0) } & 1, 0);
-            for (item, bit) in [
-                (TOGGLE, COLOR_ENABLED),
-                (GENERIC, TARGET_SELECTED),
-                (MOTION, 4),
-                (MOTION_REPEAT, 8),
-                (HEAD_BOB, 16),
-                (SHAFT_BOB, 32),
-                (HIP_BOB, 64),
-                (QUIT, 0),
-            ] {
-                let flags = unsafe { GetMenuState(menu, item as u32, 0) };
-                assert_ne!(flags, u32::MAX);
-                assert_eq!(flags & MF_CHECKED != 0, state & bit != 0);
-            }
+            let toggle = unsafe { GetMenuState(menu, TOGGLE as u32, 0) };
+            assert_eq!(toggle & MF_CHECKED != 0, bits & 1 != 0);
+            let motion = unsafe { GetMenuState(menu, MOTION as u32, 0) };
+            assert_eq!(motion & 1 != 0, !state.lite_ready);
+            assert_eq!(motion & MF_CHECKED != 0, state.lite_ready && state.motion_enabled);
+            assert_ne!(unsafe { GetMenuState(menu, SETTINGS as u32, 0) }, u32::MAX);
+            assert_ne!(unsafe { GetMenuState(menu, QUIT as u32, 0) }, u32::MAX);
+            assert_eq!(unsafe { GetMenuState(menu, HEAD_BOB as u32, 0) }, u32::MAX);
             unsafe {
                 DestroyMenu(menu);
             }
@@ -2132,94 +2055,9 @@ mod tests {
         assert!(!viewer_turned_off(&choices, "photoshop.exe"));
     }
 
-    #[test]
-    fn native_menu_checks_only_the_selected_device() {
-        let keys = ["auto", "cpu", "first-gpu", "second-gpu"];
-        let mut state = TrayState {
-            has_motion: true,
-            can_clear_title: false,
-            installing: None,
-            strength: 80,
-            has_sana: true,
-            sana: Default::default(),
-            fade: FadeTime::Standard,
-            model: Model::Int8,
-            has_int8: true,
-            has_light: true,
-            web: true,
-            motion_enabled: false,
-            motion_repeat: true,
-            motion_pace: 2,
-            motion_size: crate::panel_motion::DEFAULT_SIZE,
-            head_bob_aggressive: false,
-            shaft_bob_aggressive: false,
-            hip_bob_aggressive: false,
-            overlay: 0,
-            flags: COLOR_ENABLED,
-            devices: keys
-                .iter()
-                .map(|k| crate::gpu::Choice {
-                    key: k.to_string(),
-                    name: k.to_string(),
-                })
-                .collect(),
-            selected: 0,
-            status: "待機".into(),
-        };
-        for i in 0..keys.len() {
-            state.selected = i;
-            state.fade = FadeTime::ALL[i % FadeTime::ALL.len()];
-            let menu = tray_menu(&state);
-            let sub = unsafe { GetSubMenu(menu, 6) };
-            assert_ne!(sub, 0);
-            let fades = unsafe { GetSubMenu(menu, 8) };
-            assert_ne!(fades, 0);
-            for (j, fade) in FadeTime::ALL.into_iter().enumerate() {
-                let flags = unsafe { GetMenuState(fades, (FADE_FIRST + j) as u32, 0) };
-                assert_ne!(flags, u32::MAX);
-                assert_eq!(flags & MF_CHECKED != 0, fade == state.fade);
-            }
-            let models = unsafe { GetSubMenu(menu, 7) };
-            let strengths = unsafe { GetSubMenu(menu, 9) };
-            for (j, v) in crate::app::STRENGTHS.iter().enumerate() {
-                let flags = unsafe { GetMenuState(strengths, (STRENGTH_FIRST + j) as u32, 0) };
-                assert_ne!(flags, u32::MAX);
-                assert_eq!(flags & MF_CHECKED != 0, *v == state.strength);
-            }
-            let sana = unsafe { GetSubMenu(models, 2) };
-            assert_ne!(sana, 0);
-            for (field, (_, opts)) in crate::engine::sana::FIELDS.iter().enumerate() {
-                let sub = unsafe { GetSubMenu(sana, (field + 2) as i32) };
-                for id in 0..opts.len() {
-                    let flags = unsafe {
-                        GetMenuState(sub, (SANA_FIRST + field * OPTION_STRIDE + id) as u32, 0)
-                    };
-                    assert_ne!(flags, u32::MAX);
-                    assert_eq!(
-                        flags & MF_CHECKED != 0,
-                        id == usize::from(state.sana.0[field])
-                    );
-                }
-            }
-            for (j, m) in Model::ALL.iter().enumerate() {
-                let flags = unsafe {
-                    GetMenuState(
-                        if *m == Model::Sana { sana } else { models },
-                        (MODEL_FIRST + j) as u32,
-                        0,
-                    )
-                };
-                assert_ne!(flags, u32::MAX);
-                assert_eq!(flags & MF_CHECKED != 0, *m == state.model);
-            }
-            for j in 0..keys.len() {
-                let flags = unsafe { GetMenuState(sub, (DEVICE_FIRST + j) as u32, 0) };
-                assert_ne!(flags, u32::MAX);
-                assert_eq!(flags & MF_CHECKED != 0, i == j);
-            }
-            unsafe {
-                DestroyMenu(menu);
-            }
-        }
-    }
+}
+
+/// Milliseconds the last motion frame spent moving pixels (for the log).
+pub fn last_warp_ms() -> u32 {
+    animation::LAST_WARP_MS.load(std::sync::atomic::Ordering::Relaxed)
 }

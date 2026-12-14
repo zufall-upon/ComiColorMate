@@ -18,12 +18,12 @@ fn resource(id: u16) -> Result<&'static [u8], String> {
     unsafe {
         let info = FindResourceW(0, id as usize as *const u16, 10usize as *const u16);
         if info == 0 {
-            return Err(format!("同梱リソース {id} が見つかりません"));
+            return Err(crate::i18n::trf("同梱リソース {} が見つかりません", &[&id]));
         }
         let len = SizeofResource(0, info) as usize;
         let address = LockResource(LoadResource(0, info)).cast::<u8>();
         if address == ptr::null() {
-            return Err(format!("同梱リソース {id} を読み出せません"));
+            return Err(crate::i18n::trf("同梱リソース {} を読み出せません", &[&id]));
         }
         Ok(std::slice::from_raw_parts(address, len))
     }
@@ -59,7 +59,7 @@ pub fn prepare(data: &Path) -> Result<PathBuf, String> {
         .iter()
         .any(|(name, _)| *name == "models/colorizer-ref-fp16.onnx")
     {
-        return Err("着色モデルが組み込まれていません。ソース版は tools/models.ps1 を実行して再ビルドしてください。".into());
+        return Err(crate::i18n::tr("着色モデルが組み込まれていません。ソース版は tools/models.ps1 を実行して再ビルドしてください。").into());
     }
     for &(name, id) in ASSETS {
         let bytes = resource(id)?;
@@ -86,7 +86,7 @@ pub fn prepare(data: &Path) -> Result<PathBuf, String> {
             }
             result
         };
-        write().map_err(|e| format!("{} を準備できません: {e}", path.display()))?;
+        write().map_err(|e| crate::i18n::trf("{} を準備できません: {}", &[&path.display(), &e]))?;
     }
     Ok(directory)
 }

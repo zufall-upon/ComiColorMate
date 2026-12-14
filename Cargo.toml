@@ -1,6 +1,10 @@
+[workspace]
+resolver = "2"
+members = [".", "crates/ccm-motion-core", "crates/ccm-motion-ort"]
+
 [package]
 name = "comicolormate"
-version = "0.3.16"
+version = "0.4.0"
 edition = "2021"
 license = "MIT"
 publish = false
@@ -11,7 +15,11 @@ name = "ComiColorMate"
 path = "src/main.rs"
 
 [dependencies]
+ccm-motion-core = { path = "crates/ccm-motion-core" }
+ccm-motion-ort = { path = "crates/ccm-motion-ort" }
 flate2 = "=1.1.11"
+gif = "=0.13.1"
+color_quant = "=1.1.0"
 image = { version = "=0.24.9", default-features = false, features = ["png","jpeg","webp"] }
 zip = { version = "=0.6.6", default-features = false, features = ["deflate"] }
 

@@ -5,7 +5,7 @@ use std::{
     process::{Child, Command, Stdio},
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pack {
     Motion,
     Sana,
@@ -22,8 +22,8 @@ fn motion_pack_compatible(marker: &str) -> bool {
 impl Pack {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Motion => "アニメモデル / Animation model",
-            Self::Sana => "Sana着色モデル / Sana coloring model",
+            Self::Motion => crate::i18n::tr("アニメモデル"),
+            Self::Sana => crate::i18n::tr("Sana着色モデル"),
         }
     }
     pub fn ready(self, data: &Path) -> bool {
@@ -31,36 +31,42 @@ impl Pack {
             Self::Motion => {
                 let dir = data.join("qwen-motion");
                 std::fs::read_to_string(dir.join("installed-motion.txt"))
-                    .is_ok_and(|tag| motion_pack_compatible(&tag)) && [
-                    "runtime/python.exe",
-                    "worker.py",
-                    "rtdetr/model-dml.onnx",
-                    "animeseg/isnetis.onnx",
-                    "koharu-layout/koharu-layout-highres-dml.onnx",
-                    "koharu-layout/koharu-layout-highres-mask-head.onnx",
-                    "wd-tagger/model.onnx",
-                    "layout_worker.py",
-                ]
-                .iter()
-                .all(|file| dir.join(file).is_file())
+                    .is_ok_and(|tag| motion_pack_compatible(&tag))
+                    // Only the models: the app runs them itself since v0.4.0.
+                    && crate::lite::gpu_installed(data)
             }
             Self::Sana => crate::engine::sana::installed(&data.join("runtime-0.1")),
         }
     }
+    /// Deletes the downloaded pack. The app must not be using it.
+    pub fn remove(self, data: &Path) -> Result<(), String> {
+        let dir = match self {
+            Self::Motion => data.join("qwen-motion"),
+            Self::Sana => crate::engine::sana::directory(&data.join("runtime-0.1")),
+        };
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).map_err(|e| crate::i18n::trf("削除できませんでした: {}", &[&e]))?;
+        }
+        Ok(())
+    }
+    /// Where the install script writes its progress.
+    pub fn progress_file(data: &Path) -> std::path::PathBuf {
+        data.join("install-progress.txt")
+    }
     pub fn start(self, data: &Path) -> Result<Child, String> {
         let app = data
             .parent()
-            .ok_or("展開先のフォルダーを確認してください")?;
+            .ok_or(crate::i18n::tr("展開先のフォルダーを確認してください"))?;
         let script = app.join("tools").join(match self {
             Self::Motion => "install-motion.ps1",
             Self::Sana => "install-sana.ps1",
         });
         if !script.is_file() {
             return Err(
-                "導入ファイルがありません。ポータブルZIPをフォルダーごと展開してください".into(),
+                crate::i18n::tr("導入ファイルがありません。ポータブルZIPをフォルダーごと展開してください").into(),
             );
         }
-        let ps = Path::new(&std::env::var_os("SystemRoot").ok_or("Windowsの場所を取得できません")?)
+        let ps = Path::new(&std::env::var_os("SystemRoot").ok_or(crate::i18n::tr("Windowsの場所を取得できません"))?)
             .join("System32/WindowsPowerShell/v1.0/powershell.exe");
         let log = File::create(data.join("model-install.log")).map_err(|e| e.to_string())?;
         let err = log.try_clone().map_err(|e| e.to_string())?;
@@ -73,7 +79,9 @@ impl Pack {
             "Bypass",
             "-File",
         ])
-        .arg(script);
+        .arg(script)
+        .arg("-ProgressFile")
+        .arg(Self::progress_file(data));
         match self {
             Self::Motion => {
                 cmd.arg("-AppDirectory").arg(app);

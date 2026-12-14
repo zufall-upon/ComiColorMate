@@ -27,32 +27,78 @@ impl Modes {
 }
 
 const DEFAULT_KEY: &str = "reading-modes/default";
+/// Set once the on/off switches became global (v0.4.0).
+const GLOBAL_SINCE: &str = "reading-modes/global-v2";
 
+/// The tray's color and animation switches apply to every book. A book can
+/// only opt out ("この作品では着色しない／アニメしない"), saved under
+/// `reading-skip/…` beside its `reading-modes/…` key.
 pub struct Profiles {
     defaults: Modes,
+    /// What the open book opts out of (true = off for this book).
+    skip: Modes,
     title: Option<(ReaderKind, String)>,
     key: Option<String>,
+}
+
+fn skip_key(key: &str) -> Option<String> {
+    key.strip_prefix("reading-modes/").map(|rest| format!("reading-skip/{rest}"))
 }
 
 impl Profiles {
     pub fn new(defaults: Modes) -> Self {
         Self {
             defaults,
+            skip: Modes { color: false, motion: false },
             title: None,
             key: None,
         }
     }
 
+    /// The global switches. Before v0.4.0 the tray saved them per book, so new
+    /// books fell back to an old default (often animation off). Once, turn
+    /// animation on globally if any book had it on, and leave the old per-book
+    /// switches behind.
     pub fn load_defaults(db: &Store) -> Result<Modes, String> {
-        if let Some(value) = db.setting(DEFAULT_KEY)?.as_deref().and_then(Modes::decode) {
-            return Ok(value);
+        let mut modes = match db.setting(DEFAULT_KEY)?.as_deref().and_then(Modes::decode) {
+            Some(value) => value,
+            None => Modes {
+                color: db.setting("color_enabled")?.as_deref() != Some("0"),
+                motion: db.setting("qwen_motion_enabled")?.as_deref() == Some("1"),
+            },
+        };
+        if db.setting(GLOBAL_SINCE)?.is_none() {
+            for name in db.setting_names("reading-modes/")? {
+                if name != DEFAULT_KEY && name != GLOBAL_SINCE {
+                    if let Some(book) = db.setting(&name)?.as_deref().and_then(Modes::decode) {
+                        modes.motion |= book.motion;
+                        modes.color |= book.color;
+                    }
+                }
+            }
+            db.save_setting(DEFAULT_KEY, modes.encoded())?;
+            db.save_setting(GLOBAL_SINCE, "1")?;
         }
-        Ok(Modes {
-            color: db.setting("color_enabled")?.as_deref() != Some("0"),
-            motion: db.setting("qwen_motion_enabled")?.as_deref() == Some("1"),
-        })
+        Ok(modes)
     }
 
+    /// The global switches.
+    pub fn defaults(&self) -> Modes {
+        self.defaults
+    }
+    /// What the open book opts out of.
+    pub fn skip(&self) -> Modes {
+        self.skip
+    }
+    /// The switches in effect for the open book.
+    pub fn effective(&self) -> Modes {
+        Modes {
+            color: self.defaults.color && !self.skip.color,
+            motion: self.defaults.motion && !self.skip.motion,
+        }
+    }
+
+    /// Follows the reader's title; returns the modes in effect when the book changed.
     pub fn select(
         &mut self,
         db: &Store,
@@ -69,35 +115,46 @@ impl Profiles {
         let key = profile_key(kind, title);
         if key.is_none() && self.title.as_ref().is_some_and(|(k, _)| *k == kind) {
             // The caption does not name the book (e.g. a bare "NeeView 42.5"):
-            // keep what the reader is using rather than reverting to defaults.
+            // keep what the reader is using.
             self.title = Some((kind, title.to_owned()));
             return Ok(None);
         }
         let changed = self.title.is_none() || key != self.key;
-        let selected = if changed {
-            let value = match &key {
-                Some(key) => db.setting(key)?,
+        if changed {
+            self.skip = match key.as_deref().and_then(skip_key) {
+                Some(k) => db.setting(&k)?.as_deref().and_then(Modes::decode),
                 None => None,
-            };
-            Some(
-                value
-                    .as_deref()
-                    .and_then(Modes::decode)
-                    .unwrap_or(self.defaults),
-            )
-        } else {
-            None
-        };
+            }
+            .unwrap_or(Modes { color: false, motion: false });
+        }
         self.key = key;
         self.title = Some((kind, title.to_owned()));
-        Ok(selected)
+        Ok(changed.then(|| self.effective()))
     }
 
+    /// The open book's reading-modes key, or None outside a named book.
+    pub fn key(&self) -> Option<&str> {
+        self.key.as_deref()
+    }
+
+    /// The tray's switches, for every book.
     pub fn save(&mut self, db: &Store, modes: Modes) -> Result<(), String> {
-        db.save_setting(self.key.as_deref().unwrap_or(DEFAULT_KEY), modes.encoded())?;
-        if self.key.is_none() {
-            self.defaults = modes;
+        db.save_setting(DEFAULT_KEY, modes.encoded())?;
+        self.defaults = modes;
+        Ok(())
+    }
+
+    /// The open book's opt-outs. Without a named book there is nothing to save.
+    pub fn save_skip(&mut self, db: &Store, skip: Modes) -> Result<(), String> {
+        let Some(key) = self.key.as_deref().and_then(skip_key) else {
+            return Err(crate::i18n::tr("作品が分からないので、この作品だけの設定は保存できません").into());
+        };
+        if skip.color || skip.motion {
+            db.save_setting(&key, skip.encoded())?;
+        } else {
+            db.delete_setting(&key)?;
         }
+        self.skip = skip;
         Ok(())
     }
 }
@@ -237,59 +294,43 @@ mod tests {
         assert_eq!(profile_key(ReaderKind::NeeView, "NeeView"), None);
         assert!(profile_key(ReaderKind::NeeView, "NeeViewer Club").is_some());
         let db = Store::open(Path::new(":memory:")).unwrap();
-        let defaults = Modes { color: true, motion: true };
-        let only_motion = Modes { color: false, motion: true };
-        let mut profiles = Profiles::new(defaults);
-        assert_eq!(profiles.select(&db, ReaderKind::NeeView, "花屋.zip (1 / 9)").unwrap(), Some(defaults));
-        profiles.save(&db, only_motion).unwrap();
+        let on = Modes { color: true, motion: true };
+        let mut profiles = Profiles::new(on);
+        assert_eq!(profiles.select(&db, ReaderKind::NeeView, "花屋.zip (1 / 9)").unwrap(), Some(on));
+        profiles.save_skip(&db, Modes { color: true, motion: false }).unwrap();
         assert_eq!(profiles.select(&db, ReaderKind::NeeView, "NeeView 42.5").unwrap(), None);
         assert_eq!(profiles.select(&db, ReaderKind::NeeView, "花屋.zip (2 / 9)").unwrap(), None);
+        assert_eq!(profiles.effective(), Modes { color: false, motion: true });
     }
 
     #[test]
-    fn scoped_modes_survive_reopen_and_leave_new_titles_at_the_old_defaults() {
+    fn the_tray_switches_every_book_and_books_only_opt_out() {
         let db = Store::open(Path::new(":memory:")).unwrap();
-        db.save_setting("qwen_motion_enabled", "1").unwrap();
-        let default = Profiles::load_defaults(&db).unwrap();
-        let only_motion = Modes {
-            color: false,
-            motion: true,
-        };
-        let silent = Modes {
-            color: false,
-            motion: false,
-        };
-        let mut profiles = Profiles::new(default);
-        assert_eq!(
-            profiles
-                .select(&db, ReaderKind::Firefox, "A (1/5)")
-                .unwrap(),
-            Some(default)
-        );
-        profiles.save(&db, only_motion).unwrap();
-        assert_eq!(
-            profiles
-                .select(&db, ReaderKind::Firefox, "A (3/5)")
-                .unwrap(),
-            None
-        );
-        assert_eq!(
-            profiles.select(&db, ReaderKind::Firefox, "B").unwrap(),
-            Some(default)
-        );
-        profiles.save(&db, silent).unwrap();
+        let on = Modes { color: true, motion: true };
+        let mut profiles = Profiles::new(Profiles::load_defaults(&db).unwrap());
+        profiles.save(&db, on).unwrap();
+        assert_eq!(profiles.select(&db, ReaderKind::Firefox, "A (1/5)").unwrap(), Some(on));
+        profiles.save_skip(&db, Modes { color: false, motion: true }).unwrap();
+        assert_eq!(profiles.effective(), Modes { color: true, motion: false });
+        // A new book follows the tray.
+        assert_eq!(profiles.select(&db, ReaderKind::Firefox, "B").unwrap(), Some(on));
+        // Turning animation off in the tray turns it off everywhere.
+        profiles.save(&db, Modes { color: true, motion: false }).unwrap();
         let mut restart = Profiles::new(Profiles::load_defaults(&db).unwrap());
-        assert_eq!(
-            restart.select(&db, ReaderKind::Firefox, "B").unwrap(),
-            Some(silent)
-        );
-        assert_eq!(
-            restart.select(&db, ReaderKind::Firefox, "A (4/5)").unwrap(),
-            Some(only_motion)
-        );
-        assert_eq!(
-            restart.select(&db, ReaderKind::Firefox, "C").unwrap(),
-            Some(default)
-        );
+        assert_eq!(restart.select(&db, ReaderKind::Firefox, "C").unwrap(), Some(Modes { color: true, motion: false }));
+        restart.save(&db, on).unwrap();
+        assert_eq!(restart.select(&db, ReaderKind::Firefox, "A (4/5)").unwrap(), Some(Modes { color: true, motion: false }));
+    }
+
+    #[test]
+    fn old_per_book_switches_turn_animation_on_once() {
+        let db = Store::open(Path::new(":memory:")).unwrap();
+        db.save_setting("qwen_motion_enabled", "0").unwrap();
+        db.save_setting("reading-modes/book/x.zip", "11").unwrap();
+        let modes = Profiles::load_defaults(&db).unwrap();
+        assert!(modes.motion && modes.color);
+        let mut profiles = Profiles::new(modes);
+        profiles.save(&db, Modes { color: true, motion: false }).unwrap();
+        assert!(!Profiles::load_defaults(&db).unwrap().motion);
     }
 }

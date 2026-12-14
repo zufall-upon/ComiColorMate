@@ -92,7 +92,7 @@ pub fn choices() -> Vec<Choice> {
     let mut choices = vec![
         Choice {
             key: AUTO.into(),
-            name: "自動 / Auto（780M → CPU）".into(),
+            name: "自動（780M → CPU）".into(),
         },
         cpu,
     ];
@@ -126,4 +126,9 @@ pub fn physical_integrated_adapter() -> Option<(i32, IDXGIAdapter)> {
         .into_iter()
         .find(|a| a.integrated)
         .map(|a| (a.index, a.handle))
+}
+
+/// The DXGI index of the adapter with this LUID, which DirectML sessions take.
+pub fn adapter_index(luid: u64) -> Option<i32> {
+    adapters().into_iter().find(|a| a.luid == luid).map(|a| a.index)
 }

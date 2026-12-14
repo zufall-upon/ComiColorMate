@@ -28,10 +28,10 @@ impl Model {
     }
     pub fn name(self) -> &'static str {
         match self {
-            Self::ColorUnet => "ColorUNet-Manga-61M（FP16・表紙参照 / cover reference）",
+            Self::ColorUnet => crate::i18n::tr("ColorUNet-Manga-61M（FP16・表紙参照）"),
             Self::Int8 => "lookx2/manga-colorization（INT8）",
             Self::Sana => "Sana Manga Coloring",
-            Self::LightV6 => "Manga Light Colorizer V6（非商用 / non-commercial）",
+            Self::LightV6 => crate::i18n::tr("Manga Light Colorizer V6（非商用）"),
         }
     }
     /// Optional CC BY-NC-SA model folder (sharky172/manga-light-colorizer). Not bundled.
@@ -53,6 +53,13 @@ impl Model {
 type Handle = *mut c_void;
 type Status = Handle;
 type Release = unsafe extern "system" fn(Handle);
+
+/// Loads the bundled DirectML.dll once and keeps it, so a DirectML session
+/// opened elsewhere (the motion analysis) never resolves the system copy.
+#[cfg(windows)]
+pub fn pin_directml(dir: &Path) -> Result<(), String> {
+    loader::open_named(&dir.join("DirectML.dll")).map(|_| ())
+}
 
 #[cfg(windows)]
 mod loader {
@@ -78,10 +85,7 @@ mod loader {
         // Search only the DLL's own directory and system32 for its dependencies.
         let lib = unsafe { LoadLibraryExW(name.as_ptr(), ptr::null_mut(), 0x100 | 0x800) };
         if lib.is_null() {
-            Err(format!(
-                "ONNX Runtime を読み込めません: {}",
-                std::io::Error::last_os_error()
-            ))
+            Err(crate::i18n::trf("ONNX Runtime を読み込めません: {}", &[&std::io::Error::last_os_error()]))
         } else {
             Ok(lib)
         }
@@ -189,7 +193,7 @@ impl Api {
             let base = get_base().as_ref().ok_or("Invalid ORT API base")?;
             let slots = (base.get_api)(22);
             if slots.is_null() {
-                return Err("ONNX Runtime 1.22 以降が必要です".into());
+                return Err(crate::i18n::tr("ONNX Runtime 1.22 以降が必要です").into());
             }
             Ok(Self { slots, library })
         }
@@ -578,7 +582,7 @@ impl Engine {
     ) -> Result<T, String> {
         let run = |op: &mut dyn FnMut(&Sessions) -> Result<T, String>| {
             let sessions = self.sessions.borrow();
-            let session = sessions.as_ref().ok_or("推論セッションが未準備です")?;
+            let session = sessions.as_ref().ok_or(crate::i18n::tr("推論セッションが未準備です"))?;
             op(session)
         };
         let result = run(&mut operation);
@@ -614,7 +618,7 @@ impl Engine {
         let mut brake = [0f32];
         self.with_sessions(|s| {
             self.api.run(
-                s.encoder.as_ref().ok_or("表紙参照に未対応のモデルです")?,
+                s.encoder.as_ref().ok_or(crate::i18n::tr("表紙参照に未対応のモデルです"))?,
                 &self.memory,
                 &[(c"ref", &[1, 3, 256, 256], &image)],
                 &mut [
@@ -665,7 +669,7 @@ impl Engine {
             )
         })?;
         if pred.iter().any(|p| !p.is_finite()) {
-            return Err("INT8モデルが無効な色を返しました".into());
+            return Err(crate::i18n::tr("INT8モデルが無効な色を返しました").into());
         }
         let xs = axis(cw, w);
         let ys = axis(ch, h);
@@ -743,7 +747,7 @@ impl Engine {
             )
         })?;
         if pred.iter().any(|v| !v.is_finite()) {
-            return Err("V6モデルが無効な色を返しました".into());
+            return Err(crate::i18n::tr("V6モデルが無効な色を返しました").into());
         }
         // Keep the page's full-resolution line art: add the predicted color offset to the
         // source luminance instead of upscaling the 768-pixel prediction itself.

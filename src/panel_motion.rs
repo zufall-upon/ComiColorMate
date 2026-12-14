@@ -34,13 +34,15 @@ pub enum Kind {
     IceBar,
     /// A bar cut off by the panel edge: slid along its axis instead of compressed.
     SlideBar,
+    /// hip_bob with no axis found: the hips bounce up and down.
+    HipBob,
     /// A whole panel: characters and lettering animated together.
     Scene,
 }
 
 impl Kind {
     pub fn length(self) -> Duration {
-        Duration::from_millis(match self {
+        let ms: u64 = match self {
             Kind::Swim | Kind::Ripple | Kind::Sway => 1150,
             Kind::Bob | Kind::Nod | Kind::Lift => 850,
             Kind::Glint => 580,
@@ -54,10 +56,12 @@ impl Kind {
             Kind::Twitch => 950,
             Kind::Shy => 2300,
             Kind::Laugh => 1750,
-            Kind::Straw | Kind::IceBar | Kind::SlideBar => 2000,
+            Kind::Straw | Kind::IceBar | Kind::SlideBar | Kind::HipBob => 2000,
             Kind::Surprised | Kind::Angry => 1200,
             Kind::Scene => 0,
-        })
+        };
+        // "Motion speed" scales every clip, and with it the schedule built on them.
+        Duration::from_millis(ms * 100 / u64::from(SPEED.load(Ordering::Relaxed).clamp(25, 400)))
     }
     fn parse(word: &str) -> Option<Self> {
         Some(match word {
@@ -85,6 +89,7 @@ impl Kind {
             "straw" | "sip" => Self::Straw,
             "ice_bar" => Self::IceBar,
             "slide_bar" => Self::SlideBar,
+            "hip_bob" => Self::HipBob,
             "scene" => Self::Scene,
             _ => return None,
         })
@@ -253,7 +258,7 @@ impl Scene {
                         kind,
                         Kind::Calm | Kind::Happy | Kind::Surprised | Kind::Angry | Kind::Sad
                         | Kind::Nervous | Kind::Flushed | Kind::Twitch | Kind::Shy | Kind::Laugh | Kind::Straw
-                        | Kind::IceBar | Kind::SlideBar
+                        | Kind::IceBar | Kind::SlideBar | Kind::HipBob
                     ) {
                         return None;
                     }
@@ -351,6 +356,7 @@ impl Effect {
             Kind::Straw => "sip",
             Kind::IceBar => "ice_bar",
             Kind::SlideBar => "slide_bar",
+            Kind::HipBob => "hip_bob",
             Kind::Scene => "scene",
         }
     }
@@ -448,6 +454,30 @@ pub const DEFAULT_PACE: u8 = 2;
 pub const SIZES: [(&str, u32); 3] = [("控えめ / Small", 160), ("ふつう / Normal", 250), ("大きめ / Large", 400)];
 pub const DEFAULT_SIZE: u8 = 1;
 static SIZE_LIMIT: AtomicU32 = AtomicU32::new(250);
+
+static SPEED: AtomicU32 = AtomicU32::new(100);
+
+/// Motion speed in percent (100 = the designed timing).
+pub fn set_speed(percent: u32) {
+    SPEED.store(percent.clamp(25, 400), Ordering::Relaxed);
+}
+
+/// Size steps for the three extra modes: small, normal, large (percent).
+pub const MODE_SIZES: [(&str, u32); 3] = [("小", 60), ("普", 100), ("大", 150)];
+/// head_slide (a head travelling along a held bar), shaft_bob (a lower-body
+/// thrust along its axis) and hip_bob (a lower-body sway).
+static MODE_SIZE: [AtomicU32; 3] = [AtomicU32::new(100), AtomicU32::new(100), AtomicU32::new(100)];
+pub const HEAD: usize = 0;
+pub const SHAFT: usize = 1;
+pub const HIP: usize = 2;
+
+pub fn set_mode_size(mode: usize, index: u8) {
+    MODE_SIZE[mode].store(MODE_SIZES[usize::from(index).min(2)].1, Ordering::Relaxed);
+}
+
+pub fn mode_size(mode: usize) -> f32 {
+    MODE_SIZE[mode].load(Ordering::Relaxed) as f32 / 100.
+}
 
 pub fn set_size(index: u8) {
     SIZE_LIMIT.store(SIZES[usize::from(index).min(SIZES.len() - 1)].1, Ordering::Relaxed);

@@ -1,104 +1,145 @@
-# ComiColorMate — 読んでいる漫画のコマをAIで動かすWindowsアプリ
+# ComiColorMate
 
-[日本語](#日本語) | [English](#english)
+[日本語](#日本語) | [English](#english) | [简体中文](#简体中文)
 
-![オリジナル漫画『鉢植えの新入り』をNeeViewで開いたときのアニメーション / Animation of the original manga "The New Arrival in a Pot" in NeeView](docs/animation-demo.gif)
+![オリジナル漫画『鉢植えの新入り』をNeeViewで開いたときのアニメーション / Animation of the original manga "The New Arrival in a Pot" in NeeView / 在 NeeView 中打开原创漫画《花盆里的新来客》时的动画](docs/animation-demo.gif)
 
-**Windows x64 ポータブル版 / Portable downloads · v0.3.16**
+**Windows x64 ポータブル版 / Portable download / 便携版下载 · v0.4.0**
 
-- [通常版（着色） / Standard · 141 MB](https://github.com/zufall-upon/ComiColorMate/releases/download/v0.3.16/ComiColorMate-v0.3.16-windows-x64.zip)
-- [GPUアニメ同梱版 / GPU animation + coloring · 1.12 GB](https://github.com/zufall-upon/ComiColorMate/releases/download/v0.3.16/ComiColorMate-v0.3.16-windows-x64-motion.zip)
-
+- [ComiColorMate v0.4.0（着色＋軽量アニメ / Coloring + light animation / 上色＋轻量动画）](https://github.com/zufall-upon/ComiColorMate/releases/download/v0.4.0/ComiColorMate-v0.4.0-windows-x64.zip)
+- [前の版 / Previous version / 上一版本 v0.3.16](https://github.com/zufall-upon/ComiColorMate/releases/tag/v0.3.16)
 
 ## 日本語
 
-NeeView・Chrome・Edge・Firefoxで開いた白黒漫画に、元の線と明るさを生かした淡い色をつけ、コマの人物や擬音を動かします。Windows x64用のポータブルアプリです。処理はすべて手元のPCで行い、原本は書き換えません。
+NeeView・Chrome・Edge・Firefoxで開いた白黒漫画に、元の線と明るさを生かした淡い色をつけ、コマの人物や擬音を動かすWindows x64用のポータブルアプリです。処理はすべて手元のPCで行い、原本は書き換えません。
+
+### v0.4.0 の変更点
+
+- **軽量アニメ（CPU）を同梱**。GPUパックなしでもコマが動きます。方式は「自動」が既定で、GPUパックとGPUがあれば高品質（GPU）、なければ軽量で動きます。どちらも同じ解析をアプリ内で行い（Python不要）、検出の調整・自動・表情・擬音は両方で効きます。
+- 設定は犬アイコンの右クリック →「設定…」の**小さな設定ウィンドウ**にまとめました。開いたままでも動き、変更はすぐ反映されます。位置は次回も復元します。
+- 画面表示は**日本語・English・简体中文**。Windowsの表示言語に合わせ、トレイの「言語 / Language / 语言」でも切り替えられます。
+- head_slide・shaft_bob・hip_bob_aggressive は 自動／オン／オフ と大きさ（小／普／大）を選べます。各項目の下に何が動くかの説明があります。
+- 検出の調整（軽量のみ）のスライダーを動かすと、数秒だけ画面に人物の判定（枠・確からしさ・H/S/Pの○×）が薄く出て、自動で消えます。
+- 表紙の色合わせを**すべての着色モデル**で使います（ColorUNet・Manga Light Colorizer V6・lookx2・Sana）。
+- 着色や解析の途中は、画面の右上に小さなゲージと数字が出ます。
+- 設定の「この作品」タブの「GIFに保存」で、読んでいるページを着色と動きごと6秒のGIFに保存できます（「ビデオ」内の `ComiColorMate`）。FFmpeg不要、NeeView以外のビューアやブラウザでも使えます。
+- 前の動きがよい方は v0.3.16 をお使いください（`ComiColorMate-data` はそのまま使えます）。
 
 ### 使い方
 
-1. ZIPを展開して `ComiColorMate.exe` を起動します。通知領域に犬のアイコンが出ます。
-2. NeeViewか対応ブラウザで白黒ページを開くと色がつきます。標準の着色モデルは同梱済みで、オフラインで使えます。
-3. コマを動かすには、通常版ではアイコンを右クリックして「アニメーション用モデルをダウンロード」を選びます（約1.12 GB、導入時に約3 GBの空きが必要）。GPUアニメ同梱版ではこのダウンロードを省けます。「推論デバイス」でGPUを選び、「アニメーション」をオンにします。
+1. ZIPを展開して `ComiColorMate.exe` を起動します。通知領域に犬のアイコンが出ます。`motion-lite` フォルダーはexeの隣に置いたままにしてください。
+2. NeeViewか対応ブラウザで白黒ページを開くと色がつき、コマが動きます。オフラインで使えます。
+3. GPUでより細かく動かしたいときは、設定の「セットアップ」タブでGPUパックをダウンロードし、「着色」タブの推論デバイスでGPUを選びます。
 
-着色とアニメーションのオン・オフは作品ごとに保存されます。
-
-### NeeViewでGIF録画
-
-通常版・GPUアニメ同梱版のどちらにも録画ツールが入っています。`Install-NeeView.cmd` で登録し、NeeViewのスクリプトを有効にします。以前に登録した方も再登録してください。コマンド設定で「GIF」を検索し、録画用のキーを割り当てます。
-
-ComiColorMateを起動し、録りたいページを手前にしてキーを押すと、**6秒間のループGIF** を「ビデオ」内の `ComiColorMate` に保存します。初回は必要に応じて [FFmpeg](https://ffmpeg.org/download.html#build-windows) の `ffmpeg.exe` を選び、録画用の再起動を許可します。通知などの映り込みにご注意ください。[録画の手順と注意点](docs/details-ja.md#neeviewでgifを録画する)
-
-### 旧版からの更新
-
-ComiColorMateを終了し、v0.3.16の通常版ZIPの中身を、普段の `ComiColorMate.exe` があるフォルダーに上書きコピーします。**v0.3.14・v0.3.15の動きのパックはそのまま使えます。** それ以前のパックをお使いの方は、起動後にトレイの「アニメーション用モデルをダウンロード」で更新してください。作品ごとの設定と着色キャッシュは引き継がれます。以前の版で保存した動きは、次にページを開いたときに作り直します。[オフラインでの更新手順](docs/details-ja.md#旧版から更新する)
+着色とアニメーションのオン・オフは全作品共通です。特定の作品だけ止めたいときは、設定の「この作品」タブで「この作品では着色しない／アニメしない」を選びます。
 
 ### 主な操作
 
 | 操作 | 方法 |
 | --- | --- |
-| 着色のオン・オフ | `Ctrl + Alt + C`、またはアイコンを左クリック |
-| 設定（モデル・GPU・濃さ・動きなど） | アイコンを右クリック |
+| 着色のオン・オフ | `Ctrl + Alt + C`、またはアイコンを右クリック →「自動着色」 |
+| 設定（動き・着色・セットアップ・保存データ） | アイコンを左クリック（右クリック →「設定…」でも可） |
+| 表示言語 | アイコンを右クリック →「言語 / Language / 语言」 |
 | 別のビューアを対象にする・解除する | そのウィンドウを手前にして `Ctrl + Alt + Shift + C` |
-| 着色とアニメのキャッシュを消す | 「データ管理 → キャッシュ削除」で「個別」か「全体」を選び、対象を確認 |
-| 終了 | アイコンを右クリックして「終了」 |
+| 読んでいるページをGIFに保存 | 設定の「この作品」タブ →「GIFに保存」 |
+| 保存データを消す | 設定の「保存データ」タブ |
+| 終了 | アイコンを右クリック →「終了」 |
 
-**NeeViewから操作するには**、本体または追加ZIPの `Install-NeeView.cmd` を開き、普段使う `ComiColorMate.exe` を選んで「登録する」を押します。NeeViewの設定でスクリプトを有効にし、本を開くかページをめくってください。NeeView 46.3では **「ファイル → 外部アプリで開く」** に「ComiColorMate 再開」「一時停止」「終了」が並びます。40.8ではコマンド設定からキーを割り当てられます。ページの先読みも一緒に設定されます。[NeeView用の追加ZIP](https://github.com/zufall-upon/ComiColorMate/releases/download/v0.3.16/ComiColorMate-v0.3.16-NeeView-Setup.zip) · [詳しい設定手順](neeview-scripts/README.txt)
-
-追加の着色モデル（Sana Manga Coloring）、表紙の色の参照、保存場所、自己診断、ビルド方法は [詳しい説明](docs/details-ja.md) にあります。
+NeeViewへの登録（ページ送り・メニュー・先読み・GIF録画）は、設定の「セットアップ」タブの「NeeViewに登録…」から行えます。詳しくは同梱の `はじめに.html` と [詳しい説明](docs/details-ja.md) をご覧ください。
 
 ## English
 
-ComiColorMate adds soft colors to black-and-white manga in NeeView, Chrome, Edge and Firefox while keeping the original lines and shading, and it animates characters and sound effects in the panels. It is a portable app for Windows x64. Everything runs on your PC, and your files are never changed.
+ComiColorMate adds soft colors to black-and-white manga in NeeView, Chrome, Edge and Firefox while keeping the original lines and shading, and animates characters and sound effects in the panels. It is a portable app for Windows x64. Everything runs on your PC, and your files are never changed.
+
+### What's new in v0.4.0
+
+- **A light CPU animation mode is bundled**, so panels move without the GPU pack. The default engine is Auto: high quality (GPU) when the GPU pack and a GPU are available, light otherwise. Both run the same analysis inside the app (no Python), so detection tuning, Auto, expressions and sound effects work in either.
+- Settings are in **one small window** (right-click the dog icon → Settings…). It can stay open while you read, changes apply at once, and its position is remembered.
+- The interface is in **Japanese, English and Simplified Chinese**. It follows the Windows display language, and you can switch it under "言語 / Language / 语言" in the tray menu.
+- head_slide, shaft_bob and hip_bob_aggressive each have Auto / On / Off and a size (small / normal / large), with a short description of what moves.
+- When you move a detection slider (light mode only), faint boxes show for a few seconds where people were found, with their scores and H/S/P marks, then fade out.
+- Cover color matching now works with **every coloring model** (ColorUNet, Manga Light Colorizer V6, lookx2 and Sana).
+- A small gauge with numbers appears at the top right of the reader while coloring or analysis runs.
+- Save GIF on the This title tab records the page on screen, colors and motion included, as a six-second GIF in `Videos\ComiColorMate`. No FFmpeg is needed, and it works with any supported viewer or browser.
+- If you prefer the previous motion, keep using v0.3.16 (your `ComiColorMate-data` folder works with both).
 
 ### Getting started
 
-1. Extract the ZIP and run `ComiColorMate.exe`. A dog icon appears in the notification area.
-2. Open a black-and-white page in NeeView or a supported browser to color it. The default coloring model is built in and works offline.
-3. To animate panels with the standard edition, right-click the tray icon and choose "Download the animation model" (about 1.12 GB, with about 3 GB of free space needed). The GPU animation edition already includes it. Choose your GPU under "Inference device" and turn on "Animation".
+1. Extract the ZIP and run `ComiColorMate.exe`. A dog icon appears in the notification area. Keep the `motion-lite` folder next to the EXE.
+2. Open a black-and-white page in NeeView or a supported browser. It is colored and its panels move. No internet connection is needed.
+3. For finer GPU motion, download the GPU pack on the Setup tab in Settings, then choose your GPU under Device on the Coloring tab.
 
-Color and animation are turned on or off for each book separately, and the choice is remembered.
-
-### Updating an existing installation
-
-Exit ComiColorMate and copy the contents of the v0.3.16 standard ZIP over your existing installation. **An installed v0.3.14 or v0.3.15 motion pack works with the new EXE.** For older packs, start the app and choose “Download the animation model” from the tray menu. Your book settings and coloring cache carry over. The app recalculates older animation plans as you revisit each page. For an offline pack update, place the v0.3.16 GPU animation ZIP beside the EXE and run `Install-Motion.cmd` before starting the app.
-
-### Record a GIF in NeeView
-
-Both portable ZIPs include the recorder. Run `Install-NeeView.cmd` again if you already use the integration. Enable scripts in NeeView, search for “GIF” in Command Settings and assign a shortcut. Start ComiColorMate, keep the page in front, then press the shortcut. Select [ffmpeg.exe](https://ffmpeg.org/download.html#build-windows) if prompted and confirm the restart for recording. FFmpeg is a separate download.
-
-The recorder saves a six-second loop in `Videos/ComiColorMate`. Notifications or windows over the page may appear in the GIF. Other screen recorders can also capture the effects until you restart ComiColorMate normally.
+Color and animation are turned on or off for all books at once. To skip one book, tick "Don't color this title" or "Don't animate this title" on the This title tab in Settings.
 
 ### Controls
 
 | Action | How |
 | --- | --- |
-| Turn color on or off | `Ctrl + Alt + C`, or left-click the icon |
-| Settings (model, GPU, strength, motion and more) | Right-click the icon |
+| Turn color on or off | `Ctrl + Alt + C`, or right-click the icon → Auto color |
+| Settings (motion, coloring, setup, saved data) | Left-click the icon (or right-click → Settings…) |
+| Language | Right-click the icon → 言語 / Language / 语言 |
 | Follow another viewer, or stop following it | Bring its window to the front and press `Ctrl + Alt + Shift + C` |
-| Clear coloring and animation caches | Data management → Clear cache → This title or All titles, then confirm |
-| Exit | Right-click the icon and choose "Exit" |
+| Save the page on screen as a GIF | This title tab in Settings → Save GIF |
+| Clear saved data | The Saved data tab in Settings |
+| Exit | Right-click the icon → Exit |
 
-**To control ComiColorMate from NeeView**, open the bundled `Install-NeeView.cmd`, select your usual `ComiColorMate.exe` and click Install. Enable scripts in NeeView settings, then open a book or turn a page. In 46.3, the File menu’s external-app submenu gains three entries labeled 再開 (Resume), 一時停止 (Pause) and 終了 (Quit). In 40.8, assign shortcuts in Command Settings. The installer also sets up page prefetch. [Download the NeeView add-on](https://github.com/zufall-upon/ComiColorMate/releases/download/v0.3.16/ComiColorMate-v0.3.16-NeeView-Setup.zip)
+To add page turning, the menu, prefetch and GIF recording to NeeView, use Register… on the Setup tab. See the bundled `はじめに.html` (Japanese, English and Chinese) and the [detailed guide (Japanese)](docs/details-ja.md).
 
-For optional coloring models, cover colors, data locations, the self-test and building from source, see the [detailed guide (Japanese)](docs/details-ja.md).
+## 简体中文
 
-## 作例 / Examples
+ComiColorMate 为在 NeeView、Chrome、Edge、Firefox 中打开的黑白漫画加上保留原有线条和明暗的淡色，并让分格中的人物和拟声词动起来。这是 Windows x64 便携版应用。所有处理都在本机完成，不会修改原文件。
 
-### オリジナル漫画『鉢植えの新入り』 / Original manga "The New Arrival in a Pot"
+### v0.4.0 更新内容
+
+- **内置轻量动画（CPU）**，无需 GPU 包也能让分格动起来。方式默认为"自动"：有 GPU 包和 GPU 时使用高质量（GPU），否则使用轻量。两者都在应用内进行相同的分析（无需 Python），检测调整、自动、表情和拟声词在两种方式下都有效。
+- 设置集中到**一个小设置窗口**（右键单击小狗图标 →"设置…"）。窗口打开时也能继续使用，修改立即生效，窗口位置会被记住。
+- 界面支持**日语、English、简体中文**。默认跟随 Windows 显示语言，也可以在托盘菜单的"言語 / Language / 语言"中切换。
+- head_slide、shaft_bob、hip_bob_aggressive 可分别选择 自动／开／关 和幅度（小／中／大），每项下方有说明。
+- 移动检测调整的滑块时（仅轻量），画面上会淡淡显示几秒人物的判定（框、可信度、H/S/P 的 ○×），然后自动消失。
+- 封面配色匹配现在适用于**所有上色模型**（ColorUNet、Manga Light Colorizer V6、lookx2、Sana）。
+- 上色或分析进行中时，阅读画面右上角会显示小进度条和数字。
+- 在设置的"此作品"标签页按"保存 GIF"，可把正在阅读的页面连同上色和动画保存为 6 秒 GIF（"视频"中的 `ComiColorMate`）。无需 FFmpeg，NeeView 以外的阅读器和浏览器也能用。
+- 如果更喜欢之前的动画，请继续使用 v0.3.16（`ComiColorMate-data` 文件夹两个版本都能用）。
+
+### 使用方法
+
+1. 解压 ZIP 并运行 `ComiColorMate.exe`。通知区域会出现小狗图标。请把 `motion-lite` 文件夹保留在 exe 旁边。
+2. 在 NeeView 或支持的浏览器中打开黑白页面，即可上色并让分格动起来。无需联网。
+3. 想用 GPU 获得更细致的动画时，在设置的"安装"标签页下载 GPU 包，再在"上色"标签页的"推理设备"中选择 GPU。
+
+上色和动画的开关对所有作品通用。只想停用某部作品时，在设置的"此作品"标签页中勾选"此作品不上色"或"此作品不播放动画"。
+
+### 主要操作
+
+| 操作 | 方法 |
+| --- | --- |
+| 开启或关闭上色 | `Ctrl + Alt + C`，或右键单击图标 →"自动上色" |
+| 设置（动画、上色、安装、保存数据） | 左键单击图标（或右键单击 →"设置…"） |
+| 显示语言 | 右键单击图标 →"言語 / Language / 语言" |
+| 跟随或取消跟随其他阅读器 | 将其窗口置于前台并按 `Ctrl + Alt + Shift + C` |
+| 将正在阅读的页面保存为 GIF | 设置的"此作品"标签页 →"保存 GIF" |
+| 删除保存数据 | 设置的"保存数据"标签页 |
+| 退出 | 右键单击图标 →"退出" |
+
+如需在 NeeView 中注册翻页、菜单、预读和 GIF 录制，请使用设置"安装"标签页中的"注册…"。详见附带的 `はじめに.html`（日语、英语、中文）和[详细说明（日语）](docs/details-ja.md)。
+
+## 作例 / Examples / 示例
+
+### オリジナル漫画『鉢植えの新入り』 / Original manga "The New Arrival in a Pot" / 原创漫画《花盆里的新来客》
 
 ![花屋の店員と植木鉢の子猫。左は着色オフ、右は標準モデルで濃さ80% / A florist and a kitten in a flowerpot. Left: color off. Right: the default model at 80% strength](docs/flower-shop-80.jpg)
 
-Chromeで表示し、標準モデルの濃さを80%にした実画面です。白黒原稿はこの作例用にAIで生成しました。 / A real screen in Chrome with the default model at 80% strength. The black-and-white page was generated with AI for this example.
+Chromeで表示し、標準モデルの濃さを80%にした実画面です。白黒原稿はこの作例用にAIで生成しました。 / A real screen in Chrome with the default model at 80% strength. The black-and-white page was generated with AI for this example. / 在 Chrome 中以默认模型 80% 浓度显示的实际画面。黑白原稿为此示例由 AI 生成。
 [白黒原稿 / Original page (PNG)](docs/flower-shop-page.png) · [Sanaで着色 / Colored with Sana](docs/flower-shop-sana-80.jpg) · [白黒のまま動かす / Animation without color (GIF)](docs/animation-original.gif)
 
-### 葛飾北斎『北斎漫画』 / Katsushika Hokusai, *Hokusai Manga*
+### 葛飾北斎『北斎漫画』 / Katsushika Hokusai, *Hokusai Manga* / 葛饰北斋《北斋漫画》
 
 ![葛飾北斎の描いた旅人と馬。左は着色オフ、右は標準モデルの着色を45%重ねた画面 / A traveler and a horse by Hokusai. Left: color off. Right: the default model at 45% strength](docs/hokusai-comparison.jpg)
 
-原画像はメトロポリタン美術館のオープンアクセス資料です。 / The source image is from The Metropolitan Museum of Art Open Access (CC0, Rogers Fund, 1931, JIB81.1).
+原画像はメトロポリタン美術館のオープンアクセス資料です。 / The source image is from The Metropolitan Museum of Art Open Access (CC0, Rogers Fund, 1931, JIB81.1). / 原图来自大都会艺术博物馆开放获取资料（CC0）。
 [作品と原画像 / Artwork](https://www.metmuseum.org/art/collection/search/57679) · [利用条件 / Terms](https://www.metmuseum.org/about-the-met/policies-and-documents/open-access)
 
-## ライセンス / License
+## ライセンス / License / 许可
 
-ComiColorMateの自作コードはMITライセンスです。モデルと外部ライブラリには各配布元の条件が適用されます。 / ComiColorMate's own code is under the MIT License. Models and third-party libraries follow their own terms.
+ComiColorMateの自作コードはMITライセンスです。モデルと外部ライブラリには各配布元の条件が適用されます。 / ComiColorMate's own code is under the MIT License. Models and third-party libraries follow their own terms. / ComiColorMate 自身的代码采用 MIT 许可。模型和第三方库遵循各自的条款。
 [MITライセンス / MIT License](LICENSE) · [Sanaモデルの表記 / Sana model notice](tools/sana-NOTICE.txt)

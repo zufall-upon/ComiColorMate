@@ -1,0 +1,529 @@
+//! The words the app shows: Japanese, English and Simplified Chinese.
+//!
+//! Every shown text is keyed by its Japanese wording. A key may carry a
+//! context, "ctx|text", when one Japanese word has two English meanings.
+//! A key "日本語 / English" without its own row shows the side that fits,
+//! with the Chinese looked up by its Japanese side. Log lines stay Japanese.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::OnceLock;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lang {
+    Ja,
+    En,
+    Zh,
+}
+
+static CURRENT: AtomicU8 = AtomicU8::new(0);
+
+/// Setting values for the language, in menu order ("" = follow Windows).
+pub const SETTINGS: [&str; 4] = ["", "ja", "en", "zh"];
+/// Each language in its own words.
+pub const NATIVE: [&str; 3] = ["日本語", "English", "简体中文"];
+
+pub fn lang() -> Lang {
+    match CURRENT.load(Ordering::Relaxed) {
+        1 => Lang::En,
+        2 => Lang::Zh,
+        _ => Lang::Ja,
+    }
+}
+
+pub fn set(lang: Lang) {
+    CURRENT.store(lang as u8, Ordering::Relaxed);
+}
+
+/// The saved choice ("ja", "en", "zh"), or Windows' display language.
+pub fn choose(setting: Option<&str>) -> Lang {
+    match setting.unwrap_or("") {
+        "ja" => Lang::Ja,
+        "en" => Lang::En,
+        "zh" => Lang::Zh,
+        _ => detect(),
+    }
+}
+
+#[cfg(windows)]
+pub fn detect() -> Lang {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetUserDefaultUILanguage() -> u16;
+    }
+    match unsafe { GetUserDefaultUILanguage() } & 0x3ff {
+        0x11 => Lang::Ja,
+        0x04 => Lang::Zh,
+        _ => Lang::En,
+    }
+}
+
+#[cfg(not(windows))]
+pub fn detect() -> Lang {
+    Lang::Ja
+}
+
+fn table() -> &'static HashMap<&'static str, (&'static str, &'static str)> {
+    static MAP: OnceLock<HashMap<&'static str, (&'static str, &'static str)>> = OnceLock::new();
+    MAP.get_or_init(|| TABLE.iter().map(|(ja, en, zh)| (*ja, (*en, *zh))).collect())
+}
+
+fn plain(key: &'static str) -> &'static str {
+    key.split_once('|').map_or(key, |(_, text)| text)
+}
+
+/// `key` in the current language.
+pub fn tr(key: &'static str) -> &'static str {
+    in_lang(lang(), key)
+}
+
+pub fn in_lang(lang: Lang, key: &'static str) -> &'static str {
+    if let Some((en, zh)) = table().get(key) {
+        return match lang {
+            Lang::Ja => plain(key),
+            Lang::En => en,
+            Lang::Zh => zh,
+        };
+    }
+    if let Some((ja, en)) = key.split_once(" / ") {
+        return match lang {
+            Lang::Ja => ja,
+            Lang::En => en,
+            Lang::Zh => table().get(ja).map_or(en, |(_, zh)| zh),
+        };
+    }
+    plain(key)
+}
+
+/// A text that is not a literal (a device or Sana option name), looked up
+/// the same way, or shown as it is.
+pub fn tr_str(key: &str) -> String {
+    let t = table();
+    if let Some((k, _)) = t.get_key_value(key) {
+        return in_lang(lang(), k).to_owned();
+    }
+    if let Some((ja, en)) = key.split_once(" / ") {
+        return match lang() {
+            Lang::Ja => ja,
+            Lang::En => en,
+            Lang::Zh => t.get(ja).map_or(en, |(_, zh)| zh),
+        }
+        .to_owned();
+    }
+    key.to_owned()
+}
+
+/// `key` with each "{}" replaced by the next argument.
+pub fn trf(key: &'static str, args: &[&dyn std::fmt::Display]) -> String {
+    let template = tr(key);
+    let mut out = String::with_capacity(template.len() + 16);
+    let mut args = args.iter();
+    let mut rest = template;
+    while let Some(at) = rest.find("{}") {
+        out.push_str(&rest[..at]);
+        if let Some(arg) = args.next() {
+            out.push_str(&arg.to_string());
+        }
+        rest = &rest[at + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Japanese key, English, Simplified Chinese.
+const TABLE: &[(&str, &str, &str)] = &[
+    // Tray
+    ("自動着色", "Auto color", "自动上色"),
+    ("アニメーション（軽量）", "Animation (light)", "动画（轻量）"),
+    ("アニメーション（高品質）", "Animation (high quality)", "动画（高质量）"),
+    ("アニメーション（軽量モデルなし）", "Animation (light models missing)", "动画（缺少轻量模型）"),
+    ("アニメーション（推論デバイスでGPUを選択）", "Animation (choose a GPU as the device)", "动画（请选择GPU推理设备）"),
+    ("アニメーション（GPUパック未導入）", "Animation (GPU pack not installed)", "动画（未安装GPU包）"),
+    ("設定…", "Settings…", "设置…"),
+    ("終了", "Exit", "退出"),
+    ("Windowsに合わせる", "Match Windows", "跟随Windows"),
+    ("クリック：設定", "Click: settings", "单击：设置"),
+    ("ComiColorMate（{} 専用）", "ComiColorMate ({} only)", "ComiColorMate（仅限 {}）"),
+    ("キャッシュ削除", "Clear cache", "清除缓存"),
+    (
+        "「{}」\n\nこの作品で記録した着色・アニメのキャッシュを削除しますか？\n旧版で作品情報がないアニメのキャッシュは「すべて」でのみ削除できます。",
+        "“{}”\n\nClear the coloring and animation caches for this title?\nOlder animations without title information can only be cleared with “All”.",
+        "“{}”\n\n要删除此作品的上色和动画缓存吗？\n旧版本中没有作品信息的动画缓存只能通过“全部”删除。",
+    ),
+    (
+        "すべての作品の着色・アニメのキャッシュを削除しますか？\n旧版で作品情報がないアニメのキャッシュも削除します。",
+        "Clear the coloring and animation caches for all titles?\nOlder animations without title information are cleared too.",
+        "要删除所有作品的上色和动画缓存吗？\n也会删除旧版本中没有作品信息的动画缓存。",
+    ),
+    (
+        "原稿、設定、表紙から記憶した配色、モデルは残ります。再表示すると再解析します。",
+        "Originals, settings, cover palettes and models are kept. Cleared pages are processed again when shown.",
+        "原稿、设置、从封面记住的配色和模型会保留。再次显示时会重新分析。",
+    ),
+    // Status and notices
+    ("待機中（リーダーを前面に）", "Waiting (bring a reader to the front)", "等待中（请将阅读器置于前台）"),
+    ("待機中（ページを確認中）", "Waiting (checking the page)", "等待中（正在检查页面）"),
+    ("待機中（白紙）", "Waiting (blank page)", "等待中（空白页）"),
+    ("着色・アニメーションは停止中", "Color and animation are off", "上色和动画已停止"),
+    ("一時停止中", "Paused", "已暂停"),
+    ("エラー：{}", "Error: {}", "错误：{}"),
+    ("画面取り込みエラーのため10秒休止", "Capture error, waiting 10 seconds", "截屏出错，暂停10秒"),
+    ("ページ処理中（{}）", "Processing ({})", "正在处理页面（{}）"),
+    ("原稿の色を表示中", "Showing the original colors", "正在显示原稿颜色"),
+    ("カラー原稿の配色を取り込み中", "Learning colors from a color page", "正在从彩色原稿学习配色"),
+    ("原稿の色でアニメーション", "Animating the original page", "以原稿颜色播放动画"),
+    ("着色表示中（キャッシュ）", "Colored (cache)", "已上色（缓存）"),
+    ("着色表示中（先読み）", "Colored (prefetched)", "已上色（预读）"),
+    ("着色表示中（{}・{}秒）", "Colored ({}, {} s)", "已上色（{}・{}秒）"),
+    ("アニメーション：{}", "Animation: {}", "动画：{}"),
+    ("着色：{}　アニメーション：{}", "Color: {}  Animation: {}", "上色：{}　动画：{}"),
+    ("オン", "on", "开"),
+    ("オフ", "off", "关"),
+    ("オン（軽量）", "on (light)", "开（轻量）"),
+    ("オン（高品質）", "on (high quality)", "开（高质量）"),
+    ("いま: 着色{}・アニメ{}", "Now: color {}, animation {}", "当前：上色{}・动画{}"),
+    ("・この作品は例外あり", " (this title has exceptions)", "・此作品有例外"),
+    (
+        "NeeViewや対応ブラウザを前面にすると、作品ごとの設定で着色やアニメーションを表示します。",
+        "Bring NeeView or a supported browser to the front to color and animate it with each book's settings.",
+        "将NeeView或支持的浏览器置于前台，即可按作品设置显示上色和动画。",
+    ),
+    ("NeeView登録を開けませんでした: {}", "Could not start the NeeView registration: {}", "无法打开NeeView注册：{}"),
+    ("削除しました：{}", "Removed: {}", "已删除：{}"),
+    ("{}（ComiColorMateを終了してからフォルダーを消してください）", "{} (exit ComiColorMate, then delete the folder)", "{}（请退出ComiColorMate后再删除文件夹）"),
+    ("導入完了。アニメは高品質（GPU）に切り替わりました。", "Installed. Animation now uses high quality (GPU).", "安装完成。动画已切换为高质量（GPU）。"),
+    (
+        "導入完了。設定の「動き」タブで方式を「自動」か「高品質（GPU）」にすると使えます。",
+        "Installed. Choose Auto or High quality (GPU) as the method on the Motion tab in Settings.",
+        "安装完成。在设置的“动画”页将方式设为“自动”或“高质量（GPU）”即可使用。",
+    ),
+    ("導入完了。設定の「着色」タブのモデルで選べます。", "Installed. Choose it as the model on the Coloring tab in Settings.", "安装完成。可在设置的“上色”页的模型中选择。"),
+    (
+        "導入できませんでした。空き容量と通信を確認して再度お試しください。（ComiColorMate-data/model-install.log）",
+        "Installation failed. Check free space and the connection, then try again. (ComiColorMate-data/model-install.log)",
+        "安装失败。请检查剩余空间和网络后重试。（ComiColorMate-data/model-install.log）",
+    ),
+    ("取得・展開中：{}。完了するとお知らせします。", "Downloading: {}. You will be notified when it is done.", "正在下载并解压：{}。完成后会通知您。"),
+    ("導入（{}）：{}", "Install ({}): {}", "安装（{}）：{}"),
+    ("すべての保存データを消しています…", "Clearing all saved data…", "正在删除所有保存数据…"),
+    ("この作品の保存データを消しています…", "Clearing this title's saved data…", "正在删除此作品的保存数据…"),
+    ("キャッシュを削除中", "Clearing cache", "正在删除缓存"),
+    ("処理が中断されました。", "The task was interrupted.", "处理已中断。"),
+    ("着色・アニメのキャッシュを削除しました。", "Cache cleared.", "已删除上色和动画缓存。"),
+    (
+        "削除しました。空き領域は再利用されます。\n容量の回収を完了できませんでした。{}",
+        "Cache cleared. The free space will be reused.\nCould not finish reclaiming space. {}",
+        "已删除。空闲空间会被重新利用。\n未能完成空间回收。{}",
+    ),
+    ("キャッシュを削除できませんでした。\n{}", "Could not clear the cache.\n{}", "无法删除缓存。\n{}"),
+    ("消しました。", "Cleared.", "已删除。"),
+    ("消しました（容量の回収はできませんでした: {}）。", "Cleared (could not reclaim the space: {}).", "已删除（未能回收空间：{}）。"),
+    ("消せませんでした: {}", "Could not clear: {}", "无法删除：{}"),
+    ("キャッシュ処理中です。", "The cache is busy.", "缓存处理中。"),
+    ("{}秒", "{} s", "{}秒"),
+    ("ComiColorMate はすでに起動しています。タスクトレイから操作できます。", "ComiColorMate is already running. Use its icon in the notification area.", "ComiColorMate 已在运行。可从任务栏通知区域操作。"),
+    ("exeの隣に書き込める場所が必要です。\n{}: {}", "A writable folder next to the exe is required.\n{}: {}", "exe旁边需要可写入的文件夹。\n{}：{}"),
+    // Packs and downloads
+    ("アニメモデル", "Animation model", "动画模型"),
+    ("Sana着色モデル", "Sana coloring model", "Sana上色模型"),
+    ("高品質アニメ GPUパック", "High-quality animation GPU pack", "高质量动画GPU包"),
+    ("削除できませんでした: {}", "Could not delete: {}", "无法删除：{}"),
+    ("展開先のフォルダーを確認してください", "Check the folder the app was unpacked to", "请检查解压目标文件夹"),
+    ("導入ファイルがありません。ポータブルZIPをフォルダーごと展開してください", "Installer files are missing. Unpack the whole portable ZIP.", "缺少安装文件。请将便携版ZIP整体解压。"),
+    ("Windowsの場所を取得できません", "Cannot find the Windows folder", "无法获取Windows文件夹位置"),
+    ("準備中…", "Preparing…", "准备中…"),
+    ("取得済みのファイルを確認中…", "Checking downloaded files…", "正在检查已下载的文件…"),
+    ("ダウンロード中", "Downloading", "正在下载"),
+    ("展開・確認中", "Unpacking and checking", "正在解压并校验"),
+    ("・確認中", " · checking", "・校验中"),
+    ("仕上げ中…", "Finishing…", "收尾中…"),
+    ("・{} MB/s", " · {} MB/s", "・{} MB/s"),
+    ("・残り約{}", " · about {} left", "・剩余约{}"),
+    ("{}分", "{} min", "{}分钟"),
+    ("（{}%）", " ({}%)", "（{}%）"),
+    ("{}時間{}分", "{} h {} min", "{}小时{}分钟"),
+    // Errors shown on the status line
+    ("ウィンドウから空の画像が返りました", "The window returned an empty image", "窗口返回了空图像"),
+    ("着色画像と表示範囲のサイズが一致しません", "The colored image does not match the display area", "上色图像与显示区域尺寸不一致"),
+    ("対象画面が変わりました", "The target window changed", "目标窗口已变化"),
+    ("高品質アニメのGPUパックが見つかりません（設定→セットアップで導入）", "The high-quality animation GPU pack was not found (install it in Settings → Setup)", "未找到高质量动画GPU包（请在设置→安装中安装）"),
+    ("同梱のアニメーションスクリプトがありません: {}", "The bundled animation script is missing: {}", "缺少附带的动画脚本：{}"),
+    ("アニメ解析が終了しました。Qwen.log を確認してください", "Animation analysis stopped. See Qwen.log", "动画分析已结束。请查看 Qwen.log"),
+    ("アニメ解析の応答がタイムアウトしました", "Animation analysis timed out", "动画分析响应超时"),
+    ("アニメ解析の文字応答が不正です: {}", "Invalid text reply from animation analysis: {}", "动画分析的文本响应无效：{}"),
+    ("アニメ解析の応答または領域が不正です", "Invalid reply or region from animation analysis", "动画分析的响应或区域无效"),
+    ("アニメ解析のシーン応答が不正です", "Invalid scene reply from animation analysis", "动画分析的场景响应无效"),
+    ("アニメ解析のページ応答が不正です: {}", "Invalid page reply from animation analysis: {}", "动画分析的页面响应无效：{}"),
+    ("アニメ解析の起動応答が不正です", "Invalid startup reply from animation analysis", "动画分析的启动响应无效"),
+    ("SQLiteを開けません", "Cannot open SQLite", "无法打开SQLite"),
+    ("動きの保存に失敗しました。再表示時に保存を再試行します：{}", "Could not save the motion. It is retried when the page is shown again: {}", "动画保存失败。再次显示时会重试：{}"),
+    ("軽量アニメのモデルがありません。ZIPの motion-lite フォルダーをexeの隣に置いてください: {}", "The light animation models are missing. Put the ZIP's motion-lite folder next to the exe: {}", "缺少轻量动画模型。请将ZIP中的 motion-lite 文件夹放在exe旁边：{}"),
+    ("軽量アニメの応答がありません", "No reply from light animation", "轻量动画没有响应"),
+    ("同梱リソース {} が見つかりません", "Bundled resource {} not found", "找不到附带资源 {}"),
+    ("同梱リソース {} を読み出せません", "Cannot read bundled resource {}", "无法读取附带资源 {}"),
+    ("着色モデルが組み込まれていません。ソース版は tools/models.ps1 を実行して再ビルドしてください。", "The coloring model is not built in. For the source version, run tools/models.ps1 and rebuild.", "未内置上色模型。源码版请运行 tools/models.ps1 后重新构建。"),
+    ("{} を準備できません: {}", "Cannot prepare {}: {}", "无法准备 {}：{}"),
+    ("画面取得スレッドが終了しました", "The capture thread ended", "截屏线程已结束"),
+    ("対象ウィンドウはキャプチャを禁止しています", "The target window does not allow capture", "目标窗口禁止截屏"),
+    ("画面取得用メモリを確保できません", "Cannot allocate memory for capture", "无法分配截屏内存"),
+    ("このウィンドウから画像を取得できません", "Cannot capture this window", "无法从此窗口获取图像"),
+    ("対象ウィンドウのキャプチャが許可されていません", "Capture of the target window is not allowed", "不允许截取目标窗口"),
+    ("原画のアニメ表示範囲を解除できません", "Cannot release the animation area of the original", "无法解除原稿的动画显示区域"),
+    ("配色取り込み枠の形状を設定できません", "Cannot set the shape of the color-learning frame", "无法设置配色学习框的形状"),
+    ("配色取り込み枠を解除できません", "Cannot remove the color-learning frame", "无法解除配色学习框"),
+    ("アニメーションの表示領域を作成できません", "Cannot create the animation area", "无法创建动画显示区域"),
+    ("アニメーションの表示領域を結合できません", "Cannot combine the animation area", "无法合并动画显示区域"),
+    ("アニメーションの表示領域を変更できません", "Cannot change the animation area", "无法更改动画显示区域"),
+    ("ONNX Runtime を読み込めません: {}", "Cannot load ONNX Runtime: {}", "无法加载 ONNX Runtime：{}"),
+    ("ONNX Runtime 1.22 以降が必要です", "ONNX Runtime 1.22 or later is required", "需要 ONNX Runtime 1.22 或更高版本"),
+    ("推論セッションが未準備です", "The inference session is not ready", "推理会话尚未就绪"),
+    ("表紙参照に未対応のモデルです", "This model does not use a cover reference", "此模型不支持封面参考"),
+    ("INT8モデルが無効な色を返しました", "The INT8 model returned invalid colors", "INT8模型返回了无效颜色"),
+    ("V6モデルが無効な色を返しました", "The V6 model returned invalid colors", "V6模型返回了无效颜色"),
+    ("作品が分からないので、この作品だけの設定は保存できません", "The title is unknown, so settings for this title cannot be saved", "无法识别作品，因此无法保存此作品的设置"),
+    // Models and devices
+    ("ColorUNet-Manga-61M（FP16・表紙参照）", "ColorUNet-Manga-61M (FP16, cover reference)", "ColorUNet-Manga-61M（FP16・封面参考）"),
+    ("Manga Light Colorizer V6（非商用）", "Manga Light Colorizer V6 (non-commercial)", "Manga Light Colorizer V6（非商用）"),
+    ("自動（780M → CPU）", "Auto (780M → CPU)", "自动（780M → CPU）"),
+    // Settings window
+    ("ComiColorMate の設定", "ComiColorMate settings", "ComiColorMate 设置"),
+    ("この作品", "This title", "此作品"),
+    ("動き", "Motion", "动画"),
+    ("着色", "Coloring", "上色"),
+    ("セットアップ", "Setup", "安装"),
+    ("保存データ", "Saved data", "保存数据"),
+    ("顔のしきい値", "Face threshold", "脸部阈值"),
+    ("体に重なる顔", "Face on a body", "与身体重叠的脸"),
+    ("体の枠の中にある顔は、この値まで低くても顔とみなす", "A face inside a body box counts as a face down to this value", "身体框内的脸，分数低至此值也算作脸"),
+    ("体のしきい値", "Body threshold", "身体阈值"),
+    ("頭の範囲（上へ）", "Head area (upward)", "头部范围（向上）"),
+    ("自動の基準", "Auto threshold", "自动阈值"),
+    ("「自動」で動かす人物の確からしさ。下げるほど多く動く", "How sure a person must be to move in \"Auto\". Lower moves more", "“自动”时让人物动起来所需的置信度。越低动得越多"),
+    ("この作品では着色しない", "Don't color this title", "此作品不上色"),
+    ("この作品ではアニメしない", "Don't animate this title", "此作品不播放动画"),
+    ("この作品だけの設定を使う（動きタブの内容）", "Use separate settings for this title (Motion tab)", "此作品使用单独设置（动画页的内容）"),
+    ("オフのときは、全体の設定を使います。", "When off, the common settings are used.", "关闭时使用通用设置。"),
+    ("この作品の設定を全体の既定にする", "Make this title's settings the default", "将此作品的设置设为通用默认"),
+    ("作品ごとの設定がある作品", "Titles with their own settings", "有单独设置的作品"),
+    ("選んだ作品の設定を削除", "Delete the selected settings", "删除所选作品的设置"),
+    ("方式", "Method", "方式"),
+    ("頻度", "Frequency", "频率"),
+    ("大きさ", "Size", "幅度"),
+    ("スピード", "Speed", "速度"),
+    ("表情", "Expressions", "表情"),
+    ("擬音", "Sound effects", "拟声词"),
+    ("自動: 確かに人物と分かるコマだけ動かす", "Auto: moves only panels with a clearly detected person", "自动：只让确定有人物的分格动起来"),
+    ("ログを開く", "Open log", "打开日志"),
+    ("保存から表示したか、新しく作ったか（とその理由）が「着色:」「動き:」の行に出ます。", "Lines starting with 着色: (color) and 動き: (motion) say whether a page came from the saved data or was made anew, and why.", "以「着色:」「動き:」开头的行显示页面是从保存数据显示还是重新生成，以及原因。"),
+    ("検出の調整（▲が既定）", "Detection tuning (▲ = default)", "检测调整（▲为默认）"),
+    ("検出の調整を既定に戻す", "Reset detection tuning", "将检测调整恢复默认"),
+    ("モデル", "Model", "模型"),
+    ("着色の濃さ", "Color strength", "上色浓度"),
+    ("推論デバイス", "Device", "推理设备"),
+    ("ブラウザでも着色・アニメーション", "Color and animate in browsers too", "在浏览器中也上色和播放动画"),
+    ("直前のウィンドウのアプリを対象にする", "Target the app of the previous window", "以上一个窗口的应用为对象"),
+    ("Sana Manga Coloring の設定", "Sana Manga Coloring options", "Sana Manga Coloring 设置"),
+    ("NeeView にページ送りとメニューを登録します。", "Registers page turning and a menu in NeeView.", "在NeeView中注册翻页和菜单。"),
+    ("NeeViewに登録…", "Register…", "注册…"),
+    ("ダウンロードはこの画面を閉じても続きます。", "Downloads continue after this window is closed.", "关闭此窗口后下载仍会继续。"),
+    ("表示言語", "Language", "显示语言"),
+    ("この作品の保存データを消す", "Clear this title's saved data", "删除此作品的保存数据"),
+    ("すべての保存データを消す", "Clear all saved data", "删除所有保存数据"),
+    ("本当にすべて消す", "Yes, clear all", "确定全部删除"),
+    ("やめる", "Cancel", "取消"),
+    ("着色と動きの結果を消します。設定は残ります。", "Clears coloring and motion results. Settings are kept.", "删除上色和动画结果。设置会保留。"),
+    (
+        "すべての作品の着色と動きの結果を消します。よければ「本当にすべて消す」を押してください。",
+        "This clears the coloring and motion results of every title. Press “Yes, clear all” to continue.",
+        "将删除所有作品的上色和动画结果。确认请按“确定全部删除”。",
+    ),
+    ("{}倍", "{}×", "{}倍"),
+    ("作品: {}", "Title: {}", "作品：{}"),
+    ("作品: （本を開くとここに表示されます）", "Title: (shown here when a book is open)", "作品：（打开书后显示在这里）"),
+    ("高品質（GPU）", "High quality (GPU)", "高质量（GPU）"),
+    ("高品質（GPU・未導入）", "High quality (GPU, not installed)", "高质量（GPU・未安装）"),
+    ("自動（いまは軽量）", "Auto (now light)", "自动（当前轻量）"),
+    ("自動（いまは高品質）", "Auto (now high quality)", "自动（当前高质量）"),
+    ("軽量（CPU・同梱）", "Light (CPU, built in)", "轻量（CPU・内置）"),
+    ("大きさ {}", "Size {}", "幅度 {}"),
+    ("mode|小", "small", "小"),
+    ("mode|普", "normal", "中"),
+    ("mode|大", "large", "大"),
+    ("mode|自動", "Auto", "自动"),
+    ("mode|オン", "On", "开"),
+    ("mode|オフ", "Off", "关"),
+    ("{}（未導入）", "{} (not installed)", "{}（未安装）"),
+    ("軽量アニメ（同梱）: 使えます", "Light animation (built in): ready", "轻量动画（内置）：可用"),
+    (
+        "軽量アニメ（同梱）: モデルが見つかりません。ZIPの motion-lite フォルダーを exe の隣に置いてください。",
+        "Light animation (built in): models not found. Put the ZIP's motion-lite folder next to the exe.",
+        "轻量动画（内置）：找不到模型。请将ZIP中的 motion-lite 文件夹放在exe旁边。",
+    ),
+    ("{}（{}）: 導入中…", "{} ({}): installing…", "{}（{}）：安装中…"),
+    ("導入中…", "Installing…", "安装中…"),
+    ("{}（{}）: 導入済み", "{} ({}): installed", "{}（{}）：已安装"),
+    ("削除", "Delete", "删除"),
+    ("{}（{}）: 未導入", "{} ({}): not installed", "{}（{}）：未安装"),
+    ("ダウンロード", "Download", "下载"),
+    ("保存データ: {}", "Saved data: {}", "保存数据：{}"),
+    ("「{}」の作品ごとの設定を削除しますか？", "Delete the separate settings for “{}”?", "要删除“{}”的单独设置吗？"),
+    (
+        "高品質アニメのGPUパック（約1.12 GB）を削除しますか？\n軽量アニメはそのまま使えます。",
+        "Delete the high-quality animation GPU pack (about 1.12 GB)?\nLight animation keeps working.",
+        "要删除高质量动画GPU包（约1.12 GB）吗？\n轻量动画仍可使用。",
+    ),
+    ("Sana着色モデル（約2.7 GB）を削除しますか？", "Delete the Sana coloring model (about 2.7 GB)?", "要删除Sana上色模型（约2.7 GB）吗？"),
+    ("1回だけ", "Once", "仅一次"),
+    ("freq|控えめ", "Low", "较少"),
+    ("freq|ふつう", "Normal", "普通"),
+    ("freq|多め", "High", "较多"),
+    ("freq|たくさん", "Very high", "很多"),
+    ("freq|常に", "Always", "始终"),
+    ("size|控えめ", "Small", "小"),
+    ("size|ふつう", "Normal", "普通"),
+    ("size|大きめ", "Large", "大"),
+    // head_slide / shaft_bob / hip_bob_aggressive
+    ("頭が手元の物に沿って前後にすべる", "The head slides back and forth along a held object", "头部沿手中的物体前后滑动"),
+    ("棒状の物に沿って下半身が動く", "The lower body moves along a stick-like shape", "下半身沿棒状物移动"),
+    ("腰が大きめに上下に揺れる", "The hips bob up and down more strongly", "腰部较大幅度地上下摇动"),
+    (
+        "自動: 確かに人物と分かるコマだけ。オン: いつも。オフ: 使わない。",
+        "Auto: only panels with a clearly detected person. On: always. Off: never.",
+        "自动：仅限确定有人物的分格。开：始终。关：不使用。",
+    ),
+    ("動く幅。小=60%、普=100%、大=150%", "How far it moves. Small 60%, normal 100%, large 150%", "动作幅度。小=60%、中=100%、大=150%"),
+    // Sana options (the field lists carry "日本語 / English")
+    ("雰囲気", "Mood", "氛围"),
+    ("おまかせ", "Auto", "自动"),
+    ("穏やか", "Calm", "平静"),
+    ("緊張", "Tense", "紧张"),
+    ("ホラー", "Horror", "恐怖"),
+    ("悲しみ", "Sad", "悲伤"),
+    ("アクション", "Action", "动作"),
+    ("コミカル", "Comical", "滑稽"),
+    ("ロマンチック", "Romantic", "浪漫"),
+    ("懐かしい", "Nostalgic", "怀旧"),
+    ("神秘的", "Mysterious", "神秘"),
+    ("明るい", "Bright", "明快"),
+    ("物憂い", "Melancholic", "忧郁"),
+    ("ドラマチック", "Dramatic", "戏剧性"),
+    ("時間帯", "Time of day", "时间段"),
+    ("朝", "Morning", "早晨"),
+    ("夜明け", "Dawn", "黎明"),
+    ("昼", "Day", "白天"),
+    ("夕方", "Evening", "傍晚"),
+    ("夜", "Night", "夜晚"),
+    ("光", "Light", "光线"),
+    ("柔らかな光", "Soft light", "柔和的光"),
+    ("暖かな金色", "Warm gold", "温暖的金色"),
+    ("中立", "Neutral", "中性"),
+    ("強いコントラスト", "High contrast", "强对比"),
+    ("灰青色", "Gray blue", "灰蓝色"),
+    ("金橙色", "Golden orange", "金橙色"),
+    ("黄橙色", "Yellow orange", "黄橙色"),
+    ("涼しい青", "Cool blue", "清凉的蓝"),
+    ("銀色", "Silver", "银色"),
+    ("淡く硬い光", "Pale hard light", "淡而硬的光"),
+    ("マゼンタとシアン", "Magenta and cyan", "品红与青色"),
+    ("彩度", "Saturation", "饱和度"),
+    ("控えめ", "Muted", "柔和"),
+    ("標準", "Standard", "标准"),
+    ("鮮やか", "Vivid", "鲜艳"),
+    ("配色", "Palette", "配色"),
+    ("青灰とくすんだ赤", "Blue gray and dull red", "蓝灰与暗红"),
+    ("琥珀と茶", "Amber and brown", "琥珀与棕"),
+    ("パステルピンクと青", "Pastel pink and blue", "粉彩粉与蓝"),
+    ("淡いピンクと水色", "Pale pink and light blue", "淡粉与浅蓝"),
+    ("深い青緑と橙", "Deep teal and orange", "深青绿与橙"),
+    ("緑と土色", "Green and earth", "绿与土色"),
+    ("緑と茶", "Green and brown", "绿与棕"),
+    ("紫と夜の青", "Purple and night blue", "紫与夜蓝"),
+    ("紫と濃紺", "Purple and navy", "紫与藏青"),
+    ("明るい原色", "Bright primaries", "明亮的原色"),
+    ("鮮やかな赤・青・黄", "Vivid red, blue, yellow", "鲜艳的红・蓝・黄"),
+    ("セピアとクリーム", "Sepia and cream", "棕褐与奶油色"),
+    ("焦茶とクリーム", "Dark brown and cream", "深棕与奶油色"),
+    ("深紅と黒", "Crimson and black", "深红与黑"),
+    ("赤と黒", "Red and black", "红与黑"),
+    ("春の緑と空色", "Spring green and sky blue", "春绿与天蓝"),
+    ("淡い緑と水色", "Pale green and light blue", "淡绿与浅蓝"),
+    // GIF
+    ("読んでいるページをGIFに保存（6秒・着色と動きごと）", "Save the page on screen as a GIF (6 s, with colors and motion)", "将正在阅读的页面保存为 GIF（6 秒，含上色和动画）"),
+    ("GIFに保存", "Save GIF", "保存 GIF"),
+    ("保存先を開く", "Open folder", "打开保存位置"),
+    ("読んでいる画面が見つかりません。漫画を手前に表示してから押してください。", "No reading window found. Bring the manga to the front, then press again.", "找不到正在阅读的画面。请把漫画放到前台后再按。"),
+    ("録画中… {}/{}秒", "Recording… {}/{} s", "录制中… {}/{} 秒"),
+    ("GIFを作成中…", "Making the GIF…", "正在生成 GIF…"),
+    ("保存しました: {}", "Saved: {}", "已保存：{}"),
+    ("GIFを保存できませんでした: {}", "Could not save the GIF: {}", "无法保存 GIF：{}"),
+    ("録画中に絵の変化がありませんでした。動きが見えるページで試してください。", "Nothing moved while recording. Try a page where motion is visible.", "录制期间画面没有变化。请在能看到动画的页面上再试。"),
+    ("録画する範囲が小さすぎます。", "The area to record is too small.", "录制范围太小。"),
+    ("録画中に表示が変わったため、中断しました。", "Stopped because the view changed while recording.", "录制期间画面发生变化，已中断。"),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn holes(s: &str) -> usize {
+        s.matches("{}").count()
+    }
+
+    #[test]
+    fn every_row_keeps_its_placeholders() {
+        let mut seen = std::collections::HashSet::new();
+        for (ja, en, zh) in TABLE {
+            assert!(seen.insert(*ja), "duplicate key {ja}");
+            assert_eq!(holes(plain(ja)), holes(en), "{ja}");
+            assert_eq!(holes(plain(ja)), holes(zh), "{ja}");
+        }
+    }
+
+    /// Every tr("…") and trf("…") in the sources has its row, or is a
+    /// "日本語 / English" pair whose Japanese side has a Chinese row.
+    #[test]
+    fn every_shown_text_has_its_translations() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut missing = Vec::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|e| e != "rs") || path.ends_with("i18n.rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            for call in ["tr(\"", "trf(\""] {
+                for (at, _) in text.match_indices(call) {
+                    let rest = &text[at + call.len()..];
+                    let mut key = String::new();
+                    let mut chars = rest.chars();
+                    while let Some(c) = chars.next() {
+                        match c {
+                            '"' => break,
+                            '\\' => match chars.next() {
+                                Some('n') => key.push('\n'),
+                                Some(other) => key.push(other),
+                                None => break,
+                            },
+                            c => key.push(c),
+                        }
+                    }
+                    let found = table().contains_key(key.as_str())
+                        || key.split_once(" / ").is_some_and(|(ja, _)| table().contains_key(ja));
+                    if !found {
+                        missing.push(format!("{}: {key}", path.display()));
+                    }
+                }
+            }
+        }
+        assert!(missing.is_empty(), "missing translations:\n{}", missing.join("\n"));
+    }
+
+    #[test]
+    fn picks_by_language_and_fills_placeholders() {
+        assert_eq!(in_lang(Lang::En, "オン"), "on");
+        assert_eq!(in_lang(Lang::Ja, "freq|控えめ"), "控えめ");
+        assert_eq!(in_lang(Lang::Zh, "穏やか / Calm"), "平静");
+        assert_eq!(in_lang(Lang::En, "穏やか / Calm"), "Calm");
+        assert_eq!(trf("エラー：{}", &[&"x"]), "エラー：x");
+    }
+}

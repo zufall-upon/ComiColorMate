@@ -1,6 +1,8 @@
-# Install only the verified motion payload from the standalone Windows release.
+# Install only the verified motion models from the standalone Windows release.
+# Since v0.4.0 the app runs them itself; the release's Python runtime and
+# scripts are not extracted.
 [CmdletBinding()]
-param([string]$AppDirectory, [string]$ArchiveDirectory)
+param([string]$AppDirectory, [string]$ArchiveDirectory, [string]$ProgressFile)
 
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -13,6 +15,16 @@ $destination = Join-Path $dataDir 'qwen-motion'
 $release = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'motion-release.json') -Raw | ConvertFrom-Json
 $prefix = 'ComiColorMate-data/qwen-motion/'
 $manifestName = 'files.sha256'
+
+# The app reads this file to show the progress bar: the stage, and either the
+# file being downloaded (whose size it measures) or the bytes done so far.
+function Set-Progress([hashtable]$Fields) {
+    if (-not $ProgressFile) { return }
+    try {
+        $text = ($Fields.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join "`n"
+        [IO.File]::WriteAllText($ProgressFile, $text)
+    } catch { }
+}
 
 function Get-Digest([string]$Path) {
     $stream = [IO.File]::OpenRead($Path)
@@ -36,10 +48,15 @@ function Read-Manifest([string]$Path) {
     }
 }
 
+# The models, their licenses and the pack marker; not runtime/ or *.py.
+function Test-Model([string]$Name) {
+    -not ($Name.StartsWith('runtime/') -or $Name.EndsWith('.py'))
+}
+
 function Confirm-Installed {
     $manifest = Join-Path $destination $manifestName
     if (-not [IO.File]::Exists($manifest) -or (Get-Digest $manifest) -ne $release.manifest_sha256) { return $false }
-    foreach ($entry in (Read-Manifest $manifest)) {
+    foreach ($entry in (Read-Manifest $manifest | Where-Object { Test-Model $_.Name })) {
         $file = Join-Path $destination $entry.Name
         if (-not [IO.File]::Exists($file) -or (Get-Digest $file) -ne $entry.Digest) { return $false }
     }
@@ -56,6 +73,7 @@ try {
         $zip = Join-Path $stage $release.name
         $url = "https://github.com/zufall-upon/ComiColorMate/releases/download/$($release.tag)/$($release.name)"
         Write-Host "Downloading $($release.name) ..."
+        Set-Progress @{ stage = 'download'; file = $zip; base = 0; total = [int64]$release.zip_bytes }
         if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
             & curl.exe --fail --location --silent --show-error --retry 3 --output $zip $url
             if ($LASTEXITCODE) { throw 'Motion pack download failed' }
@@ -70,14 +88,24 @@ try {
         if (-not $manifestEntry -or $manifestEntry.Length -gt 1048576) { throw 'Missing motion manifest' }
         $manifest = Join-Path $payload $manifestName
         [IO.Compression.ZipFileExtensions]::ExtractToFile($manifestEntry, $manifest)
-        foreach ($entry in (Read-Manifest $manifest)) {
+        $entries = @(Read-Manifest $manifest | Where-Object { Test-Model $_.Name })
+        $total = [int64]0
+        foreach ($entry in $entries) {
+            $item = $archive.GetEntry($prefix + $entry.Name)
+            if ($item) { $total += $item.Length }
+        }
+        $done = [int64]0
+        foreach ($entry in $entries) {
+            Set-Progress @{ stage = 'extract'; done = $done; total = $total }
             $item = $archive.GetEntry($prefix + $entry.Name)
             if (-not $item) { throw "Missing file: $($entry.Name)" }
             $target = Join-Path $payload $entry.Name
             [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
             [IO.Compression.ZipFileExtensions]::ExtractToFile($item, $target)
             if ((Get-Digest $target) -ne $entry.Digest) { throw "SHA-256 mismatch: $($entry.Name)" }
+            $done += $item.Length
         }
+        Set-Progress @{ stage = 'finish' }
     } finally { $archive.Dispose() }
     $backup = $null
     if ([IO.Directory]::Exists($destination)) {

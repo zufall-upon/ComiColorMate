@@ -1,0 +1,1271 @@
+//! The small settings window: modeless, topmost, out of the taskbar. Coloring
+//! and motion keep running while it is open, and every change applies at
+//! once. The window only shows a `View` the app hands it and queues `Change`s
+//! that the app's loop takes on its next poll.
+use crate::i18n::{tr, trf};
+use crate::settings::{Mode, MotionProfile, FREQUENCIES, SPEEDS};
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::Mutex;
+
+type Handle = isize;
+type Bool = i32;
+type Lresult = isize;
+type WndProc = unsafe extern "system" fn(Handle, u32, usize, isize) -> Lresult;
+
+#[repr(C)]
+struct WinClass {
+    style: u32,
+    proc_: Option<WndProc>,
+    class_extra: i32,
+    window_extra: i32,
+    instance: Handle,
+    icon: Handle,
+    cursor: Handle,
+    brush: Handle,
+    menu: *const u16,
+    name: *const u16,
+}
+#[repr(C)]
+#[derive(Default)]
+struct Rect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+#[repr(C)]
+struct NmHdr {
+    from: Handle,
+    id: usize,
+    code: u32,
+}
+#[repr(C)]
+struct TcItem {
+    mask: u32,
+    state: u32,
+    state_mask: u32,
+    text: *const u16,
+    text_max: i32,
+    image: i32,
+    param: isize,
+}
+#[repr(C)]
+struct InitControls {
+    size: u32,
+    classes: u32,
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn RegisterClassW(class: *const WinClass) -> u16;
+    fn CreateWindowExW(
+        ex: u32,
+        class: *const u16,
+        name: *const u16,
+        style: u32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        parent: Handle,
+        menu: Handle,
+        instance: Handle,
+        param: *mut std::ffi::c_void,
+    ) -> Handle;
+    fn DefWindowProcW(hwnd: Handle, msg: u32, wp: usize, lp: isize) -> Lresult;
+    fn DestroyWindow(hwnd: Handle) -> Bool;
+    fn SendMessageW(hwnd: Handle, msg: u32, wp: usize, lp: isize) -> Lresult;
+    fn ShowWindow(hwnd: Handle, how: i32) -> Bool;
+    fn GetWindowLongW(hwnd: Handle, index: i32) -> i32;
+    fn SetWindowLongW(hwnd: Handle, index: i32, value: i32) -> i32;
+    fn EnableWindow(hwnd: Handle, enable: Bool) -> Bool;
+    fn SetWindowTextW(hwnd: Handle, text: *const u16) -> Bool;
+    fn SetWindowPos(hwnd: Handle, after: Handle, x: i32, y: i32, w: i32, h: i32, flags: u32) -> Bool;
+    fn SetForegroundWindow(hwnd: Handle) -> Bool;
+    fn GetDpiForSystem() -> u32;
+    fn GetSysColorBrush(index: i32) -> Handle;
+    fn LoadCursorW(instance: Handle, name: *const u16) -> Handle;
+    fn AdjustWindowRectEx(rect: *mut Rect, style: u32, menu: Bool, ex: u32) -> Bool;
+    fn SystemParametersInfoW(action: u32, param: u32, value: *mut std::ffi::c_void, ini: u32) -> Bool;
+    fn MessageBoxW(hwnd: Handle, text: *const u16, title: *const u16, flags: u32) -> i32;
+    fn IsWindowVisible(hwnd: Handle) -> Bool;
+    fn GetWindowRect(hwnd: Handle, rect: *mut Rect) -> Bool;
+    fn MonitorFromRect(rect: *const Rect, flags: u32) -> Handle;
+    fn GetMonitorInfoW(monitor: Handle, info: *mut MonitorInfo) -> Bool;
+    fn GetParent(hwnd: Handle) -> Handle;
+}
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetModuleHandleW(name: *const u16) -> Handle;
+}
+#[link(name = "gdi32")]
+unsafe extern "system" {
+    fn CreateFontW(
+        height: i32,
+        width: i32,
+        escapement: i32,
+        orientation: i32,
+        weight: i32,
+        italic: u32,
+        underline: u32,
+        strike: u32,
+        charset: u32,
+        precision: u32,
+        clip: u32,
+        quality: u32,
+        pitch: u32,
+        face: *const u16,
+    ) -> Handle;
+    fn SetBkMode(dc: Handle, mode: i32) -> i32;
+}
+#[link(name = "comctl32")]
+unsafe extern "system" {
+    fn InitCommonControlsEx(init: *const InitControls) -> Bool;
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(Some(0)).collect()
+}
+
+/// What the window shows. The app rebuilds it on every poll; the window
+/// redraws only what changed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct View {
+    /// The book in front, as its name, or None when no book is open.
+    pub book: Option<String>,
+    pub own: bool,
+    /// "この作品では着色しない／アニメしない".
+    pub skip_color: bool,
+    pub skip_motion: bool,
+    /// One line at the top: what is on now.
+    pub summary: String,
+    /// The motion engine in effect (the light analysis or the GPU pack).
+    pub engine_lite: bool,
+    /// Books with settings of their own: (profile key, name).
+    pub books: Vec<(String, String)>,
+    pub profile: MotionProfile,
+    pub lite_ready: bool,
+    pub gpu_ready: bool,
+    pub models: Vec<(String, bool)>,
+    pub model: usize,
+    pub strengths: Vec<u8>,
+    pub strength: usize,
+    pub devices: Vec<String>,
+    pub device: usize,
+    pub web: bool,
+    pub generic: bool,
+    pub sana_fields: Vec<(String, Vec<String>)>,
+    pub sana: [u8; 5],
+    pub sana_ready: bool,
+    pub sana_selected: bool,
+    /// "motion" or "sana" while a pack downloads.
+    pub installing: Option<crate::installer::Pack>,
+    /// The download's progress line and bar (per mille, None while it has no measure).
+    pub install_progress: Option<(String, Option<u16>)>,
+    pub cache_bytes: u64,
+    pub can_clear_book: bool,
+    /// A deletion is running.
+    pub cache_busy: bool,
+    /// What the last deletion did, shown under the buttons.
+    pub cache_message: String,
+    /// A GIF of the page is being recorded or made.
+    pub gif_busy: bool,
+    /// The recording's progress or result, shown under its buttons.
+    pub gif_message: String,
+    /// Where the window was last left (screen pixels, top left).
+    pub position: Option<(i32, i32)>,
+    /// Index in i18n::SETTINGS.
+    pub language: usize,
+}
+
+#[derive(Clone, Debug)]
+pub enum Change {
+    Own(bool),
+    BookColor(bool),
+    BookMotion(bool),
+    ToGlobal,
+    DeleteBook(String),
+    Profile(MotionProfile),
+    Model(usize),
+    Strength(usize),
+    Device(usize),
+    Web(bool),
+    /// Toggle following the previously active program.
+    Generic,
+    Sana(usize, u8),
+    Install(crate::installer::Pack),
+    Uninstall(crate::installer::Pack),
+    RegisterNeeView,
+    /// Confirmed in this window: true = every book.
+    ClearCache(bool),
+    /// Record the page on screen as a GIF.
+    RecordGif,
+    /// Show the saved GIF (or its folder) in Explorer.
+    RevealGif,
+    /// Open ComiColorMate.log (cache hits and misses, with reasons).
+    OpenLog,
+    /// The window was moved or closed here (screen pixels, top left).
+    Position(i32, i32),
+    /// Index in i18n::SETTINGS.
+    Language(usize),
+}
+
+static HWND: AtomicIsize = AtomicIsize::new(0);
+static CHANGES: Mutex<Vec<Change>> = Mutex::new(Vec::new());
+
+struct Ctl {
+    id: usize,
+    hwnd: Handle,
+    /// usize::MAX: shown on every tab.
+    tab: usize,
+}
+
+#[derive(Default)]
+struct Ui {
+    controls: Vec<Ctl>,
+    view: Option<View>,
+    tab: usize,
+    font: Handle,
+    scale: f32,
+    /// True while the window sets control values itself.
+    updating: bool,
+    /// Controls kept hidden even on their own tab.
+    hidden: Vec<usize>,
+    /// The hover tips' window.
+    tip: Handle,
+}
+
+thread_local! {
+    static UI: RefCell<Ui> = RefCell::new(Ui::default());
+}
+
+/// The open settings window, or 0. Window tracking treats it as part of the
+/// app, not as a reader.
+pub fn hwnd() -> Handle {
+    HWND.load(Ordering::Relaxed)
+}
+
+pub fn is_settings(hwnd: Handle) -> bool {
+    let own = HWND.load(Ordering::Relaxed);
+    own != 0 && (hwnd == own || unsafe { GetParent(hwnd) } == own)
+}
+
+pub fn take_changes() -> Vec<Change> {
+    CHANGES.lock().map(|mut c| std::mem::take(&mut *c)).unwrap_or_default()
+}
+
+fn push(change: Change) {
+    if let Ok(mut c) = CHANGES.lock() {
+        c.push(change);
+    }
+}
+
+const CLASS: &str = "ComiColorMate.Settings";
+const TABS: [&str; 5] = ["この作品", "動き", "着色", "セットアップ", "保存データ"];
+const CLIENT_W: i32 = 400;
+const CLIENT_H: i32 = 556;
+/// Room above the tabs for the summary line.
+const TOP: i32 = 24;
+const ID_SUMMARY: usize = 11;
+
+// Control ids.
+const ID_TAB: usize = 10;
+const ID_BOOK: usize = 100;
+const ID_OWN: usize = 101;
+const ID_COLOR_ON: usize = 103;
+const ID_MOTION_ON: usize = 104;
+const ID_TO_GLOBAL: usize = 105;
+const ID_LIST: usize = 107;
+const ID_DELETE_BOOK: usize = 108;
+const ID_GIF: usize = 109;
+const ID_GIF_OPEN: usize = 110;
+const ID_GIF_STATE: usize = 111;
+const ID_ENGINE: usize = 200;
+const ID_FREQ: usize = 201;
+const ID_SIZE: usize = 202;
+const ID_SPEED: usize = 203;
+const ID_SPEED_VALUE: usize = 204;
+const ID_EXPR: usize = 205;
+const ID_SFX: usize = 206;
+const ID_MODE: usize = 210; // ..213
+const ID_MODE_SIZE: usize = 213; // ..216
+const ID_DET: usize = 240; // ..245
+const ID_DET_VALUE: usize = 245; // ..250
+const ID_DET_RESET: usize = 230;
+const ID_DET_LABEL: usize = 250; // ..255
+const ID_DET_HEAD: usize = 235;
+const ID_LANG: usize = 410;
+const ID_MODEL: usize = 300;
+const ID_STRENGTH: usize = 301;
+const ID_DEVICE: usize = 302;
+const ID_WEB: usize = 303;
+const ID_GENERIC: usize = 304;
+const ID_SANA: usize = 310; // ..315
+const ID_LITE_STATE: usize = 400;
+const ID_GPU_STATE: usize = 401;
+const ID_GPU_BTN: usize = 402;
+const ID_SANA_STATE: usize = 403;
+const ID_SANA_BTN: usize = 404;
+const ID_NEEVIEW: usize = 405;
+const ID_GPU_BAR: usize = 406;
+const ID_GPU_DETAIL: usize = 407;
+const ID_SANA_BAR: usize = 408;
+const ID_SANA_DETAIL: usize = 409;
+const ID_CACHE_STATE: usize = 500;
+const ID_CLEAR_BOOK: usize = 501;
+const ID_CLEAR_ALL: usize = 502;
+const ID_CLEAR_ALL_YES: usize = 503;
+const ID_CLEAR_ALL_NO: usize = 504;
+const ID_CACHE_NOTE: usize = 505;
+const ID_CACHE_RESULT: usize = 506;
+const ID_OPEN_LOG: usize = 507;
+const ID_LOG_NOTE: usize = 508;
+const ID_LABEL: usize = 900;
+
+/// Detection sliders: label, range, and the profile field.
+const DETECTION: [(&str, i32, i32); 5] = [
+    ("顔のしきい値", 10, 90),
+    ("体に重なる顔", 10, 90),
+    ("体のしきい値", 10, 90),
+    ("頭の範囲（上へ）", 0, 100),
+    ("自動の基準", 10, 90),
+];
+const MODE_NAMES: [&str; 3] = ["head_slide", "shaft_bob", "hip_bob_aggressive"];
+/// The size combo, in order of panel_motion::SIZES.
+const SIZE_NAMES: [&str; 3] = ["size|控えめ", "size|ふつう", "size|大きめ"];
+/// What each of them moves, shown under its row and as its tooltip.
+const MODE_WHAT: [&str; 3] = [
+    "頭が手元の物に沿って前後にすべる",
+    "棒状の物に沿って下半身が動く",
+    "腰が大きめに上下に揺れる",
+];
+
+fn detection(p: &MotionProfile, i: usize) -> u8 {
+    [p.face_score, p.face_in_body, p.body_score, p.head_up, p.auto_score][i]
+}
+fn set_detection(p: &mut MotionProfile, i: usize, v: u8) {
+    match i {
+        0 => p.face_score = v,
+        1 => p.face_in_body = v,
+        2 => p.body_score = v,
+        3 => p.head_up = v,
+        _ => p.auto_score = v,
+    }
+}
+
+/// Opens the window, or brings it forward when it is already open.
+pub fn open(view: View) {
+    let existing = hwnd();
+    if existing != 0 {
+        unsafe {
+            ShowWindow(existing, 5);
+            SetForegroundWindow(existing);
+        }
+        refresh(&view);
+        return;
+    }
+    unsafe {
+        let init = InitControls { size: 8, classes: 0x4 | 0x8 | 0x4000 };
+        InitCommonControlsEx(&init);
+        let instance = GetModuleHandleW(std::ptr::null());
+        let name = wide(CLASS);
+        let class = WinClass {
+            style: 0,
+            proc_: Some(proc_),
+            class_extra: 0,
+            window_extra: 0,
+            instance,
+            icon: 0,
+            cursor: LoadCursorW(0, 32512 as *const u16),
+            brush: GetSysColorBrush(5), // COLOR_WINDOW
+            menu: std::ptr::null(),
+            name: name.as_ptr(),
+        };
+        RegisterClassW(&class); // fails harmlessly when already registered
+        let scale = GetDpiForSystem().max(96) as f32 / 96.;
+        UI.with(|ui| {
+            let mut ui = ui.borrow_mut();
+            ui.scale = scale;
+            ui.view = None;
+            ui.tab = 1;
+        });
+        let style = 0x00C00000 | 0x00080000; // WS_CAPTION | WS_SYSMENU
+        let ex = 0x8 | 0x80; // WS_EX_TOPMOST | WS_EX_TOOLWINDOW
+        let mut r = Rect { left: 0, top: 0, right: (CLIENT_W as f32 * scale) as i32, bottom: (CLIENT_H as f32 * scale) as i32 };
+        AdjustWindowRectEx(&mut r, style, 0, ex);
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        // Bottom right of the work area, beside the tray.
+        let mut work = Rect::default();
+        SystemParametersInfoW(0x30, 0, (&mut work as *mut Rect).cast(), 0);
+        let (x, y) = match view.position {
+            Some((x, y)) => on_screen(x, y, w, h),
+            None => (work.right - w - 12, work.bottom - h - 12),
+        };
+        let title = wide(tr("ComiColorMate の設定"));
+        let hwnd = CreateWindowExW(ex, name.as_ptr(), title.as_ptr(), style, x, y, w, h, 0, 0, instance, std::ptr::null_mut());
+        if hwnd == 0 {
+            return;
+        }
+        HWND.store(hwnd, Ordering::Relaxed);
+        build(hwnd);
+        refresh(&view);
+        show_tab(1);
+        ShowWindow(hwnd, 5);
+        SetForegroundWindow(hwnd);
+    }
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct MonitorInfo {
+    size: u32,
+    monitor: Rect,
+    work: Rect,
+    flags: u32,
+}
+
+/// Brings a remembered position back inside the work area of the nearest
+/// monitor (a monitor may have been unplugged or rearranged since).
+fn on_screen(x: i32, y: i32, w: i32, h: i32) -> (i32, i32) {
+    let r = Rect { left: x, top: y, right: x + w, bottom: y + h };
+    let mut info = MonitorInfo { size: std::mem::size_of::<MonitorInfo>() as u32, ..Default::default() };
+    unsafe {
+        let monitor = MonitorFromRect(&r, 2); // MONITOR_DEFAULTTONEAREST
+        if monitor == 0 || GetMonitorInfoW(monitor, &mut info) == 0 {
+            return (x, y);
+        }
+    }
+    let a = info.work;
+    let x = x.min(a.right - w).max(a.left);
+    let y = y.min(a.bottom - h).max(a.top);
+    (x, y)
+}
+
+fn remember_position(hwnd: Handle) {
+    let mut r = Rect::default();
+    if unsafe { GetWindowRect(hwnd, &mut r) } != 0 {
+        push(Change::Position(r.left, r.top));
+    }
+}
+
+#[repr(C)]
+struct ToolInfo {
+    size: u32,
+    flags: u32,
+    hwnd: Handle,
+    id: usize,
+    rect: Rect,
+    instance: Handle,
+    text: *const u16,
+    param: isize,
+    reserved: *mut std::ffi::c_void,
+}
+
+/// A hover tip on one control. The tip window copies the text.
+fn tooltip(parent: Handle, control: Handle, text: &str) {
+    let tip = UI.with(|ui| ui.borrow().tip);
+    let tip = if tip != 0 {
+        tip
+    } else {
+        let class = wide("tooltips_class32");
+        let tip = unsafe {
+            // WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX, above the topmost window.
+            CreateWindowExW(0x8, class.as_ptr(), std::ptr::null(), 0x8000_0000 | 0x1 | 0x2, 0, 0, 0, 0, parent, 0, GetModuleHandleW(std::ptr::null()), std::ptr::null_mut())
+        };
+        if tip == 0 {
+            return;
+        }
+        unsafe {
+            SendMessageW(tip, 0x0418, 0, 320); // TTM_SETMAXTIPWIDTH
+        }
+        UI.with(|ui| ui.borrow_mut().tip = tip);
+        tip
+    };
+    let text = wide(text);
+    let info = ToolInfo {
+        size: std::mem::size_of::<ToolInfo>() as u32,
+        flags: 0x1 | 0x10, // TTF_IDISHWND | TTF_SUBCLASS
+        hwnd: parent,
+        id: control as usize,
+        rect: Rect::default(),
+        instance: 0,
+        text: text.as_ptr(),
+        param: 0,
+        reserved: std::ptr::null_mut(),
+    };
+    unsafe {
+        SendMessageW(tip, 0x0432, 0, &info as *const ToolInfo as isize); // TTM_ADDTOOLW
+    }
+}
+
+/// Closes the window (it opens again in the new language).
+pub fn close() {
+    let h = hwnd();
+    if h != 0 {
+        unsafe {
+            DestroyWindow(h);
+        }
+    }
+}
+
+/// Keeps the window above the color overlay when the overlay is raised.
+pub fn keep_on_top() {
+    let h = hwnd();
+    if h != 0 && unsafe { IsWindowVisible(h) } != 0 {
+        unsafe {
+            SetWindowPos(h, -1, 0, 0, 0, 0, 0x0010 | 0x0002 | 0x0001);
+        }
+    }
+}
+
+fn create(parent: Handle, class: &str, text: &str, style: u32, x: i32, y: i32, w: i32, h: i32, id: usize, tab: usize) -> Handle {
+    UI.with(|ui| {
+        let mut ui = ui.borrow_mut();
+        let s = ui.scale;
+        let px = |v: i32| (v as f32 * s) as i32;
+        let y = if tab == usize::MAX && id != ID_TAB { y } else { y + TOP };
+        let class = wide(class);
+        let text = wide(text);
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                class.as_ptr(),
+                text.as_ptr(),
+                0x40000000 | 0x10000000 | style, // WS_CHILD | WS_VISIBLE
+                px(x),
+                px(y),
+                px(w),
+                px(h),
+                parent,
+                id as Handle,
+                GetModuleHandleW(std::ptr::null()),
+                std::ptr::null_mut(),
+            )
+        };
+        if hwnd != 0 {
+            unsafe {
+                SendMessageW(hwnd, 0x0030, ui.font as usize, 1); // WM_SETFONT
+            }
+            ui.controls.push(Ctl { id, hwnd, tab });
+        }
+        hwnd
+    })
+}
+
+fn label(parent: Handle, text: &str, x: i32, y: i32, w: i32, tab: usize) -> Handle {
+    create(parent, "STATIC", text, 0, x, y + 3, w, 18, ID_LABEL, tab)
+}
+fn check(parent: Handle, text: &str, x: i32, y: i32, w: i32, id: usize, tab: usize) {
+    create(parent, "BUTTON", text, 0x00010000 | 3, x, y, w, 22, id, tab); // BS_AUTOCHECKBOX
+}
+fn button(parent: Handle, text: &str, x: i32, y: i32, w: i32, id: usize, tab: usize) {
+    create(parent, "BUTTON", text, 0x00010000, x, y, w, 26, id, tab);
+}
+fn combo(parent: Handle, x: i32, y: i32, w: i32, id: usize, tab: usize) {
+    // CBS_DROPDOWNLIST | WS_VSCROLL; the height includes the drop-down list.
+    create(parent, "COMBOBOX", "", 0x00010000 | 0x00200000 | 3, x, y, w, 240, id, tab);
+}
+fn progress_bar(parent: Handle, x: i32, y: i32, w: i32, id: usize, tab: usize) {
+    let h = create(parent, "msctls_progress32", "", 0, x, y, w, 10, id, tab);
+    unsafe {
+        SendMessageW(h, 0x0406, 0, 1000); // PBM_SETRANGE32
+    }
+}
+fn slider(parent: Handle, x: i32, y: i32, w: i32, id: usize, tab: usize, min: i32, max: i32) {
+    let h = create(parent, "msctls_trackbar32", "", 0x00010000, x, y, w, 26, id, tab);
+    unsafe {
+        SendMessageW(h, 0x0406, 1, ((max as u32) << 16 | min as u32 & 0xffff) as isize); // TBM_SETRANGE
+        SendMessageW(h, 0x0415, 0, 5); // TBM_SETPAGESIZE
+    }
+}
+
+fn build(hwnd: Handle) {
+    let font = UI.with(|ui| {
+        let s = ui.borrow().scale;
+        let face = wide("Yu Gothic UI");
+        unsafe { CreateFontW(-(12. * s) as i32, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr()) }
+    });
+    UI.with(|ui| ui.borrow_mut().font = font);
+    create(hwnd, "STATIC", "", 0, 12, 8, CLIENT_W - 24, 18, ID_SUMMARY, usize::MAX);
+    let tab = create(hwnd, "SysTabControl32", "", 0x04000000, 6, 6, CLIENT_W - 12, CLIENT_H - 12 - TOP, ID_TAB, usize::MAX);
+    for (i, name) in TABS.iter().enumerate() {
+        let text = wide(tr(name));
+        let item = TcItem { mask: 1, state: 0, state_mask: 0, text: text.as_ptr(), text_max: 0, image: 0, param: 0 };
+        unsafe {
+            SendMessageW(tab, 0x133E, i, (&item as *const TcItem) as isize); // TCM_INSERTITEMW
+        }
+    }
+    let (x0, lw, cx) = (20, 120, 145);
+    let cw = CLIENT_W - cx - 22;
+
+    // この作品
+    let t = 0;
+    create(hwnd, "STATIC", "", 0, x0, 44, CLIENT_W - 40, 36, ID_BOOK, t);
+    check(hwnd, tr("この作品では着色しない"), x0, 84, 300, ID_COLOR_ON, t);
+    check(hwnd, tr("この作品ではアニメしない"), x0, 108, 300, ID_MOTION_ON, t);
+    check(hwnd, tr("この作品だけの設定を使う（動きタブの内容）"), x0, 140, 340, ID_OWN, t);
+    label(hwnd, tr("オフのときは、全体の設定を使います。"), x0 + 18, 162, 320, t);
+    button(hwnd, tr("この作品の設定を全体の既定にする"), x0, 190, 260, ID_TO_GLOBAL, t);
+    label(hwnd, tr("作品ごとの設定がある作品"), x0, 230, 300, t);
+    create(hwnd, "LISTBOX", "", 0x00010000 | 0x00200000 | 0x00800000 | 1 | 0x100, x0, 252, CLIENT_W - 40, 126, ID_LIST, t);
+    button(hwnd, tr("選んだ作品の設定を削除"), x0, 382, 200, ID_DELETE_BOOK, t);
+    label(hwnd, tr("読んでいるページをGIFに保存（6秒・着色と動きごと）"), x0, 424, CLIENT_W - 40, t);
+    button(hwnd, tr("GIFに保存"), x0, 446, 150, ID_GIF, t);
+    button(hwnd, tr("保存先を開く"), x0 + 160, 446, 150, ID_GIF_OPEN, t);
+    create(hwnd, "STATIC", "", 0, x0, 478, CLIENT_W - 40, 40, ID_GIF_STATE, t);
+
+    // 動き
+    let t = 1;
+    let mut y = 40;
+    label(hwnd, tr("方式"), x0, y, lw, t);
+    combo(hwnd, cx, y, cw, ID_ENGINE, t);
+    y += 28;
+    label(hwnd, tr("頻度"), x0, y, lw, t);
+    combo(hwnd, cx, y, cw, ID_FREQ, t);
+    y += 28;
+    label(hwnd, tr("大きさ"), x0, y, lw, t);
+    combo(hwnd, cx, y, cw, ID_SIZE, t);
+    y += 28;
+    label(hwnd, tr("スピード"), x0, y, lw, t);
+    slider(hwnd, cx - 4, y, cw - 50, ID_SPEED, t, 0, SPEEDS.len() as i32 - 1);
+    create(hwnd, "STATIC", "", 2, CLIENT_W - 70, y + 3, 48, 18, ID_SPEED_VALUE, t);
+    y += 30;
+    check(hwnd, tr("表情"), x0, y, 100, ID_EXPR, t);
+    check(hwnd, tr("擬音"), x0 + 110, y, 100, ID_SFX, t);
+    y += 28;
+    for (i, name) in MODE_NAMES.iter().enumerate() {
+        let what = tr(MODE_WHAT[i]);
+        let l = create(hwnd, "STATIC", name, 0x100, x0, y + 3, lw + 10, 18, ID_LABEL, t); // SS_NOTIFY
+        combo(hwnd, cx, y, 110, ID_MODE + i, t);
+        combo(hwnd, cx + 118, y, cw - 118, ID_MODE_SIZE + i, t);
+        let d = create(hwnd, "STATIC", what, 0x100, x0 + 10, y + 25, CLIENT_W - 50, 16, ID_LABEL, t);
+        tooltip(hwnd, l, what);
+        tooltip(hwnd, d, what);
+        tooltip(hwnd, ctl(ID_MODE + i), tr("自動: 確かに人物と分かるコマだけ。オン: いつも。オフ: 使わない。"));
+        tooltip(hwnd, ctl(ID_MODE_SIZE + i), tr("動く幅。小=60%、普=100%、大=150%"));
+        y += 44;
+    }
+    label(hwnd, tr("自動: 確かに人物と分かるコマだけ動かす"), x0, y - 2, CLIENT_W - 40, t);
+    y += 22;
+    create(hwnd, "STATIC", "", 0, x0, y + 3, CLIENT_W - 40, 36, ID_DET_HEAD, t);
+    y += 22;
+    for (i, (name, min, max)) in DETECTION.iter().enumerate() {
+        let l = create(hwnd, "STATIC", tr(name), 0x100, x0, y + 3, lw, 18, ID_DET_LABEL + i, t);
+        slider(hwnd, cx - 4, y, cw - 50, ID_DET + i, t, *min, *max);
+        if i == 1 || i == 4 {
+            let tip = tr(if i == 1 { "体の枠の中にある顔は、この値まで低くても顔とみなす" } else { "「自動」で動かす人物の確からしさ。下げるほど多く動く" });
+            tooltip(hwnd, l, tip);
+            tooltip(hwnd, ctl(ID_DET + i), tip);
+        }
+        create(hwnd, "STATIC", "", 2, CLIENT_W - 70, y + 3, 48, 18, ID_DET_VALUE + i, t);
+        y += 28;
+    }
+    button(hwnd, tr("検出の調整を既定に戻す"), x0, y + 2, 200, ID_DET_RESET, t);
+
+    // 着色
+    let t = 2;
+    let mut y = 40;
+    label(hwnd, tr("モデル"), x0, y, lw, t);
+    combo(hwnd, cx, y, cw, ID_MODEL, t);
+    y += 28;
+    label(hwnd, tr("着色の濃さ"), x0, y, lw, t);
+    combo(hwnd, cx, y, cw, ID_STRENGTH, t);
+    y += 28;
+    label(hwnd, tr("推論デバイス"), x0, y, lw, t);
+    combo(hwnd, cx, y, cw, ID_DEVICE, t);
+    y += 30;
+    check(hwnd, tr("ブラウザでも着色・アニメーション"), x0, y, 340, ID_WEB, t);
+    y += 24;
+    check(hwnd, tr("直前のウィンドウのアプリを対象にする"), x0, y, 340, ID_GENERIC, t);
+    y += 32;
+    label(hwnd, tr("Sana Manga Coloring の設定"), x0, y, 300, t);
+    y += 22;
+    for i in 0..5 {
+        create(hwnd, "STATIC", "", 0, x0, y + 3, lw, 18, ID_LABEL + 10 + i, t);
+        combo(hwnd, cx, y, cw, ID_SANA + i, t);
+        y += 28;
+    }
+
+    // セットアップ
+    let t = 3;
+    create(hwnd, "STATIC", "", 0, x0, 46, CLIENT_W - 40, 36, ID_LITE_STATE, t);
+    create(hwnd, "STATIC", "", 0, x0, 96, CLIENT_W - 150, 36, ID_GPU_STATE, t);
+    button(hwnd, "", CLIENT_W - 124, 98, 100, ID_GPU_BTN, t);
+    progress_bar(hwnd, x0, 134, CLIENT_W - 40, ID_GPU_BAR, t);
+    create(hwnd, "STATIC", "", 0, x0, 148, CLIENT_W - 40, 18, ID_GPU_DETAIL, t);
+    create(hwnd, "STATIC", "", 0, x0, 180, CLIENT_W - 150, 36, ID_SANA_STATE, t);
+    button(hwnd, "", CLIENT_W - 124, 182, 100, ID_SANA_BTN, t);
+    progress_bar(hwnd, x0, 218, CLIENT_W - 40, ID_SANA_BAR, t);
+    create(hwnd, "STATIC", "", 0, x0, 232, CLIENT_W - 40, 18, ID_SANA_DETAIL, t);
+    label(hwnd, tr("NeeView にページ送りとメニューを登録します。"), x0, 268, CLIENT_W - 150, t);
+    button(hwnd, tr("NeeViewに登録…"), CLIENT_W - 124, 266, 100, ID_NEEVIEW, t);
+    label(hwnd, tr("ダウンロードはこの画面を閉じても続きます。"), x0, 312, CLIENT_W - 40, t);
+    // Also in the tray menu, under a name every language can read.
+    label(hwnd, "表示言語 / Language / 显示语言", x0, 352, CLIENT_W - 40, t);
+    combo(hwnd, x0, 376, 200, ID_LANG, t);
+
+    // 保存データ
+    let t = 4;
+    create(hwnd, "STATIC", "", 0, x0, 46, CLIENT_W - 40, 40, ID_CACHE_STATE, t);
+    button(hwnd, tr("この作品の保存データを消す"), x0, 96, 220, ID_CLEAR_BOOK, t);
+    button(hwnd, tr("すべての保存データを消す"), x0, 130, 220, ID_CLEAR_ALL, t);
+    // Asked here, not in a dialog box that the topmost window could cover.
+    button(hwnd, tr("本当にすべて消す"), x0, 130, 140, ID_CLEAR_ALL_YES, t);
+    button(hwnd, tr("やめる"), x0 + 150, 130, 70, ID_CLEAR_ALL_NO, t);
+    create(hwnd, "STATIC", tr(NOTE), 0, x0, 171, CLIENT_W - 40, 36, ID_CACHE_NOTE, t);
+    create(hwnd, "STATIC", "", 0, x0, 212, CLIENT_W - 40, 54, ID_CACHE_RESULT, t);
+    button(hwnd, tr("ログを開く"), x0, 280, 120, ID_OPEN_LOG, t);
+    create(hwnd, "STATIC", tr("保存から表示したか、新しく作ったか（とその理由）が「着色:」「動き:」の行に出ます。"),
+           0, x0, 314, CLIENT_W - 40, 54, ID_LOG_NOTE, t);
+    arm_clear_all(false);
+
+    unsafe {
+        // The tab draws below its sibling controls.
+        SetWindowPos(tab, 1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);
+    }
+}
+
+fn ctl(id: usize) -> Handle {
+    UI.with(|ui| ui.borrow().controls.iter().find(|c| c.id == id).map_or(0, |c| c.hwnd))
+}
+
+fn show_tab(tab: usize) {
+    UI.with(|ui| {
+        let mut ui = ui.borrow_mut();
+        ui.tab = tab;
+        for c in &ui.controls {
+            if c.tab != usize::MAX {
+                unsafe {
+                    ShowWindow(c.hwnd, if c.tab == tab && !ui.hidden.contains(&c.id) { 5 } else { 0 });
+                }
+            }
+        }
+        let t = ui.controls.iter().find(|c| c.id == ID_TAB).map_or(0, |c| c.hwnd);
+        unsafe {
+            SendMessageW(t, 0x130C, tab, 0); // TCM_SETCURSEL
+        }
+    });
+}
+
+/// Shows or hides a control on its tab.
+fn show(id: usize, on: bool) {
+    UI.with(|ui| {
+        let mut ui = ui.borrow_mut();
+        let was = !ui.hidden.contains(&id);
+        if was == on {
+            return;
+        }
+        if on {
+            ui.hidden.retain(|h| *h != id);
+        } else {
+            ui.hidden.push(id);
+        }
+        if let Some(c) = ui.controls.iter().find(|c| c.id == id) {
+            unsafe {
+                ShowWindow(c.hwnd, if on && c.tab == ui.tab { 5 } else { 0 });
+            }
+        }
+    });
+}
+fn set_bar(id: usize, permille: Option<u16>) {
+    let h = ctl(id);
+    unsafe {
+        let style = GetWindowLongW(h, -16);
+        let marquee = permille.is_none();
+        if (style & 0x08 != 0) != marquee {
+            SetWindowLongW(h, -16, if marquee { style | 0x08 } else { style & !0x08 }); // PBS_MARQUEE
+            SendMessageW(h, 0x040A, usize::from(marquee), 30); // PBM_SETMARQUEE
+        }
+        if let Some(p) = permille {
+            SendMessageW(h, 0x0402, usize::from(p), 0); // PBM_SETPOS
+        }
+    }
+}
+fn set_text(id: usize, text: &str) {
+    let w = wide(text);
+    unsafe {
+        SetWindowTextW(ctl(id), w.as_ptr());
+    }
+}
+fn set_check(id: usize, on: bool) {
+    unsafe {
+        SendMessageW(ctl(id), 0x00F1, usize::from(on), 0);
+    }
+}
+fn get_check(id: usize) -> bool {
+    unsafe { SendMessageW(ctl(id), 0x00F0, 0, 0) == 1 }
+}
+fn enable(id: usize, on: bool) {
+    unsafe {
+        EnableWindow(ctl(id), Bool::from(on));
+    }
+}
+fn fill_combo(id: usize, items: &[String], selected: usize) {
+    let h = ctl(id);
+    unsafe {
+        SendMessageW(h, 0x014B, 0, 0); // CB_RESETCONTENT
+        for item in items {
+            let w = wide(item);
+            SendMessageW(h, 0x0143, 0, w.as_ptr() as isize); // CB_ADDSTRING
+        }
+        SendMessageW(h, 0x014E, selected, 0); // CB_SETCURSEL
+    }
+}
+fn combo_selection(id: usize) -> Option<usize> {
+    let v = unsafe { SendMessageW(ctl(id), 0x0147, 0, 0) };
+    (v >= 0).then_some(v as usize)
+}
+fn set_slider(id: usize, pos: i32) {
+    unsafe {
+        SendMessageW(ctl(id), 0x0405, 1, pos as isize);
+    }
+}
+fn slider_pos(id: usize) -> i32 {
+    unsafe { SendMessageW(ctl(id), 0x0400, 0, 0) as i32 }
+}
+
+fn engine_index(p: &MotionProfile) -> usize {
+    if p.auto_engine { 0 } else if p.lite { 1 } else { 2 }
+}
+
+fn speed_label(percent: u32) -> String {
+    let n = format!("{:.2}", percent as f32 / 100.);
+    trf("{}倍", &[&n.strip_suffix('0').filter(|n| n.ends_with(".0")).unwrap_or(&n)])
+}
+
+fn size_text(bytes: u64) -> String {
+    if bytes >= 1 << 30 {
+        format!("{:.1} GB", bytes as f64 / (1u64 << 30) as f64)
+    } else {
+        format!("{} MB", bytes / (1 << 20))
+    }
+}
+
+/// Shows `view`. Lists are filled again only when their contents change.
+pub fn refresh(view: &View) {
+    if hwnd() == 0 {
+        return;
+    }
+    let old = UI.with(|ui| ui.borrow().view.clone());
+    if old.as_ref() == Some(view) {
+        return;
+    }
+    UI.with(|ui| ui.borrow_mut().updating = true);
+    let first = old.is_none();
+    let changed = |f: &dyn Fn(&View) -> bool| first || old.as_ref().is_some_and(|o| f(o) != f(view));
+    let p = &view.profile;
+
+    // この作品
+    set_text(ID_BOOK, &match &view.book {
+        Some(name) => trf("作品: {}", &[name]),
+        None => tr("作品: （本を開くとここに表示されます）").into(),
+    });
+    set_text(ID_SUMMARY, &view.summary);
+    set_check(ID_COLOR_ON, view.skip_color);
+    set_check(ID_MOTION_ON, view.skip_motion);
+    set_check(ID_OWN, view.own);
+    let has_book = view.book.is_some();
+    enable(ID_OWN, has_book);
+    enable(ID_COLOR_ON, has_book);
+    enable(ID_MOTION_ON, has_book);
+    enable(ID_TO_GLOBAL, has_book && view.own);
+    if first || old.as_ref().is_some_and(|o| o.books != view.books) {
+        let h = ctl(ID_LIST);
+        unsafe {
+            SendMessageW(h, 0x0184, 0, 0); // LB_RESETCONTENT
+            for (_, name) in &view.books {
+                let w = wide(name);
+                SendMessageW(h, 0x0180, 0, w.as_ptr() as isize); // LB_ADDSTRING
+            }
+        }
+    }
+    enable(ID_DELETE_BOOK, !view.books.is_empty());
+
+    // 動き
+    if changed(&|v| v.gpu_ready) || changed(&|v| v.engine_lite) || changed(&|v| v.profile.lite) {
+        let gpu = tr(if view.gpu_ready { "高品質（GPU）" } else { "高品質（GPU・未導入）" });
+        let auto = tr(if view.engine_lite { "自動（いまは軽量）" } else { "自動（いまは高品質）" });
+        fill_combo(ID_ENGINE, &[auto.to_owned(), tr("軽量（CPU・同梱）").to_owned(), gpu.to_owned()], engine_index(p));
+    }
+    if first {
+        fill_combo(ID_FREQ, &FREQUENCIES.map(|f| tr(f).to_owned()), usize::from(p.frequency));
+        let sizes: Vec<String> = SIZE_NAMES.iter().map(|l| tr(l).to_owned()).collect();
+        fill_combo(ID_SIZE, &sizes, usize::from(p.size));
+        for i in 0..3 {
+            fill_combo(ID_MODE + i, &Mode::ALL.map(|m| tr(m.label()).to_owned()), 0);
+            let sizes: Vec<String> = ["mode|小", "mode|普", "mode|大"].iter().map(|l| trf("大きさ {}", &[&tr(l)])).collect();
+            fill_combo(ID_MODE_SIZE + i, &sizes, 1);
+        }
+        for (i, _) in DETECTION.iter().enumerate() {
+            let d = detection(&MotionProfile::default(), i);
+            unsafe {
+                SendMessageW(ctl(ID_DET + i), 0x0404, 0, d as isize); // TBM_SETTIC
+            }
+        }
+        unsafe {
+            SendMessageW(ctl(ID_SPEED), 0x0404, 0, 3); // 1.0x
+        }
+    }
+    // Set the controls only when the values change, so a control being used
+    // (an open list, a dragged thumb) is left alone.
+    if changed(&|v| v.profile == view.profile) || first {
+    unsafe {
+        SendMessageW(ctl(ID_ENGINE), 0x014E, engine_index(p), 0);
+        SendMessageW(ctl(ID_FREQ), 0x014E, usize::from(p.frequency), 0);
+        SendMessageW(ctl(ID_SIZE), 0x014E, usize::from(p.size), 0);
+        for i in 0..3 {
+            let m = Mode::ALL.iter().position(|m| *m == p.modes[i]).unwrap_or(2);
+            SendMessageW(ctl(ID_MODE + i), 0x014E, m, 0);
+            SendMessageW(ctl(ID_MODE_SIZE + i), 0x014E, usize::from(p.mode_sizes[i]), 0);
+        }
+    }
+    let speed = SPEEDS.iter().position(|s| *s == p.speed).unwrap_or(3);
+    set_slider(ID_SPEED, speed as i32);
+    set_text(ID_SPEED_VALUE, &speed_label(p.speed));
+    set_check(ID_EXPR, p.expressions);
+    set_check(ID_SFX, p.sfx);
+    // Both methods run the same analysis, so the values apply to either.
+    set_text(ID_DET_HEAD, tr("検出の調整（▲が既定）"));
+    for i in 0..DETECTION.len() {
+        let v = detection(p, i);
+        set_slider(ID_DET + i, i32::from(v));
+        set_text(ID_DET_VALUE + i, &format!("{:.2}", f32::from(v) / 100.));
+    }
+    enable(ID_DET_RESET, !p.detection_is_default());
+    }
+
+    // 着色
+    if first || old.as_ref().is_some_and(|o| o.models != view.models) {
+        let names: Vec<String> = view.models.iter().map(|(n, ok)| if *ok { n.clone() } else { trf("{}（未導入）", &[n]) }).collect();
+        fill_combo(ID_MODEL, &names, view.model);
+    }
+    if first || old.as_ref().is_some_and(|o| o.model != view.model) {
+        unsafe {
+            SendMessageW(ctl(ID_MODEL), 0x014E, view.model, 0);
+        }
+    }
+    if first {
+        fill_combo(ID_STRENGTH, &view.strengths.iter().map(|s| format!("{s}%")).collect::<Vec<_>>(), view.strength);
+    }
+    if first || old.as_ref().is_some_and(|o| o.strength != view.strength) {
+        unsafe {
+            SendMessageW(ctl(ID_STRENGTH), 0x014E, view.strength, 0);
+        }
+    }
+    if first || old.as_ref().is_some_and(|o| o.devices != view.devices) {
+        fill_combo(ID_DEVICE, &view.devices.iter().map(|d| crate::i18n::tr_str(d)).collect::<Vec<_>>(), view.device);
+    }
+    if first || old.as_ref().is_some_and(|o| o.device != view.device) {
+        unsafe {
+            SendMessageW(ctl(ID_DEVICE), 0x014E, view.device, 0);
+        }
+    }
+    set_check(ID_WEB, view.web);
+    set_check(ID_GENERIC, view.generic);
+    if first || old.as_ref().is_some_and(|o| o.sana_fields != view.sana_fields) {
+        for (i, (name, options)) in view.sana_fields.iter().enumerate().take(5) {
+            set_text(ID_LABEL + 10 + i, &crate::i18n::tr_str(name));
+            let opts: Vec<String> = options.iter().map(|o| crate::i18n::tr_str(o)).collect();
+            fill_combo(ID_SANA + i, &opts, usize::from(view.sana[i]));
+        }
+    }
+    for i in 0..5 {
+        if first || old.as_ref().is_some_and(|o| o.sana[i] != view.sana[i]) {
+            unsafe {
+                SendMessageW(ctl(ID_SANA + i), 0x014E, usize::from(view.sana[i]), 0);
+            }
+        }
+        enable(ID_SANA + i, view.sana_ready && view.sana_selected);
+    }
+
+    // セットアップ
+    use crate::installer::Pack;
+    set_text(ID_LITE_STATE, tr(if view.lite_ready {
+        "軽量アニメ（同梱）: 使えます"
+    } else {
+        "軽量アニメ（同梱）: モデルが見つかりません。ZIPの motion-lite フォルダーを exe の隣に置いてください。"
+    }));
+    let state = |ready: bool, pack: Pack, name: &'static str, size: &str| -> (String, &'static str) {
+        let name = tr(name);
+        if view.installing == Some(pack) {
+            (trf("{}（{}）: 導入中…", &[&name, &size]), tr("導入中…"))
+        } else if ready {
+            (trf("{}（{}）: 導入済み", &[&name, &size]), tr("削除"))
+        } else {
+            (trf("{}（{}）: 未導入", &[&name, &size]), tr("ダウンロード"))
+        }
+    };
+    let (text, btn) = state(view.gpu_ready, Pack::Motion, "高品質アニメ GPUパック", "1.12 GB");
+    set_text(ID_GPU_STATE, &text);
+    set_text(ID_GPU_BTN, btn);
+    enable(ID_GPU_BTN, view.installing.is_none());
+    let (text, btn) = state(view.sana_ready, Pack::Sana, "Sana着色モデル", "2.7 GB");
+    set_text(ID_SANA_STATE, &text);
+    set_text(ID_SANA_BTN, btn);
+    enable(ID_SANA_BTN, view.installing.is_none());
+    for (pack, bar, detail) in [(Pack::Motion, ID_GPU_BAR, ID_GPU_DETAIL), (Pack::Sana, ID_SANA_BAR, ID_SANA_DETAIL)] {
+        let progress = view.installing.filter(|p| *p == pack).and(view.install_progress.as_ref());
+        show(bar, progress.is_some());
+        show(detail, progress.is_some());
+        if let Some((text, permille)) = progress {
+            set_text(detail, text);
+            set_bar(bar, *permille);
+        }
+    }
+
+    if first {
+        let mut names = vec![tr("Windowsに合わせる").to_owned()];
+        names.extend(crate::i18n::NATIVE.map(str::to_owned));
+        fill_combo(ID_LANG, &names, view.language);
+    }
+
+    // GIF
+    enable(ID_GIF, !view.gif_busy);
+    set_text(ID_GIF_STATE, &view.gif_message);
+
+    // 保存データ
+    set_text(ID_CACHE_STATE, &trf("保存データ: {}", &[&size_text(view.cache_bytes)]));
+    enable(ID_CLEAR_BOOK, view.can_clear_book);
+    enable(ID_CLEAR_ALL, !view.cache_busy);
+    enable(ID_CLEAR_ALL_YES, !view.cache_busy);
+    set_text(ID_CACHE_RESULT, &view.cache_message);
+
+    UI.with(|ui| {
+        let mut ui = ui.borrow_mut();
+        ui.view = Some(view.clone());
+        ui.updating = false;
+    });
+    let tab = UI.with(|ui| ui.borrow().tab);
+    if first {
+        show_tab(tab);
+    }
+}
+
+fn current() -> Option<View> {
+    UI.with(|ui| ui.borrow().view.clone())
+}
+
+/// A profile edit: shown at once and queued for the app.
+fn edit(f: impl FnOnce(&mut MotionProfile)) {
+    let Some(mut view) = current() else { return };
+    f(&mut view.profile);
+    push(Change::Profile(view.profile));
+    UI.with(|ui| ui.borrow_mut().view = Some(view));
+}
+
+const NOTE: &str = "着色と動きの結果を消します。設定は残ります。";
+
+/// The second step of "clear everything", in place of a dialog box.
+fn arm_clear_all(armed: bool) {
+    show(ID_CLEAR_ALL, !armed);
+    show(ID_CLEAR_ALL_YES, armed);
+    show(ID_CLEAR_ALL_NO, armed);
+    set_text(ID_CACHE_NOTE, tr(if armed {
+        "すべての作品の着色と動きの結果を消します。よければ「本当にすべて消す」を押してください。"
+    } else {
+        NOTE
+    }));
+}
+
+fn confirm(text: &str) -> bool {
+    let (t, title) = (wide(text), wide("ComiColorMate"));
+    unsafe { MessageBoxW(hwnd(), t.as_ptr(), title.as_ptr(), 0x4 | 0x30 | 0x100) == 6 } // YESNO | WARNING | DEFBUTTON2
+}
+
+fn command(id: usize, code: u32) {
+    use crate::installer::Pack;
+    let Some(view) = current() else { return };
+    let clicked = code == 0;
+    let selected = code == 1; // CBN_SELCHANGE
+    match id {
+        ID_OWN if clicked => push(Change::Own(get_check(ID_OWN))),
+        ID_LANG if selected => {
+            let i = unsafe { SendMessageW(ctl(ID_LANG), 0x0147, 0, 0) }; // CB_GETCURSEL
+            if i >= 0 && i as usize != view.language {
+                push(Change::Language(i as usize));
+            }
+        }
+        ID_COLOR_ON if clicked => push(Change::BookColor(get_check(ID_COLOR_ON))),
+        ID_MOTION_ON if clicked => push(Change::BookMotion(get_check(ID_MOTION_ON))),
+        ID_TO_GLOBAL if clicked => push(Change::ToGlobal),
+        ID_DELETE_BOOK if clicked => {
+            let i = unsafe { SendMessageW(ctl(ID_LIST), 0x0188, 0, 0) }; // LB_GETCURSEL
+            if let Some((key, name)) = (i >= 0).then(|| view.books.get(i as usize)).flatten() {
+                if confirm(&trf("「{}」の作品ごとの設定を削除しますか？", &[name])) {
+                    push(Change::DeleteBook(key.clone()));
+                }
+            }
+        }
+        ID_ENGINE if selected => {
+            let choice = combo_selection(ID_ENGINE).unwrap_or(0);
+            if choice == 2 && !view.gpu_ready {
+                // Nothing to run yet: point to the download instead.
+                unsafe {
+                    SendMessageW(ctl(ID_ENGINE), 0x014E, engine_index(&view.profile), 0);
+                }
+                show_tab(3);
+                return;
+            }
+            edit(|p| {
+                p.auto_engine = choice == 0;
+                p.lite = choice != 2;
+            });
+        }
+        ID_FREQ if selected => edit(|p| p.frequency = combo_selection(ID_FREQ).unwrap_or(0).min(5) as u8),
+        ID_SIZE if selected => edit(|p| p.size = combo_selection(ID_SIZE).unwrap_or(1).min(2) as u8),
+        ID_EXPR if clicked => edit(|p| p.expressions = get_check(ID_EXPR)),
+        ID_SFX if clicked => edit(|p| p.sfx = get_check(ID_SFX)),
+        id if (ID_MODE..ID_MODE + 3).contains(&id) && selected => {
+            let m = Mode::ALL[combo_selection(id).unwrap_or(2).min(2)];
+            edit(|p| p.modes[id - ID_MODE] = m);
+        }
+        id if (ID_MODE_SIZE..ID_MODE_SIZE + 3).contains(&id) && selected => {
+            let s = combo_selection(id).unwrap_or(1).min(2) as u8;
+            edit(|p| p.mode_sizes[id - ID_MODE_SIZE] = s);
+        }
+        ID_DET_RESET if clicked => edit(MotionProfile::reset_detection),
+        ID_MODEL if selected => {
+            if let Some(i) = combo_selection(ID_MODEL) {
+                if view.models.get(i).is_some_and(|m| m.1) {
+                    push(Change::Model(i));
+                } else {
+                    unsafe {
+                        SendMessageW(ctl(ID_MODEL), 0x014E, view.model, 0);
+                    }
+                    show_tab(3);
+                }
+            }
+        }
+        ID_STRENGTH if selected => {
+            if let Some(i) = combo_selection(ID_STRENGTH) {
+                push(Change::Strength(i));
+            }
+        }
+        ID_DEVICE if selected => {
+            if let Some(i) = combo_selection(ID_DEVICE) {
+                push(Change::Device(i));
+            }
+        }
+        ID_WEB if clicked => push(Change::Web(get_check(ID_WEB))),
+        ID_GENERIC if clicked => push(Change::Generic),
+        id if (ID_SANA..ID_SANA + 5).contains(&id) && selected => {
+            if let Some(i) = combo_selection(id) {
+                push(Change::Sana(id - ID_SANA, i as u8));
+            }
+        }
+        ID_GPU_BTN if clicked => {
+            if view.gpu_ready {
+                if confirm(tr("高品質アニメのGPUパック（約1.12 GB）を削除しますか？\n軽量アニメはそのまま使えます。")) {
+                    push(Change::Uninstall(Pack::Motion));
+                }
+            } else {
+                push(Change::Install(Pack::Motion));
+            }
+        }
+        ID_SANA_BTN if clicked => {
+            if view.sana_ready {
+                if confirm(tr("Sana着色モデル（約2.7 GB）を削除しますか？")) {
+                    push(Change::Uninstall(Pack::Sana));
+                }
+            } else {
+                push(Change::Install(Pack::Sana));
+            }
+        }
+        ID_NEEVIEW if clicked => push(Change::RegisterNeeView),
+        ID_GIF if clicked => push(Change::RecordGif),
+        ID_GIF_OPEN if clicked => push(Change::RevealGif),
+        ID_OPEN_LOG if clicked => push(Change::OpenLog),
+        ID_CLEAR_BOOK if clicked => {
+            arm_clear_all(false);
+            push(Change::ClearCache(false));
+        }
+        ID_CLEAR_ALL if clicked => arm_clear_all(true),
+        ID_CLEAR_ALL_NO if clicked => arm_clear_all(false),
+        ID_CLEAR_ALL_YES if clicked => {
+            arm_clear_all(false);
+            push(Change::ClearCache(true));
+        }
+        _ => {}
+    }
+}
+
+fn scroll(slider: Handle, code: u32) {
+    let Some(id) = UI.with(|ui| ui.borrow().controls.iter().find(|c| c.hwnd == slider).map(|c| c.id)) else { return };
+    let pos = slider_pos(id);
+    // TB_ENDTRACK (8): analysis values apply once the thumb is let go.
+    let done = code == 8;
+    if id == ID_SPEED {
+        let speed = SPEEDS[(pos.max(0) as usize).min(SPEEDS.len() - 1)];
+        set_text(ID_SPEED_VALUE, &speed_label(speed));
+        if current().is_some_and(|v| v.profile.speed != speed) {
+            edit(|p| p.speed = speed);
+        }
+    } else if (ID_DET..ID_DET + DETECTION.len()).contains(&id) {
+        let i = id - ID_DET;
+        set_text(ID_DET_VALUE + i, &format!("{:.2}", pos as f32 / 100.));
+        if done && current().is_some_and(|v| detection(&v.profile, i) != pos as u8) {
+            edit(|p| set_detection(p, i, pos as u8));
+        }
+    }
+}
+
+unsafe extern "system" fn proc_(hwnd: Handle, msg: u32, wp: usize, lp: isize) -> Lresult {
+    unsafe {
+        match msg {
+            0x004E => {
+                // WM_NOTIFY: TCN_SELCHANGE
+                if let Some(h) = (lp as *const NmHdr).as_ref() {
+                    if h.id == ID_TAB && h.code == (-551i32) as u32 {
+                        let tab = SendMessageW(h.from, 0x130B, 0, 0); // TCM_GETCURSEL
+                        if tab >= 0 {
+                            show_tab(tab as usize);
+                        }
+                    }
+                }
+                0
+            }
+            0x0111 => {
+                // WM_COMMAND
+                if UI.with(|ui| ui.try_borrow().is_ok_and(|ui| !ui.updating)) && lp != 0 {
+                    command(wp & 0xffff, (wp >> 16) as u32);
+                }
+                0
+            }
+            0x0114 => {
+                // WM_HSCROLL from a trackbar
+                if UI.with(|ui| ui.try_borrow().is_ok_and(|ui| !ui.updating)) && lp != 0 {
+                    scroll(lp, (wp & 0xffff) as u32);
+                }
+                0
+            }
+            0x0138 | 0x0135 => {
+                // WM_CTLCOLORSTATIC / BTN: the window's own background.
+                SetBkMode(wp as Handle, 1);
+                GetSysColorBrush(5)
+            }
+            0x0010 => {
+                remember_position(hwnd);
+                DestroyWindow(hwnd);
+                0
+            }
+            0x0232 => {
+                // WM_EXITSIZEMOVE
+                remember_position(hwnd);
+                0
+            }
+            0x0002 => {
+                HWND.store(0, Ordering::Relaxed);
+                UI.with(|ui| {
+                    let mut ui = ui.borrow_mut();
+                    ui.controls.clear();
+                    ui.view = None;
+                    ui.hidden.clear();
+                    ui.tip = 0;
+                });
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+}

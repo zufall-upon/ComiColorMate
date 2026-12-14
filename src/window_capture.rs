@@ -144,14 +144,14 @@ impl Capture {
                 }
             }
             Err(TryRecvError::Empty) => {}
-            Err(TryRecvError::Disconnected) => return Err("画面取得スレッドが終了しました".into()),
+            Err(TryRecvError::Disconnected) => return Err(crate::i18n::tr("画面取得スレッドが終了しました").into()),
         }
         if !self.pending {
             // Only one frame can be outstanding, and reset enqueues at
             // most one release between frames. No unbounded page queue.
             self.commands
                 .send(Command::Frame(self.epoch, view.clone(), force))
-                .map_err(|_| "画面取得スレッドが終了しました".to_owned())?;
+                .map_err(|_| crate::i18n::tr("画面取得スレッドが終了しました").to_owned())?;
             self.pending = true;
             self.active = true;
         }
@@ -258,7 +258,7 @@ fn paint(
     if affinity != 0 {
         return Err(Error::new(
             ErrorKind::PermissionDenied,
-            "対象ウィンドウはキャプチャを禁止しています",
+            crate::i18n::tr("対象ウィンドウはキャプチャを禁止しています"),
         ));
     }
     // Use a source-owned paint, not BitBlt from the desktop. Even if the
@@ -268,14 +268,14 @@ fn paint(
     }
     let b = buffer
         .as_mut()
-        .ok_or_else(|| Error::other("画面取得用メモリを確保できません"))?;
+        .ok_or_else(|| Error::other(crate::i18n::tr("画面取得用メモリを確保できません")))?;
     b.prepare_paint();
     unsafe {
         SetLastError(0);
         if PrintWindow(view.hwnd, b.dc, 3) == 0 {
             let error = Error::last_os_error();
             return Err(if error.raw_os_error() == Some(0) {
-                Error::other("このウィンドウから画像を取得できません")
+                Error::other(crate::i18n::tr("このウィンドウから画像を取得できません"))
             } else {
                 error
             });

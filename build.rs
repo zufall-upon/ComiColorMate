@@ -69,19 +69,23 @@ fn main() -> io::Result<()> {
             add_record(&mut res, id, p)?;
             writeln!(index, "({name:?},{id}),")?;
         }
-        // Ship the motion protocol and renderer together. The existing optional
-        // pack continues to supply Python, DirectML and the model weights.
-        for (n, name) in ["worker.py", "inference.py", "puppets.py", "effects.py", "dxgi.py", "layout_worker.py"]
-            .iter().enumerate()
-        {
-            let p = Path::new("tools/qwen_motion").join(name);
-            println!("cargo:rerun-if-changed={}", p.display());
-            let id = u16::try_from(files.len() + n + 200).unwrap();
-            add_record(&mut res, id, &p)?;
-            writeln!(index, "(\"motion/{name}\",{id}),")?;
-        }
         res.flush()?;
-        println!("cargo:rustc-link-arg={}", dest.display());
+        drop(res);
+        if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu") {
+            // GNU ld takes a COFF object, not a .res file.
+            let object = out.join("ComiColorMate.res.o");
+            let windres = env::var("WINDRES").unwrap_or_else(|_| "x86_64-w64-mingw32-windres".into());
+            let status = std::process::Command::new(windres)
+                .args(["-J", "res", "-O", "coff", "-i"])
+                .arg(&dest)
+                .arg("-o")
+                .arg(&object)
+                .status()?;
+            assert!(status.success(), "windres failed");
+            println!("cargo:rustc-link-arg={}", object.display());
+        } else {
+            println!("cargo:rustc-link-arg={}", dest.display());
+        }
         if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
             println!("cargo:rustc-link-arg=/MANIFEST:NO");
         }

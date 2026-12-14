@@ -59,6 +59,51 @@ pub fn pixel_key(width: u32, height: u32, rgb: &[u8]) -> String {
     format!("{width}x{height}-{:016x}", hash.finish())
 }
 
+/// A coarse picture of a screen (64x48 block averages of luma). Two captures
+/// of the same page that differ only by resampling or a stray pixel stay within
+/// `near`; a changed speech bubble or a shifted page does not.
+pub const SIGN_W: usize = 64;
+pub const SIGN_H: usize = 48;
+pub fn signature(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
+    let (w, h) = (width as usize, height as usize);
+    if w == 0 || h == 0 || rgb.len() != w * h * 3 {
+        return Vec::new();
+    }
+    let column: Vec<usize> = (0..w).map(|x| x * SIGN_W / w).collect();
+    let mut sums = vec![0u64; SIGN_W * SIGN_H];
+    let mut counts = vec![0u32; SIGN_W * SIGN_H];
+    for y in 0..h {
+        let row = (y * SIGN_H / h) * SIGN_W;
+        let line = &rgb[y * w * 3..(y + 1) * w * 3];
+        for (x, p) in line.chunks_exact(3).enumerate() {
+            let cell = row + column[x];
+            sums[cell] += (u64::from(p[0]) * 77 + u64::from(p[1]) * 150 + u64::from(p[2]) * 29) >> 8;
+            counts[cell] += 1;
+        }
+    }
+    sums.iter()
+        .zip(&counts)
+        .map(|(s, c)| if *c == 0 { 0 } else { (*s / u64::from(*c)) as u8 })
+        .collect()
+}
+/// Mean and largest block difference, or None for signatures of other sizes.
+pub fn sign_distance(a: &[u8], b: &[u8]) -> Option<(f32, u8)> {
+    if a.len() != b.len() || a.is_empty() {
+        return None;
+    }
+    let mut total = 0u32;
+    let mut most = 0u8;
+    for (x, y) in a.iter().zip(b) {
+        let d = x.abs_diff(*y);
+        total += u32::from(d);
+        most = most.max(d);
+    }
+    Some((total as f32 / a.len() as f32, most))
+}
+pub fn near(distance: (f32, u8)) -> bool {
+    distance.0 <= 1.5 && distance.1 <= 12
+}
+
 /// Samples the inside of the selected comic rectangle, keeping common tinted-paper scans monochrome.
 pub fn inspect(width: u32, height: u32, rgb: &[u8]) -> Option<Scene> {
     let w = width as usize;
@@ -339,5 +384,32 @@ mod tests {
             book_from_window_title("夏 (8 (1) / 99) - 0008.png | 0009.png").as_deref(),
             Some("title:夏")
         );
+    }
+    #[test]
+    fn signature_keeps_resampled_pages_and_tells_changed_ones() {
+        let (w, h) = (640u32, 480u32);
+        let mut rgb = vec![255u8; (w * h * 3) as usize];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                if (x / 7 + y / 5) % 3 == 0 {
+                    rgb[3 * (y * w as usize + x)..][..3].fill(20);
+                }
+            }
+        }
+        let a = signature(w, h, &rgb);
+        let mut noisy = rgb.clone();
+        for (i, v) in noisy.iter_mut().enumerate() {
+            if i % 97 == 0 {
+                *v = v.saturating_sub(40);
+            }
+        }
+        assert!(near(sign_distance(&a, &signature(w, h, &noisy)).unwrap()));
+        let mut bubble = rgb.clone();
+        for y in 100..160usize {
+            for x in 300..380usize {
+                bubble[3 * (y * w as usize + x)..][..3].fill(255);
+            }
+        }
+        assert!(!near(sign_distance(&a, &signature(w, h, &bubble)).unwrap()));
     }
 }
