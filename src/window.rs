@@ -244,6 +244,9 @@ unsafe extern "system" {
     fn SelectObject(dc: Handle, object: Handle) -> Handle;
     fn DeleteObject(object: Handle) -> Bool;
     fn GdiFlush() -> Bool;
+    fn BitBlt(dst: Handle, x: i32, y: i32, w: i32, h: i32, src: Handle, sx: i32, sy: i32, rop: u32)
+        -> Bool;
+    fn SetViewportOrgEx(dc: Handle, x: i32, y: i32, previous: *mut [i32; 2]) -> Bool;
     fn SetDIBitsToDevice(
         dc: Handle,
         x: i32,
@@ -758,7 +761,7 @@ unsafe extern "system" fn overlay_proc(hwnd: Handle, msg: u32, wp: usize, lp: is
                     if surface.reference_border {
                         reference::paint(hwnd, dc);
                     } else {
-                        surface.paint(dc, &paint.rect);
+                        paint_buffered(hwnd, dc, surface, &paint.rect);
                     }
                 }
                 EndPaint(hwnd, &paint);
@@ -768,6 +771,49 @@ unsafe extern "system" fn overlay_proc(hwnd: Handle, msg: u32, wp: usize, lp: is
         }
     }
 }
+thread_local! {
+    /// Back buffer for overlay repaints, kept between frames.
+    static PAINT_BUFFER: std::cell::RefCell<Option<CaptureBitmap>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// v0.4.0fix1: compose a repaint (page, then each moving panel) off screen and
+/// show it with one transfer. Painting the layers straight into the window let
+/// the compositor present the bare page between them, so a moving character
+/// flashed back to its drawn pose for a frame.
+unsafe fn paint_buffered(hwnd: Handle, dc: Handle, surface: &Surface, rect: &Rect) {
+    let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    // Without the page bitmap the layers may not cover the whole area; keep the
+    // window's own pixels there, as before.
+    if surface.bgra.is_empty() {
+        surface.paint(dc, rect);
+        return;
+    }
+    let shown = PAINT_BUFFER.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.as_ref().is_none_or(|b| b.w < w as u32 || b.h < h as u32) {
+            let (bw, bh) = slot.as_ref().map_or((0, 0), |b| (b.w, b.h));
+            *slot = None; // release the old bitmap first
+            *slot = unsafe { CaptureBitmap::new(hwnd, bw.max(w as u32), bh.max(h as u32)) };
+        }
+        let Some(buffer) = slot.as_ref() else {
+            return false;
+        };
+        unsafe {
+            SetViewportOrgEx(buffer.dc, -rect.left, -rect.top, null_mut());
+            surface.paint(buffer.dc, rect);
+            SetViewportOrgEx(buffer.dc, 0, 0, null_mut());
+            BitBlt(dc, rect.left, rect.top, w, h, buffer.dc, 0, 0, 0x00CC_0020) != 0
+        }
+    });
+    if !shown {
+        surface.paint(dc, rect);
+    }
+}
+
 struct TrayState {
     has_motion: bool,
     /// Animation runs on the bundled CPU models instead of the GPU pack.

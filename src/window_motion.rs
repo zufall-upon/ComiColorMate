@@ -43,8 +43,9 @@ fn puppet_motion(kind: Kind, u: f32, k: f32) -> (f32, f32, f32) {
     let env = (PI * u).sin();
     let wave = (TAU * u).sin();
     match kind {
-        // Two bounces with a small head wobble.
-        Kind::Happy => (2.5f32.to_radians() * (2. * TAU * u).sin(), 0., -7. * k * wave.abs()),
+        // Two bounces with a small head wobble. sin² eases into each landing; |sin|
+        // reversed sharply at the bottom and read as a flash.
+        Kind::Happy => (2.5f32.to_radians() * (2. * TAU * u).sin(), 0., -7. * k * wave * wave),
         // A quick recoil to one side, then settle back into the drawing.
         Kind::Surprised => {
             let recoil = motion_beat(u, 0., 0.16, 0.53);
@@ -69,20 +70,24 @@ fn puppet_motion(kind: Kind, u: f32, k: f32) -> (f32, f32, f32) {
                 + 0.65 * motion_beat(u, 0.58, 0.70, 0.86);
             (-1.2f32.to_radians() * beats, 0.7 * k * beats, -5. * k * beats)
         }
-        // A trembling burst.
+        // A trembling burst. v0.4.0fix1: 10-11 swings in 1.2 s gave two or three frames
+        // per swing at 20-25 fps and flickered between two poses; keep it slower and smaller.
         Kind::Angry => (
-            1.5f32.to_radians() * (10. * TAU * u).sin() * env,
-            4. * k * (11. * TAU * u).sin() * env,
+            1.2f32.to_radians() * (3. * TAU * u).sin() * env,
+            3. * k * (3.5 * TAU * u).sin() * env,
             0.,
         ),
         // hip_bob with no axis: three bounces of the hips, straight up and down.
-        Kind::HipBob => (0., 0., -7. * k * (3. * PI * u).sin().abs()),
+        Kind::HipBob => {
+            let bob = (3. * PI * u).sin();
+            (0., 0., -7. * k * bob * bob)
+        }
         // The head droops and recovers.
         Kind::Sad => (4f32.to_radians() * env, 0., 3. * k * env),
-        // A small, quick fidget with a tiny bob.
+        // A small fidget with a tiny bob (v0.4.0fix1: 3 and 4 swings instead of 6 and 8).
         Kind::Nervous => (
-            1f32.to_radians() * (6. * TAU * u).sin() * env,
-            2. * k * (8. * TAU * u).sin() * env,
+            1f32.to_radians() * (3. * TAU * u).sin() * env,
+            2. * k * (4. * TAU * u).sin() * env,
             -1.5 * k * (2. * TAU * u).sin().abs(),
         ),
         // Breathing hard: four quick, shallow breaths and a small head sway.
@@ -91,7 +96,7 @@ fn puppet_motion(kind: Kind, u: f32, k: f32) -> (f32, f32, f32) {
             (1.5f32.to_radians() * (2. * TAU * u).sin() * env, 0., -4. * k * breath)
         }
         // An unhurried head tilt with a slight sway.
-        _ => (3.5f32.to_radians() * wave, 1.5 * k * wave, -1.5 * k * wave.abs()),
+        _ => (3.5f32.to_radians() * wave, 1.5 * k * wave, -1.5 * k * wave * wave),
     }
 }
 
@@ -493,7 +498,7 @@ impl SceneRender {
                     // An unhurried side-to-side sway with a slight bob.
                     let wave = (TAU * phase).sin();
                     let hip = crate::panel_motion::mode_size(crate::panel_motion::HIP);
-                    (2.5f32.to_radians() * wave * hip, 3. * scale * hip * wave, -2. * scale * hip * wave.abs())
+                    (2.5f32.to_radians() * wave * hip, 3. * scale * hip * wave, -2. * scale * hip * wave * wave)
                 } else {
                     puppet_motion(kind, phase, scale)
                 };
@@ -621,6 +626,8 @@ fn frame_threads(rows: usize) -> (usize, usize) {
 }
 
 /// Calls `f(row, row_slice)` for rows `y0..y1` of a row-major buffer, on several threads.
+/// The threads are long-lived workers (v0.4.0fix1): spawning them per call cost more than
+/// the pixel work once a page had several characters.
 fn rows_in_parallel<T: Send>(buf: &mut [T], stride: usize, y0: usize, y1: usize,
                              f: impl Fn(usize, &mut [T]) + Sync) {
     if y1 <= y0 {
@@ -628,14 +635,12 @@ fn rows_in_parallel<T: Send>(buf: &mut [T], stride: usize, y0: usize, y1: usize,
     }
     let (_, per) = frame_threads(y1 - y0);
     let part = &mut buf[y0 * stride..y1 * stride];
-    std::thread::scope(|s| {
-        for (k, chunk) in part.chunks_mut(per * stride).enumerate() {
-            let f = &f;
-            s.spawn(move || {
-                for (r, row) in chunk.chunks_mut(stride).enumerate() {
-                    f(y0 + k * per + r, row);
-                }
-            });
+    let chunks: Vec<std::sync::Mutex<&mut [T]>> =
+        part.chunks_mut(per * stride).map(std::sync::Mutex::new).collect();
+    crate::frame_pool::run(chunks.len(), &|k| {
+        let mut chunk = chunks[k].lock().unwrap();
+        for (r, row) in chunk.chunks_mut(stride).enumerate() {
+            f(y0 + k * per + r, row);
         }
     });
 }
@@ -648,14 +653,16 @@ fn rows_in_parallel2(a: &mut [f32], b: &mut [f32], stride: usize, y0: usize, y1:
     }
     let (_, per) = frame_threads(y1 - y0);
     let (pa, pb) = (&mut a[y0 * stride..y1 * stride], &mut b[y0 * stride..y1 * stride]);
-    std::thread::scope(|s| {
-        for (k, (ca, cb)) in pa.chunks_mut(per * stride).zip(pb.chunks_mut(per * stride)).enumerate() {
-            let f = &f;
-            s.spawn(move || {
-                for (r, (ra, rb)) in ca.chunks_mut(stride).zip(cb.chunks_mut(stride)).enumerate() {
-                    f(y0 + k * per + r, ra, rb);
-                }
-            });
+    let chunks: Vec<std::sync::Mutex<(&mut [f32], &mut [f32])>> = pa
+        .chunks_mut(per * stride)
+        .zip(pb.chunks_mut(per * stride))
+        .map(std::sync::Mutex::new)
+        .collect();
+    crate::frame_pool::run(chunks.len(), &|k| {
+        let mut guard = chunks[k].lock().unwrap();
+        let (ca, cb) = &mut *guard;
+        for (r, (ra, rb)) in ca.chunks_mut(stride).zip(cb.chunks_mut(stride)).enumerate() {
+            f(y0 + k * per + r, ra, rb);
         }
     });
 }
@@ -729,8 +736,8 @@ impl Sticker {
             Kind::Pop => (1. + 0.16 * envelope * (1. + 0.35 * (TAU * t).sin()), 0., 0.),
             // Two quick hops.
             Kind::Hop => (1., 0., -(size * 0.10).clamp(3., 14.) * (TAU * t).sin().abs()),
-            // A fast tremble that fades in and out.
-            Kind::Shake => (1., (size * 0.04).clamp(2., 5.) * (TAU * 6. * t).sin() * envelope, 0.),
+            // A tremble that fades in and out (v0.4.0fix1: 2 swings, not 6 in 0.65 s).
+            Kind::Shake => (1., (size * 0.04).clamp(2., 5.) * (TAU * 2. * t).sin() * envelope, 0.),
             _ => (1., 0., 0.),
         };
         let (cx, cy) = (width as f32 / 2., height as f32 / 2.);
@@ -1338,15 +1345,14 @@ impl Platform {
         self.surface.motion = Default::default();
     }
     fn repaint_patches(&self, dirty: Vec<Rect>) {
-        // Collect every changed area, then paint once.
-        if dirty.is_empty() {
-            return;
-        }
+        // v0.4.0fix1: paint each changed area on its own. Invalidating them all
+        // before one UpdateWindow merged them into one bounding box, which
+        // repainted the whole page under every frame.
         unsafe {
             for rect in &dirty {
                 InvalidateRect(self.overlay, rect, 0);
+                UpdateWindow(self.overlay);
             }
-            UpdateWindow(self.overlay);
         }
     }
 }

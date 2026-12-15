@@ -7,6 +7,8 @@ mod browser;
 #[cfg(any(windows, test))]
 mod cover;
 mod engine;
+#[cfg(any(windows, test))]
+mod frame_pool;
 #[cfg(windows)]
 mod gpu;
 #[allow(dead_code)]
