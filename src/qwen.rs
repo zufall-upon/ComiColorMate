@@ -34,8 +34,11 @@ pub enum Event {
 pub struct Ahead {
     pub generation: u64,
     pub book: String,
-    /// Page files in screen order, left to right.
+    /// Page files in NeeView's order. Which side the first one sits on is
+    /// learned by drawing the screen on display from `shown`.
     pub pages: Vec<String>,
+    /// The page files on screen now, in NeeView's order.
+    pub shown: Vec<String>,
     /// The capture the current page was analysed in, which the next one shares.
     pub width: u32,
     pub height: u32,
@@ -43,10 +46,14 @@ pub struct Ahead {
     pub illustration: bool,
 }
 
-/// A finished reading of a screen not yet shown.
+/// A reading of a screen not yet shown. One left unfinished by a page turn
+/// keeps the screen it was drawn as, to go on from its characters.
 struct Ready {
     key: String,
+    frame: Option<Arc<Frame>>,
     sketch: Vec<u8>,
+    /// The sketch cells on the pages (see `prefetch::page_cells`).
+    cells: Vec<bool>,
     width: u32,
     height: u32,
     variant: String,
@@ -62,6 +69,7 @@ fn ahead_key(ahead: &Ahead) -> String {
     format!("ahead-{}x{}-{:016x}", ahead.width, ahead.height, h.finish())
 }
 
+#[derive(Clone)]
 struct Page {
     book: String,
     /// Cached scenes can play while NeeView settles. Only native inference
@@ -131,6 +139,11 @@ impl Control {
         !state.closed
             && state.revision == revision
             && unsafe { ResetEvent(HANDLE(self.cancel.as_raw_handle())).is_ok() }
+    }
+    /// The page turned or the settings changed (does not clear cancellation).
+    fn stale(&self, revision: u64, generation: u64) -> bool {
+        let state = self.state.lock().unwrap();
+        state.closed || state.revision != revision || state.generation != generation
     }
     fn begin_panel(&self, revision: u64, generation: u64) -> bool {
         let state = self.state.lock().unwrap();
@@ -363,12 +376,12 @@ impl Session {
     fn letters_ready(&mut self, _control: &Control, _revision: u64) -> Result<bool, String> {
         Ok(self.0.letters_ready())
     }
-    fn letters(&mut self, control: &Control, revision: u64) -> Result<bool, String> {
+    /// False when a page turn ended it; the page keeps its characters.
+    fn letters(&mut self, control: &Control, revision: u64, generation: u64) -> Result<bool, String> {
         if !control.current(revision) {
             return Err("Qwen設定変更".into());
         }
-        self.0.letters()?;
-        Ok(true)
+        self.0.letters(&|| control.stale(revision, generation))
     }
     fn probe(&mut self, frame: &Frame) -> Result<(), String> {
         self.0.probe(frame)
@@ -933,7 +946,7 @@ fn scan(
     if plan.finals.len() < plan.panels.len() && !letters {
         // The light mode's full reading is real work: a turned page stops here
         // and keeps the characters found so far.
-        if !control.begin_panel(revision, generation) || !session.letters(control, revision)? {
+        if !control.begin_panel(revision, generation) || !session.letters(control, revision, generation)? {
             return Ok(());
         }
         for note in session.take_notes() {
@@ -1007,6 +1020,11 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
     // Screens read ahead from NeeView's page files, newest first.
     let mut ready = VecDeque::<Ready>::new();
     let mut loader = crate::prefetch::Loader::default();
+    // The last screen handed in for display, to check how page files map onto it.
+    let mut screen: Option<(u64, Arc<Frame>)> = None;
+    // Per book and capture size: Some(true) when the first page of a spread sits
+    // on the right, None when drawn files do not match the screen (no reading ahead).
+    let mut sides: Option<((String, u32, u32), Option<bool>)> = None;
     loop {
         let mut state = control.state.lock().unwrap();
         // Publish idle only while actually waiting. A pending configuration
@@ -1028,6 +1046,9 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
         let forget = std::mem::take(&mut state.forget);
         revision = state.revision;
         let page = state.pending.take();
+        if let Some(p) = page.as_ref() {
+            screen = Some((p.generation, p.frame.clone()));
+        }
         let ahead = state.ahead.take().filter(|_| page.is_none());
         let shaft_bob_aggressive = state.shaft_bob_aggressive;
         let probe = state.probe.take();
@@ -1040,6 +1061,7 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
             // No stale RAM replay after a purge. Keep the GPU session warm.
             cache.clear();
             ready.clear();
+            sides = None;
         }
         let Some(adapter) = adapter else { continue };
         let request_generation = page.as_ref().map(|p| p.generation);
@@ -1074,99 +1096,169 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                     let _ = out.send(Event::Probe(id, manga));
                 }
             }
-            if let Some(ahead) = ahead {
+            if let Some(mut ahead) = ahead {
                 if !control.begin_panel(revision, ahead.generation) {
                     return Ok(());
                 }
                 let lite = lite_options;
                 let base = motion_variant(head_bob_aggressive, shaft_bob_aggressive, hip_bob_aggressive);
                 let variant = format!("{base}{}{}", lite.tag(), if hip_bob_aggressive { "-hb2" } else { "" });
+                let side = (ahead.book.clone(), ahead.width, ahead.height);
+                let known = sides.as_ref().filter(|(k, _)| *k == side).map(|(_, v)| *v);
+                let right_first = match known {
+                    Some(v) => v,
+                    None => {
+                        // Draw the screen on display from its files: which order matches
+                        // tells the reading direction, and no match means drawn screens
+                        // would not match either (margins, zoom, a cover shown alone).
+                        let Some((_, shown)) = screen.as_ref()
+                            .filter(|(g, f)| *g == ahead.generation && f.width == ahead.width && f.height == ahead.height)
+                        else {
+                            return Ok(());
+                        };
+                        let mut files = Vec::new();
+                        for p in &ahead.shown {
+                            match loader.load(p) {
+                                Ok(frame) => files.push(frame),
+                                Err(_) => return Ok(()),
+                            }
+                        }
+                        if files.is_empty() || files.len() > 2 || files.iter().any(|f| f.width > f.height
+                            || crate::scene::inspect(f.width, f.height, &f.rgb).is_none_or(|i| i.blank))
+                        {
+                            // A spread file or a blank page decides nothing; try the next screen.
+                            return Ok(());
+                        }
+                        let target = crate::prefetch::sketch(shown);
+                        let distance = |order: Vec<&Frame>| crate::prefetch::sketch_distance_on(
+                            &target,
+                            &crate::prefetch::sketch(&crate::prefetch::render(ahead.width, ahead.height, ahead.background, &order)),
+                            &crate::prefetch::page_cells(ahead.width, ahead.height, &order));
+                        let left_first = distance(files.iter().collect());
+                        let right = if files.len() == 2 { distance(files.iter().rev().collect()) } else { left_first };
+                        let limit = crate::prefetch::SKETCH_LIMIT;
+                        let decided = (left_first.min(right) <= limit).then_some(right <= left_first);
+                        crate::record(&log, &match decided {
+                            Some(_) if files.len() == 1 => format!("動き: 先読みできる画面（差 平均{left_first:.1}、上限{limit}）"),
+                            Some(true) => format!("動き: 先読みの並び 右から左（差 平均{right:.1}・逆{left_first:.1}、上限{limit}）"),
+                            Some(false) => format!("動き: 先読みの並び 左から右（差 平均{left_first:.1}・逆{right:.1}、上限{limit}）"),
+                            None => format!("動き: 先読みしない（表示中の画面をページのファイルから作っても合わない 差 平均{:.1}、上限{limit}）",
+                                            left_first.min(right)),
+                        });
+                        if files.len() == 2 {
+                            sides = Some((side, decided));
+                        }
+                        // One page on screen shows neither direction; ask again on a spread.
+                        decided.map(|right_first| right_first || files.len() == 1)
+                    }
+                };
+                let Some(right_first) = right_first else { return Ok(()) };
+                if right_first {
+                    ahead.pages.reverse();
+                }
                 let key = ahead_key(&ahead);
                 let names: Vec<_> = ahead.pages.iter().map(|p| p.rsplit(['\\', '/']).next().unwrap_or_default()).collect();
-                if ready.iter().any(|r| r.key == key && r.variant == variant && r.adapter == adapter) {
+                let earlier = ready.iter().position(|r| r.key == key && r.variant == variant && r.adapter == adapter);
+                if earlier.is_some_and(|i| ready[i].plan.finished()) {
                     return Ok(());
                 }
                 let started = Instant::now();
-                let mut files = Vec::new();
-                for p in &ahead.pages {
-                    match loader.load(p) {
-                        Ok(frame) => files.push(frame),
-                        Err(e) => {
-                            crate::record(&log, &format!("動き: 先読みしない {names:?}: {e}"));
-                            return Ok(());
-                        }
+                // A screen left unfinished goes on from its characters.
+                let (frame, sketch, cells, plan) = match earlier.and_then(|i| ready.remove(i)) {
+                    Some(Ready { frame: Some(frame), sketch, cells, plan, .. }) => {
+                        crate::record(&log, &format!("動き: 先読み解析を再開 {names:?}"));
+                        (frame, sketch, cells, Some(plan))
                     }
-                }
-                // A spread file shown alone, a blank or a color page: leave it to the screen.
-                if files.iter().any(|f| f.width > f.height
-                    || crate::scene::inspect(f.width, f.height, &f.rgb).is_none_or(|i| i.blank))
-                {
-                    crate::record(&log, &format!("動き: 先読みしない {names:?}: 見開きの画像か白紙"));
-                    return Ok(());
-                }
-                let refs: Vec<&Frame> = files.iter().collect();
-                let frame = crate::prefetch::render(ahead.width, ahead.height, ahead.background, &refs);
-                drop(files);
-                let sketch = crate::prefetch::sketch(&frame);
-                if store.is_none() {
-                    store = crate::store::Store::open(&database).ok();
-                }
-                let saved = store.as_ref().and_then(|s| s.motion(&key, &variant).ok().flatten())
-                    .and_then(|data| Plan::decode(&String::from_utf8_lossy(&data), key.clone(), adapter, frame.width, frame.height))
-                    .filter(Plan::finished);
-                let plan = match saved {
-                    Some(plan) => {
-                        crate::record(&log, &format!("動き: 先読み（保存から） {names:?} panels={}", plan.panels.len()));
-                        plan
-                    }
-                    None => {
-                        if session.is_none() {
-                            session = Some(launch()?);
-                        }
-                        let worker = session.as_mut().unwrap();
-                        let page = Page {
-                            book: ahead.book.clone(),
-                            inference_after: Instant::now(),
-                            exact: key.clone(),
-                            illustration: ahead.illustration,
-                            shaft_bob_aggressive,
-                            lite,
-                            generation: ahead.generation,
-                            frame: Arc::new(frame),
-                        };
-                        let mut plan = Plan {
-                            page_key: key.clone(),
-                            adapter,
-                            panels: Vec::new(),
-                            faces: Vec::new(),
-                            finals: Vec::new(),
-                            answers: Vec::new(),
-                            replies: Vec::new(),
-                            persisted: false,
-                            saved_faces: false,
-                            lite: adapter == LITE,
-                        };
-                        crate::record(&log, &format!("動き: 先読み解析を開始 {names:?}"));
-                        // Nothing of a screen not yet shown reaches the display.
-                        let (sink, _) = mpsc::channel();
-                        scan(&page, &mut plan, worker, &control, revision, &sink, &log, || None)?;
-                        if !plan.finished() {
-                            crate::record(&log, &format!("動き: 先読み解析を中断（ページが変わった） {names:?}"));
-                            return Ok(());
-                        }
-                        if let Some(s) = store.as_ref() {
-                            if s.put_motion(&key, &variant, plan.encode().as_bytes()).is_ok() {
-                                let _ = s.track_motion(&ahead.book, &key);
+                    _ => {
+                        let mut files = Vec::new();
+                        for p in &ahead.pages {
+                            match loader.load(p) {
+                                Ok(frame) => files.push(frame),
+                                Err(e) => {
+                                    crate::record(&log, &format!("動き: 先読みしない {names:?}: {e}"));
+                                    return Ok(());
+                                }
                             }
                         }
-                        crate::record(&log, &format!("動き: 先読み解析 完了 {names:?} panels={} {:.2}秒",
-                                                     plan.panels.len(), started.elapsed().as_secs_f64()));
-                        plan
+                        // A spread file shown alone, a blank or a color page: leave it to the screen.
+                        if files.iter().any(|f| f.width > f.height
+                            || crate::scene::inspect(f.width, f.height, &f.rgb).is_none_or(|i| i.blank))
+                        {
+                            crate::record(&log, &format!("動き: 先読みしない {names:?}: 見開きの画像か白紙"));
+                            return Ok(());
+                        }
+                        let refs: Vec<&Frame> = files.iter().collect();
+                        let frame = crate::prefetch::render(ahead.width, ahead.height, ahead.background, &refs);
+                        let cells = crate::prefetch::page_cells(ahead.width, ahead.height, &refs);
+                        drop(files);
+                        let sketch = crate::prefetch::sketch(&frame);
+                        if store.is_none() {
+                            store = crate::store::Store::open(&database).ok();
+                        }
+                        let saved = store.as_ref().and_then(|s| s.motion(&key, &variant).ok().flatten())
+                            .and_then(|data| Plan::decode(&String::from_utf8_lossy(&data), key.clone(), adapter, frame.width, frame.height))
+                            .filter(Plan::finished);
+                        if let Some(plan) = saved {
+                            crate::record(&log, &format!("動き: 先読み（保存から） {names:?} panels={}", plan.panels.len()));
+                            ready.push_front(Ready { key, frame: None, sketch, cells, width: ahead.width, height: ahead.height,
+                                                     variant, adapter, plan });
+                            ready.truncate(crate::prefetch::MAX_NEXT);
+                            return Ok(());
+                        }
+                        crate::record(&log, &format!("動き: 先読み解析を開始 {names:?}"));
+                        (Arc::new(frame), sketch, cells, None)
                     }
                 };
+                if session.is_none() {
+                    session = Some(launch()?);
+                }
+                let worker = session.as_mut().unwrap();
+                let page = Page {
+                    book: ahead.book.clone(),
+                    inference_after: Instant::now(),
+                    exact: key.clone(),
+                    illustration: ahead.illustration,
+                    shaft_bob_aggressive,
+                    lite,
+                    generation: ahead.generation,
+                    frame: frame.clone(),
+                };
+                let mut plan = plan.unwrap_or_else(|| Plan {
+                    page_key: key.clone(),
+                    adapter,
+                    panels: Vec::new(),
+                    faces: Vec::new(),
+                    finals: Vec::new(),
+                    answers: Vec::new(),
+                    replies: Vec::new(),
+                    persisted: false,
+                    saved_faces: false,
+                    lite: adapter == LITE,
+                });
+                // Nothing of a screen not yet shown reaches the display.
+                let (sink, _) = mpsc::channel();
+                scan(&page, &mut plan, worker, &control, revision, &sink, &log, || None)?;
+                let finished = plan.finished();
+                if finished {
+                    if let Some(s) = store.as_ref() {
+                        if s.put_motion(&key, &variant, plan.encode().as_bytes()).is_ok() {
+                            let _ = s.track_motion(&ahead.book, &key);
+                        }
+                    }
+                    crate::record(&log, &format!("動き: 先読み解析 完了 {names:?} panels={} {:.2}秒",
+                                                 plan.panels.len(), started.elapsed().as_secs_f64()));
+                } else if !plan.panels.is_empty() && plan.faces.len() == plan.panels.len() {
+                    crate::record(&log, &format!("動き: 先読み解析を中断（ページが変わった・体の動きまで済み） {names:?} {:.2}秒",
+                                                 started.elapsed().as_secs_f64()));
+                } else {
+                    crate::record(&log, &format!("動き: 先読み解析を中断（ページが変わった） {names:?}"));
+                    return Ok(());
+                }
                 ready.push_front(Ready {
                     key,
+                    frame: (!finished).then_some(frame),
                     sketch,
+                    cells,
                     width: ahead.width,
                     height: ahead.height,
                     variant,
@@ -1174,6 +1266,9 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                     plan,
                 });
                 ready.truncate(crate::prefetch::MAX_NEXT);
+                // Unfinished screens hold their drawn screen (about 13 MB each): keep a few.
+                let mut unfinished = 0;
+                ready.retain(|r| r.frame.is_none() || { unfinished += 1; unfinished <= 4 });
                 return Ok(());
             }
             let Some(page) = page else {
@@ -1196,6 +1291,8 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
             let key = page.exact.clone();
             let mut sign: Option<Vec<u8>> = None;
             let mut nearest: Option<(f32, u8)> = None;
+            // An unfinished screen read ahead goes on in the screen it was drawn as.
+            let mut drawn: Option<Arc<Frame>> = None;
             if store.is_none() {
                 match crate::store::Store::open(&database) {
                     Ok(opened) => store = Some(opened),
@@ -1260,10 +1357,12 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                             let closest = ready.iter().enumerate()
                                 .filter(|(_, r)| r.width == page.frame.width && r.height == page.frame.height
                                     && r.variant == variant && r.adapter == adapter)
-                                .map(|(i, r)| (i, crate::prefetch::sketch_distance(&sketch, &r.sketch)))
+                                .map(|(i, r)| (i, crate::prefetch::sketch_distance_on(&sketch, &r.sketch, &r.cells)))
                                 .min_by(|a, b| a.1.total_cmp(&b.1));
                             if let Some((i, d)) = closest.filter(|(_, d)| *d <= crate::prefetch::SKETCH_LIMIT) {
-                                let mut plan = ready.remove(i).unwrap().plan;
+                                let found = ready.remove(i).unwrap();
+                                drawn = found.frame;
+                                let mut plan = found.plan;
                                 plan.page_key = key.clone();
                                 plan.persisted = false;
                                 plan.saved_faces = false;
@@ -1348,6 +1447,10 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                 }
                 let worker = session.as_mut().unwrap();
                 let old_key = plan.page_key.clone();
+                let page = match drawn.take() {
+                    Some(frame) => Page { frame, ..page.clone() },
+                    None => page.clone(),
+                };
                 scan(&page, &mut plan, worker, &control, revision, &out, &log, || {
                     // Old scans cannot supply geometry for the new independent option.
                     if adapter == LITE || !page.shaft_bob_aggressive || hip_bob_aggressive || !page.lite.auto_tag().is_empty() {

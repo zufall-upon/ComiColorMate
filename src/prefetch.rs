@@ -505,12 +505,36 @@ pub fn sketch(frame: &Frame) -> Vec<u8> {
     sums.iter().map(|(s, n)| if *n == 0 { 0 } else { (*s / *n) as u8 }).collect()
 }
 
-/// Mean absolute difference of two sketches (0-255); MAX when they cannot compare.
-pub fn sketch_distance(a: &[u8], b: &[u8]) -> f64 {
-    if a.len() != b.len() || a.is_empty() {
+/// The sketch cells that lie wholly on the pages `render` draws. The reader's
+/// background, bars or page numbers around the pages stay out of a comparison.
+pub fn page_cells(width: u32, height: u32, pages: &[&Frame]) -> Vec<bool> {
+    let (cx, cy) = CELLS;
+    let aspects: Vec<f64> = pages.iter().map(|p| f64::from(p.width) / f64::from(p.height)).collect();
+    let rects = layout_aspects(width, height, &aspects);
+    let (Some(first), Some(last)) = (rects.first(), rects.last()) else {
+        return vec![false; cx * cy];
+    };
+    let (left, right, top, bottom) = (first.x, last.x + last.w, first.y, first.y + first.h);
+    let (w, h) = (f64::from(width), f64::from(height));
+    (0..cy)
+        .flat_map(|j| (0..cx).map(move |i| (i, j)))
+        .map(|(i, j)| {
+            let (x0, x1) = (i as f64 * w / cx as f64, (i + 1) as f64 * w / cx as f64);
+            let (y0, y1) = (j as f64 * h / cy as f64, (j + 1) as f64 * h / cy as f64);
+            x0 >= left && x1 <= right && y0 >= top && y1 <= bottom
+        })
+        .collect()
+}
+
+/// Mean absolute difference (0-255) of two sketches over the cells marked by
+/// `page_cells`; MAX when they cannot compare.
+pub fn sketch_distance_on(a: &[u8], b: &[u8], cells: &[bool]) -> f64 {
+    if a.len() != b.len() || a.len() != cells.len() {
         return f64::MAX;
     }
-    a.iter().zip(b).map(|(x, y)| f64::from(x.abs_diff(*y))).sum::<f64>() / a.len() as f64
+    let (sum, n) = a.iter().zip(b).zip(cells).filter(|(_, on)| **on)
+        .fold((0., 0usize), |(sum, n), ((x, y), _)| (sum + f64::from(x.abs_diff(*y)), n + 1));
+    if n == 0 { f64::MAX } else { sum / n as f64 }
 }
 
 /// The largest sketch distance at which a rendered page counts as the screen.
@@ -607,10 +631,35 @@ mod tests {
         let screen = shown(&[&b, &a], 900, 500);
         let same = render(900, 500, [40; 3], &[&b, &a]);
         let other = render(900, 500, [40; 3], &[&c, &a]);
-        let d = sketch_distance(&sketch(&screen), &sketch(&same));
+        let cells = page_cells(900, 500, &[&b, &a]);
+        let d = sketch_distance_on(&sketch(&screen), &sketch(&same), &cells);
         assert!(d < 3., "same pages {d}");
-        let d = sketch_distance(&sketch(&screen), &sketch(&other));
+        let d = sketch_distance_on(&sketch(&screen), &sketch(&other), &cells);
         assert!(d > SKETCH_LIMIT, "other pages {d}");
+        // The two pages the other way round: the reading direction shows.
+        let swapped = render(900, 500, [40; 3], &[&a, &b]);
+        let d = sketch_distance_on(&sketch(&screen), &sketch(&swapped), &cells);
+        assert!(d > SKETCH_LIMIT, "swapped pages {d}");
+    }
+
+    #[test]
+    fn bars_beside_the_pages_do_not_count() {
+        let (a, b) = (page(300, 420, 0), page(300, 420, 1));
+        let mut screen = shown(&[&b, &a], 900, 500);
+        // A reader's bar down the left edge and a lighter background.
+        for y in 0..500usize {
+            for x in 0..900usize {
+                let i = (y * 900 + x) * 3;
+                if x < 40 || screen.rgb[i] == 40 {
+                    screen.rgb[i..i + 3].copy_from_slice(&[if x < 40 { 250 } else { 90 }; 3]);
+                }
+            }
+        }
+        let cells = page_cells(900, 500, &[&b, &a]);
+        assert!(cells.iter().any(|c| *c) && !cells.iter().all(|c| *c));
+        let drawn = render(900, 500, [40; 3], &[&b, &a]);
+        let d = sketch_distance_on(&sketch(&screen), &sketch(&drawn), &cells);
+        assert!(d < 3., "bars {d}");
     }
 
     #[test]

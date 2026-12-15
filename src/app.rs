@@ -1619,13 +1619,10 @@ impl Reader {
         let wanted: Vec<String> = pages.next.iter().take(self.prefetch_pages).cloned().collect();
         self.prefetch_queue = wanted.iter().cloned().collect();
         self.prefetch_total = self.prefetch_queue.len();
-        // The next screens pair pages like the one on screen; in a spread the
-        // first page sits on the right (right-to-left manga).
+        // The next screens pair pages like the one on screen. Which side the
+        // first page sits on is checked against the screen by the motion worker.
         let per_screen = pages.view.len().clamp(1, 2);
-        self.motion_queue = wanted
-            .chunks(per_screen)
-            .map(|screen| screen.iter().rev().cloned().collect())
-            .collect();
+        self.motion_queue = wanted.chunks(per_screen).map(<[String]>::to_vec).collect();
         self.pages = Some(pages);
     }
     /// Colors one page ahead only when nothing else uses the GPU: the view has been
@@ -1658,6 +1655,7 @@ impl Reader {
                     generation: self.generation,
                     book: self.book.clone(),
                     pages,
+                    shown: self.pages.as_ref().map(|p| p.view.clone()).unwrap_or_default(),
                     width,
                     height,
                     background,

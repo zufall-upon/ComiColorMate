@@ -185,6 +185,37 @@ impl PeopleDetector for Remembered<'_> {
 
 /// The silhouette model, remembering its answers by input like `Remembered`,
 /// so the full reading of a page doesn't cut the same figures out again.
+/// What a model wrapped in `Stoppable` returns once its page has turned.
+const STOPPED: &str = "page turned";
+
+/// A model that answers nothing once `stop` says the page turned.
+struct Stoppable<'a, T> {
+    inner: &'a mut T,
+    stop: &'a dyn Fn() -> bool,
+}
+
+impl<T: ccm_motion_core::expression::Tagger> ccm_motion_core::expression::Tagger for Stoppable<'_, T> {
+    fn scores(&mut self, crops: &[ccm_motion_core::img::Rgb], names: &[&str])
+              -> Result<Vec<ccm_motion_core::expression::Scores>, String> {
+        if (self.stop)() {
+            return Err(STOPPED.into());
+        }
+        self.inner.scores(crops, names)
+    }
+}
+
+impl<T: ccm_motion_core::sfx::LetterDetector> ccm_motion_core::sfx::LetterDetector for Stoppable<'_, T> {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+    fn detect(&mut self, page: &ccm_motion_core::img::Rgb) -> Result<ccm_motion_core::sfx::Letters, String> {
+        if (self.stop)() {
+            return Err(STOPPED.into());
+        }
+        self.inner.detect(page)
+    }
+}
+
 struct RememberedCut<'a> {
     inner: &'a mut IsNet,
     seen: &'a mut VecDeque<(u64, Vec<f32>)>,
@@ -394,7 +425,7 @@ impl LiteSession {
     pub fn page(&mut self, frame: &Frame, shaft: bool) -> Result<(), String> {
         let frame = core_frame(frame);
         let first = self.progressive();
-        let scene = self.read(&frame, shaft, !first)?;
+        let scene = self.read(&frame, shaft, !first, &|| false)?;
         self.judged = Some((frame.width, frame.height, scene.detections.faces.clone(), scene.detections.bodies.clone()));
         self.panels = panel_lines(&scene);
         self.notes = scene.panels.iter().flat_map(|p| p.notes.iter().cloned()).collect();
@@ -411,19 +442,30 @@ impl LiteSession {
     }
 
     /// One reading of the page; `full` adds the expression and lettering models.
-    fn read(&mut self, frame: &CoreFrame, shaft: bool, full: bool) -> Result<ccm_motion_core::PageScene, String> {
+    /// `stop` is asked before each panel's expressions and before the lettering,
+    /// so a page turn ends the slow part within one panel.
+    fn read(&mut self, frame: &CoreFrame, shaft: bool, full: bool, stop: &dyn Fn() -> bool)
+            -> Result<ccm_motion_core::PageScene, String> {
         let mut tuning = self.tuning;
         tuning.shaft = shaft;
         let mut models = Models::default();
+        let mut tagger = None;
         if full && self.options.expressions {
             if let Some(t) = self.tagger.as_mut() {
-                models.tagger = Some(t as &mut dyn ccm_motion_core::expression::Tagger);
+                tagger = Some(Stoppable { inner: t, stop });
             }
         }
+        if let Some(t) = tagger.as_mut() {
+            models.tagger = Some(t as &mut dyn ccm_motion_core::expression::Tagger);
+        }
+        let mut letters = None;
         if full && self.options.sfx {
             if let Some(k) = self.letters.as_mut() {
-                models.letters = Some(k as &mut dyn ccm_motion_core::sfx::LetterDetector);
+                letters = Some(Stoppable { inner: k, stop });
             }
+        }
+        if let Some(k) = letters.as_mut() {
+            models.letters = Some(k as &mut dyn ccm_motion_core::sfx::LetterDetector);
         }
         let mut cut = self.segmenter.as_mut().map(|inner| RememberedCut { inner, seen: &mut self.cuts });
         if let Some(c) = cut.as_mut() {
@@ -450,14 +492,27 @@ impl LiteSession {
 
     /// The full reading of a page the light mode first read without the
     /// expression and lettering models (the people detector's answers are reused).
-    pub fn letters(&mut self) -> Result<(), String> {
+    /// False when `stop` ended it (a page turn): the page stays unread, so
+    /// asking again reads it in full.
+    pub fn letters(&mut self, stop: &dyn Fn() -> bool) -> Result<bool, String> {
         if let Some((frame, shaft)) = self.unread.take() {
-            let scene = self.read(&frame, shaft, true)?;
+            let scene = match self.read(&frame, shaft, true, stop) {
+                Err(e) if e == STOPPED || stop() => {
+                    self.unread = Some((frame, shaft));
+                    return Ok(false);
+                }
+                Ok(_) if stop() => {
+                    // A model asked after the turn answered nothing (props).
+                    self.unread = Some((frame, shaft));
+                    return Ok(false);
+                }
+                other => other?,
+            };
             self.finals = panel_lines(&scene);
             self.notes.extend(scene.panels.iter().flat_map(|p| p.notes.iter().cloned()));
             self.notes.push(self.breakdown(&scene, true));
         }
-        Ok(())
+        Ok(true)
     }
 
     pub fn take_notes(&mut self) -> Vec<String> {
