@@ -85,7 +85,7 @@ NeeView のエフェクトパネルについて
 スクリプトは NeeView のスクリプト関数 system(実行ファイル, 引数) で ComiColorMate.exe を起動しています。
 
 ページの先読み（OnPageChanged.nvjs）
-OnPageChanged.nvjs を置くと、NeeView でページが変わるたびに、表示中のページと次の2画面分のページを ComiColorMate に知らせます。
+OnPageChanged.nvjs を置くと、NeeView でページが変わるたびに、表示中のページと次の32ページを ComiColorMate に知らせます。
 ComiColorMate は手が空いているあいだに、そのページを画像ファイルから先に着色しておき、めくったときにすぐ表示します。
 かんたん登録を使うと、以下の手動設定は不要です。
 1. OnPageChanged.nvjs を、ほかの .nvjs と同じスクリプト フォルダーにコピーします。ファイル名は変えません。

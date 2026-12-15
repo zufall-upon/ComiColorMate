@@ -103,6 +103,8 @@ impl FadeTime {
 }
 
 pub const STRENGTHS: [u8; 3] = [45, 80, 100];
+/// Choices for how many following pages to color and read ahead.
+pub const PREFETCH_PAGES: [usize; 4] = [2, 4, 8, crate::prefetch::MAX_NEXT];
 
 /// The global motion settings. Before v0.4.0 they were separate tray
 /// settings; carry those over once. New installs start in light mode, and
@@ -283,6 +285,15 @@ struct Reader {
     pages: Option<crate::prefetch::Pages>,
     /// Pages to color ahead, handed to the worker one at a time while the GPU is idle.
     prefetch_queue: std::collections::VecDeque<String>,
+    /// Screens (page files, left to right) whose motion to read ahead, nearest first.
+    motion_queue: std::collections::VecDeque<Vec<String>>,
+    /// The capture the last page's motion was read in: size, background and
+    /// whether it was an illustration. The next screens share it.
+    motion_screen: Option<(u32, u32, [u8; 3], bool)>,
+    /// How many following pages to color and read ahead (setting "prefetch_pages").
+    prefetch_pages: usize,
+    /// NeeView's page script is older than this version and sends fewer pages.
+    script_outdated: bool,
     /// When the view last changed (see invalidate).
     page_changed: Instant,
     capture_resume: Option<Instant>,
@@ -422,6 +433,18 @@ impl Reader {
                     let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
                 }
             },
+            Change::PrefetchPages(i) => {
+                let Some(&n) = PREFETCH_PAGES.get(i) else { return };
+                if let Err(e) = self.settings.save_setting("prefetch_pages", &n.to_string()) {
+                    self.error(e, Instant::now());
+                }
+                crate::record(&self.log, &format!("先読みページ数 {n}"));
+                self.prefetch_pages = n;
+                self.prefetch_queue.truncate(n);
+                self.motion_queue.retain(|screen| screen.iter().all(|p| {
+                    self.pages.as_ref().is_some_and(|pages| pages.next.iter().take(n).any(|q| q == p))
+                }));
+            }
             Change::OpenLog => {
                 let _ = std::process::Command::new("notepad.exe").arg(&self.log).spawn();
             }
@@ -522,6 +545,8 @@ impl Reader {
                 (p.text(*pack == crate::installer::Pack::Motion), p.permille())
             }),
             cache_bytes: self.cache_bytes.0,
+            prefetch_pages: PREFETCH_PAGES.iter().position(|n| *n == self.prefetch_pages).unwrap_or(1),
+            script_outdated: self.script_outdated,
             can_clear_book: self.cache_clear.is_none() && self.cache_target.is_some(),
             cache_busy: self.cache_clear.is_some(),
             language: self.language,
@@ -1093,6 +1118,8 @@ impl Reader {
                 if let Some(frame) = c.pending_motion.take() {
                     crate::record(&self.log, &format!("motion start gen={} color idle elapsed={}ms",
                         self.generation, c.first_seen.elapsed().as_millis()));
+                    let corner = [frame.rgb[0], frame.rgb[1], frame.rgb[2]];
+                    self.motion_screen = Some((frame.width, frame.height, corner, c.illustration));
                     self.qwen.submit_page(self.generation, frame, c.illustration, &c.exact,
                         &self.book, c.inference_after);
                 }
@@ -1588,26 +1615,58 @@ impl Reader {
             self.next_capture = Instant::now();
         }
         self.worker.prefetch(Vec::new());
-        self.prefetch_queue = pages.next.iter().cloned().collect();
+        self.script_outdated = pages.version < crate::prefetch::SCRIPT_VERSION;
+        let wanted: Vec<String> = pages.next.iter().take(self.prefetch_pages).cloned().collect();
+        self.prefetch_queue = wanted.iter().cloned().collect();
         self.prefetch_total = self.prefetch_queue.len();
+        // The next screens pair pages like the one on screen; in a spread the
+        // first page sits on the right (right-to-left manga).
+        let per_screen = pages.view.len().clamp(1, 2);
+        self.motion_queue = wanted
+            .chunks(per_screen)
+            .map(|screen| screen.iter().rev().cloned().collect())
+            .collect();
         self.pages = Some(pages);
     }
     /// Colors one page ahead only when nothing else uses the GPU: the view has been
     /// still for PREFETCH_QUIET, its page was submitted, and the color worker and the
     /// motion worker are both idle. Running these side by side once preceded a PC reset.
+    /// A screen's motion is read after its pages are colored, before the next
+    /// screen's colors, and never beside either worker's other work.
     fn feed_prefetch(&mut self, now: Instant) {
         const PREFETCH_QUIET: Duration = Duration::from_secs(2);
-        if self.prefetch_queue.is_empty()
-            || !self.color_enabled
+        let color_ok = self.color_enabled && self.platform.model() != crate::engine::Model::Sana;
+        let motion_ok = self.platform.motion_enabled() && self.qwen.adapter().is_some() && self.motion_screen.is_some();
+        if (self.prefetch_queue.is_empty() || !color_ok) && (self.motion_queue.is_empty() || !motion_ok)
             || self.paused
             || self.capture_resume.is_some()
-            || self.platform.model() == crate::engine::Model::Sana
             || now.duration_since(self.page_changed) < PREFETCH_QUIET
             || self.view.as_ref().is_none_or(|v| self.pages.as_ref().is_none_or(|p| !reader_pages(p, v, &self.book)))
             || self.candidate.as_ref().is_none_or(|c| c.frame.is_some() || c.pending_motion.is_some() || c.scene.blank)
             || !self.worker.idle()
             || !self.qwen.idle()
         {
+            return;
+        }
+        let motion_due = self.motion_queue.front()
+            .is_some_and(|screen| !color_ok || !screen.iter().any(|p| self.prefetch_queue.contains(p)));
+        if motion_ok && motion_due {
+            if let (Some(pages), Some((width, height, background, illustration))) =
+                (self.motion_queue.pop_front(), self.motion_screen)
+            {
+                self.qwen.ahead(crate::qwen::Ahead {
+                    generation: self.generation,
+                    book: self.book.clone(),
+                    pages,
+                    width,
+                    height,
+                    background,
+                    illustration,
+                });
+            }
+            return;
+        }
+        if !color_ok {
             return;
         }
         if let Some(page) = self.prefetch_queue.pop_front() {
@@ -1650,6 +1709,7 @@ impl Reader {
         self.qwen.forget_cache();
         self.last_motion_scene = None;
         self.prefetch_queue.clear();
+        self.motion_queue.clear();
         self.platform.suspend_capture();
         self.platform.status(tr("キャッシュを削除中"));
         self.cache_clear = Some(CacheClear::Draining(book));
@@ -2155,6 +2215,10 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
             .unwrap_or_default()
             .as_secs()
     );
+    let prefetch_pages = settings.setting("prefetch_pages").ok().flatten()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|n| PREFETCH_PAGES.contains(n))
+        .unwrap_or(4);
     let mut app = Reader {
         cache_clear: None,
         cache_quiet: false,
@@ -2178,6 +2242,10 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         cache_target: None,
         pages: None,
         prefetch_queue: Default::default(),
+        motion_queue: Default::default(),
+        motion_screen: None,
+        prefetch_pages,
+        script_outdated: false,
         page_changed: Instant::now(),
         capture_resume: None,
         candidate: None,

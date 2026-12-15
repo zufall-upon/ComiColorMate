@@ -12,7 +12,10 @@ use zip::ZipArchive;
 /// WM_COPYDATA tag for a page list ("CMPG").
 pub const COPYDATA_TAG: usize = 0x434d_5047;
 pub const MAX_PAYLOAD: usize = 64 * 1024;
-const MAX_NEXT: usize = 8;
+/// Pages the script may send ahead; the setting uses at most this many.
+pub const MAX_NEXT: usize = 32;
+/// The page script's version. Older scripts send two screens and no version.
+pub const SCRIPT_VERSION: u32 = 2;
 const MAX_ENCODED: u64 = 64 * 1024 * 1024;
 const MAX_PIXELS: u64 = 60_000_000;
 const MAX_ENTRIES: usize = 20_000;
@@ -32,6 +35,8 @@ pub struct Pages {
     pub view: Vec<String>,
     /// The following pages, nearest first.
     pub next: Vec<String>,
+    /// The script's version (0 for scripts older than v0.4.1).
+    pub version: u32,
 }
 
 impl Pages {
@@ -48,13 +53,15 @@ impl Pages {
                 pages.view.push(v.to_owned());
             } else if let Some(v) = arg.strip_prefix("--next=") {
                 pages.next.push(v.to_owned());
+            } else if let Some(v) = arg.strip_prefix("--version=") {
+                pages.version = v.trim().parse().unwrap_or(0);
             }
         }
         pages
     }
 
     pub fn encode(&self) -> String {
-        let mut text = format!("pid\t{}\nbook\t{}\n", self.pid, self.book);
+        let mut text = format!("pid\t{}\nbook\t{}\nversion\t{}\n", self.pid, self.book, self.version);
         for v in &self.view {
             text += &format!("view\t{v}\n");
         }
@@ -78,6 +85,7 @@ impl Pages {
             match key {
                 "pid" => pages.pid = value.parse().ok()?,
                 "book" => pages.book = value.to_owned(),
+                "version" => pages.version = value.parse().unwrap_or(0),
                 "view" if pages.view.len() < 2 => pages.view.push(value.to_owned()),
                 "next" if pages.next.len() < MAX_NEXT => pages.next.push(value.to_owned()),
                 _ => {}
@@ -294,6 +302,10 @@ fn layout(width: u32, height: u32, pages: &[&Prepared]) -> Vec<Rect> {
         .iter()
         .map(|p| p.width as f64 / p.height as f64)
         .collect();
+    layout_aspects(width, height, &aspects)
+}
+
+fn layout_aspects(width: u32, height: u32, aspects: &[f64]) -> Vec<Rect> {
     let total: f64 = aspects.iter().sum();
     let (sw, sh) = (f64::from(width), f64::from(height));
     let gh = sh.min(sw / total);
@@ -431,6 +443,79 @@ pub fn compose(screen: &Frame, pages: &[&Prepared]) -> Result<(Frame, f64), f64>
     ))
 }
 
+/// The screen as NeeView would show these page files (gray, fit and centered
+/// like `layout`), for analysing a page's motion before it is shown.
+/// `pages` are in screen order, left to right.
+pub fn render(width: u32, height: u32, background: [u8; 3], pages: &[&Frame]) -> Frame {
+    let aspects: Vec<f64> = pages.iter().map(|p| f64::from(p.width) / f64::from(p.height)).collect();
+    let rects = layout_aspects(width, height, &aspects);
+    let (sw, sh) = (width as usize, height as usize);
+    let mut rgb = Vec::with_capacity(sw * sh * 3);
+    for _ in 0..sw * sh {
+        rgb.extend_from_slice(&background);
+    }
+    for (page, r) in pages.iter().zip(&rects) {
+        let (pw, ph) = (page.width as usize, page.height as usize);
+        let x0 = r.x.ceil().max(0.) as usize;
+        let x1 = ((r.x + r.w).floor() as usize).min(sw);
+        let y0 = r.y.ceil().max(0.) as usize;
+        let y1 = ((r.y + r.h).floor() as usize).min(sh);
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
+        let sample = |pos: usize, origin: f64, extent: f64, size: usize| {
+            let at = ((pos as f64 + 0.5 - origin) * size as f64 / extent - 0.5).clamp(0., (size - 1) as f64);
+            let a = at as usize;
+            (a, (a + 1).min(size - 1), (at - a as f64) as f32)
+        };
+        let xs: Vec<_> = (x0..x1).map(|x| sample(x, r.x, r.w, pw)).collect();
+        let gray = |i: usize| f32::from(luma(&page.rgb[i * 3..i * 3 + 3]));
+        let rows = &mut rgb[y0 * sw * 3..y1 * sw * 3];
+        crate::par::rows(rows, sw * 3, |first, chunk| {
+            for (n, line) in chunk.chunks_exact_mut(sw * 3).enumerate() {
+                let (va, vb, vt) = sample(y0 + first + n, r.y, r.h, ph);
+                for (k, &(ua, ub, ut)) in xs.iter().enumerate() {
+                    let row = |v: usize| gray(v * pw + ua) * (1. - ut) + gray(v * pw + ub) * ut;
+                    let g = (row(va) * (1. - vt) + row(vb) * vt).round().clamp(0., 255.) as u8;
+                    let p = (x0 + k) * 3;
+                    line[p..p + 3].copy_from_slice(&[g; 3]);
+                }
+            }
+        });
+    }
+    Frame { width, height, rgb }
+}
+
+/// Cell averages of a frame's luminance, to tell whether a rendered page is
+/// the one on screen.
+pub fn sketch(frame: &Frame) -> Vec<u8> {
+    let (cx, cy) = CELLS;
+    let (w, h) = (frame.width as usize, frame.height as usize);
+    let mut sums = vec![(0u64, 0u64); cx * cy];
+    // Every other pixel in each direction is plenty for 384 cells.
+    for y in (0..h).step_by(2) {
+        let row = (y * cy / h.max(1)).min(cy - 1) * cx;
+        for x in (0..w).step_by(2) {
+            let i = (y * w + x) * 3;
+            let cell = &mut sums[row + (x * cx / w.max(1)).min(cx - 1)];
+            cell.0 += u64::from(luma(&frame.rgb[i..i + 3]));
+            cell.1 += 1;
+        }
+    }
+    sums.iter().map(|(s, n)| if *n == 0 { 0 } else { (*s / *n) as u8 }).collect()
+}
+
+/// Mean absolute difference of two sketches (0-255); MAX when they cannot compare.
+pub fn sketch_distance(a: &[u8], b: &[u8]) -> f64 {
+    if a.len() != b.len() || a.is_empty() {
+        return f64::MAX;
+    }
+    a.iter().zip(b).map(|(x, y)| f64::from(x.abs_diff(*y))).sum::<f64>() / a.len() as f64
+}
+
+/// The largest sketch distance at which a rendered page counts as the screen.
+pub const SKETCH_LIMIT: f64 = MATCH_LIMIT;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -514,6 +599,27 @@ mod tests {
             start.elapsed().as_secs_f64(),
             wants_color(&frame)
         );
+    }
+
+    #[test]
+    fn a_rendered_spread_matches_the_screen_and_another_does_not() {
+        let (a, b, c) = (page(300, 420, 0), page(300, 420, 1), page(300, 420, 2));
+        let screen = shown(&[&b, &a], 900, 500);
+        let same = render(900, 500, [40; 3], &[&b, &a]);
+        let other = render(900, 500, [40; 3], &[&c, &a]);
+        let d = sketch_distance(&sketch(&screen), &sketch(&same));
+        assert!(d < 3., "same pages {d}");
+        let d = sketch_distance(&sketch(&screen), &sketch(&other));
+        assert!(d > SKETCH_LIMIT, "other pages {d}");
+    }
+
+    #[test]
+    fn page_lists_carry_the_script_version() {
+        let args: Vec<String> = ["--version=2", "--book=a.zip", "--view=C:\\a.zip\\1.jpg"].iter().map(|s| s.to_string()).collect();
+        let pages = Pages::from_args(1, &args);
+        assert_eq!(pages.version, 2);
+        assert_eq!(Pages::parse(&pages.encode()).unwrap().version, 2);
+        assert_eq!(Pages::parse("pid\t1\nbook\tx\nview\ty\n").unwrap().version, 0);
     }
 
     #[test]

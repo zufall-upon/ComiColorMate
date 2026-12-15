@@ -118,6 +118,7 @@ unsafe extern "system" {
         face: *const u16,
     ) -> Handle;
     fn SetBkMode(dc: Handle, mode: i32) -> i32;
+    fn SetTextColor(dc: Handle, color: u32) -> u32;
 }
 #[link(name = "comctl32")]
 unsafe extern "system" {
@@ -164,6 +165,10 @@ pub struct View {
     /// The download's progress line and bar (per mille, None while it has no measure).
     pub install_progress: Option<(String, Option<u16>)>,
     pub cache_bytes: u64,
+    /// Index in app::PREFETCH_PAGES.
+    pub prefetch_pages: usize,
+    /// NeeView's page script is an old version (it sends only two screens).
+    pub script_outdated: bool,
     pub can_clear_book: bool,
     /// A deletion is running.
     pub cache_busy: bool,
@@ -205,6 +210,8 @@ pub enum Change {
     RevealGif,
     /// Open ComiColorMate.log (cache hits and misses, with reasons).
     OpenLog,
+    /// Index in app::PREFETCH_PAGES.
+    PrefetchPages(usize),
     /// The window was moved or closed here (screen pixels, top left).
     Position(i32, i32),
     /// Index in i18n::SETTINGS.
@@ -321,6 +328,9 @@ const ID_CACHE_NOTE: usize = 505;
 const ID_CACHE_RESULT: usize = 506;
 const ID_OPEN_LOG: usize = 507;
 const ID_LOG_NOTE: usize = 508;
+const ID_PREFETCH: usize = 509;
+const ID_PREFETCH_NOTE: usize = 510;
+const ID_PREFETCH_WARN: usize = 511;
 const ID_LABEL: usize = 900;
 
 /// Detection sliders: label, range, and the profile field.
@@ -718,6 +728,12 @@ fn build(hwnd: Handle) {
     button(hwnd, tr("ログを開く"), x0, 280, 120, ID_OPEN_LOG, t);
     create(hwnd, "STATIC", tr("保存から表示したか、新しく作ったか（とその理由）が「着色:」「動き:」の行に出ます。"),
            0, x0, 314, CLIENT_W - 40, 54, ID_LOG_NOTE, t);
+    label(hwnd, tr("先読みページ数"), x0, 380, 150, t);
+    combo(hwnd, x0 + 160, 380, 100, ID_PREFETCH, t);
+    create(hwnd, "STATIC", tr("NeeViewで次のページの色と動きを、手が空いているときに先に作ります。多いほどGPUを長く使い、メモリも1ページ約7MB使います。"),
+           0, x0, 412, CLIENT_W - 40, 54, ID_PREFETCH_NOTE, t);
+    create(hwnd, "STATIC", tr("NeeViewのページ送りスクリプトが古い版のため、次の2画面しか先読みできません。セットアップタブの「NeeViewに登録…」をもう一度押してください。"),
+           0, x0, 470, CLIENT_W - 40, 54, ID_PREFETCH_WARN, t);
     arm_clear_all(false);
 
     unsafe {
@@ -1030,6 +1046,11 @@ pub fn refresh(view: &View) {
     enable(ID_CLEAR_ALL, !view.cache_busy);
     enable(ID_CLEAR_ALL_YES, !view.cache_busy);
     set_text(ID_CACHE_RESULT, &view.cache_message);
+    if first {
+        let pages: Vec<String> = crate::app::PREFETCH_PAGES.iter().map(|n| trf("{}ページ", &[n])).collect();
+        fill_combo(ID_PREFETCH, &pages, view.prefetch_pages);
+    }
+    show(ID_PREFETCH_WARN, view.script_outdated);
 
     UI.with(|ui| {
         let mut ui = ui.borrow_mut();
@@ -1084,6 +1105,11 @@ fn command(id: usize, code: u32) {
             let i = unsafe { SendMessageW(ctl(ID_LANG), 0x0147, 0, 0) }; // CB_GETCURSEL
             if i >= 0 && i as usize != view.language {
                 push(Change::Language(i as usize));
+            }
+        }
+        ID_PREFETCH if selected => {
+            if let Some(i) = combo_selection(ID_PREFETCH).filter(|i| *i != view.prefetch_pages) {
+                push(Change::PrefetchPages(i));
             }
         }
         ID_COLOR_ON if clicked => push(Change::BookColor(get_check(ID_COLOR_ON))),
@@ -1242,6 +1268,9 @@ unsafe extern "system" fn proc_(hwnd: Handle, msg: u32, wp: usize, lp: isize) ->
             0x0138 | 0x0135 => {
                 // WM_CTLCOLORSTATIC / BTN: the window's own background.
                 SetBkMode(wp as Handle, 1);
+                if lp != 0 && lp == ctl(ID_PREFETCH_WARN) {
+                    SetTextColor(wp as Handle, 0x0000_00C8); // red (COLORREF is 0x00BBGGRR)
+                }
                 GetSysColorBrush(5)
             }
             0x0010 => {

@@ -29,6 +29,39 @@ pub enum Event {
     Judged(crate::judge::Judged),
 }
 
+/// A screen NeeView will show next, analysed from its page files while the
+/// GPU is idle. When it comes on screen, the reading is used at once.
+pub struct Ahead {
+    pub generation: u64,
+    pub book: String,
+    /// Page files in screen order, left to right.
+    pub pages: Vec<String>,
+    /// The capture the current page was analysed in, which the next one shares.
+    pub width: u32,
+    pub height: u32,
+    pub background: [u8; 3],
+    pub illustration: bool,
+}
+
+/// A finished reading of a screen not yet shown.
+struct Ready {
+    key: String,
+    sketch: Vec<u8>,
+    width: u32,
+    height: u32,
+    variant: String,
+    adapter: u64,
+    plan: Plan,
+}
+
+/// The record key of a screen read ahead: its book, files and capture size.
+fn ahead_key(ahead: &Ahead) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (&ahead.book, &ahead.pages, ahead.width, ahead.height, ahead.background).hash(&mut h);
+    format!("ahead-{}x{}-{:016x}", ahead.width, ahead.height, h.finish())
+}
+
 struct Page {
     book: String,
     /// Cached scenes can play while NeeView settles. Only native inference
@@ -54,6 +87,8 @@ struct State {
     revision: u64,
     generation: u64,
     pending: Option<Page>,
+    /// A screen to read ahead; dropped whenever a page arrives.
+    ahead: Option<Ahead>,
     forget: bool,
     probe: Option<(u64, Arc<Frame>)>,
     /// Includes starting and tearing down the inference process.
@@ -148,6 +183,7 @@ impl Worker {
             state.adapter = adapter;
             state.revision = state.revision.wrapping_add(1);
             state.pending = None;
+            state.ahead = None;
             state.busy = true;
             self.control.signal_cancel();
             self.control.changed.notify_one();
@@ -192,7 +228,16 @@ impl Worker {
     /// Nothing is being processed or waiting.
     pub fn idle(&self) -> bool {
         let state = self.control.state.lock().unwrap();
-        !state.busy && !state.forget && state.pending.is_none() && state.probe.is_none()
+        !state.busy && !state.forget && state.pending.is_none() && state.probe.is_none() && state.ahead.is_none()
+    }
+
+    /// Reads a screen ahead while nothing else runs. A page turn cancels it.
+    pub fn ahead(&self, ahead: Ahead) {
+        let mut state = self.control.state.lock().unwrap();
+        if state.adapter.is_some() && state.generation == ahead.generation && state.pending.is_none() {
+            state.ahead = Some(ahead);
+            self.control.changed.notify_one();
+        }
     }
 
     /// Called after invalidation. idle() stays false through the last save
@@ -201,6 +246,7 @@ impl Worker {
         let mut state = self.control.state.lock().unwrap();
         state.forget = true;
         state.pending = None;
+        state.ahead = None;
         state.probe = None;
         self.control.signal_cancel();
         self.control.changed.notify_one();
@@ -239,6 +285,7 @@ impl Worker {
         let mut state = self.control.state.lock().unwrap();
         state.generation = generation;
         state.pending = None;
+        state.ahead = None;
         self.control.signal_cancel();
         self.control.changed.notify_one();
     }
@@ -957,12 +1004,17 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
     // Finished plans persist across launches; the cache is optional.
     let database = data.join("ComiColorMate.sqlite3");
     let mut store = None;
+    // Screens read ahead from NeeView's page files, newest first.
+    let mut ready = VecDeque::<Ready>::new();
+    let mut loader = crate::prefetch::Loader::default();
     loop {
         let mut state = control.state.lock().unwrap();
         // Publish idle only while actually waiting. A pending configuration
         // change must first dispose of the old child and all of its GPU work.
         state.busy = false;
-        while !state.closed && !state.forget && state.revision == revision && state.pending.is_none() && state.probe.is_none() {
+        while !state.closed && !state.forget && state.revision == revision && state.pending.is_none() && state.probe.is_none()
+            && state.ahead.is_none()
+        {
             state = control.changed.wait(state).unwrap();
         }
         if state.closed {
@@ -976,6 +1028,8 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
         let forget = std::mem::take(&mut state.forget);
         revision = state.revision;
         let page = state.pending.take();
+        let ahead = state.ahead.take().filter(|_| page.is_none());
+        let shaft_bob_aggressive = state.shaft_bob_aggressive;
         let probe = state.probe.take();
         state.busy = true;
         drop(state);
@@ -985,6 +1039,7 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
         if changed || forget {
             // No stale RAM replay after a purge. Keep the GPU session warm.
             cache.clear();
+            ready.clear();
         }
         let Some(adapter) = adapter else { continue };
         let request_generation = page.as_ref().map(|p| p.generation);
@@ -1018,6 +1073,108 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                     crate::record(&log, &format!("probe id={id:#x} {reply} manga={manga}"));
                     let _ = out.send(Event::Probe(id, manga));
                 }
+            }
+            if let Some(ahead) = ahead {
+                if !control.begin_panel(revision, ahead.generation) {
+                    return Ok(());
+                }
+                let lite = lite_options;
+                let base = motion_variant(head_bob_aggressive, shaft_bob_aggressive, hip_bob_aggressive);
+                let variant = format!("{base}{}{}", lite.tag(), if hip_bob_aggressive { "-hb2" } else { "" });
+                let key = ahead_key(&ahead);
+                let names: Vec<_> = ahead.pages.iter().map(|p| p.rsplit(['\\', '/']).next().unwrap_or_default()).collect();
+                if ready.iter().any(|r| r.key == key && r.variant == variant && r.adapter == adapter) {
+                    return Ok(());
+                }
+                let started = Instant::now();
+                let mut files = Vec::new();
+                for p in &ahead.pages {
+                    match loader.load(p) {
+                        Ok(frame) => files.push(frame),
+                        Err(e) => {
+                            crate::record(&log, &format!("動き: 先読みしない {names:?}: {e}"));
+                            return Ok(());
+                        }
+                    }
+                }
+                // A spread file shown alone, a blank or a color page: leave it to the screen.
+                if files.iter().any(|f| f.width > f.height
+                    || crate::scene::inspect(f.width, f.height, &f.rgb).is_none_or(|i| i.blank))
+                {
+                    crate::record(&log, &format!("動き: 先読みしない {names:?}: 見開きの画像か白紙"));
+                    return Ok(());
+                }
+                let refs: Vec<&Frame> = files.iter().collect();
+                let frame = crate::prefetch::render(ahead.width, ahead.height, ahead.background, &refs);
+                drop(files);
+                let sketch = crate::prefetch::sketch(&frame);
+                if store.is_none() {
+                    store = crate::store::Store::open(&database).ok();
+                }
+                let saved = store.as_ref().and_then(|s| s.motion(&key, &variant).ok().flatten())
+                    .and_then(|data| Plan::decode(&String::from_utf8_lossy(&data), key.clone(), adapter, frame.width, frame.height))
+                    .filter(Plan::finished);
+                let plan = match saved {
+                    Some(plan) => {
+                        crate::record(&log, &format!("動き: 先読み（保存から） {names:?} panels={}", plan.panels.len()));
+                        plan
+                    }
+                    None => {
+                        if session.is_none() {
+                            session = Some(launch()?);
+                        }
+                        let worker = session.as_mut().unwrap();
+                        let page = Page {
+                            book: ahead.book.clone(),
+                            inference_after: Instant::now(),
+                            exact: key.clone(),
+                            illustration: ahead.illustration,
+                            shaft_bob_aggressive,
+                            lite,
+                            generation: ahead.generation,
+                            frame: Arc::new(frame),
+                        };
+                        let mut plan = Plan {
+                            page_key: key.clone(),
+                            adapter,
+                            panels: Vec::new(),
+                            faces: Vec::new(),
+                            finals: Vec::new(),
+                            answers: Vec::new(),
+                            replies: Vec::new(),
+                            persisted: false,
+                            saved_faces: false,
+                            lite: adapter == LITE,
+                        };
+                        crate::record(&log, &format!("動き: 先読み解析を開始 {names:?}"));
+                        // Nothing of a screen not yet shown reaches the display.
+                        let (sink, _) = mpsc::channel();
+                        scan(&page, &mut plan, worker, &control, revision, &sink, &log, || None)?;
+                        if !plan.finished() {
+                            crate::record(&log, &format!("動き: 先読み解析を中断（ページが変わった） {names:?}"));
+                            return Ok(());
+                        }
+                        if let Some(s) = store.as_ref() {
+                            if s.put_motion(&key, &variant, plan.encode().as_bytes()).is_ok() {
+                                let _ = s.track_motion(&ahead.book, &key);
+                            }
+                        }
+                        crate::record(&log, &format!("動き: 先読み解析 完了 {names:?} panels={} {:.2}秒",
+                                                     plan.panels.len(), started.elapsed().as_secs_f64()));
+                        plan
+                    }
+                };
+                ready.push_front(Ready {
+                    key,
+                    sketch,
+                    width: ahead.width,
+                    height: ahead.height,
+                    variant,
+                    adapter,
+                    plan,
+                });
+                ready.truncate(crate::prefetch::MAX_NEXT);
+                return Ok(());
             }
             let Some(page) = page else {
                 // Start the models only for a probe or an uncached page, after
@@ -1095,6 +1252,25 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                                     hit = Some((plan, format!("ほぼ同じ画面の保存・差 平均{:.1}/最大{}", d.0, d.1)));
                                     break;
                                 }
+                            }
+                        }
+                        if hit.is_none() {
+                            // A screen read ahead from its page files.
+                            let sketch = crate::prefetch::sketch(&page.frame);
+                            let closest = ready.iter().enumerate()
+                                .filter(|(_, r)| r.width == page.frame.width && r.height == page.frame.height
+                                    && r.variant == variant && r.adapter == adapter)
+                                .map(|(i, r)| (i, crate::prefetch::sketch_distance(&sketch, &r.sketch)))
+                                .min_by(|a, b| a.1.total_cmp(&b.1));
+                            if let Some((i, d)) = closest.filter(|(_, d)| *d <= crate::prefetch::SKETCH_LIMIT) {
+                                let mut plan = ready.remove(i).unwrap().plan;
+                                plan.page_key = key.clone();
+                                plan.persisted = false;
+                                plan.saved_faces = false;
+                                hit = Some((plan, format!("先読み・差 平均{d:.1}")));
+                            } else if let Some((_, d)) = closest {
+                                crate::record(&log, &format!("動き: 先読みと画面が合わない（差 平均{d:.1}、上限{}）",
+                                                             crate::prefetch::SKETCH_LIMIT));
                             }
                         }
                         if hit.is_none() {

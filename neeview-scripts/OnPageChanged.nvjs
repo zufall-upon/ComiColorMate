@@ -1,4 +1,4 @@
-// @description ComiColorMate: ページが変わるたびに、表示中と次の2画面のページを知らせて先読みさせます
+// @description ComiColorMate: ページが変わるたびに、表示中と次の32ページを知らせて先読みさせます
 //
 // NeeView のスクリプト フォルダーに、この名前（OnPageChanged.nvjs）のまま置きます。
 // ページが変わるたびに NeeView が自動で実行します（コマンドとして割り当てる必要はありません）。
@@ -28,7 +28,8 @@ var exe = "C:/Tools/ComiColorMate/ComiColorMate.exe";
     if (shown === 0) {
         return;
     }
-    var args = ['--command=pages', arg('book', book.Path)];
+    // Version 2 sends 32 pages ahead; ComiColorMate uses as many as its setting asks.
+    var args = ['--command=pages', '--version=2', arg('book', book.Path)];
     var pages = book.Pages;
     var total = count(pages);
     var last = -1;
@@ -50,10 +51,8 @@ var exe = "C:/Tools/ComiColorMate/ComiColorMate.exe";
             last = Math.max(last, index);
         }
     }
-    // The next two screens: two pages per screen in a two-page view.
-    var perScreen = Math.max(1, Number(book.Config.ViewPageSize) || shown);
     if (located) {
-        for (var j = last + 1; j < total && j <= last + 2 * perScreen; j++) {
+        for (var j = last + 1; j < total && j <= last + 32; j++) {
             args.push(arg('next', pages[j].Path));
         }
     }

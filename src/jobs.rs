@@ -42,7 +42,7 @@ pub struct Prefetch {
     pub book: String,
     pub page: String,
 }
-const PREPARED_PAGES: usize = 8;
+const PREPARED_PAGES: usize = crate::prefetch::MAX_NEXT;
 pub struct Finished {
     pub status: String,
     pub generation: u64,

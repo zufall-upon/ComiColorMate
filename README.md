@@ -23,6 +23,7 @@ NeeView・Chrome・Edge・Firefoxで開いた白黒漫画に、元の線と明�
 - 軽量の表情モデルを wd-convnext-tagger-v3（INT8）に替えました。判定はほぼ同じで、表情の解析が約2倍速くなります。
 - 呼び出し元（NeeViewなど）を閉じたあと、動きの解析が終わるまで本体が残ることがあったのを、2秒以内に終わるようにしました。
 - GPUがリセットされたとき（ドライバーの応答なし・スリープ復帰など）、動きの解析が重いモデルのままCPUで続けていたのをやめ、そのページの解析を止めて次のページからGPUで作り直すようにしました。着色もGPUで作り直してから続けます。
+- NeeViewでの先読みを、設定の「保存データ」タブで2・4・8・32ページから選べるようにしました（既定は4ページ）。次のページの**動きも先に解析**し、めくった瞬間から動きます。NeeViewのスクリプトが古いときは同じタブに赤字で案内が出るので、「セットアップ」タブの「NeeViewに登録…」をもう一度押してください。
 - v0.4.0fix1 の修正（下記）を含みます。
 
 ### v0.4.0 の変更点
@@ -74,6 +75,7 @@ ComiColorMate adds soft colors to black-and-white manga in NeeView, Chrome, Edge
 - The light expression model is now wd-convnext-tagger-v3 (INT8): about the same tags, about twice as fast.
 - After the calling app (NeeView etc.) closes, ComiColorMate now exits within 2 seconds instead of staying until a running motion analysis finished.
 - When the GPU is reset (driver timeout, resume from sleep etc.), the motion analysis no longer carries on with the full-size models on the CPU: that page's analysis stops and the next page starts on a fresh GPU session. Coloring rebuilds its GPU session too before carrying on.
+- NeeView prefetch can now cover 2, 4, 8 or 32 pages, chosen on the settings' Saved data tab (4 by default). The next pages' **motion is analysed ahead too**, so a page moves as soon as it is turned to. If NeeView's script is an old version, the same tab says so in red: press "Register…" on the Setup tab again.
 - Includes the v0.4.0fix1 fixes below.
 
 ### What's new in v0.4.0
@@ -125,6 +127,7 @@ ComiColorMate 为在 NeeView、Chrome、Edge、Firefox 中打开的黑白漫画�
 - 轻量表情模型改为 wd-convnext-tagger-v3（INT8）：判定基本相同，表情分析约快一倍。
 - 调用方（NeeView 等）关闭后，ComiColorMate 会在 2 秒内退出，不再等正在运行的动作分析结束。
 - GPU 被重置时（驱动无响应、从睡眠恢复等），动作分析不再用大模型在 CPU 上继续，而是停止本页分析，从下一页起重新建立 GPU 会话。上色也会先在 GPU 上重建后继续。
+- NeeView 预读页数可在设置的“保存数据”选项卡中选择 2、4、8 或 32 页（默认 4 页）。后续页面的**动作也会提前分析**，翻到即动。若 NeeView 脚本是旧版本，同一选项卡会以红字提示，请在“安装”选项卡中再次点击“注册…”。
 - 包含下面 v0.4.0fix1 的修复。
 
 ### v0.4.0 更新内容
