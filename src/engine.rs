@@ -657,9 +657,25 @@ impl Engine {
         let result = run(&mut operation);
         if let Err(error) = &result {
             if self.sessions.borrow().as_ref().is_some_and(|s| s.gpu) && error != sana::CANCELLED {
-                self.fallback.replace(Some(error.clone()));
                 let size = self.sessions.borrow().as_ref().unwrap().sana_size;
                 self.sessions.take();
+                // A reset GPU (driver timeout, sleep) usually comes back: build the
+                // sessions on it again before settling for the CPU.
+                if ccm_motion_ort::device_lost(error) {
+                    if let Ok(gpu) = Sessions::load(&self.api, &self.env, &self.dir, self.model, self.gpu_index, size, self.v6) {
+                        self.sessions.replace(Some(gpu));
+                        match run(&mut operation) {
+                            Err(e) if ccm_motion_ort::device_lost(&e) => {
+                                self.sessions.take();
+                            }
+                            done => {
+                                self.fallback.replace(Some(format!("GPU reset, sessions rebuilt on the GPU: {error}")));
+                                return done;
+                            }
+                        }
+                    }
+                }
+                self.fallback.replace(Some(error.clone()));
                 let cpu =
                     Sessions::load(&self.api, &self.env, &self.dir, self.model, None, size, self.v6)?;
                 self.sessions.replace(Some(cpu));

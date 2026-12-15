@@ -235,7 +235,11 @@ impl Worker {
                     }
                     if let Some(reason) = processor.engine.as_ref().and_then(Engine::take_fallback)
                     {
-                        crate::record(&log, &format!("DirectML → CPU: {reason}"));
+                        if reason.starts_with("GPU reset") {
+                            crate::record(&log, &format!("着色: GPUがリセットされたのでGPUで作り直しました {reason}"));
+                        } else {
+                            crate::record(&log, &format!("DirectML → CPU: {reason}"));
+                        }
                     }
                     if let Err(ref e) = image {
                         crate::record(&log, &format!("処理エラー: {e}"));

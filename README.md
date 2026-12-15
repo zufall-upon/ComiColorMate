@@ -22,6 +22,7 @@ NeeView・Chrome・Edge・Firefoxで開いた白黒漫画に、元の線と明�
 - 軽量（CPU）の動きは、体の動きを先に付け、表情と擬音はあとから足すようにしました。ページをめくってから動き出すまでが短くなります。
 - 軽量の表情モデルを wd-convnext-tagger-v3（INT8）に替えました。判定はほぼ同じで、表情の解析が約2倍速くなります。
 - 呼び出し元（NeeViewなど）を閉じたあと、動きの解析が終わるまで本体が残ることがあったのを、2秒以内に終わるようにしました。
+- GPUがリセットされたとき（ドライバーの応答なし・スリープ復帰など）、動きの解析が重いモデルのままCPUで続けていたのをやめ、そのページの解析を止めて次のページからGPUで作り直すようにしました。着色もGPUで作り直してから続けます。
 - v0.4.0fix1 の修正（下記）を含みます。
 
 ### v0.4.0 の変更点
@@ -72,6 +73,7 @@ ComiColorMate adds soft colors to black-and-white manga in NeeView, Chrome, Edge
 - Light (CPU) motion now starts with body movement first and adds expressions and sound effects afterwards, so pages begin to move sooner after a turn.
 - The light expression model is now wd-convnext-tagger-v3 (INT8): about the same tags, about twice as fast.
 - After the calling app (NeeView etc.) closes, ComiColorMate now exits within 2 seconds instead of staying until a running motion analysis finished.
+- When the GPU is reset (driver timeout, resume from sleep etc.), the motion analysis no longer carries on with the full-size models on the CPU: that page's analysis stops and the next page starts on a fresh GPU session. Coloring rebuilds its GPU session too before carrying on.
 - Includes the v0.4.0fix1 fixes below.
 
 ### What's new in v0.4.0
@@ -122,6 +124,7 @@ ComiColorMate 为在 NeeView、Chrome、Edge、Firefox 中打开的黑白漫画�
 - 轻量（CPU）动作改为先加上身体动作，表情和拟声词随后补上，翻页后更快开始动。
 - 轻量表情模型改为 wd-convnext-tagger-v3（INT8）：判定基本相同，表情分析约快一倍。
 - 调用方（NeeView 等）关闭后，ComiColorMate 会在 2 秒内退出，不再等正在运行的动作分析结束。
+- GPU 被重置时（驱动无响应、从睡眠恢复等），动作分析不再用大模型在 CPU 上继续，而是停止本页分析，从下一页起重新建立 GPU 会话。上色也会先在 GPU 上重建后继续。
 - 包含下面 v0.4.0fix1 的修复。
 
 ### v0.4.0 更新内容

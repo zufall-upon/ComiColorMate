@@ -17,6 +17,19 @@ pub use ort::Device;
 /// One model's session. A DirectML session that cannot be created, or that
 /// fails while running, is opened again on the CPU and the reason is kept
 /// in `fallback` for the log.
+/// Marks an error from a GPU that was reset or removed (driver timeout, sleep,
+/// driver update), as opposed to a model DirectML can't run.
+pub const DEVICE_LOST: &str = "GPU lost: ";
+
+/// DXGI_ERROR_DEVICE_REMOVED / HUNG / RESET / DRIVER_INTERNAL_ERROR.
+pub fn device_lost(error: &str) -> bool {
+    let e = error.to_ascii_uppercase();
+    e.starts_with(DEVICE_LOST.to_ascii_uppercase().as_str())
+        || ["887A0005", "887A0006", "887A0007", "887A0020", "DEVICE_REMOVED", "DEVICEREMOVED", "DEVICE_HUNG", "DEVICE_RESET"]
+            .iter()
+            .any(|code| e.contains(code))
+}
+
 struct Net {
     // Fields drop in this order: the session before the environment, and the
     // library (api) last, so no release call runs into an unloaded DLL.
@@ -42,7 +55,7 @@ impl Net {
         let mut used = device;
         let session = match api.session_on(&env, model, threads, lean, device, disable_fusion, dims) {
             Ok(session) => session,
-            Err(e) if device != Device::Cpu => {
+            Err(e) if device != Device::Cpu && !device_lost(&e) => {
                 fallback = Some(e);
                 used = Device::Cpu;
                 api.session_on(&env, model, threads, lean, Device::Cpu, false, &[])?
@@ -64,6 +77,10 @@ impl Net {
     }
     fn run(&mut self, mut call: impl FnMut(&ort::Api, &ort::Owned, &ort::Owned) -> Result<(), String>) -> Result<(), String> {
         match call(&self.api, &self.session, &self.memory) {
+            // A lost GPU is not a model DirectML can't run: the CPU would carry
+            // the full-size models for the rest of the session. Stop instead;
+            // the caller drops this session and the next page opens a new one.
+            Err(e) if self.device != Device::Cpu && device_lost(&e) => Err(format!("{DEVICE_LOST}{e}")),
             Err(e) if self.device != Device::Cpu => {
                 self.session = self.api.session_on(&self._env, &self.model, self.threads, self.lean, Device::Cpu, false, &[])?;
                 self.device = Device::Cpu;
@@ -399,5 +416,15 @@ impl ccm_motion_core::silhouette::Segmenter for IsNet {
         }
         let full = cut.resize(w, h, Filter::Bilinear, None, true);
         Ok(full.v.iter().map(|v| v / 255.).collect())
+    }
+}
+
+#[cfg(test)]
+mod device_tests {
+    #[test]
+    fn device_lost_is_told_apart_from_unsupported_models() {
+        assert!(super::device_lost("ExecutionProvider.cpp(946) Exception(4) tid(1) 887A0005 The GPU device instance has been suspended."));
+        assert!(super::device_lost("DmlFusedNode_0_0 ... 887a0006"));
+        assert!(!super::device_lost("Non-zero status code returned while running Resize node. NOT_IMPLEMENTED"));
     }
 }

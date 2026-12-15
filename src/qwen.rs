@@ -1243,8 +1243,15 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
             }
             status
         })();
-        if let Err(error) = result {
+        if let Err(mut error) = result {
             session = None;
+            if ccm_motion_ort::device_lost(&error) {
+                // The GPU was reset (driver timeout, sleep, update). The models
+                // stay on DirectML: the next page opens a new session instead of
+                // finishing the full-size models on the CPU.
+                crate::record(&log, &format!("動き: GPUが失われたので解析を中止（次のページでGPUを作り直す） {error}"));
+                error = crate::i18n::tr("GPUがリセットされたため、このページの動きの解析を止めました。次のページからGPUで解析し直します").into();
+            }
             if control.current(revision) {
                 crate::record(&log, &format!("Qwen エラー: {error}"));
                 let _ = out.send(Event::Failed(adapter, request_generation, error));

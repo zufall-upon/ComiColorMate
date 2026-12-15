@@ -256,6 +256,7 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("アニメ解析のページ応答が不正です: {}", "Invalid page reply from animation analysis: {}", "动画分析的页面响应无效：{}"),
     ("アニメ解析の起動応答が不正です", "Invalid startup reply from animation analysis", "动画分析的启动响应无效"),
     ("SQLiteを開けません", "Cannot open SQLite", "无法打开SQLite"),
+    ("GPUがリセットされたため、このページの動きの解析を止めました。次のページからGPUで解析し直します", "The GPU was reset, so the motion analysis of this page stopped. The next page is analyzed on the GPU again", "GPU 已被重置，因此停止了本页的动作分析。从下一页起会重新用 GPU 分析"),
     ("動きの保存に失敗しました。再表示時に保存を再試行します：{}", "Could not save the motion. It is retried when the page is shown again: {}", "动画保存失败。再次显示时会重试：{}"),
     ("軽量アニメのモデルがありません。ZIPの motion-lite フォルダーをexeの隣に置いてください: {}", "The light animation models are missing. Put the ZIP's motion-lite folder next to the exe: {}", "缺少轻量动画模型。请将ZIP中的 motion-lite 文件夹放在exe旁边：{}"),
     ("軽量アニメの応答がありません", "No reply from light animation", "轻量动画没有响应"),
