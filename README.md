@@ -18,8 +18,8 @@ NeeView・Chrome・Edge・Firefoxで開いた白黒漫画に、元の線と明�
 - **Manga Light Colorizer V6（手動導入）を速くしました**。学習時と同じ512四方で推論し、SAMエンコーダーを使わない方式（配布元の推論コードにある、SAMの代わりにゼロを渡す方式）に切り替えました。CPUでは1ページ約4.5秒→約1.2秒です。`v6_sam_encoder.onnx` は不要になりました（置いたままでも問題ありません）。色味は以前と少し変わります。気になる点があればお知らせください。
 - ページをめくってから色がつくまでを短くしました（着色の前後処理・表紙の色合わせ・先読みの貼り合わせを複数コアで処理。一度着色したページに戻ったときは、動きの解析が終わるのを待たずに色を表示します）。
 - 動きの解析が同じページで2回走り、ゲージが95%付近で長く止まって見えることがあった不具合を修正しました（解析中にページが切り替わると、終わった結果を捨てていました）。
-- 軽量（CPU）の動きの解析で使うCPUのスレッド数の上限を4から8にしました（論理コア数の半分まで）。
-- 軽量（CPU）の動きは、体の動きを先に付け、表情と擬音はあとから足すようにしました。ページをめくってから動き出すまでが短くなります。
+- 軽量（CPU）の動きの解析で使うCPUのスレッド数の上限を4から8にしました（論理コア数の半分まで）。高品質（GPU）は4のままです。
+- 軽量（CPU）・高品質（GPU）とも、体の動きを先に付け、表情と擬音はあとから足すようにしました。ページをめくってから動き出すまでが短くなります。
 - 軽量の表情モデルを wd-convnext-tagger-v3（INT8）に替えました。判定はほぼ同じで、表情の解析が約2倍速くなります。
 - 呼び出し元（NeeViewなど）を閉じたあと、動きの解析が終わるまで本体が残ることがあったのを、2秒以内に終わるようにしました。
 - GPUがリセットされたとき（ドライバーの応答なし・スリープ復帰など）、動きの解析が重いモデルのままCPUで続けていたのをやめ、そのページの解析を止めて次のページからGPUで作り直すようにしました。着色もGPUで作り直してから続けます。
@@ -69,8 +69,8 @@ ComiColorMate adds soft colors to black-and-white manga in NeeView, Chrome, Edge
 - **Manga Light Colorizer V6 (manual install) is faster.** It now runs at 512×512, the size it was trained at, without the SAM encoder (the publisher's own zero-input method). On CPU a page takes about 1.2 s instead of 4.5 s. `v6_sam_encoder.onnx` is no longer needed (leaving it in place is fine). Colors differ slightly from before; please tell us if something looks off.
 - Pages get their color sooner after a turn: V6 pre/post-processing, cover color matching and placing prefetched pages now use several CPU cores, and a page colored before shows its color at once instead of waiting for the motion analysis of the previous page.
 - Fixed the motion analysis running twice on the same page, which could leave the progress gauge near 95% for a long time (a page turn during the analysis threw the finished result away).
-- The light (CPU) motion analysis may now use up to 8 CPU threads instead of 4 (at most half the logical cores).
-- Light (CPU) motion now starts with body movement first and adds expressions and sound effects afterwards, so pages begin to move sooner after a turn.
+- The light (CPU) motion analysis may now use up to 8 CPU threads instead of 4 (at most half the logical cores). High quality (GPU) stays at 4.
+- Light (CPU) and high-quality (GPU) motion now start with body movement first and add expressions and sound effects afterwards, so pages begin to move sooner after a turn.
 - The light expression model is now wd-convnext-tagger-v3 (INT8): about the same tags, about twice as fast.
 - After the calling app (NeeView etc.) closes, ComiColorMate now exits within 2 seconds instead of staying until a running motion analysis finished.
 - When the GPU is reset (driver timeout, resume from sleep etc.), the motion analysis no longer carries on with the full-size models on the CPU: that page's analysis stops and the next page starts on a fresh GPU session. Coloring rebuilds its GPU session too before carrying on.
@@ -120,8 +120,8 @@ ComiColorMate 为在 NeeView、Chrome、Edge、Firefox 中打开的黑白漫画�
 - **加快了 Manga Light Colorizer V6（手动导入）。** 现在以训练时的 512×512 推理，并且不使用 SAM 编码器（发布者推理代码中用零代替 SAM 的方式）。CPU 上每页约 4.5 秒→约 1.2 秒。不再需要 `v6_sam_encoder.onnx`（保留也没问题）。颜色会与之前略有不同，如有在意之处请告诉我们。
 - 缩短了翻页后到上色的时间（着色前后处理、封面配色、预读页面的贴合改为多核处理；回到已上色的页面时，不再等待上一页的动作分析，立即显示颜色）。
 - 修复了同一页的动作分析会运行两次、进度条看起来长时间停在 95% 附近的问题（分析中切换页面时，已完成的结果被丢弃了）。
-- 轻量（CPU）动作分析使用的 CPU 线程上限由 4 提高到 8（最多为逻辑核心数的一半）。
-- 轻量（CPU）动作改为先加上身体动作，表情和拟声词随后补上，翻页后更快开始动。
+- 轻量（CPU）动作分析使用的 CPU 线程上限由 4 提高到 8（最多为逻辑核心数的一半）。高画质（GPU）仍为 4。
+- 轻量（CPU）和高画质（GPU）动作都改为先加上身体动作，表情和拟声词随后补上，翻页后更快开始动。
 - 轻量表情模型改为 wd-convnext-tagger-v3（INT8）：判定基本相同，表情分析约快一倍。
 - 调用方（NeeView 等）关闭后，ComiColorMate 会在 2 秒内退出，不再等正在运行的动作分析结束。
 - GPU 被重置时（驱动无响应、从睡眠恢复等），动作分析不再用大模型在 CPU 上继续，而是停止本页分析，从下一页起重新建立 GPU 会话。上色也会先在 GPU 上重建后继续。

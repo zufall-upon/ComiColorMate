@@ -140,6 +140,8 @@ pub struct LiteSession {
     unread: Option<(CoreFrame, bool)>,
     /// Recent people-detector results, so the full reading reuses the first.
     seen: VecDeque<(u64, Detections)>,
+    /// Recent silhouettes, for the same reason.
+    cuts: VecDeque<(u64, Vec<f32>)>,
 }
 
 /// About half of the cores, at most four: more threads were not faster in
@@ -177,6 +179,30 @@ impl PeopleDetector for Remembered<'_> {
         let found = self.inner.detect(page)?;
         self.seen.push_front((key, found.clone()));
         self.seen.truncate(24);
+        Ok(found)
+    }
+}
+
+/// The silhouette model, remembering its answers by input like `Remembered`,
+/// so the full reading of a page doesn't cut the same figures out again.
+struct RememberedCut<'a> {
+    inner: &'a mut IsNet,
+    seen: &'a mut VecDeque<(u64, Vec<f32>)>,
+}
+
+impl ccm_motion_core::silhouette::Segmenter for RememberedCut<'_> {
+    fn segment(&mut self, image: &ccm_motion_core::img::Rgb) -> Result<Vec<f32>, String> {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (image.w, image.h, &image.px).hash(&mut h);
+        let key = h.finish();
+        if let Some((_, found)) = self.seen.iter().find(|(k, _)| *k == key) {
+            return Ok(found.clone());
+        }
+        let found = ccm_motion_core::silhouette::Segmenter::segment(self.inner, image)?;
+        self.seen.push_front((key, found.clone()));
+        // One page's figures; the masks are crop-sized, so keep a few pages' worth.
+        self.seen.truncate(48);
         Ok(found)
     }
 }
@@ -239,6 +265,7 @@ impl LiteSession {
             finals: Vec::new(),
             unread: None,
             seen: VecDeque::new(),
+            cuts: VecDeque::new(),
         };
         session.apply_options();
         Ok(session)
@@ -258,7 +285,9 @@ impl LiteSession {
         let library = runtime.join("onnxruntime.dll");
         let library = library.to_string_lossy();
         // DirectML does the work; the CPU threads only feed it (and serve a fallback).
-        let threads = threads();
+        // Kept at 4 as in v0.4.0: with the light mode's higher cap the
+        // high-quality pages on an RX 6950 XT were about 2 s slower.
+        let threads = threads().min(4);
         let mut detector = RtDetr::open_on(&library, &dir.join(GPU_FILES[0]), 1280, threads, false, device)?;
         detector.threshold = 0.1;
         let tagger = WdTagger::open_on(&library, &dir.join(GPU_FILES[1]), &dir.join(GPU_FILES[2]), threads, false, device)?;
@@ -280,6 +309,7 @@ impl LiteSession {
             finals: Vec::new(),
             unread: None,
             seen: VecDeque::new(),
+            cuts: VecDeque::new(),
         };
         session.apply_options();
         Ok(session)
@@ -355,11 +385,10 @@ impl LiteSession {
         self.replies.pop_front().ok_or_else(|| crate::i18n::tr("軽量アニメの応答がありません").to_owned())
     }
 
-    /// The light mode shows people moving before the expression model has
-    /// looked at every face: that model is about two thirds of a light page.
+    /// People move before the expression model has looked at every face: that
+    /// model is about two thirds of a light page and of a high-quality one.
     fn progressive(&self) -> bool {
-        self.gpu.is_none()
-            && ((self.options.expressions && self.tagger.is_some()) || (self.options.sfx && self.letters.is_some()))
+        (self.options.expressions && self.tagger.is_some()) || (self.options.sfx && self.letters.is_some())
     }
 
     pub fn page(&mut self, frame: &Frame, shaft: bool) -> Result<(), String> {
@@ -396,8 +425,9 @@ impl LiteSession {
                 models.letters = Some(k as &mut dyn ccm_motion_core::sfx::LetterDetector);
             }
         }
-        if let Some(s) = self.segmenter.as_mut() {
-            models.segmenter = Some(s as &mut dyn ccm_motion_core::silhouette::Segmenter);
+        let mut cut = self.segmenter.as_mut().map(|inner| RememberedCut { inner, seen: &mut self.cuts });
+        if let Some(c) = cut.as_mut() {
+            models.segmenter = Some(c as &mut dyn ccm_motion_core::silhouette::Segmenter);
         }
         let mut detector = Remembered { inner: &mut self.detector, seen: &mut self.seen };
         analyze_motion(frame, &mut detector, &mut models, &tuning)
