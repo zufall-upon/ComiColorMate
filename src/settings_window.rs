@@ -714,6 +714,12 @@ fn build(hwnd: Handle) {
     // Also in the tray menu, under a name every language can read.
     label(hwnd, "表示言語 / Language / 显示语言", x0, 352, CLIENT_W - 40, t);
     combo(hwnd, x0, 376, 200, ID_LANG, t);
+    label(hwnd, tr("先読みページ数"), x0, 414, 150, t);
+    combo(hwnd, x0 + 160, 414, 100, ID_PREFETCH, t);
+    create(hwnd, "STATIC", tr("NeeViewで次のページの色と動きを、手が空いているときに先に作ります。多いほどGPUを長く使い、メモリも1ページ約7MB使います。"),
+           0, x0, 444, CLIENT_W - 40, 54, ID_PREFETCH_NOTE, t);
+    create(hwnd, "STATIC", tr("NeeViewのページ送りスクリプトが古い版のため、次の2画面しか先読みできません。上の「NeeViewに登録…」をもう一度押してください。"),
+           0, x0, 498, CLIENT_W - 40, 54, ID_PREFETCH_WARN, t);
 
     // 保存データ
     let t = 4;
@@ -728,12 +734,6 @@ fn build(hwnd: Handle) {
     button(hwnd, tr("ログを開く"), x0, 280, 120, ID_OPEN_LOG, t);
     create(hwnd, "STATIC", tr("保存から表示したか、新しく作ったか（とその理由）が「着色:」「動き:」の行に出ます。"),
            0, x0, 314, CLIENT_W - 40, 54, ID_LOG_NOTE, t);
-    label(hwnd, tr("先読みページ数"), x0, 380, 150, t);
-    combo(hwnd, x0 + 160, 380, 100, ID_PREFETCH, t);
-    create(hwnd, "STATIC", tr("NeeViewで次のページの色と動きを、手が空いているときに先に作ります。多いほどGPUを長く使い、メモリも1ページ約7MB使います。"),
-           0, x0, 412, CLIENT_W - 40, 54, ID_PREFETCH_NOTE, t);
-    create(hwnd, "STATIC", tr("NeeViewのページ送りスクリプトが古い版のため、次の2画面しか先読みできません。セットアップタブの「NeeViewに登録…」をもう一度押してください。"),
-           0, x0, 470, CLIENT_W - 40, 54, ID_PREFETCH_WARN, t);
     arm_clear_all(false);
 
     unsafe {

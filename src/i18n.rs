@@ -318,7 +318,7 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("先読みページ数", "Pages to prepare ahead", "预读页数"),
     ("{}ページ", "{} pages", "{} 页"),
     ("NeeViewで次のページの色と動きを、手が空いているときに先に作ります。多いほどGPUを長く使い、メモリも1ページ約7MB使います。", "In NeeView, the colors and motion of the next pages are made ahead while nothing else runs. More pages keep the GPU busy longer and use about 7 MB of memory per page.", "在 NeeView 中，空闲时提前生成后续页面的颜色和动作。页数越多，GPU 占用越久，每页约占 7 MB 内存。"),
-    ("NeeViewのページ送りスクリプトが古い版のため、次の2画面しか先読みできません。セットアップタブの「NeeViewに登録…」をもう一度押してください。", "NeeView's page script is an old version and prepares only the next two screens. Press \"Register…\" on the Setup tab again.", "NeeView 的翻页脚本是旧版本，只能预读后两屏。请在“安装”选项卡中再次点击“注册…”。"),
+    ("NeeViewのページ送りスクリプトが古い版のため、次の2画面しか先読みできません。上の「NeeViewに登録…」をもう一度押してください。", "NeeView's page script is an old version and prepares only the next two screens. Press \"Register…\" above again.", "NeeView 的翻页脚本是旧版本，只能预读后两屏。请再次点击上方的“注册…”。"),
     ("保存から表示したか、新しく作ったか（とその理由）が「着色:」「動き:」の行に出ます。", "Lines starting with 着色: (color) and 動き: (motion) say whether a page came from the saved data or was made anew, and why.", "以「着色:」「動き:」开头的行显示页面是从保存数据显示还是重新生成，以及原因。"),
     ("検出の調整（▲が既定）", "Detection tuning (▲ = default)", "检测调整（▲为默认）"),
     ("検出の調整を既定に戻す", "Reset detection tuning", "将检测调整恢复默认"),
