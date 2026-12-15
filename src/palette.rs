@@ -231,11 +231,11 @@ impl Palette {
         }
         let inv = (GRID - 1) as f32 / 255.0;
         let width = frame.width as usize;
-        for y in area.y..area.y + area.h {
-            let row = y as usize * width;
+        let rows = &mut frame.rgb[area.y as usize * width * 3..(area.y + area.h) as usize * width * 3];
+        crate::par::rows(rows, width * 3, |_, chunk| for line in chunk.chunks_exact_mut(width * 3) {
             for x in area.x..area.x + area.w {
-                let i = (row + x as usize) * 3;
-                let px = &mut frame.rgb[i..i + 3];
+                let i = x as usize * 3;
+                let px = &mut line[i..i + 3];
                 // Gray pixels (line art, paper, screentone) stay exactly as they are.
                 let hi = px[0].max(px[1]).max(px[2]);
                 if hi - px[0].min(px[1]).min(px[2]) < 6 {
@@ -259,7 +259,7 @@ impl Palette {
                     px[j] = (out[j] + 0.5).clamp(0.0, 255.0) as u8;
                 }
             }
-        }
+        });
         true
     }
 }

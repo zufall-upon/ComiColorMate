@@ -16,6 +16,7 @@ NeeView・Chrome・Edge・Firefoxで開いた白黒漫画に、元の線と明�
 ### v0.4.1 の変更点
 
 - **Manga Light Colorizer V6（手動導入）を速くしました**。学習時と同じ512四方で推論し、SAMエンコーダーを使わない方式（配布元の推論コードにある、SAMの代わりにゼロを渡す方式）に切り替えました。CPUでは1ページ約4.5秒→約1.2秒です。`v6_sam_encoder.onnx` は不要になりました（置いたままでも問題ありません）。色味は以前と少し変わります。気になる点があればお知らせください。
+- ページをめくってから色がつくまでを短くしました（着色の前後処理・表紙の色合わせ・先読みの貼り合わせを複数コアで処理。一度着色したページに戻ったときは、動きの解析が終わるのを待たずに色を表示します）。
 - v0.4.0fix1 の修正（下記）を含みます。
 
 ### v0.4.0 の変更点
@@ -60,6 +61,7 @@ ComiColorMate adds soft colors to black-and-white manga in NeeView, Chrome, Edge
 ### What's new in v0.4.1
 
 - **Manga Light Colorizer V6 (manual install) is faster.** It now runs at 512×512, the size it was trained at, without the SAM encoder (the publisher's own zero-input method). On CPU a page takes about 1.2 s instead of 4.5 s. `v6_sam_encoder.onnx` is no longer needed (leaving it in place is fine). Colors differ slightly from before; please tell us if something looks off.
+- Pages get their color sooner after a turn: V6 pre/post-processing, cover color matching and placing prefetched pages now use several CPU cores, and a page colored before shows its color at once instead of waiting for the motion analysis of the previous page.
 - Includes the v0.4.0fix1 fixes below.
 
 ### What's new in v0.4.0
@@ -104,6 +106,7 @@ ComiColorMate 为在 NeeView、Chrome、Edge、Firefox 中打开的黑白漫画�
 ### v0.4.1 更新内容
 
 - **加快了 Manga Light Colorizer V6（手动导入）。** 现在以训练时的 512×512 推理，并且不使用 SAM 编码器（发布者推理代码中用零代替 SAM 的方式）。CPU 上每页约 4.5 秒→约 1.2 秒。不再需要 `v6_sam_encoder.onnx`（保留也没问题）。颜色会与之前略有不同，如有在意之处请告诉我们。
+- 缩短了翻页后到上色的时间（着色前后处理、封面配色、预读页面的贴合改为多核处理；回到已上色的页面时，不再等待上一页的动作分析，立即显示颜色）。
 - 包含下面 v0.4.0fix1 的修复。
 
 ### v0.4.0 更新内容

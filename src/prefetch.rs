@@ -324,13 +324,16 @@ fn difference(screen: &Frame, pages: &[&Prepared], rects: &[Rect]) -> f64 {
         if x1 <= x0 || y1 <= y0 {
             return f64::MAX;
         }
+        let columns: Vec<usize> = (x0..x1)
+            .map(|x| (((x as f64 + 0.5 - r.x) / r.w * cx as f64) as usize).min(cx - 1))
+            .collect();
         for y in y0..y1 {
             let j = (((y as f64 + 0.5 - r.y) / r.h * cy as f64) as usize).min(cy - 1);
-            for x in x0..x1 {
-                let i = (((x as f64 + 0.5 - r.x) / r.w * cx as f64) as usize).min(cx - 1);
-                let p = (y * sw + x) * 3;
-                let cell = &mut on_screen[j * cx + i];
-                cell.0 += u64::from(luma(&screen.rgb[p..p + 3]));
+            let cells = &mut on_screen[j * cx..(j + 1) * cx];
+            let line = &screen.rgb[(y * sw + x0) * 3..(y * sw + x1) * 3];
+            for (p, &i) in line.chunks_exact(3).zip(&columns) {
+                let cell = &mut cells[i];
+                cell.0 += u64::from(luma(p));
                 cell.1 += 1;
             }
         }
@@ -392,24 +395,31 @@ pub fn compose(screen: &Frame, pages: &[&Prepared]) -> Result<(Frame, f64), f64>
             (a, (a + 1).min(size - 1), (at - a as f64) as f32)
         };
         let xs: Vec<_> = (x0..x1).map(|x| sample(x as f64, r.x, r.w, page.width)).collect();
-        for y in y0..y1 {
-            let (va, vb, vt) = sample(y as f64, r.y, r.h, page.height);
-            for (k, &(ua, ub, ut)) in xs.iter().enumerate() {
-                let at = |plane: &dyn Fn(usize) -> f32| {
-                    let row = |v: usize| {
-                        plane(v * page.width + ua) * (1. - ut) + plane(v * page.width + ub) * ut
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
+        let rows = &mut out[y0 * sw * 3..y1 * sw * 3];
+        crate::par::rows(rows, sw * 3, |first, chunk| {
+            for (n, line) in chunk.chunks_exact_mut(sw * 3).enumerate() {
+                let y = y0 + first + n;
+                let (va, vb, vt) = sample(y as f64, r.y, r.h, page.height);
+                let (top, bottom) = (va * page.width, vb * page.width);
+                for (k, &(ua, ub, ut)) in xs.iter().enumerate() {
+                    let at = |plane: &dyn Fn(usize) -> f32| {
+                        let row = |v: usize| plane(v + ua) * (1. - ut) + plane(v + ub) * ut;
+                        row(top) * (1. - vt) + row(bottom) * vt
                     };
-                    row(va) * (1. - vt) + row(vb) * vt
-                };
-                let gray = at(&|i| f32::from(page.gray[i]));
-                let p = (y * sw + x0 + k) * 3;
-                let l = f32::from(luma(&screen.rgb[p..p + 3]));
-                for c in 0..3 {
-                    let color = at(&|i| f32::from(page.color[i * 3 + c]));
-                    out[p + c] = (l + color - gray).clamp(0., 255.).round() as u8;
+                    let gray = at(&|i| f32::from(page.gray[i]));
+                    let p = (x0 + k) * 3;
+                    let s = (y * sw + x0 + k) * 3;
+                    let l = f32::from(luma(&screen.rgb[s..s + 3]));
+                    for c in 0..3 {
+                        let color = at(&|i| f32::from(page.color[i * 3 + c]));
+                        line[p + c] = (l + color - gray).clamp(0., 255.).round() as u8;
+                    }
                 }
             }
-        }
+        });
     }
     Ok((
         Frame {

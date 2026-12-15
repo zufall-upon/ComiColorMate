@@ -36,8 +36,13 @@ enum PageWork { Wait, StartPage, StartMotion }
 
 // All inference requests originate on the reader thread. A worker stays busy until
 // its in-flight native call has actually returned, including after a page turn.
-fn page_work(color_idle: bool, motion_idle: bool, ready: bool, motion_waiting: bool) -> PageWork {
-    if !color_idle || !motion_idle {
+// A page whose colors are already in memory needs no inference: it may start
+// while the motion worker finishes an earlier page (memory_only).
+fn page_work(color_idle: bool, motion_idle: bool, ready: bool, motion_waiting: bool,
+             memory_only: bool) -> PageWork {
+    if color_idle && ready && memory_only {
+        PageWork::StartPage
+    } else if !color_idle || !motion_idle {
         PageWork::Wait
     } else if ready {
         PageWork::StartPage
@@ -171,6 +176,8 @@ struct Candidate {
     gauge_until: Option<Instant>,
     area: Area,
     scene: scene::Scene,
+    /// Ready but held back by a busy worker: since when, and by which one.
+    blocked: Option<(Instant, &'static str)>,
 }
 /// One short, non-looping movement while the first expression is computed.
 /// It never enters the playlist or changes the once-per-page setting.
@@ -977,6 +984,7 @@ impl Reader {
                                 gauge_until: None,
                                 area,
                                 scene: info,
+                                blocked: None,
                             });
                         }
                     }
@@ -1007,9 +1015,19 @@ impl Reader {
                 crate::jobs::needs_color(self.platform.model(), &self.book, &c.scene, frame));
             let (dispatch, settle) = page_delays(neeview, self.recent_pages.len(), cached,
                 motion_allowed && !needs_color);
-            let work = page_work(self.worker.idle(), self.qwen.idle(),
-                c.frame.is_some() && now.duration_since(c.observed) >= dispatch,
-                c.pending_motion.is_some());
+            let (color_idle, motion_idle) = (self.worker.idle(), self.qwen.idle());
+            let ready = c.frame.is_some() && now.duration_since(c.observed) >= dispatch;
+            let memory_only = cached && needs_color && !motion_idle;
+            let work = page_work(color_idle, motion_idle, ready,
+                c.pending_motion.is_some(), memory_only);
+            if ready && work == PageWork::Wait && c.blocked.is_none() {
+                let reason = if !color_idle {
+                    if self.worker.activity().1 { "先読み" } else { "着色" }
+                } else {
+                    "動き"
+                };
+                c.blocked = Some((now, reason));
+            }
             if work == PageWork::StartPage {
                 if let Some(frame) = c.frame.take() {
                     if !c.scene.blank {
@@ -1019,10 +1037,13 @@ impl Reader {
                         }) {
                             self.last_motion_scene = None;
                         }
+                        let waited = c.blocked.take().map_or(String::new(), |(since, why)|
+                            format!(" waited={}ms({why})", now.duration_since(since).as_millis()));
                         crate::record(
                             &self.log,
-                            &format!("submit gen={} settle={}ms dispatch={}ms", self.generation,
-                                settle.as_millis(), dispatch.as_millis()),
+                            &format!("submit gen={} settle={}ms dispatch={}ms{waited}{}", self.generation,
+                                settle.as_millis(), dispatch.as_millis(),
+                                if memory_only { " memory" } else { "" }),
                         );
                         let choice = self.platform.device().clone();
                         self.platform
@@ -1056,6 +1077,7 @@ impl Reader {
                                     .filter(|p| reader_pages(p, &v, &self.book))
                                     .map(|p| p.next.clone())
                                     .unwrap_or_default(),
+                                memory_only,
                             });
                         } else if motion_enabled {
                             c.motion_paper = Some(frame);
@@ -2239,13 +2261,22 @@ mod scheduling_tests {
         for page_ready in [false, true] {
             for motion_waiting in [false, true] {
                 for (color_idle, motion_idle) in [(false, true), (true, false), (false, false)] {
-                    assert_eq!(page_work(color_idle, motion_idle, page_ready, motion_waiting), PageWork::Wait);
+                    assert_eq!(page_work(color_idle, motion_idle, page_ready, motion_waiting, false), PageWork::Wait);
                 }
             }
         }
-        assert_eq!(page_work(true, true, true, false), PageWork::StartPage);
-        assert_eq!(page_work(true, true, false, true), PageWork::StartMotion);
-        assert_eq!(page_work(true, true, false, false), PageWork::Wait);
+        assert_eq!(page_work(true, true, true, false, false), PageWork::StartPage);
+        assert_eq!(page_work(true, true, false, true, false), PageWork::StartMotion);
+        assert_eq!(page_work(true, true, false, false, false), PageWork::Wait);
+    }
+
+    #[test]
+    fn a_page_in_memory_does_not_wait_for_motion() {
+        assert_eq!(page_work(true, false, true, false, true), PageWork::StartPage);
+        // Motion still waits for its own worker; the color worker still blocks.
+        assert_eq!(page_work(true, false, false, true, true), PageWork::Wait);
+        assert_eq!(page_work(false, false, true, false, true), PageWork::Wait);
+        assert_eq!(page_work(false, true, true, false, true), PageWork::Wait);
     }
 
     #[test]

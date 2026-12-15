@@ -29,6 +29,7 @@ mod installer;
 #[cfg(any(windows, test))]
 mod layout;
 mod page_cache;
+mod par;
 #[cfg(any(windows, test))]
 mod palette;
 mod prefetch;

@@ -418,8 +418,24 @@ impl Api {
 }
 
 thread_local! {
-    /// (SAM ms, generator ms) of the last V6 page on this thread, for logs and the bench.
-    pub static V6_LAST_MS: std::cell::Cell<(f64, f64)> = const { std::cell::Cell::new((0., 0.)) };
+    /// [preprocess, SAM, generator, compose] ms of V6 calls on this thread since
+    /// the last v6_take_ms(); a wide page painted as two halves adds both.
+    static V6_MS: std::cell::Cell<[f64; 4]> = const { std::cell::Cell::new([0.; 4]) };
+}
+
+/// Returns and resets the V6 stage times of this thread.
+pub fn v6_take_ms() -> [f64; 4] {
+    V6_MS.with(|t| t.replace([0.; 4]))
+}
+
+fn v6_add_ms(stages: [f64; 4]) {
+    V6_MS.with(|t| {
+        let mut sum = t.get();
+        for (a, b) in sum.iter_mut().zip(stages) {
+            *a += b;
+        }
+        t.set(sum);
+    });
 }
 
 struct Sessions {
@@ -757,6 +773,7 @@ impl Engine {
         let plan = self.v6;
         let side = plan.side;
         const SAM: usize = 1024;
+        let pre = std::time::Instant::now();
         let gray: Vec<u8> = frame
             .rgb
             .chunks_exact(3)
@@ -778,6 +795,7 @@ impl Engine {
         let wd14 = [0f32; 1024];
         let mut pred = vec![0f32; 3 * plane];
         let (s0, s1, n) = (s0 as i64, s1 as i64, side as i64);
+        let pre_ms = pre.elapsed().as_secs_f64() * 1000.;
         let started = std::time::Instant::now();
         let mut sam_ms = 0.;
         self.with_sessions(|s| {
@@ -810,26 +828,15 @@ impl Engine {
                 &mut [(c"rgb_pred", &[1, 3, n, n], &mut pred)],
             )
         })?;
-        V6_LAST_MS.with(|t| t.set((sam_ms, started.elapsed().as_secs_f64() * 1000. - sam_ms)));
+        let generator_ms = started.elapsed().as_secs_f64() * 1000. - sam_ms;
         if pred.iter().any(|v| !v.is_finite()) {
             return Err(crate::i18n::tr("V6モデルが無効な色を返しました").into());
         }
         // Keep the page's full-resolution line art: add the predicted color offset to the
         // source luminance instead of upscaling the 768-pixel prediction itself.
-        let xs = axis(side, w);
-        let ys = axis(side, h);
-        let mut rgb = Vec::with_capacity(frame.rgb.len());
-        for (y, &sy) in ys.iter().enumerate() {
-            for (x, &sx) in xs.iter().enumerate() {
-                let l = f32::from(src.as_raw()[y * w + x]) / 255.;
-                for c in 0..3 {
-                    let delta = bilinear(sx, sy, |i, j| {
-                        pred[c * plane + j * side + i] * 0.5 + 0.5 - unit[j * side + i]
-                    });
-                    rgb.push(((l + delta).clamp(0., 1.) * 255.).round() as u8);
-                }
-            }
-        }
+        let post = std::time::Instant::now();
+        let rgb = v6_compose(src.as_raw(), w, h, &pred, &unit, side);
+        v6_add_ms([pre_ms, sam_ms, generator_ms, post.elapsed().as_secs_f64() * 1000.]);
         Ok(Frame {
             width: frame.width,
             height: frame.height,
@@ -939,6 +946,44 @@ struct Sample {
     b: usize,
     t: f32,
 }
+/// V6 output at page size: the source luminance plus the bilinearly upscaled
+/// color offset (prediction minus the model's own gray input). The offset is
+/// interpolated along x once per prediction row, then along y per page row, in
+/// the same order as the per-pixel bilinear() so the bytes do not change.
+fn v6_compose(src: &[u8], w: usize, h: usize, pred: &[f32], unit: &[f32], side: usize) -> Vec<u8> {
+    let plane = side * side;
+    let xs = axis(side, w);
+    let ys = axis(side, h);
+    let mut across = vec![0f32; 3 * side * w];
+    crate::par::rows(&mut across, 3 * w, |first, rows| {
+        for (k, row) in rows.chunks_exact_mut(3 * w).enumerate() {
+            let j = first + k;
+            let d = |c: usize, i: usize| pred[c * plane + j * side + i] * 0.5 + 0.5 - unit[j * side + i];
+            for (x, s) in xs.iter().enumerate() {
+                for c in 0..3 {
+                    row[x * 3 + c] = d(c, s.a) * (1. - s.t) + d(c, s.b) * s.t;
+                }
+            }
+        }
+    });
+    let mut rgb = vec![0u8; 3 * w * h];
+    crate::par::rows(&mut rgb, 3 * w, |first, rows| {
+        for (k, out) in rows.chunks_exact_mut(3 * w).enumerate() {
+            let y = first + k;
+            let sy = ys[y];
+            let (top, bottom) = (&across[sy.a * 3 * w..][..3 * w], &across[sy.b * 3 * w..][..3 * w]);
+            for x in 0..w {
+                let l = f32::from(src[y * w + x]) / 255.;
+                for c in 0..3 {
+                    let i = x * 3 + c;
+                    let delta = top[i] * (1. - sy.t) + bottom[i] * sy.t;
+                    out[i] = ((l + delta).clamp(0., 1.) * 255.).round() as u8;
+                }
+            }
+        }
+    });
+    rgb
+}
 fn axis(source: usize, target: usize) -> Vec<Sample> {
     (0..target)
         .map(|p| {
@@ -977,6 +1022,35 @@ fn resize(src: &[f32], w: usize, h: usize, new_w: usize, new_h: usize) -> Vec<f3
 mod tests {
     use super::*;
 
+    /// v6_compose must give exactly the bytes of the earlier per-pixel loop.
+    #[test]
+    fn v6_compose_matches_per_pixel_bilinear() {
+        let (side, w, h) = (64usize, 203usize, 131usize);
+        let mut seed = 12345u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (seed >> 8) as f32 / (1u32 << 24) as f32
+        };
+        let src: Vec<u8> = (0..w * h).map(|_| (next() * 255.) as u8).collect();
+        let unit: Vec<f32> = (0..side * side).map(|_| next()).collect();
+        let pred: Vec<f32> = (0..3 * side * side).map(|_| next() * 2. - 1.).collect();
+        let plane = side * side;
+        let (xs, ys) = (axis(side, w), axis(side, h));
+        let mut old = Vec::new();
+        for (y, &sy) in ys.iter().enumerate() {
+            for (x, &sx) in xs.iter().enumerate() {
+                let l = f32::from(src[y * w + x]) / 255.;
+                for c in 0..3 {
+                    let delta = bilinear(sx, sy, |i, j| {
+                        pred[c * plane + j * side + i] * 0.5 + 0.5 - unit[j * side + i]
+                    });
+                    old.push(((l + delta).clamp(0., 1.) * 255.).round() as u8);
+                }
+            }
+        }
+        assert_eq!(v6_compose(&src, w, h, &pred, &unit, side), old);
+    }
+
     /// Manual check and plan comparison with the optional local model:
     /// cargo test --release light_v6_page -- --ignored --nocapture
     /// COMICOLORMATE_V6_DEVICE=cpu forces the CPU path. COMICOLORMATE_V6_PAGES takes
@@ -1001,7 +1075,7 @@ mod tests {
         let wanted = std::env::var("COMICOLORMATE_V6_PLANS").unwrap_or_else(|_| "abcd".into());
         let out_dir = root.join("target").join("v6-bench");
         std::fs::create_dir_all(&out_dir).unwrap();
-        eprintln!("plan,page,size,device,load_s,page_ms,sam_ms,generator_ms");
+        eprintln!("plan,page,size,device,load_s,page_ms,sam_ms,generator_ms,pre_ms,compose_ms");
         for plan in V6Plan::ALL.into_iter().filter(|p| wanted.contains(p.key)) {
             let start = std::time::Instant::now();
             let engine = Engine::load_with(&runtime, &device, Model::LightV6, plan).unwrap();
@@ -1019,17 +1093,16 @@ mod tests {
                 let name = Path::new(path).file_stem().unwrap().to_string_lossy().to_string();
                 // One warm-up page, then the average of three.
                 let mut out = engine.colorize(&frame, None).unwrap();
-                let (mut total, mut sam, mut generator) = (0., 0., 0.);
+                v6_take_ms();
+                let mut total = 0.;
                 for _ in 0..3 {
                     let start = std::time::Instant::now();
                     out = engine.colorize(&frame, None).unwrap();
                     total += start.elapsed().as_secs_f64() * 1000. / 3.;
-                    let (s, g) = V6_LAST_MS.with(|t| t.get());
-                    sam += s / 3.;
-                    generator += g / 3.;
                 }
+                let [pre, sam, generator, post] = v6_take_ms().map(|v| v / 3.);
                 eprintln!(
-                    "{},{name},{}x{},{},{load:.2},{total:.0},{sam:.0},{generator:.0}",
+                    "{},{name},{}x{},{},{load:.2},{total:.0},{sam:.0},{generator:.0},{pre:.0},{post:.0}",
                     plan.key,
                     frame.width,
                     frame.height,

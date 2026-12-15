@@ -25,6 +25,10 @@ pub struct Job {
     /// NeeView's page files on screen and the next ones (see crate::prefetch).
     pub view: Vec<String>,
     pub upcoming: Vec<String>,
+    /// The reader found this page's colors in memory and started it while the
+    /// motion worker is still busy: no GPU work may run for it (not even the
+    /// once-per-book cover probe), since the two side by side once preceded a PC reset.
+    pub memory_only: bool,
 }
 impl Job {
     fn retains_reference(&self) -> bool {
@@ -790,7 +794,7 @@ impl Processor {
                 if let Err(e) = self.learn_palette(book, &original, false) {
                     crate::record(&self.log, &format!("配色を保存できません: {e}"));
                 }
-                if use_reference {
+                if use_reference && !job.memory_only {
                     self.learn(book, &original, &reference_active, learning, false)?;
                 }
             }
@@ -803,6 +807,7 @@ impl Processor {
         let from_cover = reference_key.is_some_and(|key| key.starts_with(&format!("{model_prefix}cover:")));
         let needs_reference = use_reference && !from_cover;
         if (needs_reference || !self.palette_from_cover(book))
+            && !job.memory_only
             && book.starts_with("book:")
             && self.last_cover_probe.as_deref() != Some(book.as_str())
         {
@@ -907,6 +912,7 @@ impl Processor {
         let start = std::time::Instant::now();
         let model = self.selected;
         let engine = self.model(&wanted)?;
+        crate::engine::v6_take_ms();
         let paint = |frame: &Frame| {
             ensure_wanted(&wanted)?;
             if model == Model::Sana {
@@ -946,8 +952,8 @@ impl Processor {
                 self.selected.id(),
                 start.elapsed().as_secs_f64(),
                 if model == Model::LightV6 {
-                    let (sam, generator) = crate::engine::V6_LAST_MS.with(|t| t.get());
-                    format!("（V6 SAM {sam:.0}ms・生成 {generator:.0}ms）")
+                    let [pre, sam, generator, post] = crate::engine::v6_take_ms();
+                    format!("（V6 前処理 {pre:.0}ms・SAM {sam:.0}ms・生成 {generator:.0}ms・合成 {post:.0}ms）")
                 } else {
                     String::new()
                 }
@@ -1040,7 +1046,7 @@ mod recent_tests {
                 model: Model::ColorUnet, motion_enabled: false, sana: Default::default(),
                 device: String::new(), generation: 0, book: "book:a".into(),
                 exact: scene::pixel_key(frame.width, frame.height, &frame.rgb), frame, scene,
-                view: Vec::new(), upcoming: Vec::new(),
+                view: Vec::new(), upcoming: Vec::new(), memory_only: false,
             }
         };
         worker.submit(make_job(true));
