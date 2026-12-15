@@ -50,7 +50,9 @@ impl Model {
     }
     pub fn light_installed(runtime: &Path) -> bool {
         let dir = Self::light_dir(runtime);
-        dir.join("v6_generator.onnx").is_file() && dir.join("v6_sam_encoder.onnx").is_file()
+        // v0.4.1 runs without SAM, so the encoder file is optional.
+        dir.join("v6_generator.onnx").is_file()
+            && (!V6Plan::current().sam || dir.join("v6_sam_encoder.onnx").is_file())
     }
     pub fn int8_file(runtime: &Path) -> std::path::PathBuf {
         runtime
@@ -76,16 +78,11 @@ impl V6Plan {
         Self { key: "c", side: 512, sam: true, id: "light-v6-a7f6e8c/512-v1" },
         Self { key: "d", side: 512, sam: false, id: "light-v6-a7f6e8c/512-nosam-v1" },
     ];
-    /// Comparison build: COMICOLORMATE_V6_MODE=a|b|c|d (default a, the v0.4.0 behavior).
+    /// v0.4.1: 512 input (the training size) with SAM replaced by zeros. On a CPU this is
+    /// about 3.9x faster than the publisher's default (768 + SAM) with similar colors; see
+    /// v0.4.1-v6-speed/README.md. The other plans stay for the comparison test below.
     pub fn current() -> Self {
-        static PLAN: std::sync::OnceLock<V6Plan> = std::sync::OnceLock::new();
-        *PLAN.get_or_init(|| {
-            let key = std::env::var("COMICOLORMATE_V6_MODE").unwrap_or_default();
-            Self::ALL
-                .into_iter()
-                .find(|p| p.key.eq_ignore_ascii_case(key.trim()))
-                .unwrap_or(Self::ALL[0])
-        })
+        Self::ALL[3]
     }
 }
 type Handle = *mut c_void;

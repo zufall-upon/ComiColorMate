@@ -146,7 +146,7 @@ NeeView 46のイベントスクリプトを一度設定すると、作品の途�
 
 追加のlookx2/manga-colorization（INT8）は長辺576ピクセルで色を推定します。このモデルを自分で入手した場合は、次の表の場所に置いてアプリを再起動すると、トレイの「着色モデル」から選べます。[追加モデルの配布元](https://huggingface.co/lookx2/manga-colorization)
 
-Manga Light Colorizer V6は手動導入に対応します。お手元の `v6_generator.onnx` と `v6_sam_encoder.onnx` を `ComiColorMate-data/models/manga-light-colorizer-v6/` に配置すると、着色モデルのメニューに表示されます。V6の重みは配布ZIPに含まれません。
+Manga Light Colorizer V6は手動導入に対応します。お手元の `v6_generator.onnx` を `ComiColorMate-data/models/manga-light-colorizer-v6/` に配置すると、着色モデルのメニューに表示されます（`v6_sam_encoder.onnx` は v0.4.1 から不要です。置いたままでも問題ありません）。V6の重みは配布ZIPに含まれません。v0.4.1 から、V6は学習時と同じ512四方で推論し、SAMエンコーダーは使いません（配布元の推論コードにある、SAMの代わりにゼロを渡す方式）。CPUでは1ページあたり約4倍速くなります。
 
 ### Sanaで彩度や配色を選ぶ
 
