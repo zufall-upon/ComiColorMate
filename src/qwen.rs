@@ -298,6 +298,10 @@ impl Session {
     fn request(&mut self, _frame: &Frame, panel: Area, mode: &str) -> Result<(), String> {
         self.0.request(panel, mode)
     }
+    /// The page call reads everything; panel requests only look it up.
+    fn answers_whole_page(&self) -> bool {
+        true
+    }
     // The analysis finds lettering with everything else.
     fn letters_ready(&mut self, _control: &Control, _revision: u64) -> Result<bool, String> {
         Ok(true)
@@ -780,6 +784,11 @@ fn scan(
         }
     };
     progress(plan);
+    // The analysis reads the whole page in one call; the per-panel requests
+    // after it only look its answers up. Once it has run, finish the plan even
+    // if the page turned meanwhile, so a return to the page (or the next
+    // generation of the same page) reuses it instead of reading it again.
+    let mut analysed = false;
     if plan.panels.is_empty() || plan.faces.len() < plan.panels.len() || plan.finals.len() < plan.panels.len() {
         if !control.begin_panel(revision, generation) {
             return Ok(());
@@ -795,6 +804,7 @@ fn scan(
         if reply == "CANCELLED" {
             return Ok(());
         }
+        analysed = session.answers_whole_page();
         let detected = page_panels(&reply, &page.frame)
             .ok_or_else(|| crate::i18n::trf("アニメ解析のページ応答が不正です: {}", &[&reply]))?;
         // The page detector finds panels that gutter analysis of the screen misses.
@@ -816,7 +826,7 @@ fn scan(
     // onomatopoeia at once instead of after the last panel.
     let mut letters = false;
     for (i, &panel) in plan.panels.iter().enumerate() {
-        if !control.begin_panel(revision, generation) {
+        if !(analysed || control.begin_panel(revision, generation)) {
             return Ok(());
         }
         if i == plan.faces.len() {
@@ -840,7 +850,7 @@ fn scan(
             letters = session.letters_ready(control, revision)?;
             if letters {
                 for (j, &done) in plan.panels[..=i].iter().enumerate().skip(plan.finals.len()) {
-                    if !control.begin_panel(revision, generation) {
+                    if !(analysed || control.begin_panel(revision, generation)) {
                         return Ok(());
                     }
                     let Some((hits, line)) =
@@ -858,12 +868,12 @@ fn scan(
     }
     // Pass 1b: the remaining panels' onomatopoeia.
     if plan.finals.len() < plan.panels.len() && !letters {
-        if !control.begin_panel(revision, generation) || !session.letters(control, revision)? {
+        if !(analysed || control.begin_panel(revision, generation)) || !session.letters(control, revision)? {
             return Ok(());
         }
     }
     for (i, &panel) in plan.panels.iter().enumerate() {
-        if !control.begin_panel(revision, generation) {
+        if !(analysed || control.begin_panel(revision, generation)) {
             return Ok(());
         }
         if i == plan.finals.len() {
@@ -879,7 +889,7 @@ fn scan(
     }
     // Pass 2: the reader only looks at panels with nothing else moving.
     for (i, &panel) in plan.panels.iter().enumerate() {
-        if !control.begin_panel(revision, generation) {
+        if !(analysed || control.begin_panel(revision, generation)) {
             return Ok(());
         }
         if i == plan.answers.len() {

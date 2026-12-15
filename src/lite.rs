@@ -133,9 +133,12 @@ pub struct LiteSession {
 
 /// About half of the cores, at most four: more threads were not faster in
 /// the check tool, and the reader and the colorizer keep the rest.
+/// Half the logical cores, up to 8: on a 4-core test machine 2 -> 4 threads
+/// took a light page from 23 s to 15 s, and the old cap of 4 left most of a
+/// larger CPU idle while the page waited for its motion.
 fn threads() -> i32 {
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-    (cores / 2).clamp(1, 4) as i32
+    (cores / 2).clamp(1, 8) as i32
 }
 
 fn core_frame(frame: &Frame) -> CoreFrame {
@@ -321,6 +324,12 @@ impl LiteSession {
             })
             .collect();
         self.notes = scene.panels.iter().flat_map(|p| p.notes.iter().cloned()).collect();
+        let t = &scene.timings;
+        let rest = t.luma_ms + t.panels_ms + (t.rigs_ms - t.silhouette_ms).max(0.);
+        self.notes.push(format!(
+            "内訳 人物{:.0}ms 擬音{:.0}ms 表情{:.0}ms 切り抜き{:.0}ms その他{:.0}ms threads={}",
+            t.detect_ms, t.letters_ms, t.tag_ms, t.silhouette_ms, rest, self.threads
+        ));
         self.replies.push_back(scene.page_reply());
         Ok(())
     }
