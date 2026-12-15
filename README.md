@@ -4,17 +4,23 @@
 
 ![オリジナル漫画『鉢植えの新入り』をNeeViewで開いたときのアニメーション / Animation of the original manga "The New Arrival in a Pot" in NeeView / 在 NeeView 中打开原创漫画《花盆里的新来客》时的动画](docs/animation-demo.gif)
 
-**Windows x64 ポータブル版 / Portable download / 便携版下载 · v0.4.0**
+**Windows x64 ポータブル版 / Portable download / 便携版下载 · v0.4.1**
 
-- [ComiColorMate v0.4.0（着色＋軽量アニメ / Coloring + light animation / 上色＋轻量动画）](https://github.com/zufall-upon/ComiColorMate/releases/download/v0.4.0/ComiColorMate-v0.4.0-windows-x64.zip)
+- [ComiColorMate v0.4.1（着色＋軽量アニメ / Coloring + light animation / 上色＋轻量动画）](https://github.com/zufall-upon/ComiColorMate/releases/download/v0.4.1/ComiColorMate-v0.4.1-windows-x64.zip)
 - [前の版 / Previous version / 上一版本 v0.3.16](https://github.com/zufall-upon/ComiColorMate/releases/tag/v0.3.16)
 
 ## 日本語
 
 NeeView・Chrome・Edge・Firefoxで開いた白黒漫画に、元の線と明るさを生かした淡い色をつけ、コマの人物や擬音を動かすWindows x64用のポータブルアプリです。処理はすべて手元のPCで行い、原本は書き換えません。
 
+### v0.4.1 の変更点
+
+- **Manga Light Colorizer V6（手動導入）を速くしました**。学習時と同じ512四方で推論し、SAMエンコーダーを使わない方式（配布元の推論コードにある、SAMの代わりにゼロを渡す方式）に切り替えました。CPUでは1ページ約4.5秒→約1.2秒です。`v6_sam_encoder.onnx` は不要になりました（置いたままでも問題ありません）。色味は以前と少し変わります。気になる点があればお知らせください。
+- v0.4.0fix1 の修正（下記）を含みます。
+
 ### v0.4.0 の変更点
 
+- **v0.4.0fix1（2026-12-14）:** フラッシュするような動きになる不具合を修正。描き直しの途中で人物が元の姿勢に一瞬戻って見える問題を直し、細かい震えを遅く滑らかにし、1フレームの描画を軽くしました。
 - **軽量アニメ（CPU）を同梱**。GPUパックなしでもコマが動きます。方式は「自動」が既定で、GPUパックとGPUがあれば高品質（GPU）、なければ軽量で動きます。どちらも同じ解析をアプリ内で行い（Python不要）、検出の調整・自動・表情・擬音は両方で効きます。
 - 設定は犬アイコンの右クリック →「設定…」の**小さな設定ウィンドウ**にまとめました。開いたままでも動き、変更はすぐ反映されます。位置は次回も復元します。
 - 画面表示は**日本語・English・简体中文**。Windowsの表示言語に合わせ、トレイの「言語 / Language / 语言」でも切り替えられます。
@@ -51,8 +57,14 @@ NeeViewへの登録（ページ送り・メニュー・先読み・GIF録画）�
 
 ComiColorMate adds soft colors to black-and-white manga in NeeView, Chrome, Edge and Firefox while keeping the original lines and shading, and animates characters and sound effects in the panels. It is a portable app for Windows x64. Everything runs on your PC, and your files are never changed.
 
+### What's new in v0.4.1
+
+- **Manga Light Colorizer V6 (manual install) is faster.** It now runs at 512×512, the size it was trained at, without the SAM encoder (the publisher's own zero-input method). On CPU a page takes about 1.2 s instead of 4.5 s. `v6_sam_encoder.onnx` is no longer needed (leaving it in place is fine). Colors differ slightly from before; please tell us if something looks off.
+- Includes the v0.4.0fix1 fixes below.
+
 ### What's new in v0.4.0
 
+- **v0.4.0fix1 (2026-12-14):** Fixed motion that looked like flashing. Characters no longer snap back to their rest pose for a frame while the screen redraws, fast shakes are slower and smoother, and each frame draws faster.
 - **A light CPU animation mode is bundled**, so panels move without the GPU pack. The default engine is Auto: high quality (GPU) when the GPU pack and a GPU are available, light otherwise. Both run the same analysis inside the app (no Python), so detection tuning, Auto, expressions and sound effects work in either.
 - Settings are in **one small window** (right-click the dog icon → Settings…). It can stay open while you read, changes apply at once, and its position is remembered.
 - The interface is in **Japanese, English and Simplified Chinese**. It follows the Windows display language, and you can switch it under "言語 / Language / 语言" in the tray menu.
@@ -89,8 +101,14 @@ To add page turning, the menu, prefetch and GIF recording to NeeView, use Regist
 
 ComiColorMate 为在 NeeView、Chrome、Edge、Firefox 中打开的黑白漫画加上保留原有线条和明暗的淡色，并让分格中的人物和拟声词动起来。这是 Windows x64 便携版应用。所有处理都在本机完成，不会修改原文件。
 
+### v0.4.1 更新内容
+
+- **加快了 Manga Light Colorizer V6（手动导入）。** 现在以训练时的 512×512 推理，并且不使用 SAM 编码器（发布者推理代码中用零代替 SAM 的方式）。CPU 上每页约 4.5 秒→约 1.2 秒。不再需要 `v6_sam_encoder.onnx`（保留也没问题）。颜色会与之前略有不同，如有在意之处请告诉我们。
+- 包含下面 v0.4.0fix1 的修复。
+
 ### v0.4.0 更新内容
 
+- **v0.4.0fix1（2026-12-14）：** 修复了动作看起来像闪烁的问题。重绘时人物不再瞬间回到原来的姿势，细小的抖动变得更慢、更平滑，每帧的绘制也更轻。
 - **内置轻量动画（CPU）**，无需 GPU 包也能让分格动起来。方式默认为"自动"：有 GPU 包和 GPU 时使用高质量（GPU），否则使用轻量。两者都在应用内进行相同的分析（无需 Python），检测调整、自动、表情和拟声词在两种方式下都有效。
 - 设置集中到**一个小设置窗口**（右键单击小狗图标 →"设置…"）。窗口打开时也能继续使用，修改立即生效，窗口位置会被记住。
 - 界面支持**日语、English、简体中文**。默认跟随 Windows 显示语言，也可以在托盘菜单的"言語 / Language / 语言"中切换。
