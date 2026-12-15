@@ -4,13 +4,16 @@
 //! detector run through the app's own onnxruntime.dll; ccm-motion-core does
 //! the rest. One analysis per page answers PAGE, then every FACES and FINAL.
 use crate::{layout::Area, window::Frame};
-use ccm_motion_core::{analyze_motion, frame::Frame as CoreFrame, Models, Tuning};
+use ccm_motion_core::{analyze_motion, frame::{Frame as CoreFrame, Luma}, Detections, Models, PeopleDetector, Tuning};
 use ccm_motion_ort::{Device, IsNet, Koharu, Placement, RtDetr, WdTagger};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
 pub const DETECTOR: &str = "rtdetr-1280-int8.onnx";
-pub const TAGGER: &str = "wd-tagger-int8.onnx";
+/// wd-convnext-tagger-v3 INT8 (the Android app's model): about 1.6x faster
+/// per face than wd-swinv2 INT8 on the CPU, with the same tags.
+pub const TAGGER: &str = "wd-convnext-int8.onnx";
+const OLD_TAGGER: &str = "wd-tagger-int8.onnx";
 pub const TAGS: &str = "selected_tags.csv";
 pub const LETTERS: &str = "koharu-layout-768-int8.onnx";
 
@@ -129,6 +132,14 @@ pub struct LiteSession {
     judged: Option<(u32, u32, Vec<(f32, [f32; 4])>, Vec<(f32, [f32; 4])>)>,
     /// Why detected people got no lower-body motion on the last page.
     notes: Vec<String>,
+    /// The light mode answers FACES from a first reading without the
+    /// expression and lettering models, and FINAL from the full reading made
+    /// when the scan asks for it (see `letters`).
+    finals: Vec<(Area, String)>,
+    /// The page still waiting for its full reading.
+    unread: Option<(CoreFrame, bool)>,
+    /// Recent people-detector results, so the full reading reuses the first.
+    seen: VecDeque<(u64, Detections)>,
 }
 
 /// About half of the cores, at most four: more threads were not faster in
@@ -139,6 +150,46 @@ pub struct LiteSession {
 fn threads() -> i32 {
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     (cores / 2).clamp(1, 8) as i32
+}
+
+/// The people detector, remembering its last few answers by input, so the
+/// full reading of a page (and a quick return to it) skips the detector.
+struct Remembered<'a> {
+    inner: &'a mut RtDetr,
+    seen: &'a mut VecDeque<(u64, Detections)>,
+}
+
+impl PeopleDetector for Remembered<'_> {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+    fn finds_layout(&self) -> bool {
+        self.inner.finds_layout()
+    }
+    fn detect(&mut self, page: &Luma) -> Result<Detections, String> {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (page.w, page.h, &page.px).hash(&mut h);
+        let key = h.finish();
+        if let Some((_, found)) = self.seen.iter().find(|(k, _)| *k == key) {
+            return Ok(found.clone());
+        }
+        let found = self.inner.detect(page)?;
+        self.seen.push_front((key, found.clone()));
+        self.seen.truncate(24);
+        Ok(found)
+    }
+}
+
+fn panel_lines(scene: &ccm_motion_core::PageScene) -> Vec<(Area, String)> {
+    scene
+        .panels
+        .iter()
+        .map(|p| {
+            let a = p.panel;
+            (Area { x: a.x, y: a.y, w: a.w, h: a.h }, p.line.clone().unwrap_or_else(|| "NONE".into()))
+        })
+        .collect()
 }
 
 fn core_frame(frame: &Frame) -> CoreFrame {
@@ -160,8 +211,10 @@ impl LiteSession {
         let mut detector = RtDetr::open(&library, &dir.join(DETECTOR), 1280, threads, true)?;
         // Weak candidates stay; the tuning thresholds decide what is used.
         detector.threshold = 0.1;
-        let tagger = if dir.join(TAGGER).is_file() && dir.join(TAGS).is_file() {
-            Some(WdTagger::open(&library, &dir.join(TAGGER), &dir.join(TAGS), threads, true)?)
+        // A motion-lite folder from v0.4.0 has only the older swinv2 model.
+        let tagger_file = [TAGGER, OLD_TAGGER].into_iter().map(|f| dir.join(f)).find(|p| p.is_file());
+        let tagger = if let (Some(file), true) = (tagger_file, dir.join(TAGS).is_file()) {
+            Some(WdTagger::open(&library, &file, &dir.join(TAGS), threads, true)?)
         } else {
             None
         };
@@ -183,6 +236,9 @@ impl LiteSession {
             replies: VecDeque::from(["READY".to_owned()]),
             judged: None,
             notes: Vec::new(),
+            finals: Vec::new(),
+            unread: None,
+            seen: VecDeque::new(),
         };
         session.apply_options();
         Ok(session)
@@ -221,6 +277,9 @@ impl LiteSession {
             replies: VecDeque::from(["READY".to_owned()]),
             judged: None,
             notes: Vec::new(),
+            finals: Vec::new(),
+            unread: None,
+            seen: VecDeque::new(),
         };
         session.apply_options();
         Ok(session)
@@ -296,16 +355,43 @@ impl LiteSession {
         self.replies.pop_front().ok_or_else(|| crate::i18n::tr("軽量アニメの応答がありません").to_owned())
     }
 
+    /// The light mode shows people moving before the expression model has
+    /// looked at every face: that model is about two thirds of a light page.
+    fn progressive(&self) -> bool {
+        self.gpu.is_none()
+            && ((self.options.expressions && self.tagger.is_some()) || (self.options.sfx && self.letters.is_some()))
+    }
+
     pub fn page(&mut self, frame: &Frame, shaft: bool) -> Result<(), String> {
+        let frame = core_frame(frame);
+        let first = self.progressive();
+        let scene = self.read(&frame, shaft, !first)?;
+        self.judged = Some((frame.width, frame.height, scene.detections.faces.clone(), scene.detections.bodies.clone()));
+        self.panels = panel_lines(&scene);
+        self.notes = scene.panels.iter().flat_map(|p| p.notes.iter().cloned()).collect();
+        self.notes.push(self.breakdown(&scene, !first));
+        if first {
+            self.finals.clear();
+            self.unread = Some((frame, shaft));
+        } else {
+            self.finals = self.panels.clone();
+            self.unread = None;
+        }
+        self.replies.push_back(scene.page_reply());
+        Ok(())
+    }
+
+    /// One reading of the page; `full` adds the expression and lettering models.
+    fn read(&mut self, frame: &CoreFrame, shaft: bool, full: bool) -> Result<ccm_motion_core::PageScene, String> {
         let mut tuning = self.tuning;
         tuning.shaft = shaft;
         let mut models = Models::default();
-        if self.options.expressions {
+        if full && self.options.expressions {
             if let Some(t) = self.tagger.as_mut() {
                 models.tagger = Some(t as &mut dyn ccm_motion_core::expression::Tagger);
             }
         }
-        if self.options.sfx {
+        if full && self.options.sfx {
             if let Some(k) = self.letters.as_mut() {
                 models.letters = Some(k as &mut dyn ccm_motion_core::sfx::LetterDetector);
             }
@@ -313,24 +399,34 @@ impl LiteSession {
         if let Some(s) = self.segmenter.as_mut() {
             models.segmenter = Some(s as &mut dyn ccm_motion_core::silhouette::Segmenter);
         }
-        let scene = analyze_motion(&core_frame(frame), &mut self.detector, &mut models, &tuning)?;
-        self.judged = Some((frame.width, frame.height, scene.detections.faces.clone(), scene.detections.bodies.clone()));
-        self.panels = scene
-            .panels
-            .iter()
-            .map(|p| {
-                let a = p.panel;
-                (Area { x: a.x, y: a.y, w: a.w, h: a.h }, p.line.clone().unwrap_or_else(|| "NONE".into()))
-            })
-            .collect();
-        self.notes = scene.panels.iter().flat_map(|p| p.notes.iter().cloned()).collect();
+        let mut detector = Remembered { inner: &mut self.detector, seen: &mut self.seen };
+        analyze_motion(frame, &mut detector, &mut models, &tuning)
+    }
+
+    fn breakdown(&self, scene: &ccm_motion_core::PageScene, full: bool) -> String {
         let t = &scene.timings;
         let rest = t.luma_ms + t.panels_ms + (t.rigs_ms - t.silhouette_ms).max(0.);
-        self.notes.push(format!(
-            "内訳 人物{:.0}ms 擬音{:.0}ms 表情{:.0}ms 切り抜き{:.0}ms その他{:.0}ms threads={}",
+        format!(
+            "内訳{} 人物{:.0}ms 擬音{:.0}ms 表情{:.0}ms 切り抜き{:.0}ms その他{:.0}ms threads={}",
+            if full { "" } else { "（先に体の動き）" },
             t.detect_ms, t.letters_ms, t.tag_ms, t.silhouette_ms, rest, self.threads
-        ));
-        self.replies.push_back(scene.page_reply());
+        )
+    }
+
+    /// Whether FINAL can be answered without more inference.
+    pub fn letters_ready(&self) -> bool {
+        self.unread.is_none()
+    }
+
+    /// The full reading of a page the light mode first read without the
+    /// expression and lettering models (the people detector's answers are reused).
+    pub fn letters(&mut self) -> Result<(), String> {
+        if let Some((frame, shaft)) = self.unread.take() {
+            let scene = self.read(&frame, shaft, true)?;
+            self.finals = panel_lines(&scene);
+            self.notes.extend(scene.panels.iter().flat_map(|p| p.notes.iter().cloned()));
+            self.notes.push(self.breakdown(&scene, true));
+        }
         Ok(())
     }
 
@@ -346,9 +442,9 @@ impl LiteSession {
     /// FACES and FINAL get the panel's full reading (characters, expression,
     /// props and lettering at once); a panel the analysis did not report has none.
     pub fn request(&mut self, panel: Area, mode: &str) -> Result<(), String> {
+        let answers = if mode == "FINAL" && self.unread.is_none() { &self.finals } else { &self.panels };
         let line = match mode {
-            "FACES" | "FINAL" => self
-                .panels
+            "FACES" | "FINAL" => answers
                 .iter()
                 .find(|(area, _)| *area == panel)
                 .map_or_else(|| "NONE".to_owned(), |(_, line)| line.clone()),

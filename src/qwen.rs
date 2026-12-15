@@ -253,8 +253,17 @@ impl Drop for Worker {
             self.control.signal_cancel();
             self.control.changed.notify_one();
         }
+        // A model call can't be interrupted (a light page's CPU reading takes
+        // seconds, a stuck DirectML call may never return), so closing waits
+        // briefly and then lets the process end with the thread still inside it.
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            let until = Instant::now() + Duration::from_secs(2);
+            while !thread.is_finished() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if thread.is_finished() {
+                let _ = thread.join();
+            }
         }
     }
 }
@@ -302,11 +311,16 @@ impl Session {
     fn answers_whole_page(&self) -> bool {
         true
     }
-    // The analysis finds lettering with everything else.
+    // The high-quality mode reads everything with the page; the light mode
+    // reads expressions and lettering after the people have started moving.
     fn letters_ready(&mut self, _control: &Control, _revision: u64) -> Result<bool, String> {
-        Ok(true)
+        Ok(self.0.letters_ready())
     }
-    fn letters(&mut self, _control: &Control, _revision: u64) -> Result<bool, String> {
+    fn letters(&mut self, control: &Control, revision: u64) -> Result<bool, String> {
+        if !control.current(revision) {
+            return Err("Qwen設定変更".into());
+        }
+        self.0.letters()?;
         Ok(true)
     }
     fn probe(&mut self, frame: &Frame) -> Result<(), String> {
@@ -788,6 +802,8 @@ fn scan(
     // after it only look its answers up. Once it has run, finish the plan even
     // if the page turned meanwhile, so a return to the page (or the next
     // generation of the same page) reuses it instead of reading it again.
+    // The light mode's later full reading (expressions, lettering) still stops
+    // on a page turn; see pass 1b.
     let mut analysed = false;
     if plan.panels.is_empty() || plan.faces.len() < plan.panels.len() || plan.finals.len() < plan.panels.len() {
         if !control.begin_panel(revision, generation) {
@@ -868,8 +884,13 @@ fn scan(
     }
     // Pass 1b: the remaining panels' onomatopoeia.
     if plan.finals.len() < plan.panels.len() && !letters {
-        if !(analysed || control.begin_panel(revision, generation)) || !session.letters(control, revision)? {
+        // The light mode's full reading is real work: a turned page stops here
+        // and keeps the characters found so far.
+        if !control.begin_panel(revision, generation) || !session.letters(control, revision)? {
             return Ok(());
+        }
+        for note in session.take_notes() {
+            crate::record(log, &format!("動き: {note} gen={generation}"));
         }
     }
     for (i, &panel) in plan.panels.iter().enumerate() {

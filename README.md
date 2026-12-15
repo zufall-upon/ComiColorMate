@@ -19,6 +19,9 @@ NeeView・Chrome・Edge・Firefoxで開いた白黒漫画に、元の線と明�
 - ページをめくってから色がつくまでを短くしました（着色の前後処理・表紙の色合わせ・先読みの貼り合わせを複数コアで処理。一度着色したページに戻ったときは、動きの解析が終わるのを待たずに色を表示します）。
 - 動きの解析が同じページで2回走り、ゲージが95%付近で長く止まって見えることがあった不具合を修正しました（解析中にページが切り替わると、終わった結果を捨てていました）。
 - 軽量（CPU）の動きの解析で使うCPUのスレッド数の上限を4から8にしました（論理コア数の半分まで）。
+- 軽量（CPU）の動きは、体の動きを先に付け、表情と擬音はあとから足すようにしました。ページをめくってから動き出すまでが短くなります。
+- 軽量の表情モデルを wd-convnext-tagger-v3（INT8）に替えました。判定はほぼ同じで、表情の解析が約2倍速くなります。
+- 呼び出し元（NeeViewなど）を閉じたあと、動きの解析が終わるまで本体が残ることがあったのを、2秒以内に終わるようにしました。
 - v0.4.0fix1 の修正（下記）を含みます。
 
 ### v0.4.0 の変更点
@@ -66,6 +69,9 @@ ComiColorMate adds soft colors to black-and-white manga in NeeView, Chrome, Edge
 - Pages get their color sooner after a turn: V6 pre/post-processing, cover color matching and placing prefetched pages now use several CPU cores, and a page colored before shows its color at once instead of waiting for the motion analysis of the previous page.
 - Fixed the motion analysis running twice on the same page, which could leave the progress gauge near 95% for a long time (a page turn during the analysis threw the finished result away).
 - The light (CPU) motion analysis may now use up to 8 CPU threads instead of 4 (at most half the logical cores).
+- Light (CPU) motion now starts with body movement first and adds expressions and sound effects afterwards, so pages begin to move sooner after a turn.
+- The light expression model is now wd-convnext-tagger-v3 (INT8): about the same tags, about twice as fast.
+- After the calling app (NeeView etc.) closes, ComiColorMate now exits within 2 seconds instead of staying until a running motion analysis finished.
 - Includes the v0.4.0fix1 fixes below.
 
 ### What's new in v0.4.0
@@ -113,6 +119,9 @@ ComiColorMate 为在 NeeView、Chrome、Edge、Firefox 中打开的黑白漫画�
 - 缩短了翻页后到上色的时间（着色前后处理、封面配色、预读页面的贴合改为多核处理；回到已上色的页面时，不再等待上一页的动作分析，立即显示颜色）。
 - 修复了同一页的动作分析会运行两次、进度条看起来长时间停在 95% 附近的问题（分析中切换页面时，已完成的结果被丢弃了）。
 - 轻量（CPU）动作分析使用的 CPU 线程上限由 4 提高到 8（最多为逻辑核心数的一半）。
+- 轻量（CPU）动作改为先加上身体动作，表情和拟声词随后补上，翻页后更快开始动。
+- 轻量表情模型改为 wd-convnext-tagger-v3（INT8）：判定基本相同，表情分析约快一倍。
+- 调用方（NeeView 等）关闭后，ComiColorMate 会在 2 秒内退出，不再等正在运行的动作分析结束。
 - 包含下面 v0.4.0fix1 的修复。
 
 ### v0.4.0 更新内容

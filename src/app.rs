@@ -2209,6 +2209,7 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
     app.platform
         .notify(tr("NeeViewや対応ブラウザを前面にすると、作品ごとの設定で着色やアニメーションを表示します。"));
     app.run();
+    crate::record(&app.log, "終了");
     Ok(())
 }
 

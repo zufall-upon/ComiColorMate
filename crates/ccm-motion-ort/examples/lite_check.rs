@@ -2,7 +2,7 @@
 //! Usage: lite_check <onnxruntime library> <motion-lite dir> <threads> <page.rgb>...
 //! Each page.rgb is "width height\n" followed by RGB bytes.
 //! Env: EXPR=0 turns expressions off, SFX=0 turns lettering off,
-//! DETECT=<size> sets the people detector's input side (default 1280).
+//! TAGGER=<file> picks the expression model in the models dir (default wd-tagger-int8.onnx).
 use ccm_motion_core::{analyze_motion, frame::Frame, Models, Tuning};
 use ccm_motion_ort::{Koharu, RtDetr, WdTagger};
 use std::path::Path;
@@ -45,11 +45,11 @@ fn main() -> Result<(), String> {
     let threads: i32 = args[3].parse().map_err(|_| "threads")?;
     let pages = &args[4..];
     let env = |k: &str| std::env::var(k).ok();
-    let size: usize = env("DETECT").and_then(|v| v.parse().ok()).unwrap_or(1280);
+    let size = 1280;
     let t = Instant::now();
     let mut detector = RtDetr::open(lib, &dir.join("rtdetr-1280-int8.onnx"), size, threads, true)?;
     detector.threshold = 0.1;
-    let mut tagger = WdTagger::open(lib, &dir.join("wd-tagger-int8.onnx"), &dir.join("selected_tags.csv"), threads, true)?;
+    let mut tagger = WdTagger::open(lib, &dir.join(env("TAGGER").unwrap_or_else(|| "wd-tagger-int8.onnx".into())), &dir.join("selected_tags.csv"), threads, true)?;
     let mut letters = Koharu::open(lib, &dir.join("koharu-layout-768-int8.onnx"), threads, true)?;
     eprintln!("open {:.0}ms", t.elapsed().as_secs_f64() * 1000.);
     // lite::Options::default() through LiteSession::apply_options.
