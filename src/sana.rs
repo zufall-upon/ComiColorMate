@@ -237,6 +237,7 @@ impl Engine {
                     Model::Sana,
                     index,
                     (sw, sh),
+                    self.v6,
                 )
             };
             let sessions = match self.gpu_index {

@@ -939,12 +939,18 @@ impl Processor {
         crate::record(
             &self.log,
             &format!(
-                "{}x{} {} {} {:.2}秒",
+                "{}x{} {} {} {:.2}秒{}",
                 result.width,
                 result.height,
                 device,
                 self.selected.id(),
-                start.elapsed().as_secs_f64()
+                start.elapsed().as_secs_f64(),
+                if model == Model::LightV6 {
+                    let (sam, generator) = crate::engine::V6_LAST_MS.with(|t| t.get());
+                    format!("（V6 SAM {sam:.0}ms・生成 {generator:.0}ms）")
+                } else {
+                    String::new()
+                }
             ),
         );
         if !color_active() {

@@ -682,7 +682,7 @@ impl Reader {
         }
         if pack == Pack::Sana && self.platform.model() == crate::engine::Model::Sana {
             self.platform.select_model(crate::engine::Model::ColorUnet);
-            let _ = self.settings.save_setting("model", crate::engine::Model::ColorUnet.id());
+            let _ = self.settings.save_setting("model", crate::engine::Model::ColorUnet.setting_id());
             self.invalidate("model");
         }
         let result = pack.remove(&data);
@@ -1749,7 +1749,7 @@ impl Reader {
             }
             if let Some(model) = events.model {
                 if model != self.platform.model() {
-                    match self.settings.save_setting("model", model.id()) {
+                    match self.settings.save_setting("model", model.setting_id()) {
                         Ok(()) => {
                             self.platform.select_model(model);
                             self.invalidate("model");
@@ -2039,7 +2039,7 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
     let model = crate::engine::Model::ALL
         .into_iter()
         .find(|m| {
-            Some(m.id()) == selected.as_deref()
+            Some(m.setting_id()) == selected.as_deref()
                 && (*m != crate::engine::Model::Int8 || has_int8)
                 && (*m != crate::engine::Model::Sana || has_sana)
                 && (*m != crate::engine::Model::LightV6 || has_light)

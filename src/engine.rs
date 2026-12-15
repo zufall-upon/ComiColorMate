@@ -23,7 +23,15 @@ impl Model {
             Self::ColorUnet => MODEL_ID,
             Self::Int8 => "lookx2-cbf5f19/576-v1",
             Self::Sana => "sana-4ce79a1/512-v1",
-            Self::LightV6 => "light-v6-a7f6e8c/768-v1",
+            Self::LightV6 => V6Plan::current().id,
+        }
+    }
+    /// The value kept in the "model" setting. Unlike `id`, it does not change with the V6
+    /// plan, so a saved V6 choice keeps working when the plan changes.
+    pub fn setting_id(self) -> &'static str {
+        match self {
+            Self::LightV6 => V6Plan::ALL[0].id,
+            _ => self.id(),
         }
     }
     pub fn name(self) -> &'static str {
@@ -48,6 +56,36 @@ impl Model {
         runtime
             .with_file_name("models")
             .join("manga-colorizer-int8.onnx")
+    }
+}
+/// How Manga Light Colorizer V6 runs one page. The publisher's inference.py runs the
+/// generator at --infer-size (default 768, trained at 512) and calls SAM 2.1 only when the
+/// encoder file exists; otherwise it passes zeros of size infer/16 and infer/32.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct V6Plan {
+    pub key: &'static str,
+    pub side: usize,
+    pub sam: bool,
+    /// Cache id: each plan gives different colors, so cached pages must not mix.
+    pub id: &'static str,
+}
+impl V6Plan {
+    pub const ALL: [Self; 4] = [
+        Self { key: "a", side: 768, sam: true, id: "light-v6-a7f6e8c/768-v1" },
+        Self { key: "b", side: 768, sam: false, id: "light-v6-a7f6e8c/768-nosam-v1" },
+        Self { key: "c", side: 512, sam: true, id: "light-v6-a7f6e8c/512-v1" },
+        Self { key: "d", side: 512, sam: false, id: "light-v6-a7f6e8c/512-nosam-v1" },
+    ];
+    /// Comparison build: COMICOLORMATE_V6_MODE=a|b|c|d (default a, the v0.4.0 behavior).
+    pub fn current() -> Self {
+        static PLAN: std::sync::OnceLock<V6Plan> = std::sync::OnceLock::new();
+        *PLAN.get_or_init(|| {
+            let key = std::env::var("COMICOLORMATE_V6_MODE").unwrap_or_default();
+            Self::ALL
+                .into_iter()
+                .find(|p| p.key.eq_ignore_ascii_case(key.trim()))
+                .unwrap_or(Self::ALL[0])
+        })
     }
 }
 type Handle = *mut c_void;
@@ -382,6 +420,11 @@ impl Api {
     }
 }
 
+thread_local! {
+    /// (SAM ms, generator ms) of the last V6 page on this thread, for logs and the bench.
+    pub static V6_LAST_MS: std::cell::Cell<(f64, f64)> = const { std::cell::Cell::new((0., 0.)) };
+}
+
 struct Sessions {
     page: Owned,
     encoder: Option<Owned>,
@@ -398,6 +441,7 @@ impl Sessions {
         model: Model,
         index: Option<i32>,
         sana_size: (usize, usize),
+        v6: V6Plan,
     ) -> Result<Self, String> {
         let models = dir.join("models");
         let mut sana = None;
@@ -413,7 +457,9 @@ impl Sessions {
             ),
             Model::LightV6 => {
                 let root = Model::light_dir(dir);
-                sam = Some(api.session(env, &root.join("v6_sam_encoder.onnx"), index, model)?);
+                if v6.sam {
+                    sam = Some(api.session(env, &root.join("v6_sam_encoder.onnx"), index, model)?);
+                }
                 (
                     api.session(env, &root.join("v6_generator.onnx"), index, model)?,
                     None,
@@ -500,12 +546,21 @@ pub struct Engine {
     _directml: Option<Library>,
     dir: std::path::PathBuf,
     null: Vec<f32>,
+    v6: V6Plan,
 }
 impl Engine {
     pub fn load(dir: &Path) -> Result<Self, String> {
         Self::load_for(dir, "auto", Model::ColorUnet)
     }
     pub fn load_for(dir: &Path, device_key: &str, model: Model) -> Result<Self, String> {
+        Self::load_with(dir, device_key, model, V6Plan::current())
+    }
+    pub fn load_with(
+        dir: &Path,
+        device_key: &str,
+        model: Model,
+        v6: V6Plan,
+    ) -> Result<Self, String> {
         let api = Api::load(dir)?;
         let models = dir.join("models");
         let file = std::fs::read(models.join("null-tokens.bin")).map_err(|e| e.to_string())?;
@@ -537,7 +592,7 @@ impl Engine {
         let index = adapter.as_ref().filter(|_| directml.is_some()).map(|a| a.0);
         #[cfg(not(windows))]
         let index = None;
-        let load = |i| Sessions::load(&api, &env, dir, model, i, (512, 768));
+        let load = |i| Sessions::load(&api, &env, dir, model, i, (512, 768), v6);
         let sessions = match (model, index) {
             (Model::Sana, _) => None, // DirectML compiles Sana for the first actual page size.
             (_, Some(i)) => Some(load(Some(i)).or_else(|error| {
@@ -559,6 +614,7 @@ impl Engine {
             _directml: directml,
             dir: dir.to_owned(),
             null,
+            v6,
         })
     }
     pub fn device(&self) -> &str {
@@ -591,7 +647,8 @@ impl Engine {
                 self.fallback.replace(Some(error.clone()));
                 let size = self.sessions.borrow().as_ref().unwrap().sana_size;
                 self.sessions.take();
-                let cpu = Sessions::load(&self.api, &self.env, &self.dir, self.model, None, size)?;
+                let cpu =
+                    Sessions::load(&self.api, &self.env, &self.dir, self.model, None, size, self.v6)?;
                 self.sessions.replace(Some(cpu));
                 return run(&mut operation);
             }
@@ -695,11 +752,13 @@ impl Engine {
             rgb,
         })
     }
-    /// Follows the publisher's inference.py: BT.601 gray stretched to 768x768, SAM 2.1
-    /// features from a 1024x1024 copy, WD14 disabled (zeros), RGB in [-1, 1].
+    /// Follows the publisher's inference.py: BT.601 gray stretched to a square (768 there by
+    /// default, 512 in training), SAM 2.1 features from a 1024x1024 copy or, as inference.py
+    /// does without the encoder, zeros; WD14 disabled (zeros), RGB in [-1, 1].
     fn light_v6(&self, frame: &Frame, w: usize, h: usize) -> Result<Frame, String> {
         use image::imageops::{resize as resize_gray, FilterType};
-        const SIDE: usize = 768;
+        let plan = self.v6;
+        let side = plan.side;
         const SAM: usize = 1024;
         let gray: Vec<u8> = frame
             .rgb
@@ -711,55 +770,64 @@ impl Engine {
             .collect();
         let src = image::GrayImage::from_raw(frame.width, frame.height, gray)
             .ok_or("Invalid grayscale frame")?;
-        let small = resize_gray(&src, SIDE as u32, SIDE as u32, FilterType::Triangle);
-        let plane = SIDE * SIDE;
+        let small = resize_gray(&src, side as u32, side as u32, FilterType::Triangle);
+        let plane = side * side;
         let unit: Vec<f32> = small.as_raw().iter().map(|p| f32::from(*p) / 255.).collect();
         let input: Vec<f32> = unit.iter().map(|v| v * 2. - 1.).collect();
-        let big = resize(&unit, SIDE, SIDE, SAM, SAM);
-        let mut rgb_sam = Vec::with_capacity(3 * SAM * SAM);
-        for _ in 0..3 {
-            rgb_sam.extend_from_slice(&big);
-        }
-        let mut level0 = vec![0f32; 256 * 64 * 64];
-        let mut level1 = vec![0f32; 256 * 32 * 32];
+        // SAM gives 64x64 and 32x32 for any page; the zero inputs follow the generator size.
+        let (s0, s1) = if plan.sam { (64, 32) } else { (side / 16, side / 32) };
+        let mut level0 = vec![0f32; 256 * s0 * s0];
+        let mut level1 = vec![0f32; 256 * s1 * s1];
         let wd14 = [0f32; 1024];
         let mut pred = vec![0f32; 3 * plane];
+        let (s0, s1, n) = (s0 as i64, s1 as i64, side as i64);
+        let started = std::time::Instant::now();
+        let mut sam_ms = 0.;
         self.with_sessions(|s| {
-            self.api.run(
-                s.sam.as_ref().ok_or("SAM encoder is not loaded")?,
-                &self.memory,
-                &[(c"rgb_input", &[1, 3, SAM as i64, SAM as i64], &rgb_sam)],
-                &mut [
-                    (c"sam_level0", &[1, 256, 64, 64], &mut level0),
-                    (c"sam_level1", &[1, 256, 32, 32], &mut level1),
-                ],
-            )?;
+            if plan.sam {
+                let big = resize(&unit, side, side, SAM, SAM);
+                let mut rgb_sam = Vec::with_capacity(3 * SAM * SAM);
+                for _ in 0..3 {
+                    rgb_sam.extend_from_slice(&big);
+                }
+                self.api.run(
+                    s.sam.as_ref().ok_or("SAM encoder is not loaded")?,
+                    &self.memory,
+                    &[(c"rgb_input", &[1, 3, SAM as i64, SAM as i64], &rgb_sam)],
+                    &mut [
+                        (c"sam_level0", &[1, 256, s0, s0], &mut level0),
+                        (c"sam_level1", &[1, 256, s1, s1], &mut level1),
+                    ],
+                )?;
+                sam_ms = started.elapsed().as_secs_f64() * 1000.;
+            }
             self.api.run(
                 &s.page,
                 &self.memory,
                 &[
-                    (c"L_bw", &[1, 1, SIDE as i64, SIDE as i64], &input),
-                    (c"sam_level0", &[1, 256, 64, 64], &level0),
-                    (c"sam_level1", &[1, 256, 32, 32], &level1),
+                    (c"L_bw", &[1, 1, n, n], &input),
+                    (c"sam_level0", &[1, 256, s0, s0], &level0),
+                    (c"sam_level1", &[1, 256, s1, s1], &level1),
                     (c"wd14_embedding", &[1, 1024], &wd14),
                 ],
-                &mut [(c"rgb_pred", &[1, 3, SIDE as i64, SIDE as i64], &mut pred)],
+                &mut [(c"rgb_pred", &[1, 3, n, n], &mut pred)],
             )
         })?;
+        V6_LAST_MS.with(|t| t.set((sam_ms, started.elapsed().as_secs_f64() * 1000. - sam_ms)));
         if pred.iter().any(|v| !v.is_finite()) {
             return Err(crate::i18n::tr("V6モデルが無効な色を返しました").into());
         }
         // Keep the page's full-resolution line art: add the predicted color offset to the
         // source luminance instead of upscaling the 768-pixel prediction itself.
-        let xs = axis(SIDE, w);
-        let ys = axis(SIDE, h);
+        let xs = axis(side, w);
+        let ys = axis(side, h);
         let mut rgb = Vec::with_capacity(frame.rgb.len());
         for (y, &sy) in ys.iter().enumerate() {
             for (x, &sx) in xs.iter().enumerate() {
                 let l = f32::from(src.as_raw()[y * w + x]) / 255.;
                 for c in 0..3 {
                     let delta = bilinear(sx, sy, |i, j| {
-                        pred[c * plane + j * SIDE + i] * 0.5 + 0.5 - unit[j * SIDE + i]
+                        pred[c * plane + j * side + i] * 0.5 + 0.5 - unit[j * side + i]
                     });
                     rgb.push(((l + delta).clamp(0., 1.) * 255.).round() as u8);
                 }
@@ -912,9 +980,11 @@ fn resize(src: &[f32], w: usize, h: usize, new_w: usize, new_h: usize) -> Vec<f3
 mod tests {
     use super::*;
 
-    /// Manual check with the optional local model:
+    /// Manual check and plan comparison with the optional local model:
     /// cargo test --release light_v6_page -- --ignored --nocapture
-    /// Set COMICOLORMATE_V6_DEVICE=cpu to force the CPU path.
+    /// COMICOLORMATE_V6_DEVICE=cpu forces the CPU path. COMICOLORMATE_V6_PAGES takes
+    /// page paths separated by ';' (default docs/flower-shop-page.png), COMICOLORMATE_V6_PLANS
+    /// picks plans (default abcd). Writes target/v6-bench/<page>-<plan>.png and prints timings.
     #[test]
     #[ignore]
     fn light_v6_page() {
@@ -928,36 +998,57 @@ mod tests {
         for c in crate::gpu::choices() {
             eprintln!("device {} = {}", c.key, c.name);
         }
-        let page = image::open(root.join("docs").join("flower-shop-page.png"))
-            .unwrap()
-            .to_luma8();
-        let frame = Frame {
-            width: page.width(),
-            height: page.height(),
-            rgb: page.as_raw().iter().flat_map(|v| [*v; 3]).collect(),
-        };
-        let start = std::time::Instant::now();
-        let engine = Engine::load_for(&runtime, &device, Model::LightV6).unwrap();
-        eprintln!("load {:.2}s on {}", start.elapsed().as_secs_f64(), engine.device());
-        if let Some(error) = engine.take_fallback() {
-            eprintln!("fallback: {error}");
-        }
-        let mut out = None;
-        for _ in 0..3 {
+        let pages = std::env::var("COMICOLORMATE_V6_PAGES").unwrap_or_else(|_| {
+            root.join("docs").join("flower-shop-page.png").display().to_string()
+        });
+        let wanted = std::env::var("COMICOLORMATE_V6_PLANS").unwrap_or_else(|_| "abcd".into());
+        let out_dir = root.join("target").join("v6-bench");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        eprintln!("plan,page,size,device,load_s,page_ms,sam_ms,generator_ms");
+        for plan in V6Plan::ALL.into_iter().filter(|p| wanted.contains(p.key)) {
             let start = std::time::Instant::now();
-            out = Some(engine.colorize(&frame, None).unwrap());
-            eprintln!("page {:.2}s on {}", start.elapsed().as_secs_f64(), engine.device());
+            let engine = Engine::load_with(&runtime, &device, Model::LightV6, plan).unwrap();
+            let load = start.elapsed().as_secs_f64();
+            if let Some(error) = engine.take_fallback() {
+                eprintln!("fallback: {error}");
+            }
+            for path in pages.split(';').filter(|p| !p.is_empty()) {
+                let page = image::open(path).unwrap().to_rgb8();
+                let frame = Frame {
+                    width: page.width(),
+                    height: page.height(),
+                    rgb: page.as_raw().clone(),
+                };
+                let name = Path::new(path).file_stem().unwrap().to_string_lossy().to_string();
+                // One warm-up page, then the average of three.
+                let mut out = engine.colorize(&frame, None).unwrap();
+                let (mut total, mut sam, mut generator) = (0., 0., 0.);
+                for _ in 0..3 {
+                    let start = std::time::Instant::now();
+                    out = engine.colorize(&frame, None).unwrap();
+                    total += start.elapsed().as_secs_f64() * 1000. / 3.;
+                    let (s, g) = V6_LAST_MS.with(|t| t.get());
+                    sam += s / 3.;
+                    generator += g / 3.;
+                }
+                eprintln!(
+                    "{},{name},{}x{},{},{load:.2},{total:.0},{sam:.0},{generator:.0}",
+                    plan.key,
+                    frame.width,
+                    frame.height,
+                    engine.device()
+                );
+                let chromatic = out
+                    .rgb
+                    .chunks_exact(3)
+                    .filter(|p| p[0].abs_diff(p[1]).max(p[1].abs_diff(p[2])) > 12)
+                    .count();
+                assert!(chromatic > out.rgb.len() / 300, "too few colored pixels: {chromatic}");
+                image::RgbImage::from_raw(out.width, out.height, out.rgb)
+                    .unwrap()
+                    .save(out_dir.join(format!("{name}-{}.png", plan.key)))
+                    .unwrap();
+            }
         }
-        let out = out.unwrap();
-        let chromatic = out
-            .rgb
-            .chunks_exact(3)
-            .filter(|p| p[0].abs_diff(p[1]).max(p[1].abs_diff(p[2])) > 12)
-            .count();
-        assert!(chromatic > out.rgb.len() / 30, "too few colored pixels: {chromatic}");
-        image::RgbImage::from_raw(out.width, out.height, out.rgb)
-            .unwrap()
-            .save(root.join("target").join("light-v6-page.png"))
-            .unwrap();
     }
 }
