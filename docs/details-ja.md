@@ -142,11 +142,20 @@ NeeView 46のイベントスクリプトを一度設定すると、作品の途�
 
 ## 推論と保存場所
 
-標準の着色モデルは参照画像対応のColorUNet-Manga-61M（FP16）です。本ごとにカラー原稿の特徴量を保存します。「自動」はRadeon 780Mを優先し、使用できない場合はCPUで推論します。GPU名を選ぶと、そのGPUでDirectMLを試します。CPU推論は最大4スレッドです。キャッシュ済みのページは、デバイスを切り替えた後もすぐに復元できます。トレイアイコンにマウスを置くと、待機・処理中・着色表示中の状態を確認できます。 [モデルカード](https://huggingface.co/PianoNic/ColorUNet-Manga-61M)
+標準の着色モデルは参照画像対応のColorUNet-Manga-61M（FP16）です。本ごとにカラー原稿の特徴量を保存します。「自動」はCPU内蔵のGPUを優先し、内蔵GPUが無い場合はほかのGPU、使用できない場合はCPUで推論します。ゲームなどに使う単体GPUを空けておくためです。古いIntel UHD / HD Graphicsは「自動」では使いません。GPU名を選ぶと、そのGPUでDirectMLを試します。CPU推論は最大4スレッドです。キャッシュ済みのページは、デバイスを切り替えた後もすぐに復元できます。トレイアイコンにマウスを置くと、待機・処理中・着色表示中の状態を確認できます。 [モデルカード](https://huggingface.co/PianoNic/ColorUNet-Manga-61M)
 
-追加のlookx2/manga-colorization（INT8）は長辺576ピクセルで色を推定します。このモデルを自分で入手した場合は、次の表の場所に置いてアプリを再起動すると、トレイの「着色モデル」から選べます。[追加モデルの配布元](https://huggingface.co/lookx2/manga-colorization)
+追加のlookx2/manga-colorization（INT8）は長辺576ピクセルで色を推定します。[追加モデルの配布元](https://huggingface.co/lookx2/manga-colorization)
 
-Manga Light Colorizer V6は手動導入に対応します。お手元の `v6_generator.onnx` を `ComiColorMate-data/models/manga-light-colorizer-v6/` に配置すると、着色モデルのメニューに表示されます（`v6_sam_encoder.onnx` は v0.4.1 から不要です。置いたままでも問題ありません）。V6の重みは配布ZIPに含まれません。v0.4.1 から、V6は学習時と同じ512四方で推論し、SAMエンコーダーは使いません（配布元の推論コードにある、SAMの代わりにゼロを渡す方式）。CPUでは1ページあたり約4倍速くなります。
+Manga Light Colorizer V6の重みは配布ZIPに含まれません（`v6_sam_encoder.onnx` は v0.4.1 から不要です。置いたままでも問題ありません）。v0.4.1 から、V6は学習時と同じ512四方で推論し、SAMエンコーダーは使いません（配布元の推論コードにある、SAMの代わりにゼロを渡す方式）。CPUでは1ページあたり約4倍速くなります。
+
+### 追加モデルの置き方
+
+lookx2とManga Light Colorizer V6は、どちらも同じ方法で導入します。入手したファイルを、EXEの隣の `ComiColorMate-data\models` フォルダーに入れてアプリを再起動すると、設定の「着色」タブのモデルから選べます。`models` の中に好きな名前のフォルダーを作って入れても読み込みます。以前の場所（`models\manga-light-colorizer-v6`）もそのまま使えます。
+
+| モデル | 入れるファイル |
+| --- | --- |
+| lookx2/manga-colorization（INT8） | `manga-colorizer-int8.onnx`（SHA-256は `cbf5f19c289107f37de2add52b03c6ed713800a33ac2baf80ad3188c22c152f3`） |
+| Manga Light Colorizer V6 | `v6_generator.onnx` |
 
 ### Sanaで彩度や配色を選ぶ
 
@@ -161,7 +170,7 @@ Manga Light Colorizer V6は手動導入に対応します。お手元の `v6_gen
 | EXEの隣の `ComiColorMate-data` 内 | 内容 |
 | --- | --- |
 | `ComiColorMate.sqlite3` | 作品別の参照特徴量と着色済みページのキャッシュ。モデル別に最近使った500画面。見開きは1画面。JPEG品質90、1件最大2 MiBで、大きすぎる場合は縮小保存。旧版の画像を初回に圧縮し、空き領域を回収します |
-| `models\manga-colorizer-int8.onnx` | 追加モデル。SHA-256は `cbf5f19c289107f37de2add52b03c6ed713800a33ac2baf80ad3188c22c152f3` |
+| `models` | 追加モデル（lookx2・Manga Light Colorizer V6）とダウンロードしたSana。置き方は[追加モデルの置き方](#追加モデルの置き方) |
 | `ComiColorMate.log` | 実際に使った推論デバイス、処理時間、エラー |
 | `runtime-0.1` | 同梱モデル、推論用DLL、NeeView用スクリプト、第三者ライセンス |
 

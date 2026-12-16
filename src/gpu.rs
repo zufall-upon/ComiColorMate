@@ -1,10 +1,13 @@
 use windows::core::Interface;
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
+    CreateDXGIFactory1, IDXGIAdapter, IDXGIAdapter1, IDXGIFactory1, IDXGIFactory6,
+    DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_GPU_PREFERENCE_MINIMUM_POWER,
 };
 
 pub const AUTO: &str = "auto";
 pub const CPU: &str = "cpu";
+/// Menu name of "Auto". Translated in i18n.rs.
+pub const AUTO_NAME: &str = "自動（内蔵GPU優先 → CPU）";
 
 #[derive(Clone)]
 pub struct Choice {
@@ -17,7 +20,9 @@ struct Adapter {
     luid: u64,
     choice: Choice,
     handle: IDXGIAdapter,
-    preferred: bool,
+    /// Old Intel UHD / HD Graphics: "Auto" passes them over (they can still be chosen by name).
+    weak: bool,
+    /// Built-in GPUs known by name, for the screen capture (window_wgc.rs).
     integrated: bool,
 }
 
@@ -44,7 +49,8 @@ fn adapters() -> Vec<Adapter> {
             .unwrap_or(d.Description.len());
         let name = String::from_utf16_lossy(&d.Description[..end]);
         let lower = name.to_lowercase();
-        let preferred = d.VendorId == 0x1002 && lower.contains("780m");
+        let weak = d.VendorId == 0x8086
+            && ["uhd graphics", "hd graphics"].iter().any(|s| lower.contains(s));
         let integrated = d.VendorId == 0x1002
             && [
                 "780m", "760m", "680m", "660m", "890m", "880m", "860m", "840m",
@@ -74,7 +80,7 @@ fn adapters() -> Vec<Adapter> {
                 | u64::from(d.AdapterLuid.LowPart),
             choice,
             handle,
-            preferred,
+            weak,
             integrated,
         });
     }
@@ -92,7 +98,7 @@ pub fn choices() -> Vec<Choice> {
     let mut choices = vec![
         Choice {
             key: AUTO.into(),
-            name: "自動（780M → CPU）".into(),
+            name: AUTO_NAME.into(),
         },
         cpu,
     ];
@@ -104,13 +110,39 @@ fn selected_adapter(key: &str) -> Option<Adapter> {
     if key == CPU || std::env::var_os("COMICOLORMATE_CPU_ONLY").is_some() {
         return None;
     }
-    adapters().into_iter().find(|a| {
-        if key == AUTO {
-            a.preferred
-        } else {
-            a.choice.key == key
-        }
-    })
+    let list = adapters();
+    if key != AUTO {
+        return list.into_iter().find(|a| a.choice.key == key);
+    }
+    // "Auto": Windows' own lowest-power order puts a built-in GPU (Radeon 7xxM,
+    // Intel Arc / Iris Xe, ...) first and leaves a discrete card for games. Old Intel
+    // UHD / HD Graphics are passed over; with nothing left, inference runs on the CPU.
+    let order = minimum_power_luids();
+    let rank = |a: &Adapter| order.iter().position(|&l| l == a.luid).unwrap_or(usize::MAX);
+    list.into_iter()
+        .filter(|a| !a.weak)
+        .enumerate()
+        .min_by_key(|(i, a)| (rank(a), !a.integrated, *i))
+        .map(|(_, a)| a)
+}
+
+/// Adapter LUIDs in DXGI_GPU_PREFERENCE_MINIMUM_POWER order (Windows 10 1803+).
+/// Empty on older Windows, where built-in GPUs known by name come first.
+fn minimum_power_luids() -> Vec<u64> {
+    let mut order = Vec::new();
+    let Ok(factory): Result<IDXGIFactory6, _> = (unsafe { CreateDXGIFactory1() }) else {
+        return order;
+    };
+    for i in 0..32 {
+        let Ok(adapter): Result<IDXGIAdapter1, _> = (unsafe {
+            factory.EnumAdapterByGpuPreference(i, DXGI_GPU_PREFERENCE_MINIMUM_POWER)
+        }) else {
+            break;
+        };
+        let Ok(d) = (unsafe { adapter.GetDesc1() }) else { continue };
+        order.push((u64::from(d.AdapterLuid.HighPart as u32) << 32) | u64::from(d.AdapterLuid.LowPart));
+    }
+    order
 }
 
 pub fn inference_adapter(key: &str) -> Option<(i32, String)> {

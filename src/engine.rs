@@ -42,11 +42,18 @@ impl Model {
             Self::LightV6 => crate::i18n::tr("Manga Light Colorizer V6（非商用）"),
         }
     }
+    /// The folder a reader drops added models into: `ComiColorMate-data/models`.
+    pub fn added_dir(runtime: &Path) -> std::path::PathBuf {
+        runtime.with_file_name("models")
+    }
     /// Optional CC BY-NC-SA model folder (sharky172/manga-light-colorizer). Not bundled.
+    /// The folder that holds `v6_generator.onnx`: `models` itself, the older
+    /// `models/manga-light-colorizer-v6`, or any other folder inside `models`.
     pub fn light_dir(runtime: &Path) -> std::path::PathBuf {
-        runtime
-            .with_file_name("models")
-            .join("manga-light-colorizer-v6")
+        let models = Self::added_dir(runtime);
+        find_added(&models, "v6_generator.onnx", "manga-light-colorizer-v6")
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| models.join("manga-light-colorizer-v6"))
     }
     pub fn light_installed(runtime: &Path) -> bool {
         let dir = Self::light_dir(runtime);
@@ -54,11 +61,34 @@ impl Model {
         dir.join("v6_generator.onnx").is_file()
             && (!V6Plan::current().sam || dir.join("v6_sam_encoder.onnx").is_file())
     }
+    /// lookx2/manga-colorization's file under its published name, in `models` or any
+    /// folder inside it.
     pub fn int8_file(runtime: &Path) -> std::path::PathBuf {
-        runtime
-            .with_file_name("models")
-            .join("manga-colorizer-int8.onnx")
+        let models = Self::added_dir(runtime);
+        find_added(&models, "manga-colorizer-int8.onnx", "lookx2-manga-colorization")
+            .unwrap_or_else(|| models.join("manga-colorizer-int8.onnx"))
     }
+}
+
+/// Finds an added model by file name so every model goes in the same way: straight
+/// into `models`, or into a folder of the reader's choice inside it (one level). The
+/// usual folder name is tried first, then the others in name order.
+fn find_added(models: &Path, file: &str, usual: &str) -> Option<std::path::PathBuf> {
+    let direct = models.join(file);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let usual = models.join(usual).join(file);
+    if usual.is_file() {
+        return Some(usual);
+    }
+    let mut dirs: Vec<_> = std::fs::read_dir(models)
+        .ok()?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+    dirs.into_iter().map(|d| d.join(file)).find(|p| p.is_file())
 }
 /// How Manga Light Colorizer V6 runs one page. The publisher's inference.py runs the
 /// generator at --infer-size (default 768, trained at 512) and calls SAM 2.1 only when the
@@ -1037,6 +1067,42 @@ fn resize(src: &[f32], w: usize, h: usize, new_w: usize, new_h: usize) -> Vec<f3
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Added models are found straight in `models`, in the older folders, or in any
+    /// folder inside `models`; straight in `models` wins.
+    #[test]
+    fn added_models_are_found_in_models_or_a_folder_inside() {
+        let root = std::env::temp_dir().join(format!("ccm-added-{}", std::process::id()));
+        let runtime = root.join("runtime-0.1");
+        let models = root.join("models");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&runtime).unwrap();
+        std::fs::create_dir_all(&models).unwrap();
+        // Nothing yet: the usual paths, which do not exist.
+        assert!(!Model::int8_file(&runtime).is_file());
+        assert_eq!(Model::light_dir(&runtime), models.join("manga-light-colorizer-v6"));
+        assert!(!Model::light_installed(&runtime));
+        // The older places still work.
+        std::fs::write(models.join("manga-colorizer-int8.onnx"), b"").unwrap();
+        std::fs::create_dir_all(models.join("manga-light-colorizer-v6")).unwrap();
+        std::fs::write(models.join("manga-light-colorizer-v6/v6_generator.onnx"), b"").unwrap();
+        assert_eq!(Model::int8_file(&runtime), models.join("manga-colorizer-int8.onnx"));
+        assert!(Model::light_installed(&runtime));
+        // A folder of the reader's choice.
+        std::fs::remove_file(models.join("manga-colorizer-int8.onnx")).unwrap();
+        std::fs::remove_dir_all(models.join("manga-light-colorizer-v6")).unwrap();
+        std::fs::create_dir_all(models.join("lookx2")).unwrap();
+        std::fs::write(models.join("lookx2/manga-colorizer-int8.onnx"), b"").unwrap();
+        std::fs::create_dir_all(models.join("V6")).unwrap();
+        std::fs::write(models.join("V6/v6_generator.onnx"), b"").unwrap();
+        assert_eq!(Model::int8_file(&runtime), models.join("lookx2/manga-colorizer-int8.onnx"));
+        assert_eq!(Model::light_dir(&runtime), models.join("V6"));
+        // Straight in models.
+        std::fs::write(models.join("v6_generator.onnx"), b"").unwrap();
+        assert_eq!(Model::light_dir(&runtime), models);
+        assert!(Model::light_installed(&runtime));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     /// v6_compose must give exactly the bytes of the earlier per-pixel loop.
     #[test]

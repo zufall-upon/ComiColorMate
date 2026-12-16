@@ -285,7 +285,7 @@ const TABLE: &[(&str, &str, &str)] = &[
     // Models and devices
     ("ColorUNet-Manga-61M（FP16・表紙参照）", "ColorUNet-Manga-61M (FP16, cover reference)", "ColorUNet-Manga-61M（FP16・封面参考）"),
     ("Manga Light Colorizer V6（非商用）", "Manga Light Colorizer V6 (non-commercial)", "Manga Light Colorizer V6（非商用）"),
-    ("自動（780M → CPU）", "Auto (780M → CPU)", "自动（780M → CPU）"),
+    ("自動（内蔵GPU優先 → CPU）", "Auto (built-in GPU first → CPU)", "自动（优先集成显卡 → CPU）"),
     // Settings window
     ("ComiColorMate の設定", "ComiColorMate settings", "ComiColorMate 设置"),
     ("この作品", "This title", "此作品"),
