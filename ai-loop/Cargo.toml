@@ -1,0 +1,25 @@
+[package]
+name = "ccm-ai-loop"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "ComiColorMate GIF -> AI-finished seamless loop (Kandinsky 6.0 Lite distill + TAEHV on ONNX Runtime DirectML)"
+
+[[bin]]
+name = "ComiColorMate-AiLoop"
+path = "src/main.rs"
+
+# Same pinned versions as the app; no new crates.
+[dependencies]
+image = { version = "=0.24.9", default-features = false, features = ["png", "jpeg", "webp"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "=0.58.0", features = ["Win32_Foundation", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_System_SystemInformation", "Win32_System_Console"] }
+
+[profile.release]
+strip = "symbols"
+panic = "abort"
+
+# Standalone: not part of the app package (its build.rs embeds the portable assets into every binary).
+[workspace]

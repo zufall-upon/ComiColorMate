@@ -77,6 +77,20 @@ pub trait Tagger {
     fn scores(&mut self, crops: &[Rgb], names: &[&str]) -> Result<Vec<Scores>, String>;
 }
 
+/// Tears or sweat the tagger sees on a face, whichever expression wins (a
+/// flushed or wincing face often has both): "tears", "sweat", "tears+sweat"
+/// or "" - the extra word of the face's "F" part.
+pub fn drops(s: &Scores) -> &'static str {
+    let tears = s.max_of(&["tears", "crying"]) >= 0.35;
+    let sweat = s.max_of(&["sweat", "nervous_sweating"]) >= 0.4;
+    match (tears, sweat) {
+        (true, true) => "tears+sweat",
+        (true, false) => "tears",
+        (false, true) => "sweat",
+        (false, false) => "",
+    }
+}
+
 /// puppets.expression: the motion for one face; calm when unsure.
 pub fn expression(s: &Scores) -> &'static str {
     let mut evidence: HashMap<&str, f64> = EXPRESSION_TAGS.iter().map(|(k, t)| (*k, s.max_of(t))).collect();
@@ -297,6 +311,9 @@ mod tests {
 
     #[test]
     fn expression_order() {
+        assert_eq!(drops(&scores(&[("blush", 0.7), ("heavy_breathing", 0.6), ("tears", 0.5)])), "tears");
+        assert_eq!(drops(&scores(&[("crying", 0.4), ("sweat", 0.45)])), "tears+sweat");
+        assert_eq!(drops(&scores(&[("sweatdrop", 0.9), ("tears", 0.2)])), "");
         assert_eq!(expression(&scores(&[])), "calm");
         assert_eq!(expression(&scores(&[("smile", 0.5), ("sweat", 0.45)])), "nervous");
         assert_eq!(expression(&scores(&[("smile", 0.5)])), "happy");

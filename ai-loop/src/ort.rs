@@ -1,0 +1,325 @@
+//! Minimal ONNX Runtime C API binding (runtime-loaded onnxruntime.dll 1.22 + DirectML.dll),
+//! in the style of the app's engine.rs. Slot numbers = offsetof(OrtApi, field)/sizeof(void*) in the
+//! official v1.22.0 header; GetApi(22) rejects an incompatible library.
+use std::ffi::{c_char, c_void, CStr};
+use std::path::Path;
+use std::{mem, ptr};
+
+pub type Handle = *mut c_void;
+type Status = Handle;
+type Release = unsafe extern "system" fn(Handle);
+
+const GET_ERROR_MESSAGE: usize = 2;
+const CREATE_ENV: usize = 3;
+const CREATE_SESSION: usize = 7;
+const RUN: usize = 9;
+const CREATE_SESSION_OPTIONS: usize = 10;
+const DISABLE_MEM_PATTERN: usize = 17;
+const SET_GRAPH_OPT_LEVEL: usize = 23;
+const SET_INTRA_OP_THREADS: usize = 24;
+const SET_INTER_OP_THREADS: usize = 25;
+const CREATE_TENSOR_WITH_DATA: usize = 49;
+const GET_TENSOR_MUTABLE_DATA: usize = 51;
+const CREATE_MEMORY_INFO: usize = 68;
+const CREATE_CPU_MEMORY_INFO: usize = 69;
+const MEMORY_INFO_GET_NAME: usize = 71;
+const ALLOCATOR_FREE: usize = 76;
+const GET_DEFAULT_ALLOCATOR: usize = 78;
+const RELEASE_ENV: usize = 92;
+const RELEASE_STATUS: usize = 93;
+const RELEASE_MEMORY_INFO: usize = 94;
+const RELEASE_SESSION: usize = 95;
+const RELEASE_VALUE: usize = 96;
+const RELEASE_SESSION_OPTIONS: usize = 100;
+const ADD_SESSION_CONFIG_ENTRY: usize = 130;
+const RUN_WITH_BINDING: usize = 133;
+const CREATE_IO_BINDING: usize = 134;
+const RELEASE_IO_BINDING: usize = 135;
+const BIND_INPUT: usize = 136;
+const BIND_OUTPUT: usize = 137;
+const BIND_OUTPUT_TO_DEVICE: usize = 138;
+const GET_BOUND_OUTPUT_VALUES: usize = 140;
+const GET_TENSOR_MEMORY_INFO: usize = 194;
+const SYNCHRONIZE_BOUND_OUTPUTS: usize = 203;
+
+pub const F32: i32 = 1;
+pub const I64: i32 = 7;
+pub const F16: i32 = 10;
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn LoadLibraryExW(path: *const u16, file: Handle, flags: u32) -> Handle;
+    fn GetProcAddress(module: Handle, name: *const c_char) -> *const c_void;
+}
+
+fn load_dll(file: &Path) -> Result<Handle, String> {
+    use std::os::windows::ffi::OsStrExt;
+    let path = std::fs::canonicalize(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32
+    let lib = unsafe { LoadLibraryExW(wide.as_ptr(), ptr::null_mut(), 0x100 | 0x800) };
+    if lib.is_null() {
+        Err(format!("cannot load {}: {}", file.display(), std::io::Error::last_os_error()))
+    } else {
+        Ok(lib)
+    }
+}
+
+/// An ORT object released with its matching Release function.
+pub struct Owned {
+    pub h: Handle,
+    rel: Release,
+}
+impl Drop for Owned {
+    fn drop(&mut self) {
+        if !self.h.is_null() {
+            unsafe { (self.rel)(self.h) }
+        }
+    }
+}
+// ORT objects are used from the loader thread and the main thread; the C API is thread-safe for
+// distinct objects and for session creation against a shared env.
+unsafe impl Send for Owned {}
+unsafe impl Sync for Owned {}
+
+#[repr(C)]
+struct ApiBase {
+    get_api: unsafe extern "system" fn(u32) -> *const *const c_void,
+    version: unsafe extern "system" fn() -> *const c_char,
+}
+
+pub struct Api {
+    slots: *const *const c_void,
+    lib: Handle,
+    pub version: String,
+}
+unsafe impl Send for Api {}
+unsafe impl Sync for Api {}
+
+impl Api {
+    /// Loads DirectML.dll (pinned, so ORT uses this copy) and onnxruntime.dll from `dir`.
+    pub fn load(dir: &Path) -> Result<Self, String> {
+        let dml = dir.join("DirectML.dll");
+        if dml.is_file() {
+            load_dll(&dml)?;
+        }
+        let lib = load_dll(&dir.join("onnxruntime.dll"))?;
+        unsafe {
+            let sym = GetProcAddress(lib, c"OrtGetApiBase".as_ptr());
+            if sym.is_null() {
+                return Err("OrtGetApiBase is missing".into());
+            }
+            let get_base: unsafe extern "system" fn() -> *const ApiBase = mem::transmute(sym);
+            let base = get_base().as_ref().ok_or("invalid ORT API base")?;
+            let version = CStr::from_ptr((base.version)()).to_string_lossy().into_owned();
+            let slots = (base.get_api)(22);
+            if slots.is_null() {
+                return Err(format!("ONNX Runtime 1.22 or later is required (found {version})"));
+            }
+            Ok(Self { slots, lib, version })
+        }
+    }
+
+    unsafe fn f<T: Copy>(&self, i: usize) -> T {
+        let p = *self.slots.add(i);
+        mem::transmute_copy(&p)
+    }
+
+    fn rel(&self, i: usize) -> Release {
+        unsafe { self.f::<Release>(i) }
+    }
+
+    fn check(&self, s: Status) -> Result<(), String> {
+        if s.is_null() {
+            return Ok(());
+        }
+        unsafe {
+            let get: unsafe extern "system" fn(Handle) -> *const c_char = self.f(GET_ERROR_MESSAGE);
+            let m = get(s);
+            let msg = if m.is_null() { "ONNX Runtime error".into() } else { CStr::from_ptr(m).to_string_lossy().into_owned() };
+            self.rel(RELEASE_STATUS)(s);
+            Err(msg)
+        }
+    }
+
+    pub fn env(&self) -> Result<Owned, String> {
+        let mut h = ptr::null_mut();
+        unsafe {
+            let f: unsafe extern "system" fn(i32, *const c_char, *mut Handle) -> Status = self.f(CREATE_ENV);
+            self.check(f(3, c"ComiColorMate-AiLoop".as_ptr(), &mut h))?; // 3 = ORT_LOGGING_LEVEL_ERROR
+        }
+        Ok(Owned { h, rel: self.rel(RELEASE_ENV) })
+    }
+
+    /// `dml`: DirectML device index (None = CPU). `fusion`: DML graph fusion (off saves VRAM on the core).
+    pub fn session(&self, env: &Owned, path: &Path, dml: Option<i32>, fusion: bool, threads: i32) -> Result<Owned, String> {
+        unsafe {
+            let mut o = ptr::null_mut();
+            let f: unsafe extern "system" fn(*mut Handle) -> Status = self.f(CREATE_SESSION_OPTIONS);
+            self.check(f(&mut o))?;
+            let opts = Owned { h: o, rel: self.rel(RELEASE_SESSION_OPTIONS) };
+            let set_int: unsafe extern "system" fn(Handle, i32) -> Status = self.f(SET_INTRA_OP_THREADS);
+            self.check(set_int(opts.h, threads))?;
+            let set_inter: unsafe extern "system" fn(Handle, i32) -> Status = self.f(SET_INTER_OP_THREADS);
+            self.check(set_inter(opts.h, 1))?;
+            let set_opt: unsafe extern "system" fn(Handle, i32) -> Status = self.f(SET_GRAPH_OPT_LEVEL);
+            self.check(set_opt(opts.h, 99))?;
+            self.entry(&opts, c"session.intra_op.allow_spinning", c"0")?;
+            if let Some(dev) = dml {
+                let no_pattern: unsafe extern "system" fn(Handle) -> Status = self.f(DISABLE_MEM_PATTERN);
+                self.check(no_pattern(opts.h))?;
+                if !fusion {
+                    self.entry(&opts, c"ep.dml.disable_graph_fusion", c"1")?;
+                }
+                let sym = GetProcAddress(self.lib, c"OrtSessionOptionsAppendExecutionProvider_DML".as_ptr());
+                if sym.is_null() {
+                    return Err("DirectML provider is unavailable".into());
+                }
+                let append: unsafe extern "system" fn(Handle, i32) -> Status = mem::transmute(sym);
+                self.check(append(opts.h, dev))?;
+            }
+            use std::os::windows::ffi::OsStrExt;
+            let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+            let mut s = ptr::null_mut();
+            let create: unsafe extern "system" fn(Handle, *const u16, Handle, *mut Handle) -> Status = self.f(CREATE_SESSION);
+            self.check(create(env.h, wide.as_ptr(), opts.h, &mut s))
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            Ok(Owned { h: s, rel: self.rel(RELEASE_SESSION) })
+        }
+    }
+
+    fn entry(&self, opts: &Owned, k: &CStr, v: &CStr) -> Result<(), String> {
+        unsafe {
+            let f: unsafe extern "system" fn(Handle, *const c_char, *const c_char) -> Status = self.f(ADD_SESSION_CONFIG_ENTRY);
+            self.check(f(opts.h, k.as_ptr(), v.as_ptr()))
+        }
+    }
+
+    pub fn cpu_memory(&self) -> Result<Owned, String> {
+        let mut h = ptr::null_mut();
+        unsafe {
+            let f: unsafe extern "system" fn(i32, i32, *mut Handle) -> Status = self.f(CREATE_CPU_MEMORY_INFO);
+            self.check(f(0, 0, &mut h))?; // OrtDeviceAllocator, OrtMemTypeDefault
+        }
+        Ok(Owned { h, rel: self.rel(RELEASE_MEMORY_INFO) })
+    }
+
+    pub fn dml_memory(&self, dev: i32) -> Result<Owned, String> {
+        let mut h = ptr::null_mut();
+        unsafe {
+            let f: unsafe extern "system" fn(*const c_char, i32, i32, i32, *mut Handle) -> Status = self.f(CREATE_MEMORY_INFO);
+            self.check(f(c"DML".as_ptr(), 0, dev, 0, &mut h))?;
+        }
+        Ok(Owned { h, rel: self.rel(RELEASE_MEMORY_INFO) })
+    }
+
+    /// Tensor over caller memory; the caller keeps `data` alive and unmoved while the value is used.
+    pub fn tensor(&self, mem: &Owned, data: *const c_void, bytes: usize, shape: &[i64], ty: i32) -> Result<Owned, String> {
+        let mut h = ptr::null_mut();
+        unsafe {
+            let f: unsafe extern "system" fn(Handle, *mut c_void, usize, *const i64, usize, i32, *mut Handle) -> Status =
+                self.f(CREATE_TENSOR_WITH_DATA);
+            self.check(f(mem.h, data as *mut c_void, bytes, shape.as_ptr(), shape.len(), ty, &mut h))?;
+        }
+        Ok(Owned { h, rel: self.rel(RELEASE_VALUE) })
+    }
+
+    /// Plain Run with caller-allocated outputs.
+    pub fn run(&self, s: &Owned, inputs: &[(&CStr, &Owned)], outputs: &[(&CStr, &Owned)]) -> Result<(), String> {
+        let in_n: Vec<*const c_char> = inputs.iter().map(|x| x.0.as_ptr()).collect();
+        let in_v: Vec<Handle> = inputs.iter().map(|x| x.1.h).collect();
+        let out_n: Vec<*const c_char> = outputs.iter().map(|x| x.0.as_ptr()).collect();
+        let mut out_v: Vec<Handle> = outputs.iter().map(|x| x.1.h).collect();
+        unsafe {
+            let f: unsafe extern "system" fn(Handle, Handle, *const *const c_char, *const Handle, usize, *const *const c_char, usize, *mut Handle) -> Status =
+                self.f(RUN);
+            self.check(f(s.h, ptr::null_mut(), in_n.as_ptr(), in_v.as_ptr(), in_v.len(), out_n.as_ptr(), out_n.len(), out_v.as_mut_ptr()))
+        }
+    }
+
+    pub fn binding(&self, s: &Owned) -> Result<Owned, String> {
+        let mut h = ptr::null_mut();
+        unsafe {
+            let f: unsafe extern "system" fn(Handle, *mut Handle) -> Status = self.f(CREATE_IO_BINDING);
+            self.check(f(s.h, &mut h))?;
+        }
+        Ok(Owned { h, rel: self.rel(RELEASE_IO_BINDING) })
+    }
+
+    pub fn bind_input(&self, b: &Owned, name: &CStr, v: &Owned) -> Result<(), String> {
+        unsafe {
+            let f: unsafe extern "system" fn(Handle, *const c_char, Handle) -> Status = self.f(BIND_INPUT);
+            self.check(f(b.h, name.as_ptr(), v.h))
+        }
+    }
+
+    pub fn bind_output(&self, b: &Owned, name: &CStr, v: &Owned) -> Result<(), String> {
+        unsafe {
+            let f: unsafe extern "system" fn(Handle, *const c_char, Handle) -> Status = self.f(BIND_OUTPUT);
+            self.check(f(b.h, name.as_ptr(), v.h))
+        }
+    }
+
+    pub fn bind_output_device(&self, b: &Owned, name: &CStr, mem: &Owned) -> Result<(), String> {
+        unsafe {
+            let f: unsafe extern "system" fn(Handle, *const c_char, Handle) -> Status = self.f(BIND_OUTPUT_TO_DEVICE);
+            self.check(f(b.h, name.as_ptr(), mem.h))
+        }
+    }
+
+    pub fn run_binding(&self, s: &Owned, b: &Owned) -> Result<(), String> {
+        unsafe {
+            let f: unsafe extern "system" fn(Handle, Handle, Handle) -> Status = self.f(RUN_WITH_BINDING);
+            self.check(f(s.h, ptr::null_mut(), b.h))
+        }
+    }
+
+    pub fn sync_outputs(&self, b: &Owned) -> Result<(), String> {
+        unsafe {
+            let f: unsafe extern "system" fn(Handle) -> Status = self.f(SYNCHRONIZE_BOUND_OUTPUTS);
+            self.check(f(b.h))
+        }
+    }
+
+    /// Output values (owned) of the last RunWithBinding, in binding order.
+    pub fn bound_outputs(&self, b: &Owned) -> Result<Vec<Owned>, String> {
+        unsafe {
+            let mut alloc = ptr::null_mut();
+            let ga: unsafe extern "system" fn(*mut Handle) -> Status = self.f(GET_DEFAULT_ALLOCATOR);
+            self.check(ga(&mut alloc))?;
+            let mut arr: *mut Handle = ptr::null_mut();
+            let mut n = 0usize;
+            let f: unsafe extern "system" fn(Handle, Handle, *mut *mut Handle, *mut usize) -> Status = self.f(GET_BOUND_OUTPUT_VALUES);
+            self.check(f(b.h, alloc, &mut arr, &mut n))?;
+            let out = (0..n).map(|i| Owned { h: *arr.add(i), rel: self.rel(RELEASE_VALUE) }).collect();
+            if !arr.is_null() {
+                let free: unsafe extern "system" fn(Handle, *mut c_void) -> Status = self.f(ALLOCATOR_FREE);
+                self.check(free(alloc, arr.cast()))?;
+            }
+            Ok(out)
+        }
+    }
+
+    /// Memory location name of a tensor ("Cpu", "DML", ...).
+    pub fn location(&self, v: &Owned) -> Result<String, String> {
+        unsafe {
+            let mut mi: Handle = ptr::null_mut();
+            let f: unsafe extern "system" fn(Handle, *mut Handle) -> Status = self.f(GET_TENSOR_MEMORY_INFO);
+            self.check(f(v.h, &mut mi))?;
+            let mut name: *const c_char = ptr::null();
+            let g: unsafe extern "system" fn(Handle, *mut *const c_char) -> Status = self.f(MEMORY_INFO_GET_NAME);
+            self.check(g(mi, &mut name))?;
+            Ok(CStr::from_ptr(name).to_string_lossy().into_owned())
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn data_ptr(&self, v: &Owned) -> Result<*mut c_void, String> {
+        unsafe {
+            let mut p = ptr::null_mut();
+            let f: unsafe extern "system" fn(Handle, *mut *mut c_void) -> Status = self.f(GET_TENSOR_MUTABLE_DATA);
+            self.check(f(v.h, &mut p))?;
+            Ok(p)
+        }
+    }
+}

@@ -1,0 +1,39 @@
+{
+    "tag":  "anisora-pack-1",
+    "archives":  [
+                     {
+                         "name":  "ComiColorMate-anisora-pack-1-a.zip",
+                         "zip_bytes":  1245653650
+                     },
+                     {
+                         "name":  "ComiColorMate-anisora-pack-1-b.zip",
+                         "zip_bytes":  1610858718
+                     },
+                     {
+                         "name":  "ComiColorMate-anisora-pack-1-c.zip",
+                         "zip_bytes":  1610858718
+                     },
+                     {
+                         "name":  "ComiColorMate-anisora-pack-1-d.zip",
+                         "zip_bytes":  1610858718
+                     },
+                     {
+                         "name":  "ComiColorMate-anisora-pack-1-e.zip",
+                         "zip_bytes":  1610858718
+                     },
+                     {
+                         "name":  "ComiColorMate-anisora-pack-1-f.zip",
+                         "zip_bytes":  1610858718
+                     },
+                     {
+                         "name":  "ComiColorMate-anisora-pack-1-g.zip",
+                         "zip_bytes":  1851275232
+                     },
+                     {
+                         "name":  "ComiColorMate-anisora-pack-1-h.zip",
+                         "zip_bytes":  214740905
+                     }
+                 ],
+    "manifest_sha256":  "d5536676267010d88ea926e11cba7c8b12836bf6b9bade993ba03f1dc82d27f2",
+    "payload_bytes":  11364224477
+}

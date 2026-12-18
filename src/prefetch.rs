@@ -108,12 +108,21 @@ impl Loader {
     /// `page` is NeeView's page path: a file, or an archive path followed by the member
     /// name ("D:\\books\\a.zip\\001.jpg"). Large pages are reduced to EDGE.
     pub fn load(&mut self, page: &str) -> Result<Frame, String> {
+        self.open(page, |r| decode(r))
+    }
+
+    /// The page's size from its image header, without decoding it.
+    pub fn dimensions(&mut self, page: &str) -> Result<(u32, u32), String> {
+        self.open(page, header_size)
+    }
+
+    fn open<T>(&mut self, page: &str, read: impl FnOnce(&mut dyn Read) -> Result<T, String>) -> Result<T, String> {
         let path = Path::new(page);
         if !path.is_absolute() {
             return Err("ページのパスが絶対パスではありません".into());
         }
         if path.is_file() {
-            return decode(File::open(path).map_err(|e| e.to_string())?);
+            return read(&mut File::open(path).map_err(|e| e.to_string())?);
         }
         let archive = path
             .ancestors()
@@ -168,7 +177,7 @@ impl Loader {
                 Some(index)
             }
         };
-        let entry = match index {
+        let mut entry = match index {
             None => zip.by_name(&member),
             Some(index) => zip.by_index(index),
         }
@@ -176,8 +185,35 @@ impl Loader {
         if entry.size() > MAX_ENCODED {
             return Err("ページの画像が大きすぎます".into());
         }
-        decode(entry)
+        read(&mut entry)
     }
+}
+
+/// A page image name (jpg, png, webp; GIF pages are not read ahead).
+pub fn is_page_name(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    [".jpg", ".jpeg", ".png", ".webp"].iter().any(|e| lower.ends_with(e))
+}
+
+/// The page images of a zip/cbz as NeeView names its pages ("archive\\member").
+pub fn archive_pages(archive: &Path) -> Result<Vec<String>, String> {
+    let file = File::open(archive).map_err(|e| e.to_string())?;
+    let mut zip = ZipArchive::new(file).map_err(|e| e.to_string())?;
+    if zip.len() > MAX_ENTRIES {
+        return Err("書庫のファイル数が多すぎます".into());
+    }
+    let mut pages = Vec::new();
+    for i in 0..zip.len() {
+        let Ok(entry) = zip.by_index_raw(i) else { continue };
+        if entry.is_dir() {
+            continue;
+        }
+        let name = local_name(entry.name_raw()).replace('/', "\\");
+        if is_page_name(&name) {
+            pages.push(format!("{}\\{name}", archive.display()));
+        }
+    }
+    Ok(pages)
 }
 
 fn normalized(name: &str) -> String {
@@ -214,6 +250,28 @@ fn local_name(raw: &[u8]) -> String {
         }
     }
     String::from_utf8_lossy(raw).into_owned()
+}
+
+/// An image's size from its first bytes (64 KB, more while the header goes on).
+fn header_size(reader: &mut dyn Read) -> Result<(u32, u32), String> {
+    let mut bytes = Vec::new();
+    let mut limit: u64 = 64 * 1024;
+    loop {
+        let want = limit - bytes.len() as u64;
+        (&mut *reader).take(want).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        let ended = (bytes.len() as u64) < limit;
+        let format = image::guess_format(&bytes).map_err(|e| e.to_string())?;
+        if !matches!(format, ImageFormat::Jpeg | ImageFormat::Png | ImageFormat::WebP) {
+            return Err("JPEG・PNG・WebP以外の画像は先読みしません".into());
+        }
+        if let Ok(size) = ImageReader::with_format(Cursor::new(bytes.as_slice()), format).into_dimensions() {
+            return Ok(size);
+        }
+        if ended || limit > MAX_ENCODED {
+            return Err("ページの画像の大きさが読めません".into());
+        }
+        limit *= 4;
+    }
 }
 
 fn decode(reader: impl Read) -> Result<Frame, String> {
@@ -268,6 +326,11 @@ pub struct Prepared {
 }
 
 impl Prepared {
+    /// The page in the model's colors.
+    pub fn colored(&self) -> Frame {
+        Frame { width: self.width as u32, height: self.height as u32, rgb: self.color.clone() }
+    }
+
     pub fn new(source: &Frame, colored: &Frame) -> Option<Self> {
         if (source.width, source.height) != (colored.width, colored.height)
             || source.rgb.len() != colored.rgb.len()
@@ -309,13 +372,18 @@ fn layout_aspects(width: u32, height: u32, aspects: &[f64]) -> Vec<Rect> {
     let total: f64 = aspects.iter().sum();
     let (sw, sh) = (f64::from(width), f64::from(height));
     let gh = sh.min(sw / total);
-    let mut x = (sw - gh * total) / 2.;
-    let y = (sh - gh) / 2.;
+    // NeeView puts each page on whole pixels: the start and each page's size cut
+    // down. With the fractional layout the second page of a spread sat 1 px left
+    // of the one drawn (P0 of the AI prebuild, NOTES 2026-12-18).
+    let mut x = ((sw - gh * total) / 2.).floor();
+    let y = ((sh - gh) / 2.).floor();
+    let h = gh.floor();
     aspects
         .iter()
         .map(|a| {
-            let r = Rect { x, y, w: gh * a, h: gh };
-            x += gh * a;
+            let w = (gh * a).floor();
+            let r = Rect { x, y, w, h };
+            x += w;
             r
         })
         .collect()
@@ -443,10 +511,25 @@ pub fn compose(screen: &Frame, pages: &[&Prepared]) -> Result<(Frame, f64), f64>
     ))
 }
 
+/// Where `render` puts these pages (x, y, width, height on the screen), in screen order.
+pub fn page_rects(width: u32, height: u32, pages: &[&Frame]) -> Vec<(f64, f64, f64, f64)> {
+    let aspects: Vec<f64> = pages.iter().map(|p| f64::from(p.width) / f64::from(p.height)).collect();
+    layout_aspects(width, height, &aspects).into_iter().map(|r| (r.x, r.y, r.w, r.h)).collect()
+}
+
 /// The screen as NeeView would show these page files (gray, fit and centered
 /// like `layout`), for analysing a page's motion before it is shown.
 /// `pages` are in screen order, left to right.
 pub fn render(width: u32, height: u32, background: [u8; 3], pages: &[&Frame]) -> Frame {
+    render_with(width, height, background, pages, false)
+}
+
+/// `render` keeping the pages' colors (pages colored ahead, for the AI prebuild).
+pub fn render_rgb(width: u32, height: u32, background: [u8; 3], pages: &[&Frame]) -> Frame {
+    render_with(width, height, background, pages, true)
+}
+
+fn render_with(width: u32, height: u32, background: [u8; 3], pages: &[&Frame], color: bool) -> Frame {
     let aspects: Vec<f64> = pages.iter().map(|p| f64::from(p.width) / f64::from(p.height)).collect();
     let rects = layout_aspects(width, height, &aspects);
     let (sw, sh) = (width as usize, height as usize);
@@ -475,9 +558,17 @@ pub fn render(width: u32, height: u32, background: [u8; 3], pages: &[&Frame]) ->
             for (n, line) in chunk.chunks_exact_mut(sw * 3).enumerate() {
                 let (va, vb, vt) = sample(y0 + first + n, r.y, r.h, ph);
                 for (k, &(ua, ub, ut)) in xs.iter().enumerate() {
+                    let p = (x0 + k) * 3;
+                    if color {
+                        for c in 0..3 {
+                            let at = |i: usize| f32::from(page.rgb[i * 3 + c]);
+                            let row = |v: usize| at(v * pw + ua) * (1. - ut) + at(v * pw + ub) * ut;
+                            line[p + c] = (row(va) * (1. - vt) + row(vb) * vt).round().clamp(0., 255.) as u8;
+                        }
+                        continue;
+                    }
                     let row = |v: usize| gray(v * pw + ua) * (1. - ut) + gray(v * pw + ub) * ut;
                     let g = (row(va) * (1. - vt) + row(vb) * vt).round().clamp(0., 255.) as u8;
-                    let p = (x0 + k) * 3;
                     line[p..p + 3].copy_from_slice(&[g; 3]);
                 }
             }
@@ -543,6 +634,17 @@ pub const SKETCH_LIMIT: f64 = MATCH_LIMIT;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn header_size_reads_the_size_without_decoding() {
+        let img = image::DynamicImage::ImageRgb8(image::RgbImage::new(40, 30));
+        for format in [ImageFormat::Png, ImageFormat::Jpeg] {
+            let mut bytes = Vec::new();
+            img.write_to(&mut Cursor::new(&mut bytes), format).unwrap();
+            assert_eq!(header_size(&mut bytes.as_slice()), Ok((40, 30)));
+        }
+        assert!(header_size(&mut &b"not an image"[..]).is_err());
+    }
 
     fn page(width: u32, height: u32, seed: u32) -> Frame {
         let mut rgb = Vec::new();
@@ -623,6 +725,16 @@ mod tests {
             start.elapsed().as_secs_f64(),
             wants_color(&frame)
         );
+    }
+
+    #[test]
+    fn rendering_in_color_keeps_the_gray_layout_and_the_page_colors() {
+        let (a, b) = (page(300, 420, 0), page(300, 420, 1));
+        assert_eq!(render_rgb(700, 450, [20, 20, 20], &[&a, &b]).rgb, render(700, 450, [20, 20, 20], &[&a, &b]).rgb);
+        let red = Frame { width: 300, height: 420, rgb: [200u8, 40, 10].repeat(300 * 420) };
+        let out = render_rgb(700, 450, [0, 0, 0], &[&red]);
+        let mid = ((225 * 700 + 350) * 3) as usize;
+        assert_eq!(&out.rgb[mid..mid + 3], &[200, 40, 10]);
     }
 
     #[test]

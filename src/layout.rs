@@ -128,17 +128,15 @@ pub fn paper(f: &Frame, neeview: bool) -> Area {
     if y1 - y0 < f.height / 2 {
         return Area::full(f);
     }
-    // Only discard outside strips if predominantly flat; dark objects are still art.
+    // Only discard outside strips if predominantly flat, or dark all through
+    // like a viewer's textured background (NeeView's while it has the focus,
+    // grays 19-49: left in, it split the page wrongly); dark objects are still art.
     let flat_column = |x: u32| {
-        (0..32)
-            .filter(|&j| {
-                let yy = y0 + (y1 - y0 - 1) * j / 31;
-                let a = (yy as usize * f.width as usize + x as usize) * 3;
-                let b = (y0 as usize * f.width as usize + x as usize) * 3;
-                (0..3).all(|c| f.rgb[a + c].abs_diff(f.rgb[b + c]) < 15)
-            })
-            .count()
-            > 25
+        let at = |j: u32| ((y0 + (y1 - y0 - 1) * j / 31) as usize * f.width as usize + x as usize) * 3;
+        let b = (y0 as usize * f.width as usize + x as usize) * 3;
+        let flat = (0..32).filter(|&j| (0..3).all(|c| f.rgb[at(j) + c].abs_diff(f.rgb[b + c]) < 15)).count() > 25;
+        let dark = (0..32).filter(|&j| (0..3).all(|c| f.rgb[at(j) + c] <= 64)).count() > 30;
+        flat || dark
     };
     let left = if x0 > 1 && flat_column(x0 / 2) { x0 } else { 0 };
     let right = if x1 + 1 < f.width && flat_column((x1 + f.width) / 2) {
@@ -316,5 +314,28 @@ mod embedded_tests {
         assert_eq!(embedded_paper(&frame), Some(art));
         frame.rgb.fill(255);
         assert_eq!(embedded_paper(&frame), None);
+    }
+    #[test]
+    fn crops_a_dark_textured_viewer_background_like_a_flat_one() {
+        // A white page on the left 60%, then NeeView's background: flat 28 gray
+        // without the focus, a dark 19-49 texture with it. Both crop the same.
+        let (w, h) = (500, 400);
+        for textured in [false, true] {
+            let mut frame = Frame { width: w, height: h, rgb: Vec::with_capacity((w * h * 3) as usize) };
+            for y in 0..h {
+                for x in 0..w {
+                    let pixel = if x < 300 {
+                        if x % 37 == 20 { [30; 3] } else { [245; 3] }
+                    } else if textured {
+                        [19 + ((x * 7 + y * 13) % 31) as u8, 19 + ((x * 5 + y * 3) % 23) as u8, 20 + ((x + y * 11) % 19) as u8]
+                    } else {
+                        [28; 3]
+                    };
+                    frame.rgb.extend_from_slice(&pixel);
+                }
+            }
+            let area = paper(&frame, false);
+            assert_eq!((area.x, area.w), (0, 300), "textured={textured}");
+        }
     }
 }

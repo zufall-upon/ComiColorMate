@@ -94,7 +94,21 @@ unsafe extern "system" {
     fn MonitorFromRect(rect: *const Rect, flags: u32) -> Handle;
     fn GetMonitorInfoW(monitor: Handle, info: *mut MonitorInfo) -> Bool;
     fn GetParent(hwnd: Handle) -> Handle;
+    fn SetScrollInfo(hwnd: Handle, bar: i32, info: *const ScrollInfo, redraw: Bool) -> i32;
+    fn GetScrollInfo(hwnd: Handle, bar: i32, info: *mut ScrollInfo) -> Bool;
 }
+#[repr(C)]
+#[derive(Default)]
+struct ScrollInfo {
+    size: u32,
+    mask: u32,
+    min: i32,
+    max: i32,
+    page: u32,
+    pos: i32,
+    track: i32,
+}
+type SubclassProc = unsafe extern "system" fn(Handle, u32, usize, isize, usize, usize) -> Lresult;
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetModuleHandleW(name: *const u16) -> Handle;
@@ -123,6 +137,8 @@ unsafe extern "system" {
 #[link(name = "comctl32")]
 unsafe extern "system" {
     fn InitCommonControlsEx(init: *const InitControls) -> Bool;
+    fn SetWindowSubclass(hwnd: Handle, proc_: SubclassProc, id: usize, data: usize) -> Bool;
+    fn DefSubclassProc(hwnd: Handle, msg: u32, wp: usize, lp: isize) -> Lresult;
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -148,6 +164,7 @@ pub struct View {
     pub profile: MotionProfile,
     pub lite_ready: bool,
     pub gpu_ready: bool,
+    pub ai_ready: bool,
     pub models: Vec<(String, bool)>,
     pub model: usize,
     pub strengths: Vec<u8>,
@@ -216,6 +233,8 @@ pub enum Change {
     Position(i32, i32),
     /// Index in i18n::SETTINGS.
     Language(usize),
+    /// Open the AI window (the AI mode and the folder prebuild).
+    OpenAiWindow,
 }
 
 static HWND: AtomicIsize = AtomicIsize::new(0);
@@ -226,6 +245,11 @@ struct Ctl {
     hwnd: Handle,
     /// usize::MAX: shown on every tab.
     tab: usize,
+    /// Where it sits with the tab scrolled to the top, and its height on screen
+    /// (window units before scaling).
+    x: i32,
+    y: i32,
+    h: i32,
 }
 
 #[derive(Default)]
@@ -241,6 +265,8 @@ struct Ui {
     hidden: Vec<usize>,
     /// The hover tips' window.
     tip: Handle,
+    /// How far the tab's content is scrolled (window units).
+    offset: i32,
 }
 
 thread_local! {
@@ -253,9 +279,10 @@ pub fn hwnd() -> Handle {
     HWND.load(Ordering::Relaxed)
 }
 
+/// The settings window, the AI window, or one of their dialogs.
 pub fn is_settings(hwnd: Handle) -> bool {
     let own = HWND.load(Ordering::Relaxed);
-    own != 0 && (hwnd == own || unsafe { GetParent(hwnd) } == own)
+    (own != 0 && (hwnd == own || unsafe { GetParent(hwnd) } == own)) || crate::ai_window::is_own(hwnd)
 }
 
 pub fn take_changes() -> Vec<Change> {
@@ -271,7 +298,14 @@ fn push(change: Change) {
 const CLASS: &str = "ComiColorMate.Settings";
 const TABS: [&str; 5] = ["この作品", "動き", "着色", "セットアップ", "保存データ"];
 const CLIENT_W: i32 = 400;
-const CLIENT_H: i32 = 556;
+/// The tabs' content is laid out for this width; the scroll bar sits beside it.
+const WINDOW_W: i32 = CLIENT_W + 16;
+const CLIENT_H: i32 = 420;
+/// The area under the tab headers where the content scrolls.
+const VIEW_TOP: i32 = TOP + 32;
+const VIEW_BOTTOM: i32 = CLIENT_H - 14;
+const ID_SCROLL: usize = 12;
+const ID_AI_WINDOW: usize = 212;
 /// Room above the tabs for the summary line.
 const TOP: i32 = 24;
 const ID_SUMMARY: usize = 11;
@@ -295,6 +329,7 @@ const ID_SPEED: usize = 203;
 const ID_SPEED_VALUE: usize = 204;
 const ID_EXPR: usize = 205;
 const ID_SFX: usize = 206;
+const ID_FPS60: usize = 208;
 const ID_MODE: usize = 210; // ..213
 const ID_MODE_SIZE: usize = 213; // ..216
 const ID_DET: usize = 240; // ..245
@@ -319,6 +354,10 @@ const ID_GPU_BAR: usize = 406;
 const ID_GPU_DETAIL: usize = 407;
 const ID_SANA_BAR: usize = 408;
 const ID_SANA_DETAIL: usize = 409;
+const ID_AI_STATE: usize = 410;
+const ID_AI_BTN: usize = 411;
+const ID_AI_BAR: usize = 412;
+const ID_AI_DETAIL: usize = 413;
 const ID_CACHE_STATE: usize = 500;
 const ID_CLEAR_BOOK: usize = 501;
 const ID_CLEAR_ALL: usize = 502;
@@ -402,7 +441,7 @@ pub fn open(view: View) {
         });
         let style = 0x00C00000 | 0x00080000; // WS_CAPTION | WS_SYSMENU
         let ex = 0x8 | 0x80; // WS_EX_TOPMOST | WS_EX_TOOLWINDOW
-        let mut r = Rect { left: 0, top: 0, right: (CLIENT_W as f32 * scale) as i32, bottom: (CLIENT_H as f32 * scale) as i32 };
+        let mut r = Rect { left: 0, top: 0, right: (WINDOW_W as f32 * scale) as i32, bottom: (CLIENT_H as f32 * scale) as i32 };
         AdjustWindowRectEx(&mut r, style, 0, ex);
         let (w, h) = (r.right - r.left, r.bottom - r.top);
         // Bottom right of the work area, beside the tray.
@@ -521,6 +560,7 @@ pub fn close() {
 
 /// Keeps the window above the color overlay when the overlay is raised.
 pub fn keep_on_top() {
+    crate::ai_window::keep_on_top();
     let h = hwnd();
     if h != 0 && unsafe { IsWindowVisible(h) } != 0 {
         unsafe {
@@ -535,6 +575,7 @@ fn create(parent: Handle, class: &str, text: &str, style: u32, x: i32, y: i32, w
         let s = ui.scale;
         let px = |v: i32| (v as f32 * s) as i32;
         let y = if tab == usize::MAX && id != ID_TAB { y } else { y + TOP };
+        let class_name = class;
         let class = wide(class);
         let text = wide(text);
         let hwnd = unsafe {
@@ -556,8 +597,13 @@ fn create(parent: Handle, class: &str, text: &str, style: u32, x: i32, y: i32, w
         if hwnd != 0 {
             unsafe {
                 SendMessageW(hwnd, 0x0030, ui.font as usize, 1); // WM_SETFONT
+                // The wheel scrolls the tab, not the value under the pointer.
+                if class_name == "COMBOBOX" || class_name == "msctls_trackbar32" {
+                    SetWindowSubclass(hwnd, wheel_to_parent, 1, 0);
+                }
             }
-            ui.controls.push(Ctl { id, hwnd, tab });
+            let h = if class_name == "COMBOBOX" { 24 } else { h };
+            ui.controls.push(Ctl { id, hwnd, tab, x, y, h });
         }
         hwnd
     })
@@ -598,7 +644,8 @@ fn build(hwnd: Handle) {
     });
     UI.with(|ui| ui.borrow_mut().font = font);
     create(hwnd, "STATIC", "", 0, 12, 8, CLIENT_W - 24, 18, ID_SUMMARY, usize::MAX);
-    let tab = create(hwnd, "SysTabControl32", "", 0x04000000, 6, 6, CLIENT_W - 12, CLIENT_H - 12 - TOP, ID_TAB, usize::MAX);
+    let tab = create(hwnd, "SysTabControl32", "", 0x04000000, 6, 6, WINDOW_W - 12, CLIENT_H - 12 - TOP, ID_TAB, usize::MAX);
+    create(hwnd, "SCROLLBAR", "", 0x1, CLIENT_W - 8, VIEW_TOP, 14, VIEW_BOTTOM - VIEW_TOP, ID_SCROLL, usize::MAX); // SBS_VERT
     for (i, name) in TABS.iter().enumerate() {
         let text = wide(tr(name));
         let item = TcItem { mask: 1, state: 0, state_mask: 0, text: text.as_ptr(), text_max: 0, image: 0, param: 0 };
@@ -641,8 +688,12 @@ fn build(hwnd: Handle) {
     slider(hwnd, cx - 4, y, cw - 50, ID_SPEED, t, 0, SPEEDS.len() as i32 - 1);
     create(hwnd, "STATIC", "", 2, CLIENT_W - 70, y + 3, 48, 18, ID_SPEED_VALUE, t);
     y += 30;
-    check(hwnd, tr("表情"), x0, y, 100, ID_EXPR, t);
-    check(hwnd, tr("擬音"), x0 + 110, y, 100, ID_SFX, t);
+    check(hwnd, tr("表情"), x0, y, 62, ID_EXPR, t);
+    check(hwnd, tr("擬音"), x0 + 66, y, 62, ID_SFX, t);
+    button(hwnd, tr("AI生成補完・作り置き…"), x0 + 132, y - 2, 150, ID_AI_WINDOW, t);
+    tooltip(hwnd, ctl(ID_AI_WINDOW), tr("AI生成補完の設定と、フォルダの本の作り置きを別の小さな画面で開きます"));
+    check(hwnd, "60fps", x0 + 288, y, 72, ID_FPS60, t);
+    tooltip(hwnd, ctl(ID_FPS60), tr("オフにすると30fpsで再生します（なめらかすぎて気になるとき）"));
     y += 28;
     for (i, name) in MODE_NAMES.iter().enumerate() {
         let what = tr(MODE_WHAT[i]);
@@ -708,18 +759,22 @@ fn build(hwnd: Handle) {
     button(hwnd, "", CLIENT_W - 124, 182, 100, ID_SANA_BTN, t);
     progress_bar(hwnd, x0, 218, CLIENT_W - 40, ID_SANA_BAR, t);
     create(hwnd, "STATIC", "", 0, x0, 232, CLIENT_W - 40, 18, ID_SANA_DETAIL, t);
-    label(hwnd, tr("NeeView にページ送りとメニューを登録します。"), x0, 268, CLIENT_W - 150, t);
-    button(hwnd, tr("NeeViewに登録…"), CLIENT_W - 124, 266, 100, ID_NEEVIEW, t);
-    label(hwnd, tr("ダウンロードはこの画面を閉じても続きます。"), x0, 312, CLIENT_W - 40, t);
+    create(hwnd, "STATIC", "", 0, x0, 264, CLIENT_W - 150, 36, ID_AI_STATE, t);
+    button(hwnd, "", CLIENT_W - 124, 266, 100, ID_AI_BTN, t);
+    progress_bar(hwnd, x0, 302, CLIENT_W - 40, ID_AI_BAR, t);
+    create(hwnd, "STATIC", "", 0, x0, 316, CLIENT_W - 40, 18, ID_AI_DETAIL, t);
+    label(hwnd, tr("NeeView にページ送りとメニューを登録します。"), x0, 352, CLIENT_W - 150, t);
+    button(hwnd, tr("NeeViewに登録…"), CLIENT_W - 124, 350, 100, ID_NEEVIEW, t);
+    label(hwnd, tr("ダウンロードはこの画面を閉じても続きます。"), x0, 396, CLIENT_W - 40, t);
     // Also in the tray menu, under a name every language can read.
-    label(hwnd, "表示言語 / Language / 显示语言", x0, 352, CLIENT_W - 40, t);
-    combo(hwnd, x0, 376, 200, ID_LANG, t);
-    label(hwnd, tr("先読みページ数"), x0, 414, 150, t);
-    combo(hwnd, x0 + 160, 414, 100, ID_PREFETCH, t);
+    label(hwnd, "表示言語 / Language / 显示语言", x0, 436, CLIENT_W - 40, t);
+    combo(hwnd, x0, 460, 200, ID_LANG, t);
+    label(hwnd, tr("先読みページ数"), x0, 498, 150, t);
+    combo(hwnd, x0 + 160, 498, 100, ID_PREFETCH, t);
     create(hwnd, "STATIC", tr("NeeViewで次のページの色と動きを、手が空いているときに先に作ります。多いほどGPUを長く使い、メモリも1ページ約7MB使います。"),
-           0, x0, 444, CLIENT_W - 40, 54, ID_PREFETCH_NOTE, t);
+           0, x0, 528, CLIENT_W - 40, 54, ID_PREFETCH_NOTE, t);
     create(hwnd, "STATIC", tr("NeeViewのページ送りスクリプトが古い版のため、次の2画面しか先読みできません。上の「NeeViewに登録…」をもう一度押してください。"),
-           0, x0, 498, CLIENT_W - 40, 54, ID_PREFETCH_WARN, t);
+           0, x0, 582, CLIENT_W - 40, 54, ID_PREFETCH_WARN, t);
 
     // 保存データ
     let t = 4;
@@ -750,13 +805,8 @@ fn show_tab(tab: usize) {
     UI.with(|ui| {
         let mut ui = ui.borrow_mut();
         ui.tab = tab;
-        for c in &ui.controls {
-            if c.tab != usize::MAX {
-                unsafe {
-                    ShowWindow(c.hwnd, if c.tab == tab && !ui.hidden.contains(&c.id) { 5 } else { 0 });
-                }
-            }
-        }
+        ui.offset = 0;
+        layout(&mut ui);
         let t = ui.controls.iter().find(|c| c.id == ID_TAB).map_or(0, |c| c.hwnd);
         unsafe {
             SendMessageW(t, 0x130C, tab, 0); // TCM_SETCURSEL
@@ -777,12 +827,66 @@ fn show(id: usize, on: bool) {
         } else {
             ui.hidden.push(id);
         }
-        if let Some(c) = ui.controls.iter().find(|c| c.id == id) {
-            unsafe {
-                ShowWindow(c.hwnd, if on && c.tab == ui.tab { 5 } else { 0 });
+        layout(&mut ui);
+    });
+}
+
+/// How far the current tab can scroll: its lowest shown control below the view.
+fn scroll_room(ui: &Ui) -> i32 {
+    let bottom = ui.controls.iter().filter(|c| c.tab == ui.tab && !ui.hidden.contains(&c.id)).map(|c| c.y + c.h).max().unwrap_or(0);
+    (bottom + 8 - VIEW_BOTTOM).max(0)
+}
+
+/// Puts the current tab's controls at the scroll offset. Controls not wholly
+/// inside the view are hidden (they would cover the tab headers or its border),
+/// and the scroll bar shows only when the tab is taller than the view.
+fn layout(ui: &mut Ui) {
+    let room = scroll_room(ui);
+    ui.offset = ui.offset.clamp(0, room);
+    let px = |v: i32| (v as f32 * ui.scale) as i32;
+    for c in ui.controls.iter().filter(|c| c.tab != usize::MAX) {
+        let y = c.y - ui.offset;
+        let on = c.tab == ui.tab && !ui.hidden.contains(&c.id) && y >= VIEW_TOP && y + c.h <= VIEW_BOTTOM;
+        unsafe {
+            if on {
+                SetWindowPos(c.hwnd, 0, px(c.x), px(y), 0, 0, 0x0001 | 0x0004 | 0x0010); // NOSIZE | NOZORDER | NOACTIVATE
             }
+            ShowWindow(c.hwnd, if on { 5 } else { 0 });
+        }
+    }
+    if let Some(bar) = ui.controls.iter().find(|c| c.id == ID_SCROLL) {
+        let page = VIEW_BOTTOM - VIEW_TOP;
+        let info = ScrollInfo { size: std::mem::size_of::<ScrollInfo>() as u32, mask: 0x1 | 0x2 | 0x4, min: 0, max: room + page - 1, page: page as u32, pos: ui.offset, track: 0 };
+        unsafe {
+            SetScrollInfo(bar.hwnd, 2, &info, 1); // SB_CTL
+            ShowWindow(bar.hwnd, if room > 0 { 5 } else { 0 });
+        }
+    }
+}
+
+/// Scrolls the tab by `by` window units, or to `to`.
+fn scroll_tab(by: i32, to: Option<i32>) {
+    UI.with(|ui| {
+        let Ok(mut ui) = ui.try_borrow_mut() else { return };
+        let before = ui.offset;
+        ui.offset = to.unwrap_or(ui.offset + by);
+        ui.offset = ui.offset.clamp(0, scroll_room(&ui));
+        if ui.offset != before {
+            layout(&mut ui);
         }
     });
+}
+
+/// Combo boxes and sliders pass the wheel to the window (it scrolls the tab), unless
+/// a combo's list is open.
+unsafe extern "system" fn wheel_to_parent(hwnd: Handle, msg: u32, wp: usize, lp: isize, _id: usize, _data: usize) -> Lresult {
+    unsafe {
+        if msg == 0x020A && SendMessageW(hwnd, 0x0157, 0, 0) == 0 {
+            // WM_MOUSEWHEEL, CB_GETDROPPEDSTATE (0 from a slider)
+            return SendMessageW(GetParent(hwnd), msg, wp, lp);
+        }
+        DefSubclassProc(hwnd, msg, wp, lp)
+    }
 }
 fn set_bar(id: usize, permille: Option<u16>) {
     let h = ctl(id);
@@ -941,6 +1045,7 @@ pub fn refresh(view: &View) {
     set_text(ID_SPEED_VALUE, &speed_label(p.speed));
     set_check(ID_EXPR, p.expressions);
     set_check(ID_SFX, p.sfx);
+    set_check(ID_FPS60, p.fps60);
     // Both methods run the same analysis, so the values apply to either.
     set_text(ID_DET_HEAD, tr("検出の調整（▲が既定）"));
     for i in 0..DETECTION.len() {
@@ -1020,7 +1125,14 @@ pub fn refresh(view: &View) {
     set_text(ID_SANA_STATE, &text);
     set_text(ID_SANA_BTN, btn);
     enable(ID_SANA_BTN, view.installing.is_none());
-    for (pack, bar, detail) in [(Pack::Motion, ID_GPU_BAR, ID_GPU_DETAIL), (Pack::Sana, ID_SANA_BAR, ID_SANA_DETAIL)] {
+    let (text, btn) = state(view.ai_ready, Pack::AiLoop, "AIループパック（実験的）", "3.5 GB");
+    set_text(ID_AI_STATE, &text);
+    set_text(ID_AI_BTN, btn);
+    enable(ID_AI_BTN, view.installing.is_none());
+    // The Kandinsky AI loop is retired: its pack row goes with it (the AniSora pack has no download yet).
+    show(ID_AI_STATE, false);
+    show(ID_AI_BTN, false);
+    for (pack, bar, detail) in [(Pack::Motion, ID_GPU_BAR, ID_GPU_DETAIL), (Pack::Sana, ID_SANA_BAR, ID_SANA_DETAIL), (Pack::AiLoop, ID_AI_BAR, ID_AI_DETAIL)] {
         let progress = view.installing.filter(|p| *p == pack).and(view.install_progress.as_ref());
         show(bar, progress.is_some());
         show(detail, progress.is_some());
@@ -1142,6 +1254,8 @@ fn command(id: usize, code: u32) {
         ID_SIZE if selected => edit(|p| p.size = combo_selection(ID_SIZE).unwrap_or(1).min(2) as u8),
         ID_EXPR if clicked => edit(|p| p.expressions = get_check(ID_EXPR)),
         ID_SFX if clicked => edit(|p| p.sfx = get_check(ID_SFX)),
+        ID_AI_WINDOW if clicked => push(Change::OpenAiWindow),
+        ID_FPS60 if clicked => edit(|p| p.fps60 = get_check(ID_FPS60)),
         id if (ID_MODE..ID_MODE + 3).contains(&id) && selected => {
             let m = Mode::ALL[combo_selection(id).unwrap_or(2).min(2)];
             edit(|p| p.modes[id - ID_MODE] = m);
@@ -1196,6 +1310,15 @@ fn command(id: usize, code: u32) {
                 }
             } else {
                 push(Change::Install(Pack::Sana));
+            }
+        }
+        ID_AI_BTN if clicked => {
+            if view.ai_ready {
+                if confirm(tr("AIループパック（約3.5 GB）を削除しますか？")) {
+                    push(Change::Uninstall(Pack::AiLoop));
+                }
+            } else {
+                push(Change::Install(Pack::AiLoop));
             }
         }
         ID_NEEVIEW if clicked => push(Change::RegisterNeeView),
@@ -1258,6 +1381,32 @@ unsafe extern "system" fn proc_(hwnd: Handle, msg: u32, wp: usize, lp: isize) ->
                 }
                 0
             }
+            0x0115 => {
+                // WM_VSCROLL from the tab's scroll bar
+                let page = VIEW_BOTTOM - VIEW_TOP;
+                match wp & 0xffff {
+                    0 => scroll_tab(-24, None),
+                    1 => scroll_tab(24, None),
+                    2 => scroll_tab(-(page - 24), None),
+                    3 => scroll_tab(page - 24, None),
+                    5 | 4 => {
+                        let mut info = ScrollInfo { size: std::mem::size_of::<ScrollInfo>() as u32, mask: 0x10, ..Default::default() }; // SIF_TRACKPOS
+                        if GetScrollInfo(lp, 2, &mut info) != 0 {
+                            scroll_tab(0, Some(info.track));
+                        }
+                    }
+                    6 => scroll_tab(0, Some(0)),
+                    7 => scroll_tab(0, Some(i32::MAX)),
+                    _ => {}
+                }
+                0
+            }
+            0x020A => {
+                // WM_MOUSEWHEEL: three notches about a third of the view
+                let delta = i32::from((wp >> 16) as u16 as i16);
+                scroll_tab(-delta * 48 / 120, None);
+                0
+            }
             0x0114 => {
                 // WM_HSCROLL from a trackbar
                 if UI.with(|ui| ui.try_borrow().is_ok_and(|ui| !ui.updating)) && lp != 0 {
@@ -1268,7 +1417,8 @@ unsafe extern "system" fn proc_(hwnd: Handle, msg: u32, wp: usize, lp: isize) ->
             0x0138 | 0x0135 => {
                 // WM_CTLCOLORSTATIC / BTN: the window's own background.
                 SetBkMode(wp as Handle, 1);
-                if lp != 0 && lp == ctl(ID_PREFETCH_WARN) {
+                let warn = UI.with(|ui| ui.try_borrow().ok().and_then(|ui| ui.controls.iter().find(|c| c.id == ID_PREFETCH_WARN).map(|c| c.hwnd)));
+                if lp != 0 && Some(lp) == warn {
                     SetTextColor(wp as Handle, 0x0000_00C8); // red (COLORREF is 0x00BBGGRR)
                 }
                 GetSysColorBrush(5)

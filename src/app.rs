@@ -67,6 +67,27 @@ fn page_delays(neeview: bool, recent: usize, cached: bool, original_motion: bool
     (dispatch, inference)
 }
 
+/// Whether the moving panels of a colour page are one picture: one or two
+/// panels that overlap or nearly touch (a wide CG split by the panel finder)
+/// and together cover at least 60% of the page.
+fn one_picture(panels: &[Area], page_w: u32, page_h: u32) -> bool {
+    const GAP: i64 = 12;
+    let near = |a: &Area, b: &Area| {
+        let apart = |a0: u32, a1: u32, b0: u32, b1: u32| i64::from(a0.max(b0)) - i64::from((a0 + a1).min(b0 + b1));
+        apart(a.x, a.w, b.x, b.w) <= GAP && apart(a.y, a.h, b.y, b.h) <= GAP
+    };
+    match panels {
+        [_] => {}
+        [a, b] if near(a, b) => {}
+        _ => return false,
+    }
+    let x0 = panels.iter().map(|p| p.x).min().unwrap_or(0);
+    let y0 = panels.iter().map(|p| p.y).min().unwrap_or(0);
+    let x1 = panels.iter().map(|p| p.x + p.w).max().unwrap_or(0).min(page_w);
+    let y1 = panels.iter().map(|p| p.y + p.h).max().unwrap_or(0).min(page_h);
+    u64::from(x1.saturating_sub(x0)) * u64::from(y1.saturating_sub(y0)) * 100 >= u64::from(page_w) * u64::from(page_h) * 60
+}
+
 fn count_turn(neeview: bool, same_turn: bool, elapsed: Option<Duration>) -> bool {
     // A CLI page event, new title or submitted page breaks this group.
     // Do not slide the deadline on every transition frame.
@@ -208,6 +229,88 @@ struct Playback {
     pending: Vec<(usize, crate::panel_motion::Cue)>,
 }
 
+/// The experimental AI loop of one page: its generation, the playlist length
+/// it was drafted from, and the running tool (None: the pack is missing).
+struct AiLoopRun {
+    generation: u64,
+    cues: usize,
+    job: Option<crate::ai_loop::Job>,
+    /// Parts drafted, parts playing, when the current part started, all done.
+    planned: Option<usize>,
+    done: usize,
+    part_started: Instant,
+    finished: bool,
+    /// Drafts only (no AI): the setting it was started with.
+    draft_only: bool,
+    /// Faces only (the AI makes the face crops): the setting it was started with.
+    faces: bool,
+    /// The GPU being lent to the AniSora tool: the lease and the coloring and
+    /// motion workers' answers that their models are off the GPU.
+    lending: Option<(crate::gpu::Lease, std::sync::mpsc::Receiver<()>, std::sync::mpsc::Receiver<()>)>,
+}
+
+impl AiLoopRun {
+    /// A page the AI loop does not run on (or has not started on yet).
+    fn idle(generation: u64, cues: usize) -> Self {
+        Self { generation, cues, job: None, planned: None, done: 0, part_started: Instant::now(), finished: false, draft_only: false, faces: false, lending: None }
+    }
+}
+
+/// The AI window's choices for the folder prebuild (saved settings ai_batch_*).
+#[derive(Clone, Default)]
+struct BatchPrefs {
+    folder: Option<String>,
+    depth: usize,
+    spread: bool,
+    while_reading: bool,
+}
+
+/// The folder prebuild (P3): books, the book's screens, where it is.
+struct BatchRun {
+    root: std::path::PathBuf,
+    books: Vec<crate::prebuild_batch::Book>,
+    book: usize,
+    plan: Option<crate::prebuild_batch::Plan>,
+    screen: usize,
+    stage: BatchStage,
+    spread: bool,
+    started: Instant,
+    made: usize,
+    /// Screens finished or skipped, for the progress bar.
+    done: usize,
+    /// Logged once while it waits (no view size, AI off).
+    told: bool,
+    /// Paused in the AI window: nothing new starts and its AI run stops.
+    paused: bool,
+    /// Time spent on screens (for the estimate) and when the current one began.
+    busy: Duration,
+    screen_started: Option<Instant>,
+}
+
+enum BatchStage {
+    /// The book's screens are read on a thread.
+    Plan(std::sync::mpsc::Receiver<crate::prebuild_batch::Plan>),
+    /// The next screen: color its pages (when coloring is on).
+    Next,
+    /// Its pages being checked for color pictures (a thread).
+    Inspect(std::sync::mpsc::Receiver<bool>),
+    /// Its pages being colored ahead since.
+    Color(Instant),
+    /// Its motion being analysed off screen since, for this generation.
+    Analyze(Instant, u64),
+    /// Its AI parts being made (the prebuild queue).
+    Make,
+}
+
+/// AI parts being made for a screen read ahead (AI prebuild, NOTES 2026-12-18 P2).
+struct PrebuildRun {
+    job: crate::ai_loop::Job,
+    screen: crate::qwen::AheadScreen,
+    lending: Option<(crate::gpu::Lease, std::sync::mpsc::Receiver<()>, std::sync::mpsc::Receiver<()>)>,
+    /// Parts to make (None until the drafts are counted) and when that was known.
+    planned: Option<(usize, Instant)>,
+}
+
 /// Whether a cue is at rest at `elapsed`: not started, finished, or between loops.
 fn at_rest(cue: &crate::panel_motion::Cue, elapsed: Duration) -> bool {
     let Some(local) = elapsed.checked_sub(cue.delay) else {
@@ -256,6 +359,35 @@ struct Reader {
     fade_started: Option<Instant>,
     reference_fade: Option<Instant>,
     playback: Option<Playback>,
+    ai_loop: Option<AiLoopRun>,
+    /// Screens read ahead waiting for their AI parts, and the one being made (off screen).
+    prebuild_queue: std::collections::VecDeque<crate::qwen::AheadScreen>,
+    prebuild: Option<PrebuildRun>,
+    /// Last time a screen was not read ahead / not prebuilt (meter "x" for a few seconds).
+    ahead_skipped: Option<Instant>,
+    prebuild_skipped: Option<Instant>,
+    /// The folder prebuild (P3): its run, its screen analysed and waiting for the
+    /// AI, the folder being picked, and the reader's view size (largest capture).
+    batch: Option<BatchRun>,
+    batch_ready: Option<crate::qwen::AheadScreen>,
+    batch_pick: Option<std::sync::mpsc::Receiver<Option<(std::path::PathBuf, crate::prebuild_batch::Depth, Vec<crate::prebuild_batch::Book>)>>>,
+    view_box: Option<(u32, u32)>,
+    /// The AI window's folder prebuild choices (loaded on first use) and its last
+    /// result line; when the window was last refreshed.
+    batch_prefs: Option<BatchPrefs>,
+    batch_message: String,
+    ai_view_at: Instant,
+    /// The caller (NeeView) exited while the folder prebuild ran: logged once, and
+    /// when a restarted caller was last looked for.
+    caller_told: bool,
+    caller_checked: Instant,
+    /// Motion worker events taken while no reader was followed (poll_batch_events),
+    /// for track() in their order.
+    qwen_held: std::collections::VecDeque<crate::qwen::Event>,
+    /// Set to end the folder scan of batch_pick early (the AI window's stop).
+    batch_scan_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// The largest GPU has the VRAM AniSora needs (checked once).
+    ai_card: Option<bool>,
     last_motion_scene: Option<(String, scene::Scene)>,
     /// The motion settings in use, and whether they are the open book's own.
     motion_profile: crate::settings::MotionProfile,
@@ -279,6 +411,9 @@ struct Reader {
     /// Paused by `--command=off` / `toggle`: nothing is captured or shown,
     /// and every book keeps its modes. Not saved.
     paused: bool,
+    /// The motion held still since then: the GPU is lent to the AniSora tool
+    /// (the app drawing beside it preceded a PC reset, NOTES 2026-12-18 15:40).
+    motion_frozen: Option<Instant>,
     /// Page appearances, including pages turned before inference could start.
     recent_pages: std::collections::VecDeque<Instant>,
     /// The latest page list from NeeView's OnPageChanged script.
@@ -290,6 +425,10 @@ struct Reader {
     /// The capture the last page's motion was read in: size, background and
     /// whether it was an illustration. The next screens share it.
     motion_screen: Option<(u32, u32, [u8; 3], bool)>,
+    /// The capture (before coloring) the page's motion was analysed from, by generation.
+    motion_capture: Option<(u64, Arc<Frame>)>,
+    /// The generation whose late AI start was logged.
+    ai_wait_logged: u64,
     /// How many following pages to color and read ahead (setting "prefetch_pages").
     prefetch_pages: usize,
     /// NeeView's page script is older than this version and sends fewer pages.
@@ -338,6 +477,699 @@ impl Reader {
         self.profiles.key().and_then(crate::settings::book_key)
     }
     /// The open book's own motion settings, or the global ones.
+    /// Experimental AI loop: once an illustration's motion is complete, its
+    /// moving parts are drafted off screen and finished by the AI loop pack;
+    /// each finished part plays over the live motion as it arrives.
+    fn poll_ai_loop(&mut self) {
+        let cues = self.playback.as_ref().map(|p| p.cues.len());
+        if self.ai_loop.as_ref().is_some_and(|run| {
+            run.generation != self.generation
+                || cues != Some(run.cues)
+                || !self.motion_profile.ai_loop
+                || self.motion_profile.ai_draft_only
+                || (run.job.is_some() && run.draft_only != self.motion_profile.ai_draft_only)
+                || (run.job.is_some() && run.faces != self.motion_profile.ai_faces)
+        }) {
+            self.ai_loop = None;
+        }
+        let gpu_free = self.worker.idle() && self.qwen.idle();
+        if let Some(run) = &mut self.ai_loop {
+            if let Some(job) = &run.job {
+                job.set_gpu_free(gpu_free);
+                // AniSora needs about 11 GB: with the app's models resident the
+                // 16 GB card ran over and the driver reset (NOTES 2026-12-18 15:23).
+                if run.lending.is_none() && job.wants_gpu() && gpu_free && !crate::gpu::lent() {
+                    crate::record(&self.log, "AIループ: 着色と動き解析のモデルをGPUから外してAniSoraに渡します");
+                    run.lending = Some((crate::gpu::lend(), self.worker.release_gpu(), self.qwen.release_gpu()));
+                }
+                let done = |r: &std::sync::mpsc::Receiver<()>| !matches!(r.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+                if run.lending.as_ref().is_some_and(|(_, a, b)| done(a) && done(b)) {
+                    let (lease, _, _) = run.lending.take().unwrap();
+                    job.grant(lease);
+                }
+            }
+            while let Some(event) = run.job.as_ref().and_then(|j| j.events.try_recv().ok()) {
+                match event {
+                    crate::ai_loop::Event::Preview(part) => {
+                        self.platform.add_ai_part(part);
+                    }
+                    crate::ai_loop::Event::Planned(n) => {
+                        run.planned = Some(n);
+                        run.part_started = Instant::now();
+                    }
+                    crate::ai_loop::Event::Part(part) => {
+                        let rect = part.rect;
+                        run.part_started = Instant::now();
+                        if self.platform.add_ai_part(part) {
+                            run.done += 1;
+                        } else {
+                            crate::record(&self.log, &format!("AIループ: パーツ {rect:?} は表示が変わったので使いません"));
+                        }
+                    }
+                    crate::ai_loop::Event::Finished => {
+                        run.finished = true;
+                        crate::record(&self.log, &format!("AIループ: 完了 {}/{} パーツ gen={}", run.done, run.planned.unwrap_or(0), run.generation));
+                    }
+                    crate::ai_loop::Event::Log(line) => crate::record(&self.log, &line),
+                }
+            }
+            return;
+        }
+        // Why the page's AI has not started 5 s after the page came (once a page, for the log).
+        if self.motion_profile.ai_loop && !self.motion_profile.ai_draft_only && self.ai_wait_logged != self.generation
+            && self.page_changed.elapsed() > Duration::from_secs(5)
+        {
+            let mut why = Vec::new();
+            match (&self.playback, &self.candidate) {
+                (None, _) => why.push("動きの再生なし".to_owned()),
+                (_, None) => why.push("画面なし".to_owned()),
+                (Some(_), Some(c)) => {
+                    if !self.qwen.idle() { why.push(format!("動き解析中{}", if self.qwen.reading_ahead() { "（先読み）" } else { "" })); }
+                    if !c.scan_complete { why.push("解析が未完了".into()); }
+                    if !c.waiting_cues.is_empty() { why.push(format!("待ちの動き{}個", c.waiting_cues.len())); }
+                }
+            }
+            if !why.is_empty() {
+                self.ai_wait_logged = self.generation;
+                crate::record(&self.log, &format!("AIループ: 開始待ち gen={} {}", self.generation, why.join("・")));
+            }
+        }
+        let (Some(play), Some(c)) = (&self.playback, &self.candidate) else { return };
+        // The draft-only choice is gone from the settings: a saved one is off.
+        // Fuller scenes still waiting to swap in (at rest) need no wait: the drafts
+        // take them now, and the parts move over to them (update_patches).
+        if !self.motion_profile.ai_loop
+            || self.motion_profile.ai_draft_only
+            || !self.qwen.idle()
+            || !c.scan_complete
+            || !c.waiting_cues.is_empty()
+        {
+            return;
+        }
+        // Color pictures first (CG); the parts themselves would also suit manga panels.
+        // Color pictures and manga pages alike (black and white stays so, see ai_loop::finish).
+        let data = self.log.parent().unwrap().to_path_buf();
+        let skip = if crate::ai_loop::anisora_pack(&data).is_none() {
+            // Its settings are hidden then too; a choice saved before stays unused.
+            Some("AniSoraパックなし（ComiColorMate-data\\ai-pack-anisora）")
+        } else if crate::gpu::largest_vram_gb() < crate::ai_loop::ANISORA_CARD_GB {
+            Some("VRAM不足（AniSoraは専用VRAM約13GB以上のGPUが必要）")
+        } else if !play.cues.iter().any(|c| c.effect.scene.is_some()) {
+            Some("動きパーツなし")
+        } else {
+            None
+        };
+        if let Some(why) = skip {
+            crate::record(&self.log, &format!("AIループ: 対象外（{why}） gen={}", self.generation));
+            self.ai_loop = Some(AiLoopRun::idle(self.generation, play.cues.len()));
+            return;
+        }
+        // A colour picture moving as one panel (a CG): the whole picture goes
+        // to the AI at once instead of its moving parts. The panel finder may
+        // split a wide CG into two panels that overlap or touch.
+        let whole = {
+            let panels: Vec<_> = play.cues.iter().filter(|c| c.effect.scene.is_some()).map(|c| c.panel).collect();
+            (c.illustration || c.scene.is_color) && one_picture(&panels, c.area.w, c.area.h)
+        };
+        let draft_only = self.motion_profile.ai_draft_only;
+        let faces = self.motion_profile.ai_faces;
+        crate::record(&self.log, &format!("AIループ: 開始 gen={} cues={} ページ表示から{:.1}秒{}{}{}", self.generation, play.cues.len(), self.page_changed.elapsed().as_secs_f32(), if whole { " 1枚絵まるごと" } else { "" }, if draft_only { " 下絵のみ" } else { "" }, if faces { " 顔のみ" } else { "" }));
+        let exe = if draft_only { None } else { crate::ai_loop::exe(&data) };
+        if !draft_only && exe.is_none() {
+            crate::record(&self.log, "AIループ: ComiColorMate-AiLoop.exe がありません（ComiColorMate-data\\ai-pack）。下絵のみで動かします");
+        }
+        // NeeView's page files on screen: parts are filed by page too (prebuild).
+        let screen = match (&self.pages, &self.view, self.motion_screen) {
+            (Some(p), Some(v), Some((width, height, background, _))) if reader_pages(p, v, &self.book) && !p.view.is_empty() => {
+                let capture = self.motion_capture.as_ref().filter(|(g, _)| *g == self.generation).map(|(_, f)| Arc::clone(f));
+                Some(crate::ai_loop::ScreenFiles { files: p.view.clone(), width, height, background, check: None, capture })
+            }
+            _ => None,
+        };
+        let mut cues = play.cues.clone();
+        for (i, cue) in &play.pending {
+            if let Some(c) = cues.get_mut(*i) {
+                *c = cue.clone();
+            }
+        }
+        let job = Some(crate::ai_loop::start(data.clone(), exe, self.platform.ai_drafts(&cues, whole, faces, data), if self.motion_profile.ai_gentle { 0.5 } else { 0.75 }, screen));
+        self.ai_loop = Some(AiLoopRun { job, draft_only, faces, ..AiLoopRun::idle(self.generation, play.cues.len()) });
+    }
+
+    /// The AI may run off screen: the reader is behind other windows, or nobody has
+    /// touched the PC for 5 minutes (the screen's motion stops while AniSora has the GPU).
+    /// `batch`: for the folder prebuild, which may also run while reading (AI window).
+    fn prebuild_allowed(&self, batch: bool) -> bool {
+        if batch && self.batch_prefs.as_ref().is_some_and(|p| p.while_reading) {
+            return true;
+        }
+        const LEFT_ALONE: Duration = Duration::from_secs(300);
+        let reader_front = self.view.as_ref().is_some_and(|v| crate::window::is_front(v.hwnd));
+        !reader_front || crate::window::input_idle() >= LEFT_ALONE
+    }
+
+    /// The folder prebuild's choices, read from the settings once.
+    fn prefs(&mut self) -> BatchPrefs {
+        if self.batch_prefs.is_none() {
+            let set = |k: &str| self.settings.setting(k).ok().flatten();
+            self.batch_prefs = Some(BatchPrefs {
+                folder: set("ai_batch_folder").filter(|f| !f.is_empty()),
+                depth: set("ai_batch_depth").and_then(|v| v.parse().ok()).unwrap_or(0usize).min(2),
+                spread: set("ai_batch_layout").as_deref() != Some("single"),
+                while_reading: set("ai_batch_while_reading").as_deref() == Some("1"),
+            });
+        }
+        self.batch_prefs.clone().unwrap_or_default()
+    }
+
+    fn save_pref(&mut self, key: &str, value: &str) {
+        if let Err(e) = self.settings.save_setting(key, value) {
+            self.error(e, Instant::now());
+        }
+    }
+
+    /// The tray's "AI生成補完・作り置き…".
+    fn open_ai_window(&mut self) {
+        let mut view = self.ai_view();
+        view.position = self.settings.setting("ai_window_pos").ok().flatten().and_then(|v| {
+            let (x, y) = v.split_once(',')?;
+            Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
+        });
+        crate::ai_window::open(view);
+        self.ai_view_at = Instant::now();
+    }
+
+    /// The AI window's changes, and its view refreshed twice a second.
+    fn poll_ai_window(&mut self) {
+        let changes = crate::ai_window::take_changes();
+        let any = !changes.is_empty();
+        for c in changes {
+            self.handle_ai_change(c);
+        }
+        if crate::ai_window::hwnd() != 0 && (any || self.ai_view_at.elapsed() > Duration::from_millis(500)) {
+            let view = self.ai_view();
+            crate::ai_window::refresh(&view);
+            self.ai_view_at = Instant::now();
+        }
+    }
+
+    fn handle_ai_change(&mut self, change: crate::ai_window::Change) {
+        use crate::ai_window::Change;
+        let mut prefs = self.prefs();
+        let mut profile = self.motion_profile.clone();
+        match change {
+            Change::Mode(i) => {
+                profile.ai_loop = i != 0;
+                profile.ai_faces = i == 2;
+                profile.ai_draft_only = false;
+                self.handle_profile_change(crate::settings_window::Change::Profile(profile));
+            }
+            Change::Gentle(on) => {
+                profile.ai_gentle = on;
+                self.handle_profile_change(crate::settings_window::Change::Profile(profile));
+            }
+            Change::WhileReading(on) => {
+                prefs.while_reading = on;
+                self.save_pref("ai_batch_while_reading", if on { "1" } else { "0" });
+            }
+            Change::Folder(f) => {
+                self.save_pref("ai_batch_folder", &f);
+                prefs.folder = Some(f);
+            }
+            Change::Depth(d) => {
+                prefs.depth = d.min(2);
+                self.save_pref("ai_batch_depth", &prefs.depth.to_string());
+            }
+            Change::Spread(on) => {
+                prefs.spread = on;
+                self.save_pref("ai_batch_layout", if on { "spread" } else { "single" });
+            }
+            Change::Start => {
+                let folder = self.batch_folder();
+                if self.batch.is_some() || self.batch_pick.is_some() || folder.is_empty() || self.ai_unavailable().is_some() {
+                    return;
+                }
+                // The suggested folder is remembered once it is used.
+                self.save_pref("ai_batch_folder", &folder);
+                prefs.folder = Some(folder.clone());
+                let (root, depth) = (std::path::PathBuf::from(folder), crate::prebuild_batch::Depth::from_index(prefs.depth));
+                let (tx, rx) = std::sync::mpsc::channel();
+                let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let stopped = std::sync::Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    let books = crate::prebuild_batch::scan(&root, depth, &stopped);
+                    let _ = tx.send(Some((root, depth, books)));
+                });
+                self.batch_pick = Some(rx);
+                self.batch_scan_stop = Some(stop);
+                self.batch_message = crate::i18n::tr("フォルダの本を探しています…").to_owned();
+            }
+            Change::PauseResume => {
+                if let Some(b) = self.batch.as_mut() {
+                    b.paused = !b.paused;
+                    crate::record(&self.log, if b.paused { "AI一括: 一時停止" } else { "AI一括: 再開" });
+                }
+            }
+            Change::Position(x, y) => self.save_pref("ai_window_pos", &format!("{x},{y}")),
+            Change::Stop => {
+                if self.batch_pick.take().is_some() {
+                    // Still looking through the folder: the scan ends and nothing starts.
+                    if let Some(stop) = self.batch_scan_stop.take() {
+                        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    crate::record(&self.log, "AI一括: 停止（フォルダを探している途中）");
+                    self.batch_message = crate::i18n::tr("停止しました。").to_owned();
+                }
+                if let Some(b) = self.batch.take() {
+                    crate::record(&self.log, &format!("AI一括: 停止 画面{}個作成", b.made));
+                    self.batch_message = crate::i18n::trf("停止しました（{}画面を作り置き）", &[&b.made]);
+                    self.batch_ready = None;
+                    self.prebuild_queue.retain(|s| !s.batch);
+                    self.prebuild = self.prebuild.take().filter(|r| !r.screen.batch);
+                }
+            }
+        }
+        self.batch_prefs = Some(prefs);
+    }
+
+    /// Why the AI cannot run on this PC (None: it can); shown in the AI window. The
+    /// VRAM is looked at once.
+    fn ai_unavailable(&mut self) -> Option<&'static str> {
+        use crate::i18n::tr;
+        let data = self.log.parent().unwrap().to_path_buf();
+        if crate::ai_loop::anisora_pack(&data).is_none() {
+            return Some(tr("AI生成補完のパック（AniSora）が入っていません。"));
+        }
+        if crate::ai_loop::exe(&data).is_none() {
+            return Some(tr("AI生成補完のプログラム（ComiColorMate-AiLoop.exe）が見つかりません。"));
+        }
+        if !*self.ai_card.get_or_insert_with(|| crate::gpu::largest_vram_gb() >= crate::ai_loop::ANISORA_CARD_GB) {
+            return Some(tr("このPCのGPUは専用VRAMが足りません（AI生成補完には約13GB以上が必要です）。"));
+        }
+        None
+    }
+
+    /// The chosen folder, else the one holding the book open in the reader.
+    fn batch_folder(&mut self) -> String {
+        self.prefs().folder.unwrap_or_else(|| {
+            self.pages
+                .as_ref()
+                .and_then(|p| p.view.first())
+                .and_then(|page| crate::prebuild_batch::book_parent(page))
+                .map(|f| f.display().to_string())
+                .unwrap_or_default()
+        })
+    }
+
+    fn ai_view(&mut self) -> crate::ai_window::View {
+        use crate::i18n::{tr, trf};
+        let prefs = self.prefs();
+        let folder = self.batch_folder();
+        let unavailable = self.ai_unavailable();
+        let ai_ready = unavailable.is_none();
+        let p = &self.motion_profile;
+        let mode = if !p.ai_loop || p.ai_draft_only { 0 } else if p.ai_faces { 2 } else { 1 };
+        let (mut progress, mut status) = (0, self.batch_message.clone());
+        if let Some(b) = &self.batch {
+            let screens = b.plan.as_ref().map_or(0, |p| p.screens.len());
+            let unread = |k: &crate::prebuild_batch::Book| k.pages.len().div_ceil(2);
+            let later: usize = b.books.iter().skip(b.book + 1).map(unread).sum();
+            let current = if b.plan.is_some() { screens.saturating_sub(b.screen) } else { b.books.get(b.book).map_or(0, unread) };
+            let left = current + later;
+            progress = (b.done * 1000 / (b.done + left).max(1)) as u16;
+            // Measured time per screen once some are made, else about 3 faces x 60 s (guess).
+            let per = if b.made > 0 { b.busy.as_secs_f32() / b.made as f32 } else { 180. };
+            let minutes = (left as f32 * per / 60.).ceil() as u32;
+            status = if b.plan.is_some() {
+                trf("本 {}/{} ・ 画面 {}/{} ・ 残り約{}分（目安）", &[&(b.book + 1), &b.books.len(), &(b.screen + 1).min(screens), &screens, &minutes])
+            } else {
+                trf("本 {}/{} を読み込んでいます", &[&(b.book + 1).min(b.books.len()), &b.books.len()])
+            };
+        }
+        let paused = self.batch.as_ref().is_some_and(|b| b.paused);
+        let page_ai = self.ai_loop.as_ref().and_then(|r| r.job.as_ref()).is_some_and(|j| j.wants_gpu());
+        let guide = if let Some(why) = unavailable {
+            why
+        } else if mode == 0 {
+            tr("AI生成補完はオフです。上でオンにすると、表示中のページの動きをAIが作ります。")
+        } else if self.batch.is_none() && self.batch_pick.is_none() {
+            if folder.is_empty() {
+                tr("「選ぶ…」で本のあるフォルダを選んで、「開始」を押してください。")
+            } else {
+                tr("「開始」を押すと、フォルダの本を1画面ずつ作り置きします。作り置きした画面は、開くとすぐ動きます。")
+            }
+        } else if self.batch.is_none() {
+            tr("フォルダの本を探しています…")
+        } else if paused {
+            tr("一時停止中です。「再開」で続きから作ります。")
+        } else if self.view_box.is_none() {
+            tr("NeeViewでページを1回表示してください（画面の大きさを覚えます）。")
+        } else if !self.prebuild_allowed(true) {
+            tr("読書中は待ちます。NeeViewを最小化するか、5分操作しないと作り始めます。読書中も作るときは「読書中も作る」をオンにしてください。")
+        } else if page_ai {
+            tr("表示中のページのAIが終わるのを待っています。")
+        } else if self.prebuild.as_ref().is_some_and(|r| r.screen.batch) {
+            tr("AIで作っています。作っている間は、表示中のページの動きが止まります。")
+        } else {
+            tr("次の画面を準備しています（着色と動きの解析）。")
+        };
+        crate::ai_window::View {
+            ai_ready,
+            mode,
+            gentle: p.ai_gentle,
+            while_reading: prefs.while_reading,
+            folder,
+            depth: prefs.depth,
+            spread: prefs.spread,
+            running: self.batch.is_some() || self.batch_pick.is_some(),
+            paused,
+            progress,
+            status,
+            guide: guide.to_owned(),
+            position: None,
+        }
+    }
+
+    /// The folder prebuild, one screen at a time: the book's screens (a thread), the
+    /// pages colored ahead, the motion analysed off screen, then the AI parts through
+    /// the prebuild queue. Same rule as the read-ahead prebuild (prebuild_allowed).
+    fn poll_batch(&mut self) {
+        use std::sync::mpsc::TryRecvError;
+        if let Some(rx) = &self.batch_pick {
+            match rx.try_recv() {
+                Err(TryRecvError::Empty) => {}
+                Ok(None) | Err(TryRecvError::Disconnected) => self.batch_pick = None,
+                Ok(Some((root, depth, books))) => {
+                    self.batch_pick = None;
+                    let pages: usize = books.iter().map(|b| b.pages.len()).sum();
+                    crate::record(&self.log, &format!("AI一括: 開始 {} サブフォルダ{} 本{}冊 {}ページ", root.display(), depth.label(), books.len(), pages));
+                    if books.is_empty() {
+                        self.batch_message = crate::i18n::tr("本が見つかりませんでした（jpg・png・webpの入ったフォルダか、zip・cbz）。").to_owned();
+                    } else {
+                        self.batch_message.clear();
+                        let spread = self.prefs().spread;
+                        self.batch = Some(BatchRun { root, books, book: 0, plan: None, screen: 0, stage: BatchStage::Next, spread, started: Instant::now(), made: 0, done: 0, told: false, paused: false, busy: Duration::ZERO, screen_started: None });
+                    }
+                }
+            }
+        }
+        let Some(b) = self.batch.as_mut() else { return };
+        if let BatchStage::Plan(rx) = &b.stage {
+            match rx.try_recv() {
+                Err(TryRecvError::Empty) => return,
+                Ok(plan) => {
+                    crate::record(&self.log, &format!("AI一括: 本 {}/{} {} 画面{}", b.book + 1, b.books.len(), plan.name, plan.screens.len()));
+                    b.plan = Some(plan);
+                    b.screen = 0;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    b.plan = None;
+                    b.book += 1;
+                }
+            }
+            b.stage = BatchStage::Next;
+        }
+        if matches!(b.stage, BatchStage::Next) && b.plan.as_ref().is_none_or(|p| b.screen >= p.screens.len()) {
+            if b.plan.take().is_some() {
+                b.book += 1;
+            }
+            if b.book >= b.books.len() {
+                let minutes = b.started.elapsed().as_secs_f32() / 60.;
+                crate::record(&self.log, &format!("AI一括: 完了 {} 画面{}個 {minutes:.0}分", b.root.display(), b.made));
+                self.batch_message = crate::i18n::trf("完了しました（{}画面を作り置き・{}分）", &[&b.made, &(minutes.round() as u32)]);
+                self.batch = None;
+                return;
+            }
+            let (book, spread) = (b.books[b.book].clone(), b.spread);
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(crate::prebuild_batch::plan(&book, spread, true));
+            });
+            b.stage = BatchStage::Plan(rx);
+            return;
+        }
+        let off = !self.motion_profile.ai_loop || self.motion_profile.ai_draft_only;
+        let Some(view) = self.view_box.filter(|_| !off) else {
+            if !b.told {
+                b.told = true;
+                crate::record(&self.log, if off { "AI一括: 待機（AIの設定がオフ）" } else { "AI一括: 待機（画面の大きさがまだわからない：リーダーでページを1回表示してください）" });
+            }
+            return;
+        };
+        let held = b.paused;
+        let allowed = self.prebuild_allowed(true) && !held;
+        if !allowed || self.paused || self.prebuild.is_some() || self.batch_ready.is_some() || self.prebuild_queue.iter().any(|s| s.batch) {
+            return;
+        }
+        let b = self.batch.as_mut().unwrap();
+        let Some(screen) = b.plan.as_ref().and_then(|p| p.screens.get(b.screen)).cloned() else { return };
+        let book = b.plan.as_ref().map(|p| p.name.clone()).unwrap_or_default();
+        let color_ok = self.color_enabled && self.platform.model() != crate::engine::Model::Sana;
+        let model = self.platform.model();
+        if let BatchStage::Inspect(rx) = &b.stage {
+            let color = match rx.try_recv() {
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Ok(c) => c,
+                Err(_) => false,
+            };
+            if let Some(s) = b.plan.as_mut().and_then(|p| p.screens.get_mut(b.screen)) {
+                s.color = Some(color);
+            }
+            b.stage = BatchStage::Next;
+            return;
+        }
+        if matches!(b.stage, BatchStage::Next | BatchStage::Make) && screen.color.is_none() {
+            b.screen_started.get_or_insert_with(Instant::now);
+            let pages = screen.pages.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(crate::prebuild_batch::inspect(&pages));
+            });
+            b.stage = BatchStage::Inspect(rx);
+            return;
+        }
+        let color = screen.color.unwrap_or(false);
+        let send = match b.stage {
+            BatchStage::Next | BatchStage::Make => {
+                // Make with nothing queued: the screen was dropped (setting off): again.
+                b.screen_started.get_or_insert_with(Instant::now);
+                if color_ok && !color {
+                    let device = self.platform.device().key.clone();
+                    self.worker.prefetch(screen.pages.iter().map(|page| crate::jobs::Prefetch { page: page.clone(), model, device: device.clone(), book: format!("batch:{book}") }).collect());
+                    b.stage = BatchStage::Color(Instant::now());
+                    false
+                } else {
+                    true
+                }
+            }
+            BatchStage::Color(since) => {
+                let colored = screen.pages.iter().all(|p| self.worker.colored_page(model, p).is_some());
+                colored || (self.worker.idle() && since.elapsed() > Duration::from_secs(1)) || since.elapsed() > Duration::from_secs(60)
+            }
+            BatchStage::Analyze(since, generation) => generation != self.generation || since.elapsed() > Duration::from_secs(120),
+            BatchStage::Plan(_) | BatchStage::Inspect(_) => false,
+        };
+        if !send || !self.qwen.idle() {
+            return;
+        }
+        let size = crate::prebuild_batch::screen_size(view, &screen.sizes);
+        let background = self.motion_screen.map_or([0; 3], |m| m.2);
+        self.qwen.ahead(crate::qwen::Ahead {
+            generation: self.generation,
+            book: format!("batch:{book}"),
+            pages: screen.pages.clone(),
+            shown: Vec::new(),
+            width: size.0,
+            height: size.1,
+            background,
+            illustration: color,
+            batch: true,
+        });
+        b.stage = BatchStage::Analyze(Instant::now(), self.generation);
+    }
+
+    /// The folder prebuild's results from the motion worker, taken here as well:
+    /// track() takes the worker's events only while it follows a reader. The other
+    /// events wait for track() (the oldest dropped past 256).
+    fn poll_batch_events(&mut self) {
+        while let Ok(event) = self.qwen.events.try_recv() {
+            match event {
+                crate::qwen::Event::Ahead(screen) if screen.batch => self.batch_analyzed(screen),
+                crate::qwen::Event::AheadSkipped(true) => self.batch_skipped(),
+                other => {
+                    if self.qwen_held.len() >= 256 {
+                        self.qwen_held.pop_front();
+                    }
+                    self.qwen_held.push_back(other);
+                }
+            }
+        }
+    }
+
+    /// The batch screen's motion is ready: its AI parts go next.
+    fn batch_analyzed(&mut self, screen: crate::qwen::AheadScreen) {
+        let Some(b) = self.batch.as_mut() else { return };
+        let current = b.plan.as_ref().and_then(|p| p.screens.get(b.screen)).is_some_and(|s| s.pages == screen.pages);
+        if current && matches!(b.stage, BatchStage::Analyze(..)) {
+            b.stage = BatchStage::Make;
+            self.batch_ready = Some(screen);
+        }
+    }
+
+    fn batch_skipped(&mut self) {
+        if let Some(b) = self.batch.as_mut().filter(|b| matches!(b.stage, BatchStage::Analyze(..))) {
+            crate::record(&self.log, &format!("AI一括: 画面{}を飛ばす（見開きの画像か白紙）", b.screen + 1));
+            b.screen += 1;
+            b.done += 1;
+            b.screen_started = None;
+            b.stage = BatchStage::Next;
+        }
+    }
+
+    fn batch_screen_done(&mut self) {
+        let Some(b) = self.batch.as_mut() else { return };
+        b.screen += 1;
+        b.made += 1;
+        b.done += 1;
+        if let Some(t) = b.screen_started.take() {
+            b.busy += t.elapsed();
+        }
+        b.stage = BatchStage::Next;
+        let total = b.plan.as_ref().map_or(0, |p| p.screens.len());
+        crate::record(&self.log, &format!("AI一括: 画面 {}/{}（本 {}/{}） 経過{:.0}分", b.screen, total, b.book + 1, b.books.len(), b.started.elapsed().as_secs_f32() / 60.));
+    }
+
+    /// AI parts for screens read ahead, made off screen while nothing else needs the
+    /// GPU: the page on screen and its own AI first, then the read-ahead (colors,
+    /// motion), then these, one screen at a time. They are saved by page file and
+    /// found when the screen comes up.
+    fn poll_ai_prebuild(&mut self) {
+        let page_ai = self.ai_loop.as_ref().is_some_and(|r| r.job.is_some() && !r.finished);
+        let off = !self.motion_profile.ai_loop || self.motion_profile.ai_draft_only;
+        if off {
+            self.prebuild_queue.clear();
+        }
+        // Only when the page's own AI needs the GPU (its saved parts need none).
+        let page_wants = self.ai_loop.as_ref().and_then(|r| r.job.as_ref()).is_some_and(|j| j.wants_gpu());
+        // The screen's motion stops while AniSora has the GPU (safety, NOTES 15:40): only
+        // while the reader is behind other windows or nobody has touched the PC for a while.
+        let running_batch = self.prebuild.as_ref().is_some_and(|r| r.screen.batch);
+        let batch_held = self.batch.as_ref().is_some_and(|b| b.paused);
+        let allowed = self.prebuild_allowed(running_batch);
+        if self.prebuild.is_some() && (page_wants || off || !allowed || (running_batch && batch_held)) {
+            let why = if off { "設定がオフ" } else if page_wants { "表示中のページを優先" } else if running_batch && batch_held { "一時停止" } else { "読書に戻った" };
+            crate::record(&self.log, &format!("AI作り置き: 中断（{why}）"));
+            let run = self.prebuild.take().unwrap();
+            if run.screen.batch {
+                // Made again from this screen when it may run (its finished parts are saved).
+                self.batch_ready = Some(run.screen);
+            } else if !off {
+                self.prebuild_queue.push_front(run.screen);
+            }
+            return;
+        }
+        let gpu_free = self.worker.idle() && self.qwen.idle();
+        if let Some(run) = &mut self.prebuild {
+            run.job.set_gpu_free(gpu_free);
+            if run.lending.is_none() && run.job.wants_gpu() && gpu_free && !crate::gpu::lent() {
+                crate::record(&self.log, "AI作り置き: 着色と動き解析のモデルをGPUから外してAniSoraに渡します");
+                run.lending = Some((crate::gpu::lend(), self.worker.release_gpu(), self.qwen.release_gpu()));
+            }
+            let done = |r: &std::sync::mpsc::Receiver<()>| !matches!(r.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+            if run.lending.as_ref().is_some_and(|(_, a, b)| done(a) && done(b)) {
+                let (lease, _, _) = run.lending.take().unwrap();
+                run.job.grant(lease);
+            }
+            let mut finished = false;
+            while let Ok(event) = run.job.events.try_recv() {
+                match event {
+                    crate::ai_loop::Event::Log(line) => crate::record(&self.log, &line.replacen("AIループ:", "AI作り置き:", 1)),
+                    crate::ai_loop::Event::Finished => finished = true,
+                    crate::ai_loop::Event::Planned(n) => run.planned = Some((n, Instant::now())),
+                    _ => {}
+                }
+            }
+            if finished {
+                let names: Vec<_> = run.screen.pages.iter().map(|p| p.rsplit(['\\', '/']).next().unwrap_or_default().to_owned()).collect();
+                crate::record(&self.log, &format!("AI作り置き: 完了 {names:?} 残り{}画面", self.prebuild_queue.len()));
+                let batch = run.screen.batch;
+                self.prebuild = None;
+                if batch {
+                    self.batch_screen_done();
+                }
+            }
+            return;
+        }
+        const QUIET: Duration = Duration::from_secs(2);
+        let reader_ok = !self.prebuild_queue.is_empty() && self.prebuild_allowed(false);
+        let batch_ok = self.batch_ready.is_some() && !batch_held && self.prebuild_allowed(true);
+        if page_ai
+            || !(reader_ok || batch_ok)
+            || self.paused
+            || !self.prefetch_queue.is_empty()
+            || !self.motion_queue.is_empty()
+            || !gpu_free
+            || self.page_changed.elapsed() < QUIET
+        {
+            return;
+        }
+        if let Some(why) = self.ai_unavailable() {
+            self.prebuild_queue.clear();
+            // The folder prebuild would wait on its screen for ever: it ends, saying why.
+            if let Some(b) = self.batch.take() {
+                crate::record(&self.log, &format!("AI一括: 停止（{why}） 画面{}個作成", b.made));
+                self.batch_message = why.to_owned();
+                self.batch_ready = None;
+            }
+            return;
+        }
+        let data = self.log.parent().unwrap().to_path_buf();
+        let Some(exe) = crate::ai_loop::exe(&data) else { return };
+        let Some(screen) = (if reader_ok { self.prebuild_queue.pop_front() } else { self.batch_ready.take() }) else { return };
+        let names: Vec<_> = screen.pages.iter().map(|p| p.rsplit(['\\', '/']).next().unwrap_or_default().to_owned()).collect();
+        // Colored on screen: the pages colored ahead; uncolored: drawn gray like the capture.
+        let color_ok = self.color_enabled && self.platform.model() != crate::engine::Model::Sana;
+        let colored = if color_ok && screen.batch {
+            // A page the colorizer left (a color page) is drawn as it is.
+            Some(screen.pages.iter().map(|p| self.worker.colored_page(self.platform.model(), p)).collect())
+        } else if color_ok {
+            match self.worker.colored_pages(self.platform.model(), &screen.pages) {
+                Some(c) => Some(c.into_iter().map(Some).collect()),
+                None => {
+                    crate::record(&self.log, &format!("AI作り置き: 飛ばす {names:?}（先読みの色がない）"));
+                    self.prebuild_skipped = Some(Instant::now());
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let panels: Vec<_> = screen.cues.iter().filter(|c| c.effect.scene.is_some()).map(|c| c.panel).collect();
+        if panels.is_empty() {
+            if screen.batch {
+                crate::record(&self.log, &format!("AI作り置き: 動く人物なし {names:?}"));
+                self.batch_screen_done();
+            }
+            return;
+        }
+        let whole = screen.illustration && one_picture(&panels, screen.width, screen.height);
+        let faces = self.motion_profile.ai_faces;
+        crate::record(&self.log, &format!("AI作り置き: 開始 {names:?}{}{} 残り{}画面", if whole { " 1枚絵まるごと" } else { "" }, if faces { " 顔のみ" } else { "" }, self.prebuild_queue.len()));
+        let job = crate::ai_loop::prebuild(
+            data,
+            exe,
+            if self.motion_profile.ai_gentle { 0.5 } else { 0.75 },
+            crate::ai_loop::Prebuild {
+                screen: crate::ai_loop::ScreenFiles { files: screen.pages.clone(), width: screen.width, height: screen.height, background: screen.background, check: None, capture: None },
+                cues: screen.cues.clone(),
+                whole,
+                faces,
+                colored,
+            },
+        );
+        self.prebuild = Some(PrebuildRun { job, screen, lending: None, planned: None });
+    }
+
     fn load_motion_profile(&mut self, force: bool) {
         use crate::settings::{MotionProfile, GLOBAL_KEY};
         let key = self.book_profile_key();
@@ -521,6 +1353,7 @@ impl Reader {
             profile: self.motion_profile,
             lite_ready: crate::lite::installed(&data),
             gpu_ready: self.platform.has_motion_pack(),
+            ai_ready: crate::ai_loop::anisora_pack(&data).is_some(),
             models: Model::ALL
                 .iter()
                 .map(|m| (m.name().to_owned(), self.platform.model_available(*m)))
@@ -576,6 +1409,7 @@ impl Reader {
         let (tx, rx) = std::sync::mpsc::channel();
         self.platform.set_recordable(true);
         crate::gif_record::exclude_from_capture(crate::settings_window::hwnd(), true);
+            crate::gif_record::exclude_from_capture(crate::ai_window::hwnd(), true);
         crate::gif_record::start(area, stop.clone(), tx);
         self.gif = Some(GifJob { rx, stop, area, capturing: true });
         self.gif_message = trf("録画中… {}/{}秒", &[&0, &crate::gif_record::SECONDS]);
@@ -586,6 +1420,7 @@ impl Reader {
             job.capturing = false;
             self.platform.set_recordable(false);
             crate::gif_record::exclude_from_capture(crate::settings_window::hwnd(), false);
+            crate::gif_record::exclude_from_capture(crate::ai_window::hwnd(), false);
         }
     }
     fn poll_gif(&mut self) {
@@ -627,35 +1462,107 @@ impl Reader {
     /// The faint meter at the reader's top right: the page on screen being
     /// colored and analysed (percent), and the pages left to color ahead.
     fn update_meter(&mut self) {
-        use crate::meter::{Row, AHEAD, COLOR, MOTION};
+        use crate::meter::{Row, Stage, AHEAD, AI, COLOR, MOTION};
         let now = Instant::now();
         let (current, ahead) = self.worker.activity();
         let color = self.color_estimate.update(current && self.color_enabled && !self.paused, now);
-        let motion_busy = self.platform.motion_enabled() && !self.paused && !self.qwen.idle();
+        // Reading a screen ahead is shown on its own row, not as the page's motion.
+        let reading_ahead = self.qwen.reading_ahead();
+        let motion_busy = self.platform.motion_enabled() && !self.paused && !self.qwen.idle() && !reading_ahead;
         let motion = self.motion_estimate.update(motion_busy, now);
         if ahead {
             self.prefetch_seen = Some(now);
         }
         let mut rows = Vec::new();
+        // Coloring -> motion -> AI loop of the page on screen: the strip on top, the
+        // furthest stage reached as its number; kept a few seconds after all settle.
+        let on_page = self.candidate.is_some() && !self.paused;
+        let color_stage = if !self.color_enabled {
+            Stage::Off
+        } else if current {
+            Stage::Active
+        } else if on_page {
+            Stage::Done
+        } else {
+            Stage::Waiting
+        };
+        let motion_stage = if !self.platform.motion_enabled() {
+            Stage::Off
+        } else if motion_busy {
+            Stage::Active
+        } else if self.playback.is_some() {
+            Stage::Done
+        } else {
+            Stage::Waiting
+        };
+        let mut ai_row = None;
+        let ai_stage = if !self.platform.motion_enabled() || !self.motion_profile.ai_loop || self.motion_profile.ai_draft_only {
+            Stage::Off
+        } else {
+            match self.ai_loop.as_ref().filter(|r| r.generation == self.generation) {
+                None => Stage::Waiting,
+                Some(run) if run.job.is_none() => Stage::Off,
+                Some(run) if run.finished => if run.done > 0 { Stage::Done } else { Stage::Off },
+                Some(run) => {
+                    // About 80 s a part (52 s a face crop) with AniSora at 3 steps / 29 frames
+                    // (240 s at 8 steps / 45); a batch hands its parts over together at the end.
+                    let per = if run.faces { 50. } else { 75. };
+                    let left = run.planned.map_or(1, |n| n.saturating_sub(run.done)).max(1) as f32;
+                    let part = (run.part_started.elapsed().as_secs_f32() / per).min(left - 0.05);
+                    let f = run.planned.filter(|n| *n > 0).map_or(0., |n| ((run.done as f32 + part) / n as f32).min(0.99));
+                    ai_row = Some(Row { color: AI, fraction: Some(f), number: (f * 100.) as u32, stages: None });
+                    Stage::Active
+                }
+            }
+        };
+        let stages = [color_stage, motion_stage, ai_stage];
+        // Hidden the moment every stage is done or off.
+        if on_page && stages.iter().any(|s| matches!(s, Stage::Active | Stage::Waiting)) {
+            let reached = stages.iter().rposition(|s| matches!(s, Stage::Active | Stage::Done)).map_or(0, |i| i + 1);
+            rows.push(Row { color: AI, fraction: Some(0.), number: reached as u32, stages: Some(stages) });
+        }
         if let Some(f) = color {
-            rows.push(Row { color: COLOR, fraction: Some(f), number: (f * 100.) as u32 });
+            rows.push(Row { color: COLOR, fraction: Some(f), number: (f * 100.) as u32, stages: None });
         }
         if let Some(f) = motion {
-            rows.push(Row { color: MOTION, fraction: Some(f), number: (f * 100.) as u32 });
+            rows.push(Row { color: MOTION, fraction: Some(f), number: (f * 100.) as u32, stages: None });
         }
+        rows.extend(ai_row);
         let left = self.prefetch_queue.len() + usize::from(ahead);
         if self.prefetch_seen.is_some_and(|t| now.duration_since(t) < Duration::from_millis(1500))
             && left > 0 && self.prefetch_total > 0
         {
             let total = self.prefetch_total.max(left);
-            rows.push(Row { color: AHEAD, fraction: Some((total - left) as f32 / total as f32), number: left as u32 });
+            rows.push(Row { color: AHEAD, fraction: Some((total - left) as f32 / total as f32), number: left as u32, stages: None });
+        }
+        // Motion read ahead: busy with the screens left; "x" a few seconds after one was refused.
+        const SKIP_SHOWN: Duration = Duration::from_secs(3);
+        let recent = |t: Option<Instant>| t.is_some_and(|t| now.duration_since(t) < SKIP_SHOWN);
+        if reading_ahead && !self.paused {
+            rows.push(Row { color: MOTION, fraction: None, number: (self.motion_queue.len() + 1) as u32, stages: None });
+        } else if recent(self.ahead_skipped) && self.motion_queue.is_empty() {
+            rows.push(Row { color: MOTION, fraction: Some(0.), number: crate::meter::SKIPPED, stages: None });
+        }
+        // AI parts made ahead: the screen in hand in percent (time estimate: a batch hands
+        // its parts over together at the end); an empty gauge with the screens waiting.
+        let waiting = self.prebuild_queue.len() as u32;
+        if let Some(run) = &self.prebuild {
+            // Measured: a face crop about 48 s at 75 %, 4 crops 218 s at 50 % (NOTES); about 11 s to load.
+            let per = if self.motion_profile.ai_faces { 48. } else { 75. } * if self.motion_profile.ai_gentle { 1.15 } else { 1. };
+            let f = run.planned.map_or(0., |(n, t)| (t.elapsed().as_secs_f32() / (11. + per * n.max(1) as f32)).min(0.99));
+            rows.push(Row { color: AI, fraction: Some(f), number: (f * 100.) as u32, stages: None });
+        } else if waiting > 0 {
+            rows.push(Row { color: AI, fraction: Some(0.), number: waiting, stages: None });
+        } else if recent(self.prebuild_skipped) {
+            rows.push(Row { color: AI, fraction: Some(0.), number: crate::meter::SKIPPED, stages: None });
         }
         // Nothing of ours but the colors may show in a GIF being recorded.
         let recording = self.gif.as_ref().is_some_and(|j| j.capturing);
         let target = self.view.as_ref()
             .filter(|v| !self.paused && !recording && crate::window::is_front(v.hwnd))
             .map(|v| (v.hwnd, v.x, v.y, v.width, v.height));
-        crate::meter::show(target, &rows, 0.);
+        let phase = (self.page_changed.elapsed().as_secs_f32() * 0.8).fract();
+        crate::meter::show(target, &rows, phase);
         self.update_judge(now, target);
     }
     /// After a detection slider moves (either method), the page's faces and
@@ -710,6 +1617,11 @@ impl Reader {
         if pack == Pack::Motion {
             // Stop the Python worker before its files go away.
             self.qwen.configure(false, &self.platform.device().key, true);
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        if pack == Pack::AiLoop {
+            // Stop the AI loop tool before its files go away.
+            self.ai_loop = None;
             std::thread::sleep(Duration::from_millis(500));
         }
         if pack == Pack::Sana && self.platform.model() == crate::engine::Model::Sana {
@@ -1120,6 +2032,8 @@ impl Reader {
                         self.generation, c.first_seen.elapsed().as_millis()));
                     let corner = [frame.rgb[0], frame.rgb[1], frame.rgb[2]];
                     self.motion_screen = Some((frame.width, frame.height, corner, c.illustration));
+                    self.view_box = Some(self.view_box.map_or((frame.width, frame.height), |(w, h)| (w.max(frame.width), h.max(frame.height))));
+                    self.motion_capture = Some((self.generation, Arc::clone(&frame)));
                     self.qwen.submit_page(self.generation, frame, c.illustration, &c.exact,
                         &self.book, c.inference_after);
                 }
@@ -1163,12 +2077,24 @@ impl Reader {
         }
         if let Some(play) = &mut self.playback {
             let now = Instant::now();
+            // While the AniSora tool has the GPU the page stays on its last frame;
+            // afterwards the motion goes on from there.
+            if crate::gpu::lent() {
+                if self.motion_frozen.is_none() {
+                    self.motion_frozen = Some(now);
+                    crate::record(&self.log, "AIループ: 生成中は動きを止めます");
+                }
+            } else if let Some(t) = self.motion_frozen.take() {
+                play.start += now.duration_since(t);
+                crate::record(&self.log, &format!("AIループ: 動きを再開（{:.0}秒止めました）", now.duration_since(t).as_secs_f32()));
+            }
+            let frozen = self.motion_frozen.is_some();
             let continuous = self.platform.motion_repeat()
                 && self.platform.motion_pace() == crate::panel_motion::CONTINUOUS_PACE;
             for cue in &mut play.cues {
                 cue.repeat = continuous.then(|| cue.loop_period());
             }
-            if let Some(elapsed) = now.checked_duration_since(play.start) {
+            if let Some(elapsed) = now.checked_duration_since(play.start).filter(|_| !frozen) {
                 // Swap in fuller scenes whose panel has come to rest.
                 let mut swapped = Vec::new();
                 let pending = std::mem::take(&mut play.pending);
@@ -1219,6 +2145,7 @@ impl Reader {
                 }
             }
         }
+        self.poll_ai_loop();
         while let Ok(event) = self.worker.completed.try_recv() {
             let done = match event {
                 WorkerEvent::Reference { generation, active } => {
@@ -1329,7 +2256,7 @@ impl Reader {
                 self.platform.set_motion_progress(None);
             }
         }
-        while let Ok(event) = self.qwen.events.try_recv() {
+        while let Some(event) = self.qwen_held.pop_front().or_else(|| self.qwen.events.try_recv().ok()) {
             match event {
                 crate::qwen::Event::Preview(gen, cue) if gen == self.generation && self.playback.is_none() => {
                     if let Some(c) = self.candidate.as_mut().filter(|c|
@@ -1347,6 +2274,20 @@ impl Reader {
                         c.waiting_cues.push(cue);
                     }
                 }
+                crate::qwen::Event::Ahead(screen) if screen.batch => self.batch_analyzed(screen),
+                crate::qwen::Event::Ahead(screen) => {
+                    if self.motion_profile.ai_loop && !self.motion_profile.ai_draft_only
+                        && !self.prebuild_queue.iter().any(|q| q.pages == screen.pages)
+                        && self.prebuild.as_ref().is_none_or(|r| r.screen.pages != screen.pages)
+                    {
+                        self.prebuild_queue.push_back(screen);
+                        while self.prebuild_queue.len() > crate::prefetch::MAX_NEXT {
+                            self.prebuild_queue.pop_front();
+                        }
+                    }
+                }
+                crate::qwen::Event::AheadSkipped(true) => self.batch_skipped(),
+                crate::qwen::Event::AheadSkipped(false) => self.ahead_skipped = Some(Instant::now()),
                 crate::qwen::Event::Probe(id, manga) => {
                     self.platform.finish_probe(id as isize, manga);
                     crate::record(
@@ -1370,6 +2311,9 @@ impl Reader {
                     }
                 }
                 crate::qwen::Event::Judged(judged) => {
+                    let best = |v: &[(f32, [f32; 4])]| v.iter().map(|b| b.0).fold(0f32, f32::max);
+                    crate::record(&self.log, &format!("動き: 検出 {}x{} 顔{}個（最高{:.2}） 体{}個（最高{:.2}）", judged.width, judged.height,
+                        judged.faces.len(), best(&judged.faces), judged.bodies.len(), best(&judged.bodies)));
                     self.judged = Some(judged);
                 }
                 crate::qwen::Event::Failed(adapter, generation, error)
@@ -1549,7 +2493,12 @@ impl Reader {
             let ready = match pack {
                 Pack::Motion => motion,
                 Pack::Sana => sana,
+                Pack::AiLoop => Pack::AiLoop.ready(data),
             };
+            if ended && ready && pack == Pack::AiLoop {
+                // The page on screen gets its AI loop now.
+                self.ai_loop = None;
+            }
             self.platform.set_packs(motion, sana);
             if ended && pack == Pack::Motion && motion {
                 // "自動" switches to the GPU pack now.
@@ -1566,6 +2515,7 @@ impl Reader {
                     Pack::Motion if self.motion_profile.auto_engine && !self.platform.motion_lite() => tr("導入完了。アニメは高品質（GPU）に切り替わりました。"),
                     Pack::Motion => tr("導入完了。設定の「動き」タブで方式を「自動」か「高品質（GPU）」にすると使えます。"),
                     Pack::Sana => tr("導入完了。設定の「着色」タブのモデルで選べます。"),
+                    Pack::AiLoop => tr("導入完了。設定の「動き」タブで「AIループ（実験的）」をオンにすると使えます。"),
                 }
             } else {
                 tr("導入できませんでした。空き容量と通信を確認して再度お試しください。（ComiColorMate-data/model-install.log）")
@@ -1629,7 +2579,8 @@ impl Reader {
     /// still for PREFETCH_QUIET, its page was submitted, and the color worker and the
     /// motion worker are both idle. Running these side by side once preceded a PC reset.
     /// A screen's motion is read after its pages are colored, before the next
-    /// screen's colors, and never beside either worker's other work.
+    /// screen's colors, and never beside either worker's other work, nor while
+    /// the page's AI loop is still in progress.
     fn feed_prefetch(&mut self, now: Instant) {
         const PREFETCH_QUIET: Duration = Duration::from_secs(2);
         let color_ok = self.color_enabled && self.platform.model() != crate::engine::Model::Sana;
@@ -1642,6 +2593,11 @@ impl Reader {
             || self.candidate.as_ref().is_none_or(|c| c.frame.is_some() || c.pending_motion.is_some() || c.scene.blank)
             || !self.worker.idle()
             || !self.qwen.idle()
+            || self.ai_loop.as_ref().is_some_and(|r| r.job.is_some() && !r.finished)
+            // The page's own AI first: it starts once the page's motion is in.
+            || (self.motion_profile.ai_loop && !self.motion_profile.ai_draft_only && self.playback.is_some()
+                && self.ai_loop.as_ref().is_none_or(|r| r.generation != self.generation)
+                && now.duration_since(self.page_changed) < Duration::from_secs(30))
         {
             return;
         }
@@ -1660,6 +2616,7 @@ impl Reader {
                     height,
                     background,
                     illustration,
+                    batch: false,
                 });
             }
             return;
@@ -1757,9 +2714,28 @@ impl Reader {
         loop {
             self.platform.set_can_clear_title(self.cache_clear.is_none() && self.cache_target.is_some());
             let events = self.platform.poll(self.color_enabled);
-            if !closing && (events.quit || self.platform.caller_exited()) {
+            let mut caller_gone = !closing && self.platform.caller_exited();
+            let batch_on = self.batch.is_some() || self.batch_pick.is_some();
+            // A restarted reader takes over (looked for every 2 s while the batch runs).
+            if caller_gone && (!batch_on || self.caller_checked.elapsed() >= Duration::from_secs(2)) {
+                self.caller_checked = Instant::now();
+                if self.platform.rewatch_caller() {
+                    crate::record(&self.log, "呼び出し元のアプリが起動し直したので、そちらに合わせて続ける");
+                    self.caller_told = false;
+                    caller_gone = false;
+                }
+            }
+            // The folder prebuild goes on without the reader (the AI window stays open).
+            if caller_gone && batch_on {
+                if !self.caller_told {
+                    crate::record(&self.log, "呼び出し元のアプリが終了したが、AIの作り置き中なので続ける（終わったら終了）");
+                    self.caller_told = true;
+                }
+                caller_gone = false;
+            }
+            if !closing && (events.quit || caller_gone) {
                 if !events.quit {
-                    crate::record(&self.log, "呼び出し元のアプリが終了したので終了");
+                    crate::record(&self.log, if self.caller_told { "AIの作り置きが終わり、呼び出し元のアプリも終了しているので終了" } else { "呼び出し元のアプリが終了したので終了" });
                 }
                 closing = true;
             }
@@ -1778,6 +2754,9 @@ impl Reader {
             }
             for change in events.profile {
                 self.handle_profile_change(change);
+            }
+            if events.prebuild_folder {
+                self.open_ai_window();
             }
             if events.open_settings {
                 if self.cache_clear.is_none() {
@@ -2078,6 +3057,12 @@ impl Reader {
                 continue;
             }
             self.track(Instant::now());
+            // Off screen AI work goes on with no reader to follow (closed or minimized):
+            // track() returns early then.
+            self.poll_batch_events();
+            self.poll_ai_prebuild();
+            self.poll_batch();
+            self.poll_ai_window();
             self.feed_prefetch(Instant::now());
             std::thread::sleep(Duration::from_millis(
                 if self.candidate.as_ref().is_some_and(|c| c.preview.is_some()) {
@@ -2089,7 +3074,13 @@ impl Reader {
                     .as_ref()
                     .is_some_and(|p| Instant::now() >= p.start)
                 {
-                    let period: u64 = if self.view.as_ref().is_some_and(|v| u64::from(v.width) * u64::from(v.height) > 2_000_000) { 40 } else { 24 };
+                    let large = self.view.as_ref().is_some_and(|v| u64::from(v.width) * u64::from(v.height) > 2_000_000);
+                    let period: u64 = match (self.motion_profile.fps60, large) {
+                        (true, false) => 16,
+                        (true, true) => 24,
+                        (false, false) => 33,
+                        (false, true) => 40,
+                    };
                     let spent = u64::try_from(tick.elapsed().as_millis()).unwrap_or(u64::MAX);
                     period.saturating_sub(spent).max(4)
                 } else if self.view.as_ref().is_some_and(|v| v.kind == crate::browser::ReaderKind::NeeView)
@@ -2242,6 +3233,8 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         prefetch_queue: Default::default(),
         motion_queue: Default::default(),
         motion_screen: None,
+        motion_capture: None,
+        ai_wait_logged: 0,
         prefetch_pages,
         script_outdated: false,
         page_changed: Instant::now(),
@@ -2251,6 +3244,23 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         fade_started: None,
         reference_fade: None,
         playback: None,
+        ai_loop: None,
+        prebuild_queue: Default::default(),
+        prebuild: None,
+        ahead_skipped: None,
+        prebuild_skipped: None,
+        batch: None,
+        batch_ready: None,
+        batch_pick: None,
+        view_box: None,
+        batch_prefs: None,
+        batch_message: String::new(),
+        ai_view_at: Instant::now(),
+        caller_told: false,
+        caller_checked: Instant::now(),
+        qwen_held: std::collections::VecDeque::new(),
+        batch_scan_stop: None,
+        ai_card: None,
         last_motion_scene: None,
         motion_profile,
         own_profile: false,
@@ -2266,6 +3276,7 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         prefetch_seen: None,
         cache_bytes: (0, now - Duration::from_secs(60)),
         paused: false,
+        motion_frozen: None,
         recent_pages: std::collections::VecDeque::new(),
         log,
         next_capture: now,
@@ -2294,6 +3305,18 @@ mod scheduling_tests {
         let half = preview.strength(resolved + Duration::from_millis(32), true);
         assert!(half > 0.25 && half < 0.30);
         assert_eq!(preview.strength(resolved + Duration::from_millis(66), true), 0.);
+    }
+    #[test]
+    fn a_wide_cg_split_into_two_touching_panels_is_one_picture() {
+        let a = |x, y, w, h| Area { x, y, w, h };
+        // Overlapping halves of one CG, and halves 4 px apart.
+        assert!(one_picture(&[a(1176, 0, 1435, 1685), a(0, 0, 1951, 1682)], 2615, 1707));
+        assert!(one_picture(&[a(1682, 1, 932, 1678), a(2, 0, 1676, 1679)], 2615, 1681));
+        assert!(one_picture(&[a(34, 1, 2413, 1675)], 2615, 1679));
+        // Two pages with a gutter, one page of a spread, a paneled page.
+        assert!(!one_picture(&[a(1588, 1, 937, 1676), a(0, 1, 1507, 1676)], 2525, 1677));
+        assert!(!one_picture(&[a(1307, 0, 1151, 1678)], 2615, 1681));
+        assert!(!one_picture(&[a(0, 0, 900, 900), a(905, 0, 900, 900), a(0, 905, 1805, 700)], 1805, 1605));
     }
     #[test]
     fn intermediate_neeview_frames_do_not_count_as_separate_turns() {

@@ -3,6 +3,7 @@
 //! composite that includes this window must never be used as a color reference.
 #[path = "window_motion.rs"]
 mod animation;
+pub use animation::ai_drafts_from;
 #[path = "window_reference.rs"]
 mod reference;
 #[path = "window_capture.rs"]
@@ -127,8 +128,14 @@ struct NotifyIcon {
     guid: [u8; 16],
     balloon_icon: Handle,
 }
+#[repr(C)]
+struct LastInputInfo {
+    size: u32,
+    time: u32,
+}
 #[link(name = "user32")]
 unsafe extern "system" {
+    fn GetLastInputInfo(info: *mut LastInputInfo) -> Bool;
     fn SetProcessDpiAwarenessContext(context: isize) -> Bool;
     fn RegisterClassW(class: *const WinClass) -> u16;
     fn CreateWindowExW(
@@ -275,6 +282,17 @@ unsafe extern "system" {
     fn CloseHandle(h: Handle) -> Bool;
     fn GetCurrentProcessId() -> u32;
     fn SetLastError(code: u32);
+    fn GetTickCount() -> u32;
+}
+
+/// How long since the last keyboard or mouse input anywhere in the session.
+pub(crate) fn input_idle() -> std::time::Duration {
+    let mut info = LastInputInfo { size: std::mem::size_of::<LastInputInfo>() as u32, time: 0 };
+    // SAFETY: plain out-parameter calls.
+    if unsafe { GetLastInputInfo(&mut info) } == 0 {
+        return std::time::Duration::ZERO;
+    }
+    std::time::Duration::from_millis(u64::from(unsafe { GetTickCount() }.wrapping_sub(info.time)))
 }
 #[link(name = "shell32")]
 unsafe extern "system" {
@@ -317,6 +335,8 @@ const FADE_FIRST: usize = 30;
 const STRENGTH_FIRST: usize = 40;
 const CLEAR_TITLE_CACHE: usize = 50;
 const CLEAR_ALL_CACHE: usize = 51;
+/// "AI generation": opens the AI window (its mode and the folder prebuild).
+const PREBUILD_FOLDER: usize = 52;
 const SANA_FIRST: usize = 1000;
 const OPTION_STRIDE: usize = 32;
 const DEVICE_FIRST: usize = 100;
@@ -457,6 +477,29 @@ pub fn caller() -> Option<(u32, String)> {
     (!exe.is_empty() && !SHELLS.contains(&exe.as_str())).then_some((parent_pid, exe))
 }
 
+/// A running process with this lowercase file name.
+fn pid_of(exe: &str) -> Option<u32> {
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(0x2, 0); // TH32CS_SNAPPROCESS
+        if snapshot == -1 {
+            return None;
+        }
+        let mut found = None;
+        let mut entry: ProcessEntry = zeroed();
+        entry.size = size_of::<ProcessEntry>() as u32;
+        let mut ok = Process32FirstW(snapshot, &mut entry);
+        while ok != 0 && found.is_none() {
+            let len = entry.exe.iter().position(|&c| c == 0).unwrap_or(entry.exe.len());
+            if String::from_utf16_lossy(&entry.exe[..len]).eq_ignore_ascii_case(exe) {
+                found = Some(entry.pid);
+            }
+            ok = Process32NextW(snapshot, &mut entry);
+        }
+        CloseHandle(snapshot);
+        found
+    }
+}
+
 #[repr(C)]
 struct CopyData {
     tag: usize,
@@ -533,6 +576,8 @@ pub struct Events {
     pub install: Option<crate::installer::Pack>,
     pub uninstall: Option<crate::installer::Pack>,
     pub open_settings: bool,
+    /// The tray's AI window (the AI mode and the folder prebuild).
+    pub prebuild_folder: bool,
     pub register_neeview: bool,
     /// Motion profile edits from the settings window, in order.
     pub profile: Vec<crate::settings_window::Change>,
@@ -890,6 +935,7 @@ fn tray_menu(state: &TrayState) -> Handle {
             AppendMenuW(menu, 1, 0, utf16(&state.status).as_ptr());
             AppendMenuW(menu, 0x800, 0, null());
             AppendMenuW(menu, 0, SETTINGS, utf16(crate::i18n::tr("設定…")).as_ptr());
+            AppendMenuW(menu, 0, PREBUILD_FOLDER, utf16(crate::i18n::tr("AI生成補完・作り置き…")).as_ptr());
             // Named in all three languages, so anyone can find it.
             let languages = CreatePopupMenu();
             if languages != 0 {
@@ -1290,6 +1336,21 @@ impl Platform {
     pub fn caller_exited(&self) -> bool {
         self.caller != 0 && unsafe { WaitForSingleObject(self.caller, 0) } == 0
     }
+    /// The caller has exited: watch a running process of the same program instead
+    /// (it was started again while the app kept going). False when none runs.
+    pub fn rewatch_caller(&mut self) -> bool {
+        let Some(only) = self.only_exe.clone() else { return false };
+        let Some(pid) = pid_of(&only) else { return false };
+        let next = unsafe { OpenProcess(0x0010_0000, 0, pid) }; // SYNCHRONIZE
+        if next == 0 {
+            return false;
+        }
+        unsafe {
+            CloseHandle(self.caller);
+        }
+        self.caller = next;
+        true
+    }
     fn tray_name(&self) -> String {
         match &self.only_exe {
             Some(exe) => crate::i18n::trf("ComiColorMate（{} 専用）", &[exe]),
@@ -1486,6 +1547,7 @@ impl Platform {
                     INSTALL_SANA => events.install = Some(crate::installer::Pack::Sana),
                     MENU_CLOSED => events.menu_closed = true,
                     SETTINGS => events.open_settings = true,
+                    PREBUILD_FOLDER => events.prebuild_folder = true,
                     id if (STRENGTH_FIRST..STRENGTH_FIRST + crate::app::STRENGTHS.len())
                         .contains(&id) =>
                     {
@@ -1555,6 +1617,7 @@ impl Platform {
                 Change::Install(pack) => events.install = Some(pack),
                 Change::Uninstall(pack) => events.uninstall = Some(pack),
                 Change::RegisterNeeView => events.register_neeview = true,
+                Change::OpenAiWindow => events.prebuild_folder = true,
                 Change::ClearCache(all) => {
                     if all || self.menu.can_clear_title {
                         events.clear_cache = Some(all);

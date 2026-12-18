@@ -457,6 +457,8 @@ pub fn analyze_motion(frame: &Frame, detector: &mut dyn PeopleDetector, models: 
         let mut notes: Vec<String> = Vec::new();
         // People moved only because of hip_bob, with no axis of their own.
         let mut hip_only = vec![false; chars.len()];
+        // Tears / sweat the tagger saw on each seen face (expression::drops).
+        let mut drops = vec![""; chars.len()];
         // Without an axis the hips bob up and down on an upright body, and
         // sway sideways only on a lying one (at least 1.8x wider than tall).
         // 線が無い腰は縦揺れ。横に寝ている体（幅が高さの1.8倍以上）だけ横揺れ。
@@ -487,6 +489,7 @@ pub fn analyze_motion(frame: &Frame, detector: &mut dyn PeopleDetector, models: 
                     actions.push(expression::Action::calm());
                 }
             } else if let (Some(tagger), Some(scores)) = (models.tagger.as_deref_mut(), next_score.next()) {
+                drops[i] = expression::drops(&scores);
                 let mut ice = |crop: &img::Rgb| -> f64 {
                     tagger.scores(std::slice::from_ref(crop), &["popsicle", "popsicle_in_mouth"]).ok().and_then(|v| v.into_iter().next()).map(|s| s.get("popsicle").max(s.get("popsicle_in_mouth"))).unwrap_or(0.)
                 };
@@ -585,6 +588,7 @@ pub fn analyze_motion(frame: &Frame, detector: &mut dyn PeopleDetector, models: 
                 }
                 r.kind = kind;
                 r.prop = prop;
+                r.drops = drops[i];
                 motions.push(Motion { kind, target: if c.seen { "face" } else { "body" }, area: r.area, prop, source: action.source.clone() });
                 rigs.push(r);
             }

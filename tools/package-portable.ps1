@@ -32,7 +32,10 @@ if ($NeeViewSetupOnly) {
     $files['README.txt'] = Join-Path $root 'neeview-scripts/README.txt'
 } else {
     $files['ComiColorMate.exe'] = $exe.FullName
-    foreach ($relative in @('README.md', 'docs/details-ja.md', 'neeview-scripts/README.txt', 'Install-Motion.cmd', 'tools/install-motion.ps1', 'tools/motion-release.json', 'tools/install-sana.ps1', 'tools/sana-directml.json', 'tools/sana-NOTICE.txt', 'third-party/Rust-NOTICES.txt')) {
+    # The AI loop tool (its models come separately as the AI loop pack).
+    $files['ComiColorMate-AiLoop.exe'] = (Get-Item -LiteralPath (Join-Path $root 'ai-loop\target\release\ComiColorMate-AiLoop.exe')).FullName
+    foreach ($relative in @('README.md', 'docs/details-ja.md', 'neeview-scripts/README.txt', 'Install-Motion.cmd', 'tools/install-motion.ps1', 'tools/motion-release.json', 'tools/install-sana.ps1', 'tools/sana-directml.json', 'tools/sana-NOTICE.txt', 'third-party/Rust-NOTICES.txt',
+                          'tools/install-ai-loop.ps1', 'tools/ai-loop-release.json', 'third-party/AiLoop-NOTICE.txt')) {
         $files[$relative] = Join-Path $root $relative
     }
     foreach ($guide in (Get-ChildItem -LiteralPath $root -File -Filter '*.html')) {

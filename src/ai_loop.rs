@@ -1,0 +1,2206 @@
+//! Experimental "AI loop" (the Motion tab's "AIループ（実験的）"): every moving
+//! part of a page's motion is drawn off screen, finished by the AI loop pack's
+//! ComiColorMate-AiLoop.exe (Kandinsky 6.0 Lite distill video-to-video with the
+//! TAEHV decoder) and played back over the live motion. Results are cached in
+//! the motion table, keyed by the content of the draft.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
+
+use crate::layout::Area;
+
+/// Draft length and frame spacing: 80 ms frames as the GIFs the tool was
+/// measured with, and only as many as its 41-frame 12 fps clip reads (3.42 s).
+pub const FRAMES: usize = 44;
+pub const FRAME_MS: u32 = 80;
+/// The tool's clip: 12 fps, its last 4 frames cross-faded into the start of
+/// the loop (ai-loop/src/main.rs).
+const TOOL_FPS: usize = 12;
+const TOOL_XFADE: usize = 4;
+/// The tool's clip frames, and its loop: the clip less the cross-faded frames.
+const TOOL_CLIP: usize = 41;
+const LOOP_MS: f64 = (TOOL_CLIP - TOOL_XFADE) as f64 * 1000. / TOOL_FPS as f64;
+/// Moving parts finished per page, largest first.
+pub const MAX_PARTS: usize = 4;
+/// Drawn blinks in the drafts: off, the eye finding mistook brows, hair and
+/// shut eyes for eyes (NOTES step12); blinking is left to the AI.
+pub const BLINK: bool = true;
+// ai-loop-5: one step, small shapes, whole drafts stretched (not cropped:
+// cropped results showed zoomed in, NOTES step34). ai-loop-anisora-1: AniSora
+// V3.1 (Wan2.1-I2V-14B, 4-bit) "any frame", the draft's frames 11/22/33 as keys.
+// ai-loop-anisora-2: + lightx2v step-distill LoRA, 3 Euler steps, 29 frames
+// (28 AI frames over the draft's loop; pack T4b, NOTES 2026-12-18).
+const VARIANT: &str = "ai-loop-anisora-2";
+/// The same with the faces only ("AI生成補完（顔のみ）"): square face crops on
+/// the pack's "face" grid (the tool's --face).
+const VARIANT_FACES: &str = "ai-loop-anisora-face-1";
+/// AniSora needs 12.0 GB free on the card beside the other processes (the
+/// tool checks it before loading); with about 1 GB for the desktop the card
+/// needs this much dedicated VRAM, so smaller cards are not tried at all.
+pub const ANISORA_CARD_GB: f64 = 13.0;
+/// AniSora: a part takes about 80 s (3 steps, 29 frames, NOTES 2026-12-18);
+/// the timeout leaves room for slower cards.
+const ANISORA_TIMEOUT: Duration = Duration::from_secs(400);
+/// run_tool's error when the tool stopped because the app wanted the GPU:
+/// the same part is made again from its checkpoint once the GPU is free.
+const YIELDED: &str = "GPUを譲って中断";
+const MAGIC: &[u8; 8] = b"CCMAL001";
+
+/// The tool's frame shapes (width, height): square, portrait, landscape.
+const SQUARE: (usize, usize) = (384, 384);
+const PORTRAIT: (usize, usize) = (320, 448);
+const LANDSCAPE: (usize, usize) = (448, 320);
+
+/// The shape the tool picks for this aspect (the same thresholds as the tool).
+pub fn shape_for(w: usize, h: usize) -> (usize, usize) {
+    let aspect = w as f32 / h.max(1) as f32;
+    if aspect < 0.85 {
+        PORTRAIT
+    } else if aspect > 1.18 {
+        LANDSCAPE
+    } else {
+        SQUARE
+    }
+}
+
+/// Grows a moving box (x, y, w, h) inside a patch of `pw` x `ph` by a margin
+/// and to the aspect of its AI shape, so the tool's own crop keeps all of it.
+/// The smaller the box's share of the patch, the wider the margin (12% of its
+/// longer side for the whole patch, up to 40% for a small box), so the seam
+/// to the warped page falls further out where less moves.
+pub fn fit_rect(b: (usize, usize, usize, usize), pw: usize, ph: usize) -> Option<(usize, usize, usize, usize)> {
+    let (bx, by, bw, bh) = b;
+    if bw < 16 || bh < 16 || pw < 32 || ph < 32 {
+        return None;
+    }
+    let share = (bw * bh * 100 / (pw * ph).max(1)).min(100);
+    let pad = bw.max(bh) * (12 + 28 * (100 - share) / 100) / 100;
+    let (w0, h0) = (bw + 2 * pad, bh + 2 * pad);
+    let (sw, sh) = shape_for(w0, h0);
+    let (mut w, mut h) = if w0 * sh >= h0 * sw { (w0, (w0 * sh).div_ceil(sw)) } else { ((h0 * sw).div_ceil(sh), h0) };
+    if w > pw {
+        h = h * pw / w;
+        w = pw;
+    }
+    if h > ph {
+        w = w * ph / h;
+        h = ph;
+    }
+    if w < 32 || h < 32 {
+        return None;
+    }
+    let (cx, cy) = (bx + bw / 2, by + bh / 2);
+    Some((cx.saturating_sub(w / 2).min(pw - w), cy.saturating_sub(h / 2).min(ph - h), w, h))
+}
+
+/// A square around a face (x, y, w, h) inside a patch of `pw` x `ph` for the
+/// faces-only AI: 1.6 times the face's longer side, so the AI and the seam's
+/// feather (an eighth of the side) stay off the face; None for tiny faces.
+pub fn face_rect(f: (usize, usize, usize, usize), pw: usize, ph: usize) -> Option<(usize, usize, usize, usize)> {
+    let (fx, fy, fw, fh) = f;
+    let side = (fw.max(fh) * 8 / 5).min(pw).min(ph);
+    if fw < 12 || fh < 12 || side < 48 {
+        return None;
+    }
+    let (cx, cy) = (fx + fw / 2, fy + fh / 2);
+    Some((cx.saturating_sub(side / 2).min(pw - side), cy.saturating_sub(side / 2).min(ph - side), side, side))
+}
+
+/// Face squares overlapping by a quarter of the smaller one or more become one
+/// square around both: the AI does not make the shared area twice (the two
+/// results would fight over it there), and the page has fewer parts.
+pub fn merge_faces(mut rects: Vec<(usize, usize, usize, usize)>, pw: usize, ph: usize) -> Vec<(usize, usize, usize, usize)> {
+    loop {
+        let mut hit = None;
+        'find: for i in 0..rects.len() {
+            for j in i + 1..rects.len() {
+                let (a, b) = (rects[i], rects[j]);
+                let iw = (a.0 + a.2).min(b.0 + b.2).saturating_sub(a.0.max(b.0));
+                let ih = (a.1 + a.3).min(b.1 + b.3).saturating_sub(a.1.max(b.1));
+                if iw * ih > 0 && iw * ih * 4 >= (a.2 * a.3).min(b.2 * b.3) {
+                    hit = Some((i, j));
+                    break 'find;
+                }
+            }
+        }
+        let Some((i, j)) = hit else { return rects };
+        let b = rects.remove(j);
+        let a = rects[i];
+        let (x0, y0, x1, y1) = (a.0.min(b.0), a.1.min(b.1), (a.0 + a.2).max(b.0 + b.2), (a.1 + a.3).max(b.1 + b.3));
+        let side = (x1 - x0).max(y1 - y0).min(pw).min(ph);
+        let (cx, cy) = ((x0 + x1) / 2, (y0 + y1) / 2);
+        rects[i] = (cx.saturating_sub(side / 2).min(pw - side), cy.saturating_sub(side / 2).min(ph - side), side, side);
+    }
+}
+
+/// One moving part drawn off screen, RGB.
+pub struct Draft {
+    /// Index of the cue in the playlist, and its patch, to find it again.
+    pub cue: usize,
+    pub area: Area,
+    /// Patch-local (x, y, w, h).
+    pub rect: (usize, usize, usize, usize),
+    pub clean: Vec<u8>,
+    pub frames: Vec<Vec<u8>>,
+    /// Eyes found in the patch's faces (they blink in the draft).
+    pub eyes: usize,
+    /// Mouths found there (they open a little in the draft).
+    pub mouths: usize,
+    /// Those eyes' boxes (patch-local x, y, w, h): tears start under them.
+    pub eye_rects: Vec<(usize, usize, usize, usize)>,
+    /// A whole CG as one part: `finish` puts its lines back more readily.
+    pub whole: bool,
+}
+
+/// An eye in a face box: an ellipse (centre, half length along the eye,
+/// half height across it) turned `tilt` radians with the face, its upright
+/// bounds (patch-local box), and the colours to close it (BGRA).
+#[derive(Clone, Copy, Debug)]
+pub struct Eye {
+    pub x: usize,
+    pub y: usize,
+    pub w: usize,
+    pub h: usize,
+    cx: f32,
+    cy: f32,
+    rx: f32,
+    ry: f32,
+    tilt: f32,
+    skin: [u8; 4],
+    lash: [u8; 4],
+    /// Darkest luma that still counts as skin, to pick the lid from.
+    skin_min: u32,
+    /// The face's light skin (BGRA).
+    face_skin: [u8; 4],
+}
+
+impl Eye {
+    /// An eye turned `tilt` about (cx, cy), its bounds clipped to the patch.
+    fn turned(cx: f32, cy: f32, rx: f32, ry: f32, tilt: f32, pw: usize, ph: usize, skin: [u8; 4], lash: [u8; 4]) -> Self {
+        let (s, c) = tilt.sin_cos();
+        // The feather reaches 1.1 radii out.
+        let (ex, ey) = (1.1 * (rx * c).hypot(ry * s) + 1., 1.1 * (rx * s).hypot(ry * c) + 1.);
+        let (x0, y0) = ((cx - ex).max(0.) as usize, (cy - ey).max(0.) as usize);
+        let (x1, y1) = (((cx + ex).ceil().max(0.) as usize).min(pw), ((cy + ey).ceil().max(0.) as usize).min(ph));
+        Eye { x: x0, y: y0, w: x1.saturating_sub(x0), h: y1.saturating_sub(y0), cx, cy, rx, ry, tilt, skin, lash, skin_min: 0, face_skin: skin }
+    }
+}
+
+/// How far the eyes are shut in draft frame `k`: one blink per loop (close
+/// 160 ms, shut 160 ms, open 240 ms), clear of the loop seam at the end.
+/// The cue time draft frame `k` shows: the tool's loop holds exactly one
+/// loop `period` of the cue, so the AI loop stays in step with the warp.
+pub fn draft_time(k: usize, period: Duration) -> Duration {
+    period.mul_f64(f64::from(FRAME_MS) * k as f64 / LOOP_MS)
+}
+
+pub fn blink_amount(k: usize) -> f32 {
+    match k {
+        18 => 0.5,
+        19 | 20 => 1.,
+        21 => 0.6,
+        22 => 0.25,
+        _ => 0.,
+    }
+}
+
+/// The face-part finder (animeface-2009 port, MIT) beside the bundled
+/// motion models; None without it (no blink or mouth then).
+/// Loaded once and kept (every page's drafts use it).
+pub fn face_parts(data: &Path) -> Option<Arc<crate::animeface::AnimeFace>> {
+    static LOADED: std::sync::Mutex<Option<(PathBuf, Arc<crate::animeface::AnimeFace>)>> = std::sync::Mutex::new(None);
+    let path = crate::lite::models_dir(data).join(crate::animeface::FILE);
+    let mut loaded = LOADED.lock().unwrap();
+    if let Some((p, m)) = loaded.as_ref().filter(|(p, _)| *p == path) {
+        let _ = p;
+        return Some(Arc::clone(m));
+    }
+    let model = Arc::new(crate::animeface::AnimeFace::load(&path).ok()?);
+    *loaded = Some((path, Arc::clone(&model)));
+    Some(model)
+}
+
+/// A mouth (patch-local box) that opens a little in the draft.
+#[derive(Clone, Copy, Debug)]
+pub struct Mouth {
+    pub x: usize,
+    pub y: usize,
+    pub w: usize,
+    pub h: usize,
+}
+
+/// What the blink made of one face box: the box and why (not) and the numbers.
+pub type BlinkNote = ((usize, usize, usize, usize), String);
+
+/// The eyes and mouths of the scene's face boxes (patch-local x, y, w, h)
+/// in a BGRA patch (`pw` wide): the finder's faces that belong to a box.
+pub fn face_parts_in(model: &crate::animeface::AnimeFace, bgra: &[u8], pw: usize, ph: usize, boxes: &[(usize, usize, usize, usize)]) -> (Vec<Eye>, Vec<Mouth>, Vec<BlinkNote>) {
+    let mut notes = Vec::new();
+    let boxes: Vec<_> = boxes
+        .iter()
+        .copied()
+        .filter(|&b| {
+            let ok = b.2 >= 24 && b.3 >= 24 && b.0 + b.2 <= pw && b.1 + b.3 <= ph;
+            if !ok {
+                notes.push((b, "-> no: face box too small or off the patch".to_string()));
+            }
+            ok
+        })
+        .collect();
+    if boxes.is_empty() {
+        return (Vec::new(), Vec::new(), notes);
+    }
+    let faces = model.detect(bgra, pw, ph);
+    let (mut eyes, mut mouths) = (Vec::new(), Vec::new());
+    for b in boxes {
+        let Some(f) = faces.iter().filter(|f| belongs(f, b)).max_by(|a, c| a.likelihood.total_cmp(&c.likelihood)) else {
+            notes.push((b, format!("-> no: the finder found no face here ({} faces on the patch)", faces.len())));
+            continue;
+        };
+        let r = |r: crate::animeface::Rect| (r.x as f32, r.y as f32, (r.x + r.w) as f32, (r.y + r.h) as f32);
+        let mut note = format!("finder {:.2}; ", f.likelihood);
+        eyes.extend(eyes_in(bgra, pw, ph, b, &[r(f.eyes[0]), r(f.eyes[1])], &mut note));
+        notes.push((b, note));
+        let m = f.mouth;
+        if m.x >= 0 && m.y >= 0 && m.w >= 4 && m.h >= 3 && (m.x + m.w) as usize <= pw && (m.y + m.h) as usize <= ph {
+            mouths.push(Mouth { x: m.x as usize, y: m.y as usize, w: m.w as usize, h: m.h as usize });
+        }
+    }
+    (eyes, mouths, notes)
+}
+
+/// Keeps a record of the blink calls on a patch, to tune them on real pages:
+/// per face box a PNG (as drawn | eyes shut) and a line in blink.log, in
+/// %TEMP%\comicolormate-ai-loop\blink\<pid>. At most 400 pictures a run.
+/// Only with CCM_BLINK_DEBUG set: the pictures are pieces of the reader's pages,
+/// and writing them took most of the drafting time (307 MB in %TEMP% by 2026-12-18).
+pub fn record_blinks(clean: &[u8], pw: usize, ph: usize, eyes: &[Eye], notes: &[BlinkNote], cue: usize) {
+    use std::io::Write;
+    use std::sync::atomic::AtomicUsize;
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+    if notes.is_empty() || std::env::var_os("CCM_BLINK_DEBUG").is_none() {
+        return;
+    }
+    let dir = std::env::temp_dir().join("comicolormate-ai-loop").join("blink").join(std::process::id().to_string());
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let shut = close_eyes(clean, pw, eyes, 1.);
+    let Ok(mut log) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("blink.log")) else { return };
+    for (b, note) in notes {
+        let n = COUNT.fetch_add(1, Ordering::Relaxed);
+        if n >= 400 {
+            return;
+        }
+        let name = format!("{n:03}-cue{cue}.png");
+        let _ = writeln!(log, "{name} box {:?}: {note}", b);
+        // The box grown a fifth, both versions side by side, RGB.
+        let (gx, gy) = (b.2 / 5, b.3 / 5);
+        let (x0, y0) = (b.0.saturating_sub(gx), b.1.saturating_sub(gy));
+        let (x1, y1) = ((b.0 + b.2 + gx).min(pw), (b.1 + b.3 + gy).min(ph));
+        let (w, h) = (x1 - x0, y1 - y0);
+        let mut img = Vec::with_capacity(w * 2 * h * 3);
+        for y in y0..y1 {
+            for src in [clean, &shut[..]] {
+                for p in src[(y * pw + x0) * 4..(y * pw + x1) * 4].chunks_exact(4) {
+                    img.extend_from_slice(&[p[2], p[1], p[0]]);
+                }
+            }
+        }
+        if let Some(png) = image::RgbImage::from_raw((w * 2) as u32, h as u32, img) {
+            let _ = png.save(dir.join(name));
+        }
+    }
+}
+
+/// A found face belongs to an app face box when its eyes and mouth lie in
+/// the box (grown a tenth), the eyes side by side (about level, apart),
+/// eye-sized, above the mouth. The finder also takes a chest or the like
+/// for a face; the app's box rules that out.
+fn belongs(f: &crate::animeface::Face, b: (usize, usize, usize, usize)) -> bool {
+    let (bw, bh) = (b.2 as f32, b.3 as f32);
+    let (bx, by) = (b.0 as f32 - 0.1 * bw, b.1 as f32 - 0.1 * bh);
+    let centre = |r: crate::animeface::Rect| (r.x as f32 + r.w as f32 / 2., r.y as f32 + r.h as f32 / 2.);
+    let inside = |(x, y): (f32, f32)| x >= bx && x <= bx + 1.2 * bw && y >= by && y <= by + 1.2 * bh;
+    let (a, c, m) = (centre(f.eyes[0]), centre(f.eyes[1]), centre(f.mouth));
+    let d = f.face.w as f32;
+    inside(a)
+        && inside(c)
+        && inside(m)
+        && a.0 < c.0
+        && (a.1 - c.1).abs() <= 0.15 * d
+        && c.0 - a.0 >= 0.2 * d
+        && m.1 > a.1.max(c.1)
+        && f.eyes.iter().all(|e| e.w as f32 >= 0.08 * d && e.w as f32 <= 0.5 * d && e.h > 0)
+}
+/// Eyes (with the colours to shut them) at the finder's two eye boxes
+/// (x0, y0, x1, y1, picture-left first) of a face. Each ellipse is the box's
+/// size, turned with the line through both boxes (the face's tilt) and moved
+/// a little towards the box's dark pixels (the boxes sit loose on a turned
+/// head). Shape-following (the largest dark blob) took in fringe and brows
+/// (NOTES step28). None when the eyes are already drawn shut (all their dark
+/// pixels in one flat band) or when one of them shows no drawing: both or
+/// none, as one eye shut alone reads as a wink.
+fn eyes_in(bgra: &[u8], pw: usize, ph: usize, face: (usize, usize, usize, usize), boxes: &[(f32, f32, f32, f32); 2], note: &mut String) -> Vec<Eye> {
+    let (fx, fy, fw, fh) = face;
+    let luma = |x: usize, y: usize| {
+        let p = &bgra[(y * pw + x) * 4..(y * pw + x) * 4 + 3];
+        (u32::from(p[0]) * 29 + u32::from(p[1]) * 150 + u32::from(p[2]) * 77) >> 8
+    };
+    let at = |x: usize, y: usize| -> [u8; 4] { bgra[(y * pw + x) * 4..(y * pw + x) * 4 + 4].try_into().unwrap() };
+    let (fx1, fy1) = ((fx + fw).min(pw), (fy + fh).min(ph));
+    let mut face_px: Vec<(u32, usize, usize)> = (fy..fy1).step_by(2).flat_map(|y| (fx..fx1).step_by(2).map(move |x| (x, y))).map(|(x, y)| (luma(x, y), x, y)).collect();
+    if face_px.is_empty() {
+        *note += "empty face box";
+        return Vec::new();
+    }
+    face_px.sort_unstable();
+    // Skin is the light half of a face (hair and lines the dark half).
+    let (light, lx_, ly_) = face_px[face_px.len() * 3 / 4];
+    let dark_limit = light / 2;
+    let centre = |b: (f32, f32, f32, f32)| ((b.0 + b.2) / 2., (b.1 + b.3) / 2.);
+    let (ca, cb) = (centre(boxes[0]), centre(boxes[1]));
+    let tilt = (cb.1 - ca.1).atan2(cb.0 - ca.0);
+    // A head turned past ~20 degrees is left be: the boxes drift there.
+    note.push_str(&format!("tilt(boxes) {tilt:.2}; "));
+    // An eye box near half the face wide is the finder lost (a drawn-shut,
+    // turned face got boxes of 295 px on a 610 px face: NOTES step31).
+    let widest = (boxes[0].2 - boxes[0].0).max(boxes[1].2 - boxes[1].0);
+    if widest > 0.4 * fw as f32 {
+        note.push_str(&format!("-> no: eye box {:.0}% of the face wide", 100. * widest / fw as f32));
+        return Vec::new();
+    }
+    if cb.0 <= ca.0 || tilt.abs() > 0.35 {
+        *note += "-> no: eye boxes out of order or turned past 0.35";
+        return Vec::new();
+    }
+    let (sn, cs) = tilt.sin_cos();
+    let mut eyes = Vec::new();
+    let mut shut = 0;
+    let mut least_open = 1f32;
+    // The dark pixels' own centres (not held to the boxes), for the tilt check.
+    let mut raw = Vec::new();
+    for &(x0, y0, x1, y1) in boxes {
+        let (w, h) = (x1 - x0, y1 - y0);
+        let (bx0, by0) = ((x0 - 0.2 * w).max(0.) as usize, (y0 - 0.2 * h).max(0.) as usize);
+        let (bx1, by1) = (((x1 + 0.2 * w) as usize).min(pw), ((y1 + 0.2 * h) as usize).min(ph));
+        if bx1 <= bx0 + 2 || by1 <= by0 + 2 {
+            *note += "-> no: eye box off the patch";
+            return Vec::new();
+        }
+        // The dark pixels (lashes, iris): their darkness-weighted centre and
+        // spread along the eye (u) and across it (v).
+        let dark: Vec<(f32, f32, f32)> = (by0..by1)
+            .flat_map(|y| (bx0..bx1).map(move |x| (x, y)))
+            .filter_map(|(x, y)| {
+                let l = luma(x, y);
+                (l < dark_limit).then(|| ((dark_limit - l) as f32 / dark_limit.max(1) as f32, x as f32 + 0.5, y as f32 + 0.5))
+            })
+            .collect();
+        let sw: f32 = dark.iter().map(|p| p.0).sum();
+        let area = ((bx1 - bx0) * (by1 - by0)) as f32;
+        if sw < 0.02 * area {
+            note.push_str(&format!("-> no: no drawing in eye box {:?}", (x0 as i32, y0 as i32, x1 as i32, y1 as i32)));
+            return Vec::new();
+        }
+        let (mx, my) = (dark.iter().map(|p| p.0 * p.1).sum::<f32>() / sw, dark.iter().map(|p| p.0 * p.2).sum::<f32>() / sw);
+        raw.push((mx, my));
+        let (c0x, c0y) = ((x0 + x1) / 2., (y0 + y1) / 2.);
+        // How far the drawing sits from the box centre (recorded, not gated:
+        // a 20% gate dropped good faces in the app, NOTES step30).
+        note.push_str(&format!("off {:.2},{:.2} ", (mx - c0x) / w, (my - c0y) / h));
+        // The drawing well off the box's centre: the box missed the eye
+        // (the office lady 0.27-0.33; good faces in the record <= 0.18).
+        if (mx - c0x).abs() > 0.25 * w || (my - c0y).abs() > 0.25 * h {
+            *note += "-> no: the eye drawing sits off its box";
+            return Vec::new();
+        }
+        let (nx, ny) = (c0x + (mx - c0x).clamp(-0.25 * w, 0.25 * w), c0y + (my - c0y).clamp(-0.3 * h, 0.3 * h));
+        // The drawing's extent along the eye (u) and across it (v), from the
+        // dark pixels within a box-sized window there (not the brows above):
+        // the 5th to 95th weighted percentile.
+        let near: Vec<(f32, f32, f32)> = dark
+            .iter()
+            .map(|&(k, x, y)| (k, (x - nx) * cs + (y - ny) * sn, -(x - nx) * sn + (y - ny) * cs))
+            .filter(|p| p.1.abs() <= 0.6 * w && p.2.abs() <= 0.45 * h)
+            .collect();
+        let span = |pick: fn(&(f32, f32, f32)) -> f32| -> (f32, f32) {
+            let mut v: Vec<(f32, f32)> = near.iter().map(|p| (pick(p), p.0)).collect();
+            v.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let total: f32 = v.iter().map(|p| p.1).sum();
+            let (mut acc, mut lo, mut hi) = (0f32, 0f32, 0f32);
+            for &(x, k) in &v {
+                if acc < 0.05 * total {
+                    lo = x;
+                }
+                acc += k;
+                if acc <= 0.95 * total {
+                    hi = x;
+                }
+            }
+            (lo, hi)
+        };
+        if near.len() < 6 {
+            *note += "-> no: too little drawing near the eye";
+            return Vec::new();
+        }
+        let ((u0, u1), (v0, v1)) = (span(|p| p.1), span(|p| p.2));
+        let (len, thick) = (u1 - u0, v1 - v0);
+        // A line or dash: drawn shut already. So is one with next to nothing
+        // of an open eye inside (white, shine or a coloured iris): in the
+        // record open eyes had >= 2.1% of the box so, drawn-shut ones (arcs,
+        // dashes, crying lines) <= 0.3% in at least one eye (NOTES step31).
+        let inside: Vec<[u8; 4]> = dark_box_pixels(bgra, pw, (bx0, by0, bx1, by1));
+        let open_px = inside
+            .iter()
+            .filter(|p| {
+                let (hi, lo) = (p[0].max(p[1]).max(p[2]), p[0].min(p[1]).min(p[2]));
+                let l = (u32::from(p[0]) * 29 + u32::from(p[1]) * 150 + u32::from(p[2]) * 77) >> 8;
+                // white or shine: lighter than the skin, colourless
+                (l * 100 >= light * 97 && hi - lo <= 25)
+                    // an iris: strongly coloured, not skin's warm red-orange
+                    || (hi - lo >= 70 && !(p[2] >= p[1] && p[1] >= p[0]))
+            })
+            .count();
+        let open_share = open_px as f32 / inside.len().max(1) as f32;
+        note.push_str(&format!("open {:.3} ", open_share));
+        if thick < 0.3 * len {
+            shut += 1;
+        }
+        least_open = least_open.min(open_share);
+        let (mu, mv) = ((u0 + u1) / 2., (v0 + v1) / 2.);
+        let (ecx, ecy) = (nx + mu * cs - mv * sn, ny + mu * sn + mv * cs);
+        let rx = (0.52 * len).clamp(0.3 * w, 0.6 * w) + 1.;
+        let ry = (0.55 * thick).clamp(0.2 * h, 0.55 * h).max(0.3 * rx) + 1. + if thick > len { 0.08 * thick } else { 0. };
+        note.push_str(&format!("len {len:.0} thick {thick:.0} box {w:.0}x{h:.0} r {rx:.0}x{ry:.0}; "));
+        // Skin: the lid above the eye and the cheek under it, without lines,
+        // hair or white; else the face's skin.
+        let mut band_px: Vec<(u32, usize, usize)> = (0..9)
+            .flat_map(|i| [-1.35f32, -1.55, 1.2, 1.4].map(move |j| (i, j)))
+            .filter_map(|(i, j)| {
+                let (u, v) = ((i as f32 / 8. - 0.5) * rx, ry * j);
+                let (x, y) = (ecx + u * cs - v * sn, ecy + u * sn + v * cs);
+                (x >= 0. && y >= 0. && (x as usize) < pw && (y as usize) < ph).then(|| (luma(x as usize, y as usize), x as usize, y as usize))
+            })
+            .filter(|p| p.0 * 5 >= light * 4 && p.0 <= 245)
+            .collect();
+        band_px.sort_unstable();
+        let skin = band_px.get(band_px.len() / 2).map_or(at(lx_, ly_), |&(_, x, y)| at(x, y));
+        let (_, kx, ky) = (by0..by1).flat_map(|y| (bx0..bx1).map(move |x| (x, y))).map(|(x, y)| (luma(x, y), x, y)).min().unwrap();
+        let (_, sx_, sy_) = face_px[face_px.len() * 2 / 3];
+        eyes.push(Eye { skin_min: light * 4 / 5, face_skin: at(sx_, sy_), ..Eye::turned(ecx, ecy, rx, ry, tilt, pw, ph, skin, at(kx, ky)) });
+    }
+    if shut == 2 || least_open < 0.01 {
+        *note += "-> no: eyes already drawn shut";
+        return Vec::new();
+    }
+    // The drawing's own tilt (recorded, not gated: NOTES step30).
+    note.push_str(&format!("tilt(drawn) {:.2} -> blink", (raw[1].1 - raw[0].1).atan2(raw[1].0 - raw[0].0)));
+    eyes
+}
+/// The BGRA pixels of box (x0, y0, x1, y1) of a patch `pw` wide.
+fn dark_box_pixels(bgra: &[u8], pw: usize, b: (usize, usize, usize, usize)) -> Vec<[u8; 4]> {
+    (b.1..b.3).flat_map(|y| (b.0..b.2).map(move |x| (y * pw + x) * 4)).map(|o| bgra[o..o + 4].try_into().unwrap()).collect()
+}
+
+/// A BGRA patch (`pw` wide) with the eyes shut by `f` (0 open, 1 shut): the
+/// upper lid comes down from the top of each eye to its lower third, with a
+/// lash line on its edge, inside a feathered ellipse, all turned with the
+/// face. The lid is the skin around the eye carried smoothly in over it (a
+/// harmonic fill from the skin-light pixels around; lines and hair left
+/// out), so it keeps the picture's shading: a flat colour read as a patch on
+/// painted faces, the skin above drawn down as streaks (NOTES step28).
+pub fn close_eyes(clean: &[u8], pw: usize, eyes: &[Eye], f: f32) -> Vec<u8> {
+    let mut out = clean.to_vec();
+    for e in eyes {
+        let lid = lid_fill(clean, pw, e);
+        let (sn, cs) = e.tilt.sin_cos();
+        let (rx, ry) = (e.rx, e.ry);
+        // Across the eye, from its centre: the top at -ry, the shut lid at 0.24 ry.
+        let edge = -ry + f * 1.24 * ry;
+        let thick = (0.16 * ry).max(1.5);
+        for y in e.y..e.y + e.h {
+            for x in e.x..e.x + e.w {
+                let (dx, dy) = (x as f32 + 0.5 - e.cx, y as f32 + 0.5 - e.cy);
+                let (u, v) = ((dx * cs + dy * sn) / rx, -dx * sn + dy * cs);
+                let d = u * u + (v / ry).powi(2);
+                // Fully over the eye, feathered just outside it (an eye's own
+                // outline showed through a feather inside).
+                let inside = ((1.2 - d) / 0.3).clamp(0., 1.);
+                if inside <= 0. {
+                    continue;
+                }
+                // The lid's edge bows down a little in the middle.
+                let line = edge + 0.16 * ry * (1. - u * u).max(0.) * f;
+                let covered = if f >= 0.99 { 1. } else { ((line - v) / 1.5 + 0.5).clamp(0., 1.) };
+                let lash = (1. - ((v - line).abs() - thick / 2.).max(0.) / 1.2).clamp(0., 1.) * (1. - u * u).max(0.).sqrt();
+                let o = (y * pw + x) * 4;
+                let skin = &lid[((y - e.y) * e.w + x - e.x) * 3..][..3];
+                for c in 0..3 {
+                    let base = f32::from(clean[o + c]);
+                    let v = base + (skin[c] - base) * covered;
+                    let v = v + (f32::from(e.lash[c]) - v) * lash;
+                    out[o + c] = (base + (v - base) * inside).round().clamp(0., 255.) as u8;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The skin over an eye's bounds (RGB f32, e.w x e.h): pixels outside the
+/// ellipse that are skin-light stay as they are; the rest relax to the
+/// average of their usable neighbours, starting from the eye's skin colour.
+fn lid_fill(clean: &[u8], pw: usize, e: &Eye) -> Vec<f32> {
+    let (w, h) = (e.w, e.h);
+    let (sn, cs) = e.tilt.sin_cos();
+    let luma = |o: usize| (u32::from(clean[o]) * 29 + u32::from(clean[o + 1]) * 150 + u32::from(clean[o + 2]) * 77) >> 8;
+    // 0: fixed skin, 1: to fill, 2: left out (a line or hair outside the eye).
+    let mut kind = vec![0u8; w * h];
+    let mut v = vec![0f32; w * h * 3];
+    for y in 0..h {
+        for x in 0..w {
+            let (dx, dy) = ((e.x + x) as f32 + 0.5 - e.cx, (e.y + y) as f32 + 0.5 - e.cy);
+            let (u, vv) = ((dx * cs + dy * sn) / e.rx, (-dx * sn + dy * cs) / e.ry);
+            let o = ((e.y + y) * pw + e.x + x) * 4;
+            let i = y * w + x;
+            let l = luma(o);
+            kind[i] = if u * u + vv * vv < 1.25 { 1 } else if l >= e.skin_min && l <= 248 { 0 } else { 2 };
+            for c in 0..3 {
+                v[i * 3 + c] = if kind[i] == 0 { f32::from(clean[o + c]) } else { f32::from(e.skin[c]) };
+            }
+        }
+    }
+    let usable = |i: usize, kind: &[u8]| kind[i] != 2;
+    // Skin above the eye (the lid's own) or only under it (a cheek, often blushed)?
+    let above = (0..h / 2).flat_map(|y| (0..w).map(move |x| y * w + x)).filter(|&i| kind[i] == 0).count();
+    for _ in 0..(w.max(h) * 2).clamp(40, 240) {
+        let prev = v.clone();
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                if kind[i] == 0 {
+                    continue;
+                }
+                let mut s = [0f32; 3];
+                let mut n = 0.;
+                for (ok, j) in [(x > 0, i.wrapping_sub(1)), (x + 1 < w, i + 1), (y > 0, i.wrapping_sub(w)), (y + 1 < h, i + w)] {
+                    if ok && usable(j, &kind) {
+                        for c in 0..3 {
+                            s[c] += prev[j * 3 + c];
+                        }
+                        n += 1.;
+                    }
+                }
+                if n > 0. {
+                    for c in 0..3 {
+                        v[i * 3 + c] = s[c] / n;
+                    }
+                }
+            }
+        }
+    }
+    // Hair over the lid (a fringe): a third of the way to the face's skin.
+    if (above as f32) < 0.1 * (w * h / 2) as f32 {
+        for (i, p) in v.chunks_exact_mut(3).enumerate() {
+            if kind[i] == 1 {
+                for c in 0..3 {
+                    p[c] = 0.65 * p[c] + 0.35 * f32::from(e.face_skin[c]);
+                }
+            }
+        }
+    }
+    v
+}
+/// How far the mouths are open in draft frame `k`: two soft opens per loop,
+/// shut at the loop seam.
+pub fn mouth_amount(k: usize) -> f32 {
+    let bump = |a: usize, b: usize| if k > a && k < b { (std::f32::consts::PI * (k - a) as f32 / (b - a) as f32).sin() } else { 0. };
+    bump(5, 15).max(bump(27, 37))
+}
+
+/// A BGRA patch (`pw` wide) with the mouths opened by `f` (0 as drawn, 1
+/// the most): from the upper lip down the picture is pulled down by up to a
+/// quarter of the mouth's height, fading out to the sides and under the
+/// mouth, so the lower lip drops and the inside of the mouth grows.
+pub fn open_mouth(clean: &[u8], pw: usize, mouths: &[Mouth], f: f32) -> Vec<u8> {
+    let mut out = clean.to_vec();
+    let ph = clean.len() / 4 / pw.max(1);
+    for m in mouths {
+        let (w, h) = (m.w as f32, m.h as f32);
+        let cx = m.x as f32 + w / 2.;
+        let (top, bottom) = (m.y as f32 + 0.35 * h, (m.y + m.h) as f32);
+        let (fall, reach, amp) = (0.8 * h, 0.65 * w, 0.25 * h * f);
+        let (x0, x1) = ((cx - reach).max(0.) as usize, ((cx + reach).ceil() as usize).min(pw));
+        let (y0, y1) = (top.max(0.) as usize, ((bottom + fall).ceil() as usize).min(ph));
+        for y in y0..y1 {
+            let yy = y as f32 + 0.5;
+            let wy = if yy < top {
+                0.
+            } else if yy <= bottom {
+                (yy - top) / (bottom - top)
+            } else {
+                0.5 * (1. + (std::f32::consts::PI * ((yy - bottom) / fall).min(1.)).cos())
+            };
+            for x in x0..x1 {
+                let u = (x as f32 + 0.5 - cx) / reach;
+                if u.abs() >= 1. {
+                    continue;
+                }
+                let dy = amp * 0.5 * (1. + (std::f32::consts::PI * u).cos()) * wy;
+                if dy < 0.01 {
+                    continue;
+                }
+                // Read from dy above, between two rows.
+                let sy = (yy - dy - 0.5).max(0.);
+                let ya = (sy as usize).min(ph - 1);
+                let (yb, t) = ((ya + 1).min(ph - 1), sy - ya as f32);
+                for c in 0..4 {
+                    let (a, b) = (f32::from(clean[(ya * pw + x) * 4 + c]), f32::from(clean[(yb * pw + x) * 4 + c]));
+                    out[(y * pw + x) * 4 + c] = (a + (b - a) * t).round() as u8;
+                }
+            }
+        }
+    }
+    out
+}
+/// A finished part: rect-sized BGRA frames, `frame_ms` apart, looping.
+pub struct Part {
+    pub cue: usize,
+    pub area: Area,
+    pub rect: (usize, usize, usize, usize),
+    pub frame_ms: u32,
+    pub frames: Vec<Vec<u8>>,
+    /// When it went on screen (it fades in once from there).
+    pub shown: std::time::Instant,
+    /// The eyes found in its patch (patch-local x, y, w, h), for the tears and sweat.
+    pub eyes: Vec<(usize, usize, usize, usize)>,
+}
+
+pub enum Event {
+    /// How many parts were drafted.
+    Planned(usize),
+    /// A part's draft, to play until the AI's part replaces it.
+    Preview(Part),
+    Part(Part),
+    /// Every part is done or failed.
+    Finished,
+    /// A line for the log (Japanese, like the rest of it).
+    Log(String),
+}
+
+/// What the drafting thread hands over: the part count, then one part at a
+/// time (drafts are page-sized, so at most one waits).
+pub enum Drafting {
+    /// Parts to come, whether they are face crops (the tool's --face), a note for the log.
+    Count(usize, bool, String),
+    Part(Draft),
+}
+
+/// A running page; dropping it stops the tool.
+pub struct Job {
+    cancel: Arc<AtomicBool>,
+    gpu_free: Arc<AtomicBool>,
+    /// The tool waits for the GPU: the app's models must leave it first.
+    want: Arc<AtomicBool>,
+    leases: mpsc::Sender<crate::gpu::Lease>,
+    pub events: mpsc::Receiver<Event>,
+}
+impl Job {
+    /// The tool is ready to start once it has the GPU to itself.
+    pub fn wants_gpu(&self) -> bool {
+        self.want.load(Ordering::Relaxed)
+    }
+    /// Hands over the GPU (the app's models already off it); dropped by the
+    /// tool's side when the tool is gone or the app's work wants the GPU.
+    pub fn grant(&self, lease: crate::gpu::Lease) {
+        let _ = self.leases.send(lease);
+    }
+    /// Whether the app's own GPU work (coloring, motion analysis) is idle: the
+    /// tool only starts then. Running them side by side preceded a PC reset.
+    pub fn set_gpu_free(&self, free: bool) {
+        self.gpu_free.store(free, Ordering::Relaxed);
+    }
+}
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+/// The tool: next to the app (portable ZIP), in the AI loop pack, or next to a
+/// development build.
+pub fn exe(data: &Path) -> Option<PathBuf> {
+    let beside = data.parent()?.join("ComiColorMate-AiLoop.exe");
+    if beside.is_file() {
+        return Some(beside);
+    }
+    let packed = data.join("ai-pack").join("ComiColorMate-AiLoop.exe");
+    if packed.is_file() {
+        return Some(packed);
+    }
+    let dev = data.parent()?.join("ai-loop").join("target").join("release").join("ComiColorMate-AiLoop.exe");
+    dev.is_file().then_some(dev)
+}
+
+/// The AniSora pack (ComiColorMate-data/ai-pack-anisora, from temp/wan22-dml/scripts/ani_pack.py).
+pub fn anisora_pack(data: &Path) -> Option<PathBuf> {
+    let p = data.join("ai-pack-anisora");
+    p.join("manifest.txt").is_file().then_some(p)
+}
+
+/// The store key of a draft's AI part, "ai-loop/WxH-hash": the size lets a
+/// capture a few pixels off find it among the saved drafts of that size
+/// (`cached`); the hash is `draft_hash`.
+fn key(d: &Draft) -> String {
+    format!("ai-loop/{}x{}-{:016x}", d.rect.2, d.rect.3, draft_hash(d))
+}
+
+/// The key before the size was in it ("ai-loop/hash"): parts saved that way still count.
+fn legacy_key(d: &Draft) -> String {
+    format!("ai-loop/{:016x}", draft_hash(d))
+}
+
+/// The "book" of the drafts' looks in the store's near-match table.
+pub const AI_BOOK: &str = "ai-loop";
+
+/// What a draft looks like for near matches: the signature (scene::signature)
+/// of its clean part and of two of its frames, so the motion counts too.
+fn look(d: &Draft) -> Vec<u8> {
+    let (w, h) = (d.rect.2 as u32, d.rect.3 as u32);
+    let mut sig = crate::scene::signature(w, h, &d.clean);
+    for k in [0, d.frames.len() / 2] {
+        if let Some(f) = d.frames.get(k) {
+            sig.extend(crate::scene::signature(w, h, f));
+        }
+    }
+    sig
+}
+
+/// The saved AI part of a draft (and the key it was under): its own key, the
+/// key before sizes were in it, or the closest saved draft of the same size
+/// that looks the same (the reader resamples a page a little differently on
+/// return, which changed the exact key: a page further back was made again).
+fn cached(s: &crate::store::Store, d: &Draft, key: &str, variant: &str) -> Option<(String, Vec<u8>, bool)> {
+    for k in [key.to_owned(), legacy_key(d)] {
+        if let Some(raw) = s.motion(&k, variant).ok().flatten() {
+            return Some((k, raw, false));
+        }
+    }
+    let sig = look(d);
+    let mut found: Vec<_> = s
+        .similar_pages(AI_BOOK, key)
+        .ok()?
+        .into_iter()
+        .filter_map(|(other, saved)| crate::scene::sign_distance(&sig, &saved).filter(|&d| crate::scene::near(d)).map(|d| (d.0, other)))
+        .collect();
+    found.sort_by(|a, b| a.0.total_cmp(&b.0));
+    found.into_iter().find_map(|(_, other)| s.motion(&other, variant).ok().flatten().map(|raw| (other, raw, true)))
+}
+
+/// FNV-1a over a sample of the draft (every 4th pixel of every 4th row, every
+/// 4th frame): the same drawing gives the same hash, without reading it all.
+fn draft_hash(d: &Draft) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut eat = |bytes: &[u8]| {
+        for &b in bytes {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    let (w, rows) = (d.rect.2, d.rect.3);
+    eat(&(w as u32).to_le_bytes());
+    eat(&(rows as u32).to_le_bytes());
+    let mut sample = |img: &[u8]| {
+        for y in (0..rows).step_by(4) {
+            for x in (0..w).step_by(4) {
+                if let Some(p) = img.get((y * w + x) * 3..(y * w + x) * 3 + 3) {
+                    eat(p);
+                }
+            }
+        }
+    };
+    sample(&d.clean);
+    for f in d.frames.iter().step_by(4) {
+        sample(f);
+    }
+    h
+}
+
+/// The draft frame the tool's clip frame `f` shows: the one whose 80 ms slot
+/// holds f / 12 s, the earlier one on a boundary (as the tool's float sums fall).
+fn clip_frame(f: usize) -> usize {
+    let (num, den) = (f * 1000, TOOL_FPS * FRAME_MS as usize);
+    if f == 0 { 0 } else { (num.div_ceil(den) - 1).min(FRAMES - 1) }
+}
+
+/// The draft frames under output frame `o` of `n`, and how much of the second:
+/// the tool cross-fades its last 4 clip frames into the first 4 for the seam.
+fn draft_sources(o: usize, n: usize) -> (usize, usize, f32) {
+    if o < TOOL_XFADE {
+        (clip_frame(n + o), clip_frame(o), (o + 1) as f32 / (TOOL_XFADE + 1) as f32)
+    } else {
+        (clip_frame(o), clip_frame(o), 0.)
+    }
+}
+
+/// Gaussian blur (sigma 1.5) of an RGB f32 image, per channel, edges clamped.
+fn soften(img: &[f32], w: usize, h: usize) -> Vec<f32> {
+    const K: [f32; 9] = [0.0076, 0.0361, 0.1096, 0.2135, 0.2664, 0.2135, 0.1096, 0.0361, 0.0076];
+    let mut tmp = vec![0f32; img.len()];
+    for y in 0..h {
+        for x in 0..w {
+            for c in 0..3 {
+                tmp[(y * w + x) * 3 + c] = K.iter().enumerate().map(|(i, k)| k * img[(y * w + (x + i).saturating_sub(4).min(w - 1)) * 3 + c]).sum();
+            }
+        }
+    }
+    let mut out = vec![0f32; img.len()];
+    for y in 0..h {
+        for x in 0..w {
+            for c in 0..3 {
+                out[(y * w + x) * 3 + c] = K.iter().enumerate().map(|(i, k)| k * tmp[((y + i).saturating_sub(4).min(h - 1) * w + x) * 3 + c]).sum();
+            }
+        }
+    }
+    out
+}
+
+/// Whether an RGB picture is black and white (an uncolored manga page).
+fn is_gray(rgb: &[u8]) -> bool {
+    let (mut colored, mut total) = (0usize, 0usize);
+    for p in rgb.chunks_exact(3).step_by(7) {
+        total += 1;
+        if p.iter().max().unwrap() - p.iter().min().unwrap() > 16 {
+            colored += 1;
+        }
+    }
+    colored * 100 <= total
+}
+
+/// Box-averaged RGB (sw x sh) down to (dw x dh).
+fn shrink(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
+    let mut out = vec![0u8; dw * dh * 3];
+    for y in 0..dh {
+        let (y0, y1) = (y * sh / dh, ((y + 1) * sh / dh).max(y * sh / dh + 1).min(sh));
+        for x in 0..dw {
+            let (x0, x1) = (x * sw / dw, ((x + 1) * sw / dw).max(x * sw / dw + 1).min(sw));
+            let mut sum = [0u32; 3];
+            for yy in y0..y1 {
+                for p in src[(yy * sw + x0) * 3..(yy * sw + x1) * 3].chunks_exact(3) {
+                    for c in 0..3 {
+                        sum[c] += u32::from(p[c]);
+                    }
+                }
+            }
+            let n = ((y1 - y0) * (x1 - x0)) as u32;
+            for c in 0..3 {
+                out[(y * dw + x) * 3 + c] = ((sum[c] + n / 2) / n) as u8;
+            }
+        }
+    }
+    out
+}
+
+/// Stage 4: the AI frames (w x h RGB) up to the part's size as BGRA, with the
+/// fine lines of the matching draft frame (drawn at the page's resolution) put
+/// back wherever the AI kept to the draft. Black and white drafts stay so.
+/// "Kept" is judged on both softened (the AI's own lines are soft at its size,
+/// which read as a change right on every line) and allows a one-pixel shift.
+/// A whole CG takes a looser test: at 2 steps the AI there changes colour and
+/// light, hardly shapes, and the 5% it "redrew" were its eyes, mouth and
+/// outlines, soft at 5x (face sharpness 1611 -> 1969, the AI's change kept).
+/// The draft itself as a loop like the tool's (one loop period in
+/// `TOOL_CLIP - TOOL_XFADE` frames, BGRA, rect-sized): it plays at once,
+/// blink and mouth included, until the AI's part replaces it, or for good
+/// when the AI is not used.
+pub fn preview(d: &Draft, direct: bool) -> Vec<Vec<u8>> {
+    let n = d.frames.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    if direct {
+        // AniSora: the draft itself until the AI's frames (same loop) replace it.
+        return d.frames.iter().map(|f| f.chunks_exact(3).flat_map(|p| [p[2], p[1], p[0], 255]).collect()).collect();
+    }
+    let count = TOOL_CLIP - TOOL_XFADE;
+    (0..count)
+        .map(|o| {
+            let k = ((o as f64 * LOOP_MS / (count as f64 * f64::from(FRAME_MS))).round() as usize).min(n - 1);
+            d.frames[k].chunks_exact(3).flat_map(|p| [p[2], p[1], p[0], 255]).collect()
+        })
+        .collect()
+}
+
+/// AniSora: the draft frame under AI frame `o` of `n`: both span the same
+/// loop (28 AI frames over the 44 drafted ones since the 29-frame pack; the
+/// same index when the counts match).
+fn direct_frame(o: usize, n: usize, drafts: usize) -> usize {
+    if n == 0 || drafts == 0 {
+        return 0;
+    }
+    ((o * drafts + n / 2) / n).min(drafts - 1)
+}
+
+/// `direct`: the AI's frame o is the draft frame at its time (AniSora), else the
+/// Kandinsky tool's clip timing with its cross-faded seam.
+pub fn finish(ai: &[Vec<u8>], w: usize, h: usize, d: &Draft, direct: bool) -> Vec<Vec<u8>> {
+    finish_with(ai, w, h, d, true, direct)
+}
+
+/// `finish`; `detail`: a line is put back only where the AI drew one there
+/// too (its fine detail, at the AI's size, runs the same way as the
+/// draft's). Without it a line the AI moved a pixel at its size (3-5 on the
+/// page) came back where it was, a ghost beside the AI's own (NOTES step28).
+/// `ai` (RGB) with each channel's mean and spread set to those of `target`
+/// (same size); the gain is kept within 0.6-1.6 so a flat target does not blow it up.
+fn match_tone(ai: &[u8], target: &[u8]) -> Vec<u8> {
+    let stats = |img: &[u8], c: usize| {
+        let n = (img.len() / 3).max(1) as f32;
+        let mean = img.iter().skip(c).step_by(3).map(|&v| f32::from(v)).sum::<f32>() / n;
+        let var = img.iter().skip(c).step_by(3).map(|&v| (f32::from(v) - mean).powi(2)).sum::<f32>() / n;
+        (mean, var.sqrt())
+    };
+    let fit: Vec<(f32, f32, f32)> = (0..3)
+        .map(|c| {
+            let ((ma, sa), (mt, st)) = (stats(ai, c), stats(target, c));
+            (ma, mt, if sa > 1. { (st / sa).clamp(0.6, 1.6) } else { 1. })
+        })
+        .collect();
+    ai.iter()
+        .enumerate()
+        .map(|(i, &v)| {
+            let (ma, mt, g) = fit[i % 3];
+            ((f32::from(v) - ma) * g + mt).round().clamp(0., 255.) as u8
+        })
+        .collect()
+}
+
+fn finish_with(ai: &[Vec<u8>], w: usize, h: usize, d: &Draft, detail: bool, direct: bool) -> Vec<Vec<u8>> {
+    let (rw, rh) = (d.rect.2, d.rect.3);
+    let (same, fade) = if d.whole { (48., 24.) } else { (28., 20.) };
+    let gray = is_gray(&d.clean);
+    // Bilinear taps from the part's pixels into the AI grid, per column and row.
+    let taps = |n: usize, m: usize| -> Vec<(usize, usize, f32)> {
+        (0..n)
+            .map(|i| {
+                let f = ((i as f32 + 0.5) * m as f32 / n as f32 - 0.5).clamp(0., (m - 1) as f32);
+                let i0 = f as usize;
+                (i0, (i0 + 1).min(m - 1), f.fract())
+            })
+            .collect()
+    };
+    let (xt, yt) = (taps(rw, w), taps(rh, h));
+    let threads = std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(1, 8));
+    let rows_per = rh.div_ceil(threads).max(1);
+    ai.iter()
+        .enumerate()
+        .map(|(o, a)| {
+            let (ia, ib, mix) = if direct {
+                let k = direct_frame(o, ai.len(), d.frames.len());
+                (k, k, 0.)
+            } else {
+                draft_sources(o, ai.len())
+            };
+            let frame = |i: usize| -> &[u8] { d.frames.get(i).or(d.frames.last()).unwrap_or(&d.clean) };
+            let (da, db) = (frame(ia), frame(ib));
+            let (la, lb) = (shrink(da, rw, rh, w, h), shrink(db, rw, rh, w, h));
+            let low: Vec<u8> = la.iter().zip(&lb).map(|(&p, &q)| (f32::from(p) + mix * (f32::from(q) - f32::from(p))).round() as u8).collect();
+            // The AI frame in the draft frame's tone (per channel mean and spread):
+            // AniSora's frames drifted lighter and paler towards the loop's end, and
+            // the jump back at the seam flickered (user GIF 21:09, luma 141 -> 181).
+            let toned = match_tone(a, &low);
+            let a = &toned;
+            // How closely the AI kept to the draft: 1 = same, 0 = redrawn.
+            let sa = soften(&a.iter().map(|&v| f32::from(v)).collect::<Vec<_>>(), w, h);
+            let sl = soften(&low.iter().map(|&v| f32::from(v)).collect::<Vec<_>>(), w, h);
+            let mut keep = vec![0f32; w * h];
+            for (i, k) in keep.iter_mut().enumerate() {
+                let (x, y) = (i % w, i / w);
+                let mut e = f32::MAX;
+                for (nx, ny) in [(x, y), (x.saturating_sub(1), y), ((x + 1).min(w - 1), y), (x, y.saturating_sub(1)), (x, (y + 1).min(h - 1))] {
+                    let j = ny * w + nx;
+                    e = e.min((0..3).map(|c| (sa[i * 3 + c] - sl[j * 3 + c]).abs()).fold(0., f32::max));
+                }
+                *k = ((same - e) / fade).clamp(0., 1.);
+                if detail {
+                    // The draft's detail here (its own minus softened), and how much
+                    // of it the AI's detail has, in the same direction.
+                    let (mut dd, mut da) = (0f32, 0f32);
+                    for c in 0..3 {
+                        let l = f32::from(low[i * 3 + c]) - sl[i * 3 + c];
+                        dd += l * l;
+                        da += l * (f32::from(a[i * 3 + c]) - sa[i * 3 + c]);
+                    }
+                    let n = dd.sqrt();
+                    if n > 8. {
+                        *k *= ((da / dd - 0.15) / 0.3).clamp(0., 1.) * ((n - 8.) / 8.).clamp(0., 1.) + (1. - ((n - 8.) / 8.).clamp(0., 1.));
+                    }
+                }
+            }
+            let mut out = vec![255u8; rw * rh * 4];
+            std::thread::scope(|s| {
+                for (band, chunk) in out.chunks_mut(rows_per * rw * 4).enumerate() {
+                    let (xt, yt, low, keep) = (&xt, &yt, &low, &keep);
+                    let (da, db) = (da, db);
+                    s.spawn(move || {
+                        for (r, row) in chunk.chunks_exact_mut(rw * 4).enumerate() {
+                            let y = band * rows_per + r;
+                            let (y0, y1, ty) = yt[y];
+                            for (x, px) in row.chunks_exact_mut(4).enumerate() {
+                                let (x0, x1, tx) = xt[x];
+                                let lerp = |img: &[u8], c: usize, ch: usize| {
+                                    let p = |xx: usize, yy: usize| f32::from(img[(yy * w + xx) * ch + c]);
+                                    let top = p(x0, y0) + tx * (p(x1, y0) - p(x0, y0));
+                                    top + ty * (p(x0, y1) + tx * (p(x1, y1) - p(x0, y1)) - top)
+                                };
+                                let k = {
+                                    let p = |xx: usize, yy: usize| keep[yy * w + xx];
+                                    let top = p(x0, y0) + tx * (p(x1, y0) - p(x0, y0));
+                                    top + ty * (p(x0, y1) + tx * (p(x1, y1) - p(x0, y1)) - top)
+                                };
+                                let mut v = [0f32; 3];
+                                for (c, vc) in v.iter_mut().enumerate() {
+                                    let o = (y * rw + x) * 3 + c;
+                                    let hi = f32::from(da[o]) + mix * (f32::from(db[o]) - f32::from(da[o]));
+                                    let fine = hi - lerp(low, c, 3);
+                                    *vc = lerp(a, c, 3) + k * fine;
+                                }
+                                if gray {
+                                    let l = 0.299 * v[0] + 0.587 * v[1] + 0.114 * v[2];
+                                    v = [l; 3];
+                                }
+                                for c in 0..3 {
+                                    px[2 - c] = v[c].round().clamp(0., 255.) as u8;
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            out
+        })
+        .collect()
+}
+
+/// (width, height, frame ms, RGB frames) from the tool's raw output.
+/// The tool's raw output (CCMAL001) of these frames, as `decode` reads it.
+pub fn encode_raw(w: usize, h: usize, frame_ms: u32, frames: &[Vec<u8>]) -> Vec<u8> {
+    let mut b = MAGIC.to_vec();
+    for v in [w as u32, h as u32, frames.len() as u32, frame_ms] {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    for f in frames {
+        b.extend_from_slice(f);
+    }
+    b
+}
+
+pub fn decode(bytes: &[u8]) -> Option<(usize, usize, u32, Vec<Vec<u8>>)> {
+    let rest = bytes.strip_prefix(MAGIC)?;
+    let num = |i: usize| rest.get(i * 4..i * 4 + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    let (w, h, n, ms) = (num(0)? as usize, num(1)? as usize, num(2)? as usize, num(3)?);
+    let size = w.checked_mul(h)?.checked_mul(3)?;
+    let body = rest.get(16..)?;
+    if w == 0 || h == 0 || n == 0 || ms == 0 || body.len() != size.checked_mul(n)? {
+        return None;
+    }
+    Some((w, h, ms, body.chunks_exact(size).map(<[u8]>::to_vec).collect()))
+}
+
+/// The draft's longest side as handed to the tool: it works at 448 at most.
+const TOOL_MAX: usize = 896;
+
+/// Waits until the app's GPU work is idle and no other ComiColorMate runs the
+/// tool (a lock file shared by every copy of the app); None when cancelled.
+/// With AniSora also until the app has lent it the GPU (its models off it).
+fn wait_turn(root: &Path, gpu_free: &AtomicBool, stop: &AtomicBool, want: &AtomicBool, leases: &mpsc::Receiver<crate::gpu::Lease>) -> Option<(std::fs::File, crate::gpu::Lease, f32)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let started = std::time::Instant::now();
+    let _ = std::fs::create_dir_all(root);
+    let r = loop {
+        if stop.load(Ordering::Relaxed) {
+            break None;
+        }
+        want.store(true, Ordering::Relaxed);
+        if let Ok(lease) = leases.try_recv() {
+            if gpu_free.load(Ordering::Relaxed) {
+                let lock = std::fs::OpenOptions::new().write(true).create(true).truncate(false).share_mode(0).open(root.join("tool.lock"));
+                if let Ok(file) = lock {
+                    break Some((file, lease, started.elapsed().as_secs_f32()));
+                }
+            }
+            // The app's work came first (or another copy runs the tool): give it back.
+            drop(lease);
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    want.store(false, Ordering::Relaxed);
+    r
+}
+
+/// A GPU error the device does not come back from by itself (hung, removed,
+/// reset) or too little VRAM: no more parts on this page.
+fn gpu_fatal(e: &str) -> bool {
+    ["887A0005", "887A0006", "887A0007", "VRAM不足"].iter().any(|c| e.contains(c))
+}
+
+/// The page files on screen (from NeeView) and the capture they show in: AI
+/// parts are filed by page as well, so a part made from the files off screen
+/// is found on screen (prebuild, NOTES 2026-12-18 P0/P2).
+#[derive(Clone)]
+pub struct ScreenFiles {
+    pub files: Vec<String>,
+    pub width: u32,
+    pub height: u32,
+    pub background: [u8; 3],
+    /// Step 2 check: the page's cues and modes (whole, faces), to draw the
+    /// drafts again from the screen drawn off screen and compare them.
+    pub check: Option<(Vec<crate::panel_motion::Cue>, bool, bool)>,
+    /// The screen's capture before coloring (what the motion analysis read): the
+    /// pages drawn gray from their files are compared with it, not with the colored
+    /// drafts (colored, the luma differs about 20 and nothing matched).
+    pub capture: Option<Arc<crate::window::Frame>>,
+}
+
+/// Step 2 check of the prebuild: drafts drawn from the screen drawn off screen
+/// against the drafts of the screen shown (count, rects, luma at the best shift).
+fn check_drafts(p: &Placed, cues: &[crate::panel_motion::Cue], whole: bool, faces: bool, data: &Path, shown: &[Draft]) -> String {
+    let d = &p.drawn;
+    let bgra: Vec<u8> = d.rgb.chunks_exact(3).flat_map(|c| [c[2], c[1], c[0], 255]).collect();
+    let rx = crate::window::ai_drafts_from(&bgra, d.width, d.height, cues, whole, faces, data.to_path_buf());
+    let Ok(Drafting::Count(n, _, _)) = rx.recv() else { return "下絵なし".into() };
+    let hidden: Vec<Draft> = rx.iter().take(n).filter_map(|m| match m {
+        Drafting::Part(d) => Some(d),
+        Drafting::Count(..) => None,
+    }).collect();
+    let mut same = 0;
+    let mut diffs = Vec::new();
+    for (h, s) in hidden.iter().zip(shown) {
+        if (h.cue, h.rect) != (s.cue, s.rect) {
+            continue;
+        }
+        same += 1;
+        let f = crate::window::Frame { width: h.rect.2 as u32, height: h.rect.3 as u32, rgb: h.clean.clone() };
+        let (dx, dy, diff) = part_shift(&f, &s.clean, 0, 0, h.rect.2, h.rect.3);
+        diffs.push(format!("{}x{} ずれ({dx},{dy}) 差{diff:.1}", h.rect.2, h.rect.3));
+    }
+    format!("裏の下絵{}個（画面{}個） 位置一致{same}個 [{}]", hidden.len(), shown.len(), diffs.join(", "))
+}
+
+/// The screen drawn from its page files and where each page sits on it:
+/// (page id, x, y, screen pixels per page pixel).
+struct Placed {
+    drawn: crate::window::Frame,
+    pages: Vec<(String, f64, f64, f64, f64)>,
+    /// The first draft's best shift and mean luma difference (for the log).
+    fit: (i32, i32, f32),
+    /// The capture before coloring the drafts are compared with (None: the drafts themselves).
+    shown: Option<Arc<crate::window::Frame>>,
+}
+
+/// A draft's place on its page: page id, rect in the page's pixels (as drawn
+/// from the file), and how far the shown screen sits from the drawn one there.
+#[derive(Clone)]
+struct Spot {
+    page: String,
+    rect: [f64; 4],
+    shift: (i32, i32),
+}
+
+/// Mean luma difference allowed between a shown part and the drawn screen
+/// (matching: CG 1.1, manga line art 5-12 from NeeView's other resampling;
+/// not matching: 17 at the search edge, 29-105; NOTES 2026-12-18).
+const PLACE_LIMIT: f32 = 14.;
+
+/// A shift found at the edge of the search is no fit: the true offset or scale differs.
+fn fits(shift: (i32, i32, f32)) -> bool {
+    shift.0.abs() < 3 && shift.1.abs() < 3 && shift.2 <= PLACE_LIMIT
+}
+
+fn luma3(p: &[u8]) -> i32 {
+    (i32::from(p[0]) * 77 + i32::from(p[1]) * 150 + i32::from(p[2]) * 29) >> 8
+}
+
+/// The shift (dx, dy within 3 px) at which the shown part `clean` (RGB, w x h,
+/// at sx, sy on the screen) matches the drawn screen best, shown(x + dx) =
+/// drawn(x), and the mean luma difference there. NeeView puts one page of a
+/// spread a pixel off the computed layout (P0).
+fn part_shift(drawn: &crate::window::Frame, clean: &[u8], sx: usize, sy: usize, w: usize, h: usize) -> (i32, i32, f32) {
+    const R: i64 = 3;
+    let (dw, dh) = (drawn.width as i64, drawn.height as i64);
+    if w < 16 || h < 16 || clean.len() != w * h * 3 {
+        return (0, 0, f32::MAX);
+    }
+    let step = ((w * h) as f64 / 40_000.).sqrt().max(2.) as usize;
+    let score = |dx: i64, dy: i64| -> f32 {
+        let (mut sum, mut n) = (0i64, 0i64);
+        for y in (R as usize..h - R as usize).step_by(step) {
+            for x in (R as usize..w - R as usize).step_by(step) {
+                let (gx, gy) = (sx as i64 + x as i64 - dx, sy as i64 + y as i64 - dy);
+                if gx < 0 || gy < 0 || gx >= dw || gy >= dh {
+                    continue;
+                }
+                let g = ((gy * dw + gx) * 3) as usize;
+                let c = (y * w + x) * 3;
+                sum += i64::from((luma3(&clean[c..c + 3]) - luma3(&drawn.rgb[g..g + 3])).abs());
+                n += 1;
+            }
+        }
+        if n == 0 { f32::MAX } else { sum as f32 / n as f32 }
+    };
+    let mut best = (0, 0, score(0, 0));
+    for dy in -R..=R {
+        for dx in -R..=R {
+            let s = score(dx, dy);
+            if s < best.2 {
+                best = (dx as i32, dy as i32, s);
+            }
+        }
+    }
+    best
+}
+
+/// A page file's id in the AI cache index: its path and its size as loaded.
+fn page_id(path: &str, width: u32, height: u32) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (path.replace('/', "\\").to_lowercase(), width, height).hash(&mut h);
+    format!("page/{:016x}", h.finish())
+}
+
+/// A screen read ahead to make AI parts for off screen: its files in screen
+/// order with the capture, its cues, the modes, and its pages colored ahead
+/// (None: drawn gray, as a screen shown uncolored; a None page: the file as it is,
+/// a color page or one the colorizer left).
+pub struct Prebuild {
+    pub screen: ScreenFiles,
+    pub cues: Vec<crate::panel_motion::Cue>,
+    pub whole: bool,
+    pub faces: bool,
+    pub colored: Option<Vec<Option<Arc<crate::prefetch::Prepared>>>>,
+}
+
+/// The screen of a prebuild drawn from its files, with its pages placed (no shift: the
+/// drafts come from this very picture) and its drafts.
+fn prebuild_drafts(p: Prebuild, data: PathBuf) -> Result<(mpsc::Receiver<Drafting>, Placed), String> {
+    let sf = &p.screen;
+    let mut loader = crate::prefetch::Loader::default();
+    let frames: Vec<crate::window::Frame> = match &p.colored {
+        Some(c) if c.len() == sf.files.len() => c
+            .iter()
+            .zip(&sf.files)
+            .map(|(q, f)| match q {
+                Some(q) => Ok(q.colored()),
+                None => loader.load(f),
+            })
+            .collect::<Result<_, _>>()?,
+        _ => sf.files.iter().map(|f| loader.load(f)).collect::<Result<_, _>>()?,
+    };
+    if frames.is_empty() || frames.len() != sf.files.len() {
+        return Err("ページなし".into());
+    }
+    let refs: Vec<&crate::window::Frame> = frames.iter().collect();
+    let drawn = if p.colored.is_some() {
+        crate::prefetch::render_rgb(sf.width, sf.height, sf.background, &refs)
+    } else {
+        crate::prefetch::render(sf.width, sf.height, sf.background, &refs)
+    };
+    let rects = crate::prefetch::page_rects(sf.width, sf.height, &refs);
+    let pages = frames.iter().zip(&sf.files).zip(rects).map(|((f, path), r)| (page_id(path, f.width, f.height), r.0, r.1, r.2 / f64::from(f.width), r.2)).collect();
+    let bgra: Vec<u8> = drawn.rgb.chunks_exact(3).flat_map(|c| [c[2], c[1], c[0], 255]).collect();
+    let rx = crate::window::ai_drafts_from(&bgra, drawn.width, drawn.height, &p.cues, p.whole, p.faces, data);
+    Ok((rx, Placed { drawn, pages, fit: (0, 0, 0.), shown: None }))
+}
+
+/// Draws the screen from its page files (both orders of a spread; the one
+/// matching the first draft wins). None when they do not match the screen.
+fn place(sf: &ScreenFiles, first: &Draft) -> Result<Placed, String> {
+    let mut loader = crate::prefetch::Loader::default();
+    let files: Vec<crate::window::Frame> = sf.files.iter().map(|p| loader.load(p)).collect::<Result<_, _>>()?;
+    if files.is_empty() || files.len() > 2 {
+        return Err(format!("{}ページ", files.len()));
+    }
+    let id = |path: &str, f: &crate::window::Frame| page_id(path, f.width, f.height);
+    let mut orders = vec![vec![0usize]];
+    if files.len() == 2 {
+        orders = vec![vec![0, 1], vec![1, 0]];
+    }
+    let (sx, sy) = (first.area.x as usize + first.rect.0, first.area.y as usize + first.rect.1);
+    let mut best: Option<(f32, Placed)> = None;
+    for order in orders {
+        let refs: Vec<&crate::window::Frame> = order.iter().map(|&i| &files[i]).collect();
+        let drawn = crate::prefetch::render(sf.width, sf.height, sf.background, &refs);
+        let shown = shown_part(sf.capture.as_deref(), first);
+        let fit = part_shift(&drawn, &shown, sx, sy, first.rect.2, first.rect.3);
+        let s = fit.2;
+        if best.as_ref().is_none_or(|b| s < b.0) {
+            let rects = crate::prefetch::page_rects(sf.width, sf.height, &refs);
+            let pages = order.iter().zip(rects).map(|(&i, r)| (id(&sf.files[i], &files[i]), r.0, r.1, r.2 / f64::from(files[i].width), r.2)).collect();
+            best = Some((s, Placed { drawn, pages, fit, shown: sf.capture.clone() }));
+        }
+    }
+    let (_, placed) = best.ok_or("no order")?;
+    if !fits(placed.fit) {
+        return Err(format!("ファイルから描いた画面と合わない（ずれ({},{}) 差 平均{:.1}）", placed.fit.0, placed.fit.1, placed.fit.2));
+    }
+    Ok(placed)
+}
+
+/// The draft's pixels as captured before coloring (RGB), or its own pixels
+/// without a capture (drafts drawn from the files: the very picture compared).
+fn shown_part(capture: Option<&crate::window::Frame>, d: &Draft) -> Vec<u8> {
+    let (sx, sy, w, h) = (d.area.x as usize + d.rect.0, d.area.y as usize + d.rect.1, d.rect.2, d.rect.3);
+    let Some(f) = capture.filter(|f| sx + w <= f.width as usize && sy + h <= f.height as usize) else {
+        return d.clean.clone();
+    };
+    let fw = f.width as usize;
+    (sy..sy + h).flat_map(|y| f.rgb[(y * fw + sx) * 3..(y * fw + sx + w) * 3].iter().copied()).collect()
+}
+
+/// The draft's page and rect in that page's pixels (as drawn from the file).
+fn page_spot(p: &Placed, d: &Draft) -> Option<Spot> {
+    let (sx, sy) = (d.area.x as usize + d.rect.0, d.area.y as usize + d.rect.1);
+    let (dx, dy, s) = part_shift(&p.drawn, &shown_part(p.shown.as_deref(), d), sx, sy, d.rect.2, d.rect.3);
+    if !fits((dx, dy, s)) {
+        return None;
+    }
+    // Where this part is on the drawn screen.
+    let (x, y) = (sx as f64 - f64::from(dx), sy as f64 - f64::from(dy));
+    let cx = x + d.rect.2 as f64 / 2.;
+    let (page, px, py, scale, _) = p.pages.iter().find(|q| cx >= q.1 && cx < q.1 + q.4).or_else(|| p.pages.first())?;
+    Some(Spot { page: page.clone(), rect: [(x - px) / scale, (y - py) / scale, d.rect.2 as f64 / scale, d.rect.3 as f64 / scale], shift: (dx, dy) })
+}
+
+/// A part filed under the draft's page at its place (within 2 screen pixels):
+/// its key and how far to move its frames (screen pixels) to sit on the screen.
+fn on_page(c: &crate::ai_cache::Cache, p: &Placed, d: &Draft, spot: &Spot, variant: &str) -> Option<(String, i32, i32)> {
+    let (_, px, py, scale, _) = p.pages.iter().find(|q| q.0 == spot.page)?;
+    let tol = 2. / scale;
+    let (key, r) = c
+        .page_parts(&spot.page, variant)
+        .into_iter()
+        .map(|(r, k)| (k, r))
+        .filter(|(_, r)| (0..4).all(|i| (r[i] - spot.rect[i]).abs() <= tol))
+        .min_by(|a, b| {
+            let e = |r: &[f64; 4]| (0..4).map(|i| (r[i] - spot.rect[i]).abs()).sum::<f64>();
+            e(&a.1).total_cmp(&e(&b.1))
+        })?;
+    // Drawn place of the saved part, then onto the screen by this screen's shift.
+    let ox = (px + r[0] * scale).round() as i32 + spot.shift.0 - (d.area.x as usize + d.rect.0) as i32;
+    let oy = (py + r[1] * scale).round() as i32 + spot.shift.1 - (d.area.y as usize + d.rect.1) as i32;
+    (ox.abs() <= 4 && oy.abs() <= 4).then_some((key, ox, oy))
+}
+
+/// Moves raw AI frames by (ox, oy) screen pixels of a rect `rw` x `rh` wide (bilinear, edges held).
+fn shift_raw(raw: &[u8], ox: i32, oy: i32, rw: usize, rh: usize) -> Option<Vec<u8>> {
+    if (ox, oy) == (0, 0) {
+        return Some(raw.to_vec());
+    }
+    let (w, h, frame_ms, frames) = decode(raw)?;
+    let (gx, gy) = (ox as f32 * w as f32 / rw.max(1) as f32, oy as f32 * h as f32 / rh.max(1) as f32);
+    let moved: Vec<Vec<u8>> = frames
+        .iter()
+        .map(|f| {
+            let mut out = vec![0u8; f.len()];
+            for y in 0..h {
+                let sy = (y as f32 - gy).clamp(0., (h - 1) as f32);
+                let (y0, ty) = (sy as usize, sy.fract());
+                let y1 = (y0 + 1).min(h - 1);
+                for x in 0..w {
+                    let sx = (x as f32 - gx).clamp(0., (w - 1) as f32);
+                    let (x0, tx) = (sx as usize, sx.fract());
+                    let x1 = (x0 + 1).min(w - 1);
+                    for c in 0..3 {
+                        let at = |xx: usize, yy: usize| f32::from(f[(yy * w + xx) * 3 + c]);
+                        let v = (at(x0, y0) * (1. - tx) + at(x1, y0) * tx) * (1. - ty) + (at(x0, y1) * (1. - tx) + at(x1, y1) * tx) * ty;
+                        out[(y * w + x) * 3 + c] = v.round() as u8;
+                    }
+                }
+            }
+            out
+        })
+        .collect();
+    Some(encode_raw(w, h, frame_ms, &moved))
+}
+/// Runs the tool on each draft (cached ones first-hand from the store) on a
+/// thread. Every draft goes on screen first as a preview; without `exe`
+/// (draft loop only) the drafts are the parts.
+/// `faces`: the drafts are face crops, made on the pack's face grid.
+/// `util`: the tool's GPU duty (0.75, or 0.5 for the quieter setting).
+/// `screen`: the page files on screen, to file and find parts by page.
+pub fn start(data: PathBuf, exe: Option<PathBuf>, drafts: mpsc::Receiver<Drafting>, util: f32, screen: Option<ScreenFiles>) -> Job {
+    launch(data, exe, util, screen, false, Box::new(move |_| Ok((drafts, None))))
+}
+
+/// Makes the AI parts of a screen not shown yet and saves them (filed by page):
+/// nothing goes on screen; the log and Finished come back.
+pub fn prebuild(data: PathBuf, exe: PathBuf, util: f32, job: Prebuild) -> Job {
+    let screen = ScreenFiles { check: None, capture: None, ..job.screen.clone() };
+    launch(data, Some(exe), util, Some(screen), true, Box::new(move |data| prebuild_drafts(job, data).map(|(rx, p)| (rx, Some(p)))))
+}
+
+type Drafts = Box<dyn FnOnce(PathBuf) -> Result<(mpsc::Receiver<Drafting>, Option<Placed>), String> + Send>;
+
+/// `hidden`: a prebuild (no previews or parts sent).
+fn launch(data: PathBuf, exe: Option<PathBuf>, util: f32, screen: Option<ScreenFiles>, hidden: bool, drafts: Drafts) -> Job {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let gpu_free = Arc::new(AtomicBool::new(false));
+    let (tx, events) = mpsc::channel();
+    let (stop, gpu) = (cancel.clone(), gpu_free.clone());
+    let want = Arc::new(AtomicBool::new(false));
+    let wanting = want.clone();
+    let (leases, lease_rx) = mpsc::channel::<crate::gpu::Lease>();
+    std::thread::spawn(move || {
+        let drafting = std::time::Instant::now();
+        let (drafts, given) = match drafts(data.clone()) {
+            Ok(d) => d,
+            Err(e) => {
+                let _ = tx.send(Event::Log(format!("AI作り置き: 下絵を作れません（{e}）")));
+                let _ = tx.send(Event::Finished);
+                return;
+            }
+        };
+        let Ok(Drafting::Count(total, faces, note)) = drafts.recv() else {
+            let _ = tx.send(Event::Finished);
+            return;
+        };
+        let variant = if faces { VARIANT_FACES } else { VARIANT };
+        let say = |s: String| {
+            let _ = tx.send(Event::Log(s));
+        };
+        if !note.is_empty() {
+            say(format!("AIループ: {note}"));
+        }
+        say(format!("AIループ: 動きパーツ {total} 個（下絵の準備 {:.2}秒）", drafting.elapsed().as_secs_f32()));
+        let _ = tx.send(Event::Planned(total));
+        // Parts go to the AI cache (files + index); the main database is only
+        // read for parts saved there before it.
+        let store = crate::store::Store::open(&data.join("ComiColorMate.sqlite3")).ok();
+        let cache = match crate::ai_cache::Cache::open(&data) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                say(format!("AIループ: 保存場所を開けません {e}"));
+                None
+            }
+        };
+        let save = |key: &str, raw: &[u8], d: &Draft, spot: Option<&Spot>| {
+            if let Some(c) = &cache {
+                let filed = c.put(key, variant, raw, &look(d)).and_then(|()| match spot {
+                    Some(s) => c.add_page_part(&s.page, variant, s.rect, key),
+                    None => Ok(()),
+                });
+                if let Err(e) = filed {
+                    say(format!("AIループ: 保存に失敗 {e}"));
+                }
+            }
+        };
+        // Shared by every copy of the app for the lock; the files per process.
+        let root = std::env::temp_dir().join("comicolormate-ai-loop");
+        let dir = root.join(std::process::id().to_string());
+        let stop_file = dir.join("stop");
+        let pack = anisora_pack(&data);
+        // Checkpoints of parts left unfinished, by draft key; old ones go.
+        if let Ok(rd) = std::fs::read_dir(root.join("anisora-ckpt")) {
+            for e in rd.flatten() {
+                if e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a > Duration::from_secs(3 * 86400)) {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+        let parts = drafts.iter().map_while(|m| match m {
+            Drafting::Part(d) => Some(d),
+            Drafting::Count(..) => None,
+        });
+        // All drafts at once (about a second) so that every part moves with
+        // its blink and mouth before the AI gets to it.
+        let mut waiting = Vec::new();
+        for (n, d) in parts.enumerate() {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            if d.eyes > 0 || d.mouths > 0 {
+                say(format!("AIループ: パーツ{n} まばたき（目{}個） 口{}個", d.eyes, d.mouths));
+            }
+            if !hidden {
+                let part = Part { cue: d.cue, area: d.area, rect: d.rect, frame_ms: FRAME_MS, frames: preview(&d, true), shown: std::time::Instant::now(), eyes: d.eye_rects.clone() };
+                if tx.send(if exe.is_some() { Event::Preview(part) } else { Event::Part(part) }).is_err() {
+                    return;
+                }
+            }
+            if exe.is_some() {
+                waiting.push(d);
+            }
+        }
+        say(format!("AIループ: 下絵 {}個 {:.2}秒", waiting.len(), drafting.elapsed().as_secs_f32()));
+        let (Some(exe), Some(pack)) = (exe, pack) else {
+            say("AIループ: 下絵のみ（AIなし）".to_string());
+            let _ = tx.send(Event::Finished);
+            return;
+        };
+        // Saved parts go on screen at once; the others go to the tool as one
+        // batch (CLIP, the encoder, the stack and the decoder load once for all).
+        let show = |n: usize, d: &Draft, raw: &[u8]| -> bool {
+            if hidden {
+                return true;
+            }
+            let Some((w, h, frame_ms, frames)) = decode(raw) else {
+                say(format!("AIループ: パーツ{n} の結果を読めません"));
+                return true;
+            };
+            let t = std::time::Instant::now();
+            let frames = finish(&frames, w, h, d, true);
+            say(format!("AIループ: パーツ{n} 仕上げ {:.2}秒 {}x{}→{}x{}", t.elapsed().as_secs_f32(), w, h, d.rect.2, d.rect.3));
+            tx.send(Event::Part(Part { cue: d.cue, area: d.area, rect: d.rect, frame_ms, frames, shown: std::time::Instant::now(), eyes: d.eye_rects.clone() })).is_ok()
+        };
+        // Where the screen's pages are (NeeView's page files drawn again): parts
+        // are filed by page and found by page, whatever the capture's pixels.
+        let placed = if given.is_some() { given } else { match (&screen, waiting.first()) {
+            (Some(sf), Some(first)) => match place(sf, first) {
+                Ok(p) => {
+                    say(format!("AIループ: ページ位置 {}ページ ずれ({},{}) 差{:.1} 画面{}x{} ページ{:?}", p.pages.len(), p.fit.0, p.fit.1, p.fit.2, sf.width, sf.height,
+                        p.pages.iter().map(|q| format!("{:.1},{:.1} 幅{:.1}", q.1, q.2, q.4)).collect::<Vec<_>>()));
+                    if let Some((cues, whole, faces)) = &sf.check {
+                        let t = std::time::Instant::now();
+                        let report = check_drafts(&p, cues, *whole, *faces, &data, &waiting);
+                        say(format!("AIループ: ②確認 {report} {:.2}秒", t.elapsed().as_secs_f32()));
+                    }
+                    Some(p)
+                }
+                Err(e) => {
+                    say(format!("AIループ: ページ位置なし（{e}）"));
+                    None
+                }
+            },
+            _ => None,
+        } };
+        let spots: Vec<Option<Spot>> = waiting.iter().map(|d| placed.as_ref().and_then(|p| page_spot(p, d))).collect();
+        let mut todo: Vec<(usize, Draft, String)> = Vec::new();
+        let mut hits: Vec<(usize, Draft, Vec<u8>)> = Vec::new();
+        for (n, d) in waiting.into_iter().enumerate() {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let key = key(&d);
+            let spot = spots[n].as_ref();
+            let exact = cache.as_ref().and_then(|c| c.read(&key, variant)).map(|raw| (key.clone(), raw, false, true));
+            // Filed under its page at its place (made off screen, or the capture changed).
+            let by_page = || {
+                let (c, p, s) = (cache.as_ref()?, placed.as_ref()?, spot?);
+                let (from, ox, oy) = on_page(c, p, &d, s, variant)?;
+                let raw = shift_raw(&c.read(&from, variant)?, ox, oy, d.rect.2, d.rect.3)?;
+                say(format!("AIループ: パーツ{n} 同じページの保存 ずれ({ox},{oy})"));
+                Some((from, raw, false, true))
+            };
+            let in_cache = || cache.as_ref().and_then(|c| cached(&c.index, &d, &key, variant).and_then(|(from, _, near)| c.read(&from, variant).map(|raw| (from, raw, near, true))));
+            let found = exact.or_else(by_page).or_else(in_cache).or_else(|| store.as_ref().and_then(|s| cached(s, &d, &key, variant)).map(|(from, raw, near)| (from, raw, near, false)));
+            match found {
+                Some((from, raw, near, moved)) => {
+                    say(format!("AIループ: パーツ{n} 保存データから{} {from}", if near { "（ほぼ同じ下絵）" } else { "" }));
+                    // Under this draft's own key too (with its look), so the next return finds
+                    // it at once; parts from the main database move to the AI cache.
+                    if from != key || !moved {
+                        save(&key, &raw, &d, spot);
+                    }
+                    hits.push((n, d, raw));
+                }
+                None => {
+                    say(format!("AIループ: パーツ{n} 保存なし {key} rect={:?}{}", d.rect, if spot.is_some() { " ページ位置あり" } else { "" }));
+                    todo.push((n, d, key));
+                }
+            }
+        }
+        // Saved parts: read and finished side by side, then shown.
+        if !hidden && !hits.is_empty() {
+            let t = std::time::Instant::now();
+            let ready: Vec<_> = std::thread::scope(|sc| {
+                let jobs: Vec<_> = hits
+                    .iter()
+                    .map(|(_, d, raw)| sc.spawn(move || decode(raw).map(|(w, h, frame_ms, frames)| (w, h, frame_ms, finish(&frames, w, h, d, true)))))
+                    .collect();
+                jobs.into_iter().map(|j| j.join().ok().flatten()).collect()
+            });
+            say(format!("AIループ: 保存パーツ{}個 仕上げ {:.2}秒（並列）", hits.len(), t.elapsed().as_secs_f32()));
+            for ((n, d, _), r) in hits.iter().zip(ready) {
+                let Some((_, _, frame_ms, frames)) = r else {
+                    say(format!("AIループ: パーツ{n} の結果を読めません"));
+                    continue;
+                };
+                if tx.send(Event::Part(Part { cue: d.cue, area: d.area, rect: d.rect, frame_ms, frames, shown: std::time::Instant::now(), eyes: d.eye_rects.clone() })).is_err() {
+                    return;
+                }
+            }
+        }
+        // The tool stays up for the batch, holding the turn; it goes when the
+        // app's own GPU work wants the GPU (the rest again from the checkpoints).
+        // Dropped in order: the tool, the turn, then the GPU back to the app.
+        let mut server: Option<(Server, std::fs::File, crate::gpu::Lease)> = None;
+        while !todo.is_empty() {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            if server.is_some() && !gpu.load(Ordering::Relaxed) {
+                server = None;
+            }
+            if server.is_none() {
+                let Some((turn, lease, waited)) = wait_turn(&root, &gpu, &stop, &wanting, &lease_rx) else {
+                    return;
+                };
+                if waited > 1. {
+                    say(format!("AIループ: GPUの空き待ち {waited:.1}秒"));
+                }
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = std::fs::remove_file(&stop_file);
+                match Server::spawn(&exe, &pack, &stop_file, faces, util) {
+                    Ok(s) => server = Some((s, turn, lease)),
+                    Err(e) => {
+                        say(format!("AIループ: ツールを起動できません {e}"));
+                        break;
+                    }
+                }
+            }
+            let started = std::time::Instant::now();
+            let count = todo.len();
+            let mut handled = Vec::new();
+            let mut gone = false;
+            let r = run_batch(&mut server.as_mut().unwrap().0, &dir, &todo, &stop, &gpu, &stop_file, &mut |j, res| {
+                let (n, d, key) = &todo[j];
+                handled.push(j);
+                match res {
+                    Ok(raw) => {
+                        say(format!("AIループ: パーツ{n} 作成 {:.1}秒（{count}個まとめて） rect={:?}", started.elapsed().as_secs_f32(), d.rect));
+                        save(key, &raw, d, spots[*n].as_ref());
+                        gone = !show(*n, d, &raw);
+                        !gone
+                    }
+                    Err(e) => {
+                        say(format!("AIループ: パーツ{n} 失敗 {e}"));
+                        true
+                    }
+                }
+            });
+            if gone {
+                return;
+            }
+            handled.sort_unstable();
+            handled.dedup();
+            for j in handled.into_iter().rev() {
+                todo.remove(j);
+            }
+            match r {
+                Ok(()) if todo.is_empty() => {}
+                Ok(()) => {
+                    say(format!("AIループ: 残り{}個 ツールから結果が来ません", todo.len()));
+                    break;
+                }
+                Err(e) => {
+                    server = None;
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if e == YIELDED {
+                        say(format!("AIループ: {YIELDED}（残り{}個を途中から再開します）", todo.len()));
+                        continue;
+                    }
+                    say(format!("AIループ: 残り{}個 失敗 {e}", todo.len()));
+                    if gpu_fatal(&e) {
+                        // Going on hung the GPU again for every part (3 TDRs, NOTES 2026-12-18 15:23).
+                        say("AIループ: GPUエラーのため、このページの残りのパーツは作りません".to_string());
+                    }
+                    break;
+                }
+            }
+        }
+        drop(server);
+        let _ = tx.send(Event::Finished);
+    });
+    Job { cancel, gpu_free, want, leases, events }
+}
+
+/// The tool running resident (--serve) for a page's parts: one job line per
+/// part, "JOB ok" / "JOB error ..." back. Dropping it closes its input (it
+/// ends by itself), or kills it after 3 s.
+struct Server {
+    child: std::process::Child,
+    stdin: Option<std::process::ChildStdin>,
+    lines: mpsc::Receiver<String>,
+}
+
+impl Server {
+    fn spawn(exe: &Path, pack: &Path, stop_file: &Path, faces: bool, util: f32) -> Result<Self, String> {
+        use std::io::BufRead;
+        use std::os::windows::process::CommandExt;
+        use std::process::Stdio;
+        let mut child = std::process::Command::new(exe)
+            // AniSora at 75 % GPU duty (a PC reset at ~90 %, NOTES 2026-12-18);
+            // it stops between GPU calls once the stop file is there.
+            .args(["--serve", "--no-wait", "--raw", "--whole", "--engine", "anisora", "--util"])
+            .arg(format!("{:.2}", util.clamp(0.2, 0.75)))
+            .arg("--pack")
+            .arg(pack)
+            .arg("--stop-file")
+            .arg(stop_file)
+            .args(if faces { &["--face"][..] } else { &[] })
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().ok_or("no tool output")?;
+        let (tx, lines) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(Self { child, stdin, lines })
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        drop(self.stdin.take());
+        let started = std::time::Instant::now();
+        while started.elapsed() < Duration::from_secs(3) {
+            if let Ok(Some(_)) = self.child.try_wait() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Sends the parts to the tool as one batch and hands each over as the tool
+/// reports it: `part(index in todo, raw frames or its error)`; false stops.
+#[allow(clippy::too_many_arguments)]
+fn run_batch(server: &mut Server, dir: &Path, todo: &[(usize, Draft, String)], stop: &AtomicBool, gpu_free: &AtomicBool, stop_file: &Path, part: &mut dyn FnMut(usize, Result<Vec<u8>, String>) -> bool) -> Result<(), String> {
+    use std::io::Write;
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let mut batch = format!("BATCH\t{}\n", todo.len());
+    let mut outs = Vec::new();
+    for (n, d, key) in todo {
+        // Page-sized drafts shrunk first: the tool reads all of the GIF into memory.
+        let (w, h) = (d.rect.2, d.rect.3);
+        let s = (TOOL_MAX as f32 / w.max(h) as f32).min(1.);
+        let (tw, th) = (((w as f32 * s).round() as usize).max(32), ((h as f32 * s).round() as usize).max(32));
+        let small = |img: &[u8]| if (tw, th) == (w, h) { img.to_vec() } else { shrink(img, w, h, tw, th) };
+        let clip = crate::gif_record::Clip { width: tw, height: th, frames: d.frames.iter().map(|f| small(f)).collect() };
+        let gif = dir.join(format!("part{n}.gif"));
+        std::fs::write(&gif, crate::gif_record::encode(&clip)?).map_err(|e| e.to_string())?;
+        let png = dir.join(format!("part{n}.png"));
+        image::RgbImage::from_raw(tw as u32, th as u32, small(&d.clean))
+            .ok_or("clean image size")?
+            .save(&png)
+            .map_err(|e| e.to_string())?;
+        let base = dir.join(format!("part{n}-ai"));
+        let out = base.with_extension("rgb");
+        let _ = std::fs::remove_file(&out);
+        // The denoise state after each step, by draft: a part stopped for the GPU goes on from there.
+        let ckpt = dir.parent().unwrap_or(dir).join("anisora-ckpt").join(format!("{}.ckpt", key.rsplit('/').next().unwrap_or(key)));
+        batch += &format!("{}\t{}\t{}\t{}\n", gif.display(), png.display(), base.display(), ckpt.display());
+        outs.push(out);
+    }
+    let stdin = server.stdin.as_mut().ok_or("tool input closed")?;
+    stdin.write_all(batch.as_bytes()).and_then(|_| stdin.flush()).map_err(|e| format!("ツールに渡せません: {e}"))?;
+    // A part takes over a minute; a stuck tool must not hold the GPU (and the prefetch) for good.
+    let started = std::time::Instant::now();
+    let limit = ANISORA_TIMEOUT * todo.len().max(1) as u32;
+    // When the page changed or the app wants the GPU: the stop file, then up to 10 s for the tool to stop.
+    let mut asked: Option<std::time::Instant> = None;
+    let why = || if stop.load(Ordering::Relaxed) { "ページが変わったので中止".to_string() } else { YIELDED.to_string() };
+    loop {
+        if asked.is_none() && (stop.load(Ordering::Relaxed) || !gpu_free.load(Ordering::Relaxed)) {
+            let _ = std::fs::write(stop_file, b"");
+            asked = Some(std::time::Instant::now());
+        }
+        if asked.is_some_and(|t| t.elapsed() > Duration::from_secs(10)) {
+            return Err(why());
+        }
+        if started.elapsed() > limit {
+            return Err(format!("{}秒たっても終わらないので中止", limit.as_secs()));
+        }
+        match server.lines.recv_timeout(Duration::from_millis(100)) {
+            // "PART i ok" / "PART i error ..."
+            Ok(line) if line.starts_with("PART ") => {
+                let mut f = line[5..].splitn(3, ' ');
+                let Some(j) = f.next().and_then(|v| v.parse::<usize>().ok()).filter(|&j| j < todo.len()) else { continue };
+                let res = if f.next() == Some("ok") {
+                    std::fs::read(&outs[j]).map_err(|e| format!("{}: {e}", outs[j].display()))
+                } else {
+                    Err(f.next().unwrap_or("").to_string())
+                };
+                if !part(j, res) {
+                    return Err("中止".into());
+                }
+            }
+            Ok(line) if line.starts_with("JOB ok") => return Ok(()),
+            Ok(line) if line.starts_with("JOB error") => return Err(if asked.is_some() { why() } else { line }),
+            Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+            // 90: free RAM, 91: VRAM guard (see ai-loop/README.md).
+            Err(mpsc::RecvTimeoutError::Disconnected) if asked.is_some() => return Err(why()),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(format!("ツールが終了しました（終了コード {:?}）", server.child.wait().ok().and_then(|s| s.code()))),
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A drawn screen with texture, and the same screen shown `dx` px to the right.
+    fn screens(dx: i64) -> (crate::window::Frame, crate::window::Frame) {
+        let (w, h) = (200u32, 120u32);
+        let px = |x: i64, y: i64| -> u8 { (((x * 37) ^ (y * 91)) % 251 + (x / 7 + y / 5) % 3 * 2) as u8 };
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        for y in 0..h as i64 {
+            for x in 0..w as i64 {
+                a.extend_from_slice(&[px(x, y); 3]);
+                b.extend_from_slice(&[px(x - dx, y); 3]);
+            }
+        }
+        (crate::window::Frame { width: w, height: h, rgb: a }, crate::window::Frame { width: w, height: h, rgb: b })
+    }
+
+    fn draft_at(shown: &crate::window::Frame, r: (usize, usize, usize, usize)) -> Draft {
+        let mut clean = Vec::new();
+        for y in r.1..r.1 + r.3 {
+            clean.extend_from_slice(&shown.rgb[(y * shown.width as usize + r.0) * 3..(y * shown.width as usize + r.0 + r.2) * 3]);
+        }
+        Draft { cue: 0, area: Area { x: 0, y: 0, w: shown.width, h: shown.height }, rect: r, clean, frames: Vec::new(), eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: false }
+    }
+
+    #[test]
+    fn a_page_shown_a_pixel_off_is_measured_and_its_saved_part_found_and_moved() {
+        let (drawn, shown) = screens(1);
+        let d = draft_at(&shown, (40, 30, 64, 48));
+        let (dx, dy, s) = part_shift(&drawn, &d.clean, 40, 30, 64, 48);
+        assert_eq!((dx, dy), (1, 0));
+        assert!(s < 1., "difference {s}");
+        let placed = Placed { drawn: drawn.clone(), pages: vec![("page/x".into(), 10., 0., 0.5, 180.)], fit: (0, 0, 0.), shown: None };
+        let spot = page_spot(&placed, &d).unwrap();
+        assert_eq!(spot.shift, (1, 0));
+        // Drawn place 39 -> (39 - 10) / 0.5 = 58 page pixels.
+        assert_eq!(spot.rect, [58., 60., 128., 96.]);
+        let dir = std::env::temp_dir().join(format!("ccm-ai-page-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let c = crate::ai_cache::Cache::open(&dir).unwrap();
+        // A part made off screen from the drawn screen at x 40 (page x 60).
+        c.add_page_part("page/x", "v", [60., 60., 128., 96.], "ai-loop/64x48-made-off-screen").unwrap();
+        let (key, ox, oy) = on_page(&c, &placed, &d, &spot, "v").unwrap();
+        assert_eq!((key.as_str(), ox, oy), ("ai-loop/64x48-made-off-screen", 1, 0));
+        assert!(on_page(&c, &placed, &d, &spot, "other").is_none());
+        drop(c);
+        let _ = std::fs::remove_dir_all(&dir);
+        // Moved one pixel to the right at the same size.
+        let f: Vec<u8> = (0..8 * 4 * 3).map(|i| ((i / 3) % 8 * 30) as u8).collect();
+        let moved = shift_raw(&encode_raw(8, 4, 100, &[f]), 1, 0, 8, 4).unwrap();
+        let (_, _, _, m) = decode(&moved).unwrap();
+        assert_eq!(&m[0][..12], &[0, 0, 0, 0, 0, 0, 30, 30, 30, 60, 60, 60]);
+    }
+
+    #[test]
+    fn overlapping_face_squares_become_one_and_apart_ones_stay() {
+        // The two crops of the page in the log (gen=28): 58 % of the smaller one shared.
+        let m = merge_faces(vec![(173, 166, 1030, 1030), (94, 0, 528, 528)], 2545, 1681);
+        assert_eq!(m, vec![(50, 0, 1196, 1196)]);
+        // Touching or barely overlapping faces stay two parts.
+        let apart = vec![(248, 69, 144, 144), (512, 137, 342, 342)];
+        assert_eq!(merge_faces(apart.clone(), 1000, 600), apart);
+        let slight = vec![(0, 0, 100, 100), (90, 0, 100, 100)];
+        assert_eq!(merge_faces(slight.clone(), 400, 400), slight);
+        // Clipped to the page.
+        assert_eq!(merge_faces(vec![(0, 0, 300, 300), (100, 100, 300, 300)], 350, 600), vec![(0, 25, 350, 350)]);
+    }
+
+    #[test]
+    fn a_draft_a_few_pixels_off_finds_the_saved_ai_part() {
+        let dir = std::env::temp_dir().join(format!("ccm-ai-near-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let s = crate::store::Store::open(&dir.join("t.sqlite3")).unwrap();
+        let (rw, rh) = (64, 48);
+        let img: Vec<u8> = (0..rw * rh * 3).map(|i| (i * 7 % 251) as u8).collect();
+        let d = Draft { cue: 0, area: Area { x: 0, y: 0, w: 64, h: 48 }, rect: (0, 0, rw, rh), clean: img.clone(), frames: vec![img.clone(); FRAMES], eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: false };
+        let k = key(&d);
+        assert!(k.starts_with("ai-loop/64x48-"));
+        s.put_motion(&k, "v", b"raw").unwrap();
+        s.put_sign(AI_BOOK, &k, &look(&d)).unwrap();
+        // The reader's resampling: every red value two levels off.
+        let mut off = img.clone();
+        for p in off.iter_mut().step_by(3) {
+            *p = p.saturating_add(2);
+        }
+        let e = Draft { clean: off.clone(), frames: vec![off; FRAMES], ..d };
+        assert_ne!(key(&e), k);
+        assert_eq!(cached(&s, &e, &key(&e), "v"), Some((k.clone(), b"raw".to_vec(), true)));
+        // Another variant (another engine or mode) is not taken.
+        assert!(cached(&s, &e, &key(&e), "w").is_none());
+        // A part saved under the old key ("ai-loop/hash") still counts.
+        s.put_motion(&legacy_key(&e), "w", b"old").unwrap();
+        assert_eq!(cached(&s, &e, &key(&e), "w"), Some((legacy_key(&e), b"old".to_vec(), false)));
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rects_take_the_tool_aspect_and_stay_inside_the_patch() {
+        for (b, pw, ph) in [((10, 10, 100, 100), 400, 400), ((0, 0, 60, 200), 300, 500), ((250, 20, 140, 60), 400, 120), ((5, 5, 390, 390), 400, 400)] {
+            let (x, y, w, h) = fit_rect(b, pw, ph).unwrap();
+            assert!(x + w <= pw && y + h <= ph, "{b:?}");
+            let (sw, sh) = shape_for(w, h);
+            let err = (w as f32 / h as f32 - sw as f32 / sh as f32).abs();
+            assert!(err < 0.03, "{b:?} -> {w}x{h}");
+        }
+        assert!(fit_rect((0, 0, 8, 8), 400, 400).is_none());
+    }
+
+    #[test]
+    fn raw_output_round_trips() {
+        let mut raw = MAGIC.to_vec();
+        for v in [2u32, 1, 2, 83] {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        raw.extend_from_slice(&[10, 20, 30, 40, 50, 60, 1, 2, 3, 4, 5, 6]);
+        let (w, h, ms, frames) = decode(&raw).unwrap();
+        assert_eq!((w, h, ms, frames.len()), (2, 1, 83, 2));
+        assert!(decode(&raw[..raw.len() - 1]).is_none());
+    }
+
+    #[test]
+    fn finish_keeps_the_draft_where_the_ai_followed_it() {
+        // A sharp 8x8 checker drafted at full size; the AI returns its 2x2 average.
+        let (rw, rh) = (8, 8);
+        let clean: Vec<u8> = (0..rw * rh).flat_map(|i| if (i % rw + i / rw) % 2 == 0 { [200, 40, 40] } else { [40, 200, 40] }).collect();
+        let d = Draft { cue: 0, area: Area { x: 0, y: 0, w: 8, h: 8 }, rect: (0, 0, rw, rh), clean: clean.clone(), frames: vec![clean.clone(); FRAMES], eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: false };
+        let ai = vec![shrink(&clean, rw, rh, 2, 2); 37];
+        let out = finish(&ai, 2, 2, &d, false);
+        assert_eq!(out.len(), 37);
+        for (i, p) in out[10].chunks_exact(4).enumerate() {
+            assert!((0..3).all(|c| (i32::from(p[2 - c]) - i32::from(clean[i * 3 + c])).abs() <= 2), "pixel {i}");
+        }
+        // Gray drafts give gray output.
+        let g: Vec<u8> = clean.chunks_exact(3).flat_map(|p| [p[1]; 3]).collect();
+        let d = Draft { clean: g.clone(), frames: vec![g; FRAMES], ..d };
+        let out = finish(&[vec![90, 120, 60, 90, 120, 60, 90, 120, 60, 90, 120, 60]], 2, 2, &d, false);
+        assert!(out[0].chunks_exact(4).all(|p| p[0] == p[1] && p[1] == p[2]));
+        // Every output frame of the tool reads drafted frames; 24 / 12 s sits on
+        // a slot boundary and takes the earlier slot, as the tool does.
+        assert!((0..37).all(|o| { let (a, b, _) = draft_sources(o, 37); a < FRAMES && b < FRAMES }));
+        assert_eq!((clip_frame(0), clip_frame(23), clip_frame(24), clip_frame(25)), (0, 23, 24, 26));
+        assert_eq!(draft_sources(0, 37), (38, 0, 0.2));
+        // Faces only: a square 1.6x the face around its centre, kept inside the patch; tiny faces skipped.
+        assert_eq!(face_rect((100, 100, 50, 40), 400, 400), Some((85, 80, 80, 80)));
+        assert_eq!(face_rect((0, 0, 50, 50), 400, 400), Some((0, 0, 80, 80)));
+        assert_eq!(face_rect((380, 380, 20, 20), 400, 400), None);
+        assert_eq!(face_rect((350, 350, 50, 50), 400, 400), Some((320, 320, 80, 80)));
+        // AniSora: same counts map one to one; 28 AI frames spread over 44 drafts.
+        assert!((0..FRAMES).all(|o| direct_frame(o, FRAMES, FRAMES) == o));
+        assert_eq!((direct_frame(0, 28, FRAMES), direct_frame(14, 28, FRAMES), direct_frame(27, 28, FRAMES)), (0, 22, 42));
+    }
+
+    #[test]
+    fn a_whole_cg_keeps_its_lines_where_the_ai_only_changed_the_light() {
+        // The AI returns the checker's average 30 levels lighter: its tone is set back
+        // to the draft's first (match_tone), so a part and a whole CG both keep it.
+        let (rw, rh) = (8, 8);
+        let clean: Vec<u8> = (0..rw * rh).flat_map(|i| if (i % rw + i / rw) % 2 == 0 { [200, 40, 40] } else { [40, 200, 40] }).collect();
+        let part = Draft { cue: 0, area: Area { x: 0, y: 0, w: 8, h: 8 }, rect: (0, 0, rw, rh), clean: clean.clone(), frames: vec![clean.clone(); FRAMES], eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: false };
+        let ai: Vec<u8> = shrink(&clean, rw, rh, 2, 2).iter().map(|&v| v + 30).collect();
+        let contrast = |d: &Draft| {
+            let out = finish(&[ai.clone()], 2, 2, d, false);
+            // red channel (BGRA index 2) of two neighbours in the middle
+            (i32::from(out[0][(3 * rw + 3) * 4 + 2]) - i32::from(out[0][(3 * rw + 4) * 4 + 2])).abs()
+        };
+        assert!(contrast(&part) > 96, "part {}", contrast(&part));
+        assert!(contrast(&Draft { whole: true, ..part }) > 96);
+    }
+
+    #[test]
+    fn ai_frames_take_the_drafts_tone() {
+        // A paler, lighter AI frame (spread x0.75, +40) comes back to the draft's levels.
+        let target: Vec<u8> = (0..300).map(|i| [20u8, 120, 220][(i / 3) % 3]).collect();
+        let pale: Vec<u8> = target.iter().map(|&v| ((f32::from(v) - 120.) * 0.75 + 160.) as u8).collect();
+        let back = match_tone(&pale, &target);
+        assert!(back.iter().zip(&target).all(|(&a, &b)| (i32::from(a) - i32::from(b)).abs() <= 2));
+        // A flat target keeps the AI's own spread (gain within 0.6-1.6).
+        let flat = vec![100u8; 300];
+        let out = match_tone(&target, &flat);
+        let spread = out.iter().max().unwrap() - out.iter().min().unwrap();
+        assert!(spread >= 100, "spread {spread}");
+    }
+
+    /// The face-part finder on the saved test pictures (whole, as found):
+    /// writes each with its eyes shut and mouth open to
+    /// %TEMP%\opencode\af\shut-N.png. Run by hand.
+    #[test]
+    #[ignore]
+    fn shuts_eyes_and_opens_mouths_on_saved_pictures() {
+        let temp = std::path::PathBuf::from(std::env::var("TEMP").unwrap()).join(r"opencode\af");
+        let model = crate::animeface::AnimeFace::load(std::path::Path::new(r"M:\_work\__ComiColorMate\temp\animeface-2009\animeface-2009.bin")).unwrap();
+        for n in 0..8 {
+            let Ok(ppm) = std::fs::read(temp.join(format!("{n}-full.ppm"))) else { continue };
+            let text = String::from_utf8_lossy(&ppm[..32]).to_string();
+            let f: Vec<&str> = text.split_whitespace().take(4).collect();
+            let (pw, ph): (usize, usize) = (f[1].parse().unwrap(), f[2].parse().unwrap());
+            let bgra: Vec<u8> = ppm[ppm.len() - pw * ph * 3..].chunks_exact(3).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
+            // The finder's own face windows stand in for the app's boxes.
+            let boxes: Vec<_> = model.detect(&bgra, pw, ph).iter().map(|f| (f.face.x.max(0) as usize, f.face.y.max(0) as usize, f.face.w as usize, f.face.h as usize)).map(|(x, y, w, h)| (x, y, w.min(pw - x), h.min(ph - y))).collect();
+            let (eyes, mouths, notes) = face_parts_in(&model, &bgra, pw, ph, &boxes);
+            eprintln!("{n}: {} boxes, {} eyes, {} mouths", boxes.len(), eyes.len(), mouths.len());
+            for (_, note) in &notes {
+                eprintln!("   {note}");
+            }
+            let shut = open_mouth(&close_eyes(&bgra, pw, &eyes, 1.), pw, &mouths, 1.);
+            let out: Vec<u8> = shut.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect();
+            image::RgbImage::from_raw(pw as u32, ph as u32, out).unwrap().save(temp.join(format!("shut-{n}.png"))).unwrap();
+        }
+    }
+    /// `finish` on the saved run of a whole CG (draft GIF frames at 12.5 fps,
+    /// the AI's raw output) with and without the detail test, frames to
+    /// %TEMP%\opencode\ghost\{old,new}-K.png. Run by hand.
+    #[test]
+    #[ignore]
+    fn finish_on_a_saved_run() {
+        let dir = std::path::PathBuf::from(std::env::var("TEMP").unwrap()).join(std::env::var("GHOST_DIR").unwrap_or(r"opencode\ghost".into()));
+        let rgb = |p: std::path::PathBuf| image::open(p).unwrap().to_rgb8();
+        let clean = rgb(dir.join("part0.png"));
+        let (rw, rh) = (clean.width() as usize, clean.height() as usize);
+        let frames: Vec<Vec<u8>> = (1..=FRAMES).map(|k| rgb(dir.join(format!("d{k:03}.png"))).into_raw()).collect();
+        let (w, h, _, ai) = decode(&std::fs::read(dir.join("part0-ai.rgb")).unwrap()).unwrap();
+        let d = Draft { cue: 0, area: Area { x: 0, y: 0, w: rw as u32, h: rh as u32 }, rect: (0, 0, rw, rh), clean: clean.into_raw(), frames, eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: true };
+        for (name, detail) in [("old", false), ("new", true)] {
+            let t = std::time::Instant::now();
+            let out = finish_with(&ai, w, h, &d, detail, false);
+            eprintln!("{name}: {} frames in {} ms", out.len(), t.elapsed().as_millis());
+            for k in [0usize, 8, 16, 24] {
+                let px: Vec<u8> = out[k].chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect();
+                image::RgbImage::from_raw(rw as u32, rh as u32, px).unwrap().save(dir.join(format!("{name}-{k}.png"))).unwrap();
+            }
+        }
+    }
+
+    /// The blink calls recorded in the app (blink.log + PNGs, as drawn on
+    /// the left) judged again with the current code; prints each note and
+    /// writes as drawn | shut to %TEMP%\opencode\blinkre\NNN.png. Run by
+    /// hand with BLINK_DIR set to the record folder.
+    #[test]
+    #[ignore]
+    fn rejudges_recorded_blinks() {
+        let Ok(dir) = std::env::var("BLINK_DIR") else { return };
+        let dir = std::path::PathBuf::from(dir);
+        let out = std::path::PathBuf::from(std::env::var("TEMP").unwrap()).join(r"opencode\blinkre");
+        std::fs::create_dir_all(&out).unwrap();
+        let model = crate::animeface::AnimeFace::load(std::path::Path::new(r"M:\_work\ComiColorMate\motion-lite\animeface-2009.bin")).unwrap();
+        for line in std::fs::read_to_string(dir.join("blink.log")).unwrap().lines() {
+            let Some((name, rest)) = line.split_once(" box (") else { continue };
+            let nums: Vec<usize> = rest.split(')').next().unwrap().split(", ").map(|v| v.parse().unwrap()).collect();
+            let (bx, by, bw, bh) = (nums[0], nums[1], nums[2], nums[3]);
+            let Ok(img) = image::open(dir.join(name)) else { continue };
+            let rgb = img.to_rgb8();
+            let (cw, ch) = (rgb.width() as usize / 2, rgb.height() as usize);
+            // The crop set in a canvas twice its size (edge pixels carried out):
+            // the finder misses faces that fill the whole picture.
+            let (px, py) = (cw / 2, ch / 2);
+            let (cw2, ch2) = (cw * 2, ch * 2);
+            let bgra: Vec<u8> = (0..ch2)
+                .flat_map(|y| (0..cw2).map(move |x| (x, y)))
+                .flat_map(|(x, y)| {
+                    let (sx, sy) = ((x as isize - px as isize).clamp(0, cw as isize - 1), (y as isize - py as isize).clamp(0, ch as isize - 1));
+                    let p = rgb.get_pixel(sx as u32, sy as u32);
+                    [p[2], p[1], p[0], 255]
+                })
+                .collect();
+            let (x0, y0) = (bx.saturating_sub(bw / 5), by.saturating_sub(bh / 5));
+            let b = (bx - x0 + px, by - y0 + py, bw.min(cw - (bx - x0)), bh.min(ch - (by - y0)));
+            let (cw, ch) = (cw2, ch2);
+            let (eyes, _, notes) = face_parts_in(&model, &bgra, cw, ch, &[b]);
+            eprintln!("RE {name}: {}", notes.iter().map(|n| n.1.clone()).collect::<Vec<_>>().join(" | "));
+            let shut = close_eyes(&bgra, cw, &eyes, 1.);
+            let mut pair = Vec::with_capacity(cw * 2 * ch * 3);
+            for y in 0..ch {
+                for src in [&bgra, &shut] {
+                    for p in src[y * cw * 4..(y + 1) * cw * 4].chunks_exact(4) {
+                        pair.extend_from_slice(&[p[2], p[1], p[0]]);
+                    }
+                }
+            }
+            image::RgbImage::from_raw((cw * 2) as u32, ch as u32, pair).unwrap().save(out.join(name)).unwrap();
+        }
+    }
+
+    #[test]
+    fn preview_holds_one_loop_of_the_draft_in_bgra() {
+        let frames: Vec<Vec<u8>> = (0..FRAMES as u8).map(|k| vec![k, 1, 2]).collect();
+        let d = Draft { cue: 0, area: crate::layout::Area { x: 0, y: 0, w: 1, h: 1 }, rect: (0, 0, 1, 1), clean: vec![0, 1, 2], frames, eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: false };
+        let p = preview(&d, false);
+        assert_eq!(p.len(), TOOL_CLIP - TOOL_XFADE);
+        assert_eq!(p[0], vec![2, 1, 0, 255]);
+        // The last frame is the draft frame just before one loop period.
+        let last = p.last().unwrap()[2] as f64;
+        assert!(last < LOOP_MS / f64::from(FRAME_MS) && last >= LOOP_MS / f64::from(FRAME_MS) - 1.5, "{last}");
+    }
+
+    #[test]
+    fn draft_only_setting_round_trips() {
+        let p = crate::settings::MotionProfile { ai_loop: true, ai_draft_only: true, ..Default::default() };
+        let back = crate::settings::MotionProfile::decode(&p.encode()).unwrap();
+        assert!(back.ai_loop && back.ai_draft_only);
+        // Settings saved before the choice existed: the AI loop as it was.
+        let old = crate::settings::MotionProfile::decode(&p.encode().replace(";ad=1", "")).unwrap();
+        assert!(old.ai_loop && !old.ai_draft_only);
+    }
+
+    #[test]
+    fn shuts_the_eyes_and_reads_front_faces_only() {        // A white 100x100 face with two dark 16x12 ellipses at y 50 and a dark fringe on top.
+        let (w, h) = (100, 100);
+        let mut img = vec![255u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let eye = |cx: f32| ((x as f32 - cx) / 8.).powi(2) + ((y as f32 - 50.) / 6.).powi(2) <= 1.;
+                if eye(30.) || eye(70.) || y < 20 {
+                    img[(y * w + x) * 4..(y * w + x) * 4 + 3].copy_from_slice(&[20, 20, 20]);
+                }
+            }
+        }
+        let (skin, lash) = ([255, 255, 255, 255], [20, 20, 20, 255]);
+        let eyes = [Eye::turned(30., 50., 10., 8., 0., w, h, skin, lash), Eye::turned(70., 50., 10., 8., 0., w, h, skin, lash)];
+        let shut = close_eyes(&img, w, &eyes, 1.);
+        // The top of each eye is skin now; open (0) changes nothing.
+        assert!(shut[(46 * w + 30) * 4] > 200 && shut[(46 * w + 70) * 4] > 200);
+        assert_eq!(close_eyes(&img, w, &eyes, 0.)[(46 * w + 30) * 4], 20);
+        assert!((0..FRAMES).filter(|&k| blink_amount(k) > 0.).all(|k| (8..37).contains(&k)));
+        // A found face counts only in the app's face box, eyes side by side.
+        use crate::animeface::{Face, Rect};
+        let r = |x, y, w, h| Rect { x, y, w, h };
+        let face = Face { likelihood: 0.9, face: r(0, 0, 100, 100), eyes: [r(20, 40, 20, 16), r(60, 40, 20, 16)], mouth: r(40, 70, 20, 10), ..Face::default() };
+        assert!(belongs(&face, (0, 0, 100, 100)));
+        assert!(!belongs(&face, (200, 0, 100, 100)));
+        assert!(!belongs(&Face { eyes: [face.eyes[1], face.eyes[0]], ..face }, (0, 0, 100, 100)));
+        assert!(!belongs(&Face { mouth: r(40, 20, 20, 10), ..face }, (0, 0, 100, 100)));
+    }
+
+    #[test]
+    fn opens_the_mouth_down_and_is_still_at_the_seam() {
+        // White, with a dark lower lip line at y 30 under a 20 x 12 mouth box at (40, 20).
+        let (w, h) = (100, 60);
+        let mut img = vec![255u8; w * h * 4];
+        for x in 42..58 {
+            img[(30 * w + x) * 4..(30 * w + x) * 4 + 3].copy_from_slice(&[20, 20, 20]);
+        }
+        let mouths = [Mouth { x: 40, y: 20, w: 20, h: 12 }];
+        let open = open_mouth(&img, w, &mouths, 1.);
+        // The line moved down at the middle: its old row is lighter, the next darker.
+        let below = (31..35).map(|y| open[(y * w + 50) * 4]).min().unwrap();
+        assert!(open[(30 * w + 50) * 4] > 100 && below < 150, "{} {below}", open[(30 * w + 50) * 4]);
+        assert_eq!(open_mouth(&img, w, &mouths, 0.), img);
+        assert_eq!((mouth_amount(0), mouth_amount(FRAMES - 1)), (0., 0.));
+        assert!((0..FRAMES).any(|k| mouth_amount(k) > 0.9));
+    }
+}

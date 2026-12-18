@@ -1,11 +1,17 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(windows)]
+mod ai_cache;
+mod ai_loop;
+mod ai_window;
+mod animeface;
+#[cfg(windows)]
 mod app;
 #[cfg(windows)]
 mod browser;
 #[cfg(any(windows, test))]
 mod cover;
+mod effects;
 mod engine;
 #[cfg(any(windows, test))]
 mod frame_pool;
@@ -33,6 +39,7 @@ mod par;
 #[cfg(any(windows, test))]
 mod palette;
 mod prefetch;
+mod prebuild_batch;
 #[cfg(windows)]
 mod panel_motion;
 #[cfg(windows)]

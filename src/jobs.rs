@@ -58,6 +58,8 @@ struct Queue {
     clear: Option<CacheRequest>,
     /// Runs only when no page on screen is waiting.
     prefetch: VecDeque<Prefetch>,
+    /// Drop the model from the GPU (for the AniSora AI loop); answered when done.
+    release: Option<mpsc::Sender<()>>,
     closed: bool,
 }
 pub type CacheResponse = Result<Option<String>, String>;
@@ -133,6 +135,8 @@ pub struct Worker {
     /// The running inference colors a page ahead, not the page on screen.
     prefetching: Arc<AtomicBool>,
     recent: Arc<Mutex<Recent>>,
+    /// Pages colored ahead (by model id and page path), shared with the processor.
+    prepared: Arc<Mutex<VecDeque<(String, Arc<crate::prefetch::Prepared>)>>>,
     pub completed: mpsc::Receiver<WorkerEvent>,
 }
 
@@ -143,6 +147,7 @@ impl Worker {
                 pending: VecDeque::new(),
                 clear: None,
                 prefetch: VecDeque::new(),
+                release: None,
                 closed: false,
             }),
             Condvar::new(),
@@ -158,6 +163,8 @@ impl Worker {
         let (startup, ready) = mpsc::sync_channel(1);
         let recent = Arc::new(Mutex::new(Recent::default()));
         let shared = Arc::clone(&recent);
+        let prepared = Arc::new(Mutex::new(VecDeque::new()));
+        let colored = Arc::clone(&prepared);
         let running = Arc::new(AtomicBool::new(false));
         let state = Arc::clone(&running);
         let prefetching = Arc::new(AtomicBool::new(false));
@@ -165,7 +172,7 @@ impl Worker {
         thread::Builder::new()
             .name("manga-colorizer".into())
             .spawn(move || {
-                let mut processor = match Processor::open(assets, db, log.clone(), shared) {
+                let mut processor = match Processor::open(assets, db, log.clone(), shared, colored) {
                     Ok(p) => {
                         let _ = startup.send(Ok(()));
                         p
@@ -178,8 +185,16 @@ impl Worker {
                 loop {
                     let (lock, signal) = &*input;
                     let mut q = lock.lock().unwrap();
-                    while q.pending.is_empty() && q.prefetch.is_empty() && q.clear.is_none() && !q.closed {
+                    while q.pending.is_empty() && q.prefetch.is_empty() && q.clear.is_none() && q.release.is_none() && !q.closed {
                         q = signal.wait(q).unwrap();
+                    }
+                    if let Some(done) = q.release.take() {
+                        state.store(true, Ordering::Release);
+                        drop(q);
+                        processor.engine = None;
+                        state.store(false, Ordering::Release);
+                        let _ = done.send(());
+                        continue;
                     }
                     // This runs after the last deferred JPEG write. A page that
                     // finished just as the menu opened cannot repopulate the DB.
@@ -201,6 +216,7 @@ impl Worker {
                         ahead_flag.store(true, Ordering::Release);
                         state.store(true, Ordering::Release);
                         drop(q);
+                        crate::gpu::wait_returned();
                         let color_active = || current_epoch.load(Ordering::Acquire) == epoch;
                         let wanted = || color_active() && current_prefetch.load(Ordering::Acquire) == ahead;
                         processor.prefetch(&item, &wanted, &color_active);
@@ -212,6 +228,7 @@ impl Worker {
                     state.store(true, Ordering::Release);
                     let epoch = current_epoch.load(Ordering::Acquire);
                     drop(q);
+                    crate::gpu::wait_returned();
                     let gen = job.generation;
                     let cancelled = || active.load(Ordering::Acquire) != gen;
                     let color_active = || current_epoch.load(Ordering::Acquire) == epoch;
@@ -272,13 +289,42 @@ impl Worker {
             recent,
             running,
             prefetching,
+            prepared,
             completed: rx,
         })
+    }
+    /// One page colored ahead by this model.
+    pub fn colored_page(&self, model: Model, page: &str) -> Option<Arc<crate::prefetch::Prepared>> {
+        let key = format!("{}\n{page}", model.id());
+        self.prepared.lock().unwrap().iter().find(|(k, _)| *k == key).map(|(_, v)| Arc::clone(v))
+    }
+    /// The pages colored ahead by this model, in the given order; None if any is missing.
+    pub fn colored_pages(&self, model: Model, pages: &[String]) -> Option<Vec<Arc<crate::prefetch::Prepared>>> {
+        let all = self.prepared.lock().unwrap();
+        pages
+            .iter()
+            .map(|p| {
+                let key = format!("{}\n{p}", model.id());
+                all.iter().find(|(k, _)| *k == key).map(|(_, v)| Arc::clone(v))
+            })
+            .collect()
     }
     /// No queued or in-flight inference. A CPU-only cache write may remain.
     pub fn idle(&self) -> bool {
         let q = self.queue.0.lock().unwrap();
-        q.pending.is_empty() && q.prefetch.is_empty() && q.clear.is_none() && !self.running.load(Ordering::Acquire)
+        q.pending.is_empty() && q.prefetch.is_empty() && q.clear.is_none() && q.release.is_none() && !self.running.load(Ordering::Acquire)
+    }
+    /// Drops the coloring model from the GPU; the receiver gets () when it is gone.
+    /// The next page loads it again.
+    pub fn release_gpu(&self) -> mpsc::Receiver<()> {
+        let (done, rx) = mpsc::channel();
+        let (lock, signal) = &*self.queue;
+        let mut q = lock.lock().unwrap();
+        if !q.closed {
+            q.release = Some(done);
+            signal.notify_one();
+        }
+        rx
     }
     /// (coloring the page on screen, coloring a page ahead).
     pub fn activity(&self) -> (bool, bool) {
@@ -372,7 +418,8 @@ struct Processor {
     recent: Arc<Mutex<Recent>>,
     loader: crate::prefetch::Loader,
     /// Pages colored ahead, keyed by model id and page path; oldest first.
-    prepared: VecDeque<(String, Arc<crate::prefetch::Prepared>)>,
+    /// Shared with the app (Worker::colored_pages) for the AI prebuild.
+    prepared: Arc<Mutex<VecDeque<(String, Arc<crate::prefetch::Prepared>)>>>,
     /// A finished page to save once its result is on the way (book, page, variant, rgb).
     deferred: Option<(String, String, &'static str, Vec<u8>, String, Vec<u8>)>,
 }
@@ -381,7 +428,7 @@ impl Processor {
         self.store.clear_cache(book)?;
         self.recent.lock().unwrap().clear_book(book);
         // Prefetch is temporary, keyed by source file, not by book ID.
-        self.prepared.clear();
+        self.prepared.lock().unwrap().clear();
         self.loader = Default::default();
         if book.is_none() {
             return Ok(self.store.compact_cache().err());
@@ -394,6 +441,7 @@ impl Processor {
         db: PathBuf,
         log: PathBuf,
         recent: Arc<Mutex<Recent>>,
+        prepared: Arc<Mutex<VecDeque<(String, Arc<crate::prefetch::Prepared>)>>>,
     ) -> Result<Self, String> {
         Ok(Self {
             selected: Model::ColorUnet,
@@ -407,7 +455,7 @@ impl Processor {
             palette: None,
             recent,
             loader: Default::default(),
-            prepared: VecDeque::new(),
+            prepared,
             deferred: None,
         })
     }
@@ -599,6 +647,8 @@ impl Processor {
     fn prepared(&self, page: &str) -> Option<Arc<crate::prefetch::Prepared>> {
         let key = format!("{}\n{page}", self.selected.id());
         self.prepared
+            .lock()
+            .unwrap()
             .iter()
             .find(|(k, _)| *k == key)
             .map(|(_, p)| Arc::clone(p))
@@ -658,10 +708,10 @@ impl Processor {
             return;
         }
         if let Some(prepared) = crate::prefetch::Prepared::new(&source, &colored) {
-            self.prepared
-                .push_back((format!("{}\n{}", item.model.id(), item.page), Arc::new(prepared)));
-            while self.prepared.len() > PREPARED_PAGES {
-                self.prepared.pop_front();
+            let mut all = self.prepared.lock().unwrap();
+            all.push_back((format!("{}\n{}", item.model.id(), item.page), Arc::new(prepared)));
+            while all.len() > PREPARED_PAGES {
+                all.pop_front();
             }
         }
         crate::record(
@@ -1035,11 +1085,12 @@ mod recent_tests {
             color_epoch: Default::default(),
             prefetch_epoch: Default::default(),
             queue: Arc::new((Mutex::new(Queue {
-                pending: VecDeque::new(), prefetch: VecDeque::new(), clear: None, closed: false,
+                pending: VecDeque::new(), prefetch: VecDeque::new(), clear: None, release: None, closed: false,
             }), Condvar::new())),
             running: Default::default(),
             prefetching: Default::default(),
             recent: Default::default(),
+            prepared: Default::default(),
             completed: mpsc::channel().1,
         };
         let make_job = |cover| {

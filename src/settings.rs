@@ -72,6 +72,16 @@ pub struct MotionProfile {
     pub head_up: u8,
     /// "Auto" moves people from this detector score (percent).
     pub auto_score: u8,
+    /// Experimental: finish the moving parts with the AI loop pack.
+    pub ai_loop: bool,
+    /// With `ai_loop`: the drafts only (blink and mouth at once, no AI).
+    pub ai_draft_only: bool,
+    /// With `ai_loop`: the AI makes the faces only (the bodies keep the app's motion).
+    pub ai_faces: bool,
+    /// With `ai_loop`: the quieter GPU use (the AniSora tool at 50 % duty, not 75 %).
+    pub ai_gentle: bool,
+    /// Play the motion at about 60 fps; off plays it at about 30 fps.
+    pub fps60: bool,
 }
 
 impl Default for MotionProfile {
@@ -93,6 +103,11 @@ impl Default for MotionProfile {
             body_score: pct(o.body_score),
             head_up: pct(o.head_up),
             auto_score: pct(o.auto_score),
+            ai_loop: false,
+            ai_faces: false,
+            ai_gentle: false,
+            ai_draft_only: false,
+            fps60: true,
         }
     }
 }
@@ -145,7 +160,7 @@ impl MotionProfile {
     pub fn encode(&self) -> String {
         let m = |i: usize| self.modes[i].code();
         format!(
-            "v2;e={};f={};s={};sp={};x={};sfx={};h={}{};sh={}{};hp={}{};fs={};fb={};bs={};hu={};as={}",
+            "v2;e={};f={};s={};sp={};x={};sfx={};h={}{};sh={}{};hp={}{};fs={};fb={};bs={};hu={};as={};ai={};fp={};ad={};af={};ag={}",
             if self.auto_engine { "auto" } else if self.lite { "lite" } else { "gpu" },
             self.frequency,
             self.size,
@@ -162,7 +177,12 @@ impl MotionProfile {
             self.face_in_body,
             self.body_score,
             self.head_up,
-            self.auto_score
+            self.auto_score,
+            u8::from(self.ai_loop),
+            if self.fps60 { 60 } else { 30 },
+            u8::from(self.ai_draft_only),
+            u8::from(self.ai_faces),
+            u8::from(self.ai_gentle)
         )
     }
 
@@ -205,6 +225,11 @@ impl MotionProfile {
                 "bs" => p.body_score = num(95).map_or(p.body_score, |n| n as u8),
                 "hu" => p.head_up = num(100).map_or(p.head_up, |n| n as u8),
                 "as" => p.auto_score = num(95).filter(|n| *n >= 5).map_or(p.auto_score, |n| n as u8),
+                "ai" => p.ai_loop = v == "1",
+                "fp" => p.fps60 = v != "30",
+                "ad" => p.ai_draft_only = v == "1",
+                "af" => p.ai_faces = v == "1",
+                "ag" => p.ai_gentle = v == "1",
                 _ => {}
             }
         }

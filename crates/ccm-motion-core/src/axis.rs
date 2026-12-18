@@ -856,6 +856,8 @@ pub fn lower_body_rig(body: [f64; 4], width: usize, height: usize, sil: &Silhoue
         pivot,
         scale,
         prop: shaft,
+        face: None,
+        drops: "",
     })
 }
 
@@ -1129,6 +1131,8 @@ fn detached_rig(image: &Rgb, faces: &[Box4], sil: &Silhouette, bx: [f64; 4], hin
             pivot: (x as i64 - left, y as i64 - top),
             scale,
             prop: Some(prop),
+            face: None,
+            drops: "",
         });
         true
     });

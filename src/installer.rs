@@ -9,6 +9,7 @@ use std::{
 pub enum Pack {
     Motion,
     Sana,
+    AiLoop,
 }
 
 // Older workers report cancellation while their lettering subprocess still uses the GPU.
@@ -24,6 +25,7 @@ impl Pack {
         match self {
             Self::Motion => crate::i18n::tr("アニメモデル"),
             Self::Sana => crate::i18n::tr("Sana着色モデル"),
+            Self::AiLoop => crate::i18n::tr("AIループパック"),
         }
     }
     pub fn ready(self, data: &Path) -> bool {
@@ -36,6 +38,9 @@ impl Pack {
                     && crate::lite::gpu_installed(data)
             }
             Self::Sana => crate::engine::sana::installed(&data.join("runtime-0.1")),
+            // install-ai-loop.ps1 writes the release tag once every file checked out.
+            Self::AiLoop => std::fs::read_to_string(data.join("ai-pack").join("installed-ai-loop.txt"))
+                .is_ok_and(|tag| !tag.trim().is_empty()),
         }
     }
     /// Deletes the downloaded pack. The app must not be using it.
@@ -43,6 +48,7 @@ impl Pack {
         let dir = match self {
             Self::Motion => data.join("qwen-motion"),
             Self::Sana => crate::engine::sana::directory(&data.join("runtime-0.1")),
+            Self::AiLoop => data.join("ai-pack"),
         };
         if dir.exists() {
             std::fs::remove_dir_all(&dir).map_err(|e| crate::i18n::trf("削除できませんでした: {}", &[&e]))?;
@@ -60,6 +66,7 @@ impl Pack {
         let script = app.join("tools").join(match self {
             Self::Motion => "install-motion.ps1",
             Self::Sana => "install-sana.ps1",
+            Self::AiLoop => "install-ai-loop.ps1",
         });
         if !script.is_file() {
             return Err(
@@ -83,7 +90,7 @@ impl Pack {
         .arg("-ProgressFile")
         .arg(Self::progress_file(data));
         match self {
-            Self::Motion => {
+            Self::Motion | Self::AiLoop => {
                 cmd.arg("-AppDirectory").arg(app);
             }
             Self::Sana => {

@@ -1,0 +1,284 @@
+//! AI loop parts on disk, apart from the main database: one AVI file (MJPEG,
+//! JPEG quality 90 frames) per part under ComiColorMate-data/ai-cache/<variant>/,
+//! and a small index database beside them (the near-match looks, use order).
+//! The main database no longer grows with the parts; this cache has its own
+//! budget, the files used longest ago going first.
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Disk budget for the parts (user choice, 2026-12-18): about 140,000 whole
+/// parts at 0.8 MB (推測 from the q90 test); trimmed to 90 % when passed.
+pub const BUDGET: u64 = 100 * 1024 * 1024 * 1024;
+/// JPEG quality of the frames: 0.81 MB a whole part, 0.37 MB a face (PSNR 38-39 dB).
+const QUALITY: u8 = 90;
+/// Bytes of parts on disk, counted once per run (u64::MAX: not yet).
+static TOTAL: AtomicU64 = AtomicU64::new(u64::MAX);
+
+pub struct Cache {
+    dir: PathBuf,
+    /// motion_cache: key -> b"avi" marker, page_signs: the looks (book "ai-loop").
+    pub index: crate::store::Store,
+}
+
+impl Cache {
+    pub fn open(data: &Path) -> Result<Self, String> {
+        let dir = data.join("ai-cache");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let index = crate::store::Store::open(&dir.join("index.sqlite3"))?;
+        Ok(Self { dir, index })
+    }
+
+    fn file(&self, key: &str, variant: &str) -> PathBuf {
+        let name: String = key.rsplit('/').next().unwrap_or(key).chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+        self.dir.join(variant).join(format!("{name}.avi"))
+    }
+
+    /// The part saved under `key` as the tool's raw frames (CCMAL001), marked as used now.
+    pub fn read(&self, key: &str, variant: &str) -> Option<Vec<u8>> {
+        let p = self.file(key, variant);
+        let bytes = std::fs::read(&p).ok()?;
+        let (w, h, frame_ms, frames) = read_avi(&bytes)?;
+        if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&p) {
+            let _ = f.set_modified(std::time::SystemTime::now());
+        }
+        Some(crate::ai_loop::encode_raw(w, h, frame_ms, &frames))
+    }
+
+    /// Saves a part (raw frames from the tool) with its look for near matches.
+    pub fn put(&self, key: &str, variant: &str, raw: &[u8], look: &[u8]) -> Result<(), String> {
+        let (w, h, frame_ms, frames) = crate::ai_loop::decode(raw).ok_or("AI part unreadable")?;
+        let avi = write_avi(w, h, frame_ms, &frames)?;
+        let p = self.file(key, variant);
+        if let Some(d) = p.parent() {
+            std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+        }
+        let tmp = p.with_extension("tmp");
+        std::fs::write(&tmp, &avi).and_then(|()| std::fs::rename(&tmp, &p)).map_err(|e| format!("{}: {e}", p.display()))?;
+        self.index.put_motion(key, variant, b"avi")?;
+        self.index.put_sign(crate::ai_loop::AI_BOOK, key, look)?;
+        self.trim(avi.len() as u64);
+        Ok(())
+    }
+
+    /// Parts filed under a page file: (rect in the page's pixels, part key).
+    pub fn page_parts(&self, page: &str, variant: &str) -> Vec<([f64; 4], String)> {
+        let Some(text) = self.index.peek_motion(page, variant).ok().flatten() else { return Vec::new() };
+        String::from_utf8_lossy(&text)
+            .lines()
+            .filter_map(|l| {
+                let f: Vec<&str> = l.split(' ').collect();
+                let n = |i: usize| f.get(i)?.parse::<f64>().ok();
+                Some(([n(0)?, n(1)?, n(2)?, n(3)?], f.get(4)?.to_string()))
+            })
+            .collect()
+    }
+
+    /// Files a saved part under a page file too (the newest 200 a page are kept).
+    pub fn add_page_part(&self, page: &str, variant: &str, rect: [f64; 4], key: &str) -> Result<(), String> {
+        let mut parts: Vec<_> = self.page_parts(page, variant).into_iter().filter(|(_, k)| k != key).collect();
+        parts.push((rect, key.to_owned()));
+        let skip = parts.len().saturating_sub(200);
+        let text: String = parts[skip..].iter().map(|(r, k)| format!("{:.1} {:.1} {:.1} {:.1} {k}\n", r[0], r[1], r[2], r[3])).collect();
+        self.index.put_motion(page, variant, text.as_bytes())
+    }
+
+    /// Keeps the parts under BUDGET: the files used longest ago go first.
+    fn trim(&self, added: u64) {
+        let files = || -> Vec<(std::time::SystemTime, u64, PathBuf)> {
+            let mut out = Vec::new();
+            for v in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
+                for f in std::fs::read_dir(v.path()).into_iter().flatten().flatten() {
+                    let p = f.path();
+                    if p.extension().is_some_and(|e| e == "avi") {
+                        if let Ok(m) = f.metadata() {
+                            out.push((m.modified().unwrap_or(std::time::UNIX_EPOCH), m.len(), p));
+                        }
+                    }
+                }
+            }
+            out
+        };
+        let mut total = TOTAL.load(Ordering::Relaxed);
+        if total == u64::MAX {
+            total = files().iter().map(|f| f.1).sum();
+        } else {
+            total += added;
+        }
+        if total > BUDGET {
+            let mut all = files();
+            all.sort();
+            total = all.iter().map(|f| f.1).sum();
+            for (_, len, p) in all {
+                if total <= BUDGET / 10 * 9 {
+                    break;
+                }
+                if std::fs::remove_file(&p).is_ok() {
+                    total -= len;
+                }
+            }
+        }
+        TOTAL.store(total, Ordering::Relaxed);
+    }
+}
+
+fn fourcc(out: &mut Vec<u8>, tag: &[u8; 4]) {
+    out.extend_from_slice(tag);
+}
+fn u32le(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+/// An AVI (RIFF, one MJPEG video stream, an idx1 index) of RGB frames.
+pub fn write_avi(w: usize, h: usize, frame_ms: u32, frames: &[Vec<u8>]) -> Result<Vec<u8>, String> {
+    let mut jpegs = Vec::with_capacity(frames.len());
+    for f in frames {
+        let mut j = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut j, QUALITY)
+            .encode(f, w as u32, h as u32, image::ColorType::Rgb8)
+            .map_err(|e| e.to_string())?;
+        jpegs.push(j);
+    }
+    let biggest = jpegs.iter().map(Vec::len).max().unwrap_or(0) as u32;
+    let n = jpegs.len() as u32;
+    let (w32, h32) = (w as u32, h as u32);
+    let mut avih = Vec::new();
+    for v in [frame_ms * 1000, 0, 0, 0x10, n, 0, 1, biggest, w32, h32, 0, 0, 0, 0] {
+        u32le(&mut avih, v); // AVIF_HASINDEX
+    }
+    let mut strh = Vec::new();
+    fourcc(&mut strh, b"vids");
+    fourcc(&mut strh, b"MJPG");
+    for v in [0, 0, 0, frame_ms.max(1), 1000, 0, n, biggest, u32::MAX, 0] {
+        u32le(&mut strh, v); // flags, priority+language, initial frames, scale, rate, start, length, buffer, quality, sample size
+    }
+    for v in [0u16, 0, w as u16, h as u16] {
+        strh.extend_from_slice(&v.to_le_bytes());
+    }
+    let mut strf = Vec::new();
+    for v in [40, w32, h32] {
+        u32le(&mut strf, v);
+    }
+    strf.extend_from_slice(&1u16.to_le_bytes());
+    strf.extend_from_slice(&24u16.to_le_bytes());
+    fourcc(&mut strf, b"MJPG");
+    for v in [w32 * h32 * 3, 0, 0, 0, 0] {
+        u32le(&mut strf, v);
+    }
+    let chunk = |tag: &[u8; 4], body: &[u8]| -> Vec<u8> {
+        let mut c = tag.to_vec();
+        u32le(&mut c, body.len() as u32);
+        c.extend_from_slice(body);
+        if body.len() % 2 == 1 {
+            c.push(0);
+        }
+        c
+    };
+    let list = |kind: &[u8; 4], body: &[u8]| -> Vec<u8> {
+        let mut b = kind.to_vec();
+        b.extend_from_slice(body);
+        chunk(b"LIST", &b)
+    };
+    let strl = list(b"strl", &[chunk(b"strh", &strh), chunk(b"strf", &strf)].concat());
+    let hdrl = list(b"hdrl", &[chunk(b"avih", &avih), strl].concat());
+    let mut movi = Vec::new();
+    let mut idx = Vec::new();
+    for j in &jpegs {
+        fourcc(&mut idx, b"00dc");
+        u32le(&mut idx, 0x10); // AVIIF_KEYFRAME
+        u32le(&mut idx, 4 + movi.len() as u32); // from the "movi" tag
+        u32le(&mut idx, j.len() as u32);
+        movi.extend_from_slice(&chunk(b"00dc", j));
+    }
+    let mut body = b"AVI ".to_vec();
+    body.extend_from_slice(&hdrl);
+    body.extend_from_slice(&list(b"movi", &movi));
+    body.extend_from_slice(&chunk(b"idx1", &idx));
+    let mut out = Vec::with_capacity(body.len() + 8);
+    out.write_all(&chunk(b"RIFF", &body)).map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+/// The frames of an AVI written by `write_avi`: (width, height, frame ms, RGB frames).
+pub fn read_avi(b: &[u8]) -> Option<(usize, usize, u32, Vec<Vec<u8>>)> {
+    let u32at = |i: usize| b.get(i..i + 4).map(|x| u32::from_le_bytes(x.try_into().unwrap()));
+    if b.get(0..4)? != b"RIFF" || b.get(8..12)? != b"AVI " {
+        return None;
+    }
+    let (mut frame_ms, mut frames) = (0u32, Vec::new());
+    let mut size = (0, 0);
+    // Walks chunks; LIST bodies are entered (their kind skipped).
+    let mut i = 12;
+    while i + 8 <= b.len() {
+        let (tag, len) = (b.get(i..i + 4)?, u32at(i + 4)? as usize);
+        let body = i + 8;
+        match tag {
+            b"LIST" => {
+                i = body + 4;
+                continue;
+            }
+            b"avih" => frame_ms = (u32at(body)? / 1000).max(1),
+            b"00dc" => {
+                let img = image::load_from_memory_with_format(b.get(body..body + len)?, image::ImageFormat::Jpeg).ok()?.to_rgb8();
+                size = (img.width() as usize, img.height() as usize);
+                frames.push(img.into_raw());
+            }
+            _ => {}
+        }
+        i = body + len + len % 2;
+    }
+    (!frames.is_empty()).then_some((size.0, size.1, frame_ms, frames))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn avi_round_trip_keeps_size_timing_and_pictures() {
+        let (w, h) = (48, 32);
+        let frames: Vec<Vec<u8>> = (0..5).map(|k| (0..w * h * 3).map(|i| ((i / 3 % w) * 4 + k * 20) as u8).collect()).collect();
+        let avi = write_avi(w, h, 126, &frames).unwrap();
+        let (rw, rh, ms, back) = read_avi(&avi).unwrap();
+        assert_eq!((rw, rh, ms, back.len()), (w, h, 126, 5));
+        let err: f64 = frames.iter().zip(&back).flat_map(|(a, b)| a.iter().zip(b)).map(|(&x, &y)| (x as f64 - y as f64).abs()).sum::<f64>() / (5 * w * h * 3) as f64;
+        assert!(err < 4., "mean error {err}");
+    }
+
+    /// Sizes of real parts as AVI (raw files from %TEMP%/opencode/rawparts); run by hand.
+    #[test]
+    #[ignore]
+    fn measure_real_parts() {
+        let dir = std::env::temp_dir().join("opencode").join("rawparts");
+        for e in std::fs::read_dir(dir).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "raw")) {
+            let raw = std::fs::read(e.path()).unwrap();
+            let (w, h, ms, frames) = crate::ai_loop::decode(&raw).unwrap();
+            let t = std::time::Instant::now();
+            let avi = write_avi(w, h, ms, &frames).unwrap();
+            let enc = t.elapsed().as_secs_f32();
+            std::fs::write(e.path().with_extension("avi"), &avi).unwrap();
+            let t = std::time::Instant::now();
+            let back = read_avi(&avi).unwrap().3;
+            let dec = t.elapsed().as_secs_f32();
+            let mse: f64 = frames.iter().zip(&back).flat_map(|(a, b)| a.iter().zip(b)).map(|(&x, &y)| (x as f64 - y as f64).powi(2)).sum::<f64>() / (frames.len() * w * h * 3) as f64;
+            println!("MEASURE {} {}x{} raw {:.2} MB avi {:.2} MB psnr {:.1} enc {enc:.2}s dec {dec:.2}s", e.file_name().to_string_lossy(), w, h, raw.len() as f64 / 1e6, avi.len() as f64 / 1e6, 10. * (255f64 * 255. / mse).log10());
+        }
+    }
+
+    #[test]
+    fn saved_part_reads_back_by_key_and_near_look() {
+        let dir = std::env::temp_dir().join(format!("ccm-ai-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let c = Cache::open(&dir).unwrap();
+        let (w, h) = (16, 16);
+        let raw = crate::ai_loop::encode_raw(w, h, 100, &vec![vec![128u8; w * h * 3]; 3]);
+        c.put("ai-loop/16x16-00ff", "v", &raw, b"look").unwrap();
+        let back = c.read("ai-loop/16x16-00ff", "v").unwrap();
+        let (bw, bh, ms, frames) = crate::ai_loop::decode(&back).unwrap();
+        assert_eq!((bw, bh, ms, frames.len()), (16, 16, 100, 3));
+        assert!(c.read("ai-loop/16x16-0000", "v").is_none());
+        assert_eq!(c.index.peek_motion("ai-loop/16x16-00ff", "v").unwrap().as_deref(), Some(&b"avi"[..]));
+        drop(c);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -32,6 +32,14 @@ struct Patch {
     animated: bool,
     sticker: Option<Sticker>,
     scene: Option<SceneRender>,
+    /// Experimental AI loop parts played over the scene.
+    ai: Vec<crate::ai_loop::Part>,
+    /// The last frame was the page at rest with the AI loop over it.
+    resting: bool,
+    /// Drawn tears and sweat of the scene's faces, played with the AI loop,
+    /// and the boxes (x0, y0, x1, y1) the last frame drew them in.
+    fx: Vec<crate::effects::FaceFx>,
+    fx_drawn: Vec<(usize, usize, usize, usize)>,
 }
 
 /// Head rotation (radians) and body translation for a character at
@@ -790,6 +798,25 @@ impl Sticker {
 
 // The zero-weight boundary keeps panel edges and neighboring lettering fixed.
 // Precompute the two factors once per grounded rectangle.
+
+/// The union of two boxes (x0, y0, x1, y1), either may be missing.
+fn union(a: Option<(usize, usize, usize, usize)>, b: Option<(usize, usize, usize, usize)>) -> Option<(usize, usize, usize, usize)> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some((a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3))),
+        (a, b) => a.or(b),
+    }
+}
+
+/// Where the AI loop of `cue` is, `since` seconds after its start: its
+/// frames hold one loop period of the cue (ai_loop::draft_time). A cue played
+/// once holds the end of that period, its rest, until it plays again.
+fn ai_phase(cue: &Cue, since: f32) -> f32 {
+    let period = cue.loop_period().as_secs_f32().max(0.1);
+    match cue.repeat {
+        Some(_) => (since / period).rem_euclid(1.),
+        None => (since / period).min(0.97),
+    }
+}
 fn smooth(s: f32) -> f32 {
     let s = s.clamp(0., 1.);
     s * s * (3. - 2. * s)
@@ -825,7 +852,11 @@ fn taper(length: u32) -> Vec<f32> {
 impl Patch {
     fn from_surface(surface: &Surface, area: Area) -> Option<Self> {
         let width = u32::try_from(surface.info.width).ok()?;
-        let height = surface.info.height.unsigned_abs();
+        Self::from_pixels(&surface.bgra, width, surface.info.height.unsigned_abs(), area)
+    }
+
+    /// A patch of any BGRA picture (the screen, or one drawn from page files).
+    fn from_pixels(bgra: &[u8], width: u32, height: u32, area: Area) -> Option<Self> {
         if area.w < 3
             || area.h < 3
             || area.x.checked_add(area.w)? > width
@@ -837,7 +868,7 @@ impl Patch {
         let mut clean = Vec::with_capacity(stride * area.h as usize);
         for y in area.y..area.y + area.h {
             let start = (y as usize * width as usize + area.x as usize) * 4;
-            clean.extend_from_slice(surface.bgra.get(start..start + stride)?);
+            clean.extend_from_slice(bgra.get(start..start + stride)?);
         }
         Some(Self {
             area,
@@ -849,6 +880,10 @@ impl Patch {
             animated: false,
             sticker: None,
             scene: None,
+            ai: Vec::new(),
+            resting: false,
+            fx: Vec::new(),
+            fx_drawn: Vec::new(),
         })
     }
 
@@ -856,6 +891,8 @@ impl Patch {
         if let Some(scene) = scene {
             let (w, h) = (self.area.w as usize, self.area.h as usize);
             self.scene = Some(SceneRender::new(scene, &self.clean, w, h)?);
+            self.fx = crate::effects::for_scene(scene);
+            crate::effects::set_glints(&mut self.fx, &self.clean, w);
         }
         Some(self)
     }
@@ -898,24 +935,37 @@ impl Patch {
             }
             _ => elapsed,
         };
-        let Some(time) = elapsed.checked_sub(cue.delay) else {
+        let duration = cue.effect.duration();
+        let Some(time) = elapsed.checked_sub(cue.delay).filter(|t| !t.is_zero() && *t < duration) else {
+            // The AI loop runs on through the rests: its frames were drawn
+            // from the looping motion, rests included, from the cue's start.
+            if self.scene.is_some() && !self.ai.is_empty() {
+                return self.rest_with_ai(ai_phase(cue, since), since);
+            }
             return self.restore();
         };
-        let duration = cue.effect.duration();
-        if time.is_zero() || time >= duration {
-            return self.restore();
-        }
 
+        // AI parts reach past the warped boxes: start them from the page each frame.
+        let old_fx = if self.scene.is_some() {
+            self.clear_ai_rects();
+            self.resting = false;
+            self.clear_fx()
+        } else {
+            None
+        };
         if let Some(scene) = &mut self.scene {
             let (w, h) = (self.area.w as usize, self.area.h as usize);
             scene.draw(&self.clean, &mut self.pixels, w, h, time.as_secs_f32(), ramp * strength);
+            let bounds = scene.bounds();
+            let bounds = union(bounds, self.blend_ai(ai_phase(cue, since)));
+            let bounds = union(union(bounds, old_fx), self.draw_fx(since, true));
             let first = !self.animated;
             self.animated = true;
             // Only the characters and lettering change; repainting the whole
             // panel every frame (a million pixels for a close-up) made frames
             // take 50-60 ms. The first frame still covers the whole panel.
             if !first {
-                if let Some((x0, y0, x1, y1)) = scene.bounds() {
+                if let Some((x0, y0, x1, y1)) = bounds {
                     let r = self.rect();
                     return Some(Rect {
                         left: (r.left + x0 as i32 - 2).max(r.left),
@@ -1013,11 +1063,144 @@ impl Patch {
         Some(self.rect())
     }
 
+    /// The boxes the last frame drew tears and sweat in back to the page;
+    /// their union (x0, y0, x1, y1).
+    fn clear_fx(&mut self) -> Option<(usize, usize, usize, usize)> {
+        let w = self.area.w as usize;
+        let mut out = None;
+        for b in std::mem::take(&mut self.fx_drawn) {
+            for row in b.1..b.3 {
+                let s = (row * w + b.0) * 4;
+                let e = (row * w + b.2) * 4;
+                self.pixels[s..e].copy_from_slice(&self.clean[s..e]);
+            }
+            out = union(out, Some(b));
+        }
+        out
+    }
+
+    /// Tears and sweat over the faces, `seconds` from the cue's start, once the
+    /// AI loop plays here; a moving face carries them along (`moving`: the
+    /// scene's displacement at the face's centre). Their union (x0, y0, x1, y1).
+    fn draw_fx(&mut self, seconds: f32, moving: bool) -> Option<(usize, usize, usize, usize)> {
+        if self.ai.is_empty() || self.fx.is_empty() {
+            return None;
+        }
+        let (w, h) = (self.area.w as usize, self.area.h as usize);
+        let mut out = None;
+        for fx in &self.fx {
+            let shift = match (&self.scene, moving) {
+                (Some(scene), true) => {
+                    let (x, y, fw, fh) = fx.face;
+                    let (cx, cy) = (((x + fw / 2.) as usize).min(w - 1), ((y + fh / 2.) as usize).min(h - 1));
+                    (scene.dx[cy * w + cx], scene.dy[cy * w + cx])
+                }
+                _ => (0., 0.),
+            };
+            if let Some(b) = crate::effects::draw(&mut self.pixels, w, h, fx, shift, seconds) {
+                self.fx_drawn.push(b);
+                out = union(out, Some(b));
+            }
+        }
+        out
+    }
+
+    /// The AI parts' boxes back to the page.
+    fn clear_ai_rects(&mut self) {
+        let w = self.area.w as usize;
+        for part in &self.ai {
+            let (x, y, pw, ph) = part.rect;
+            for row in y..y + ph {
+                let s = (row * w + x) * 4;
+                self.pixels[s..s + pw * 4].copy_from_slice(&self.clean[s..s + pw * 4]);
+            }
+        }
+    }
+
+    /// A rest of the cue: the page, with the AI loop playing on over it. Only
+    /// the first rest frame after the movement repaints the whole patch.
+    fn rest_with_ai(&mut self, phase: f32, seconds: f32) -> Option<Rect> {
+        let full = !self.resting || !self.animated;
+        let old_fx = if full {
+            self.pixels.copy_from_slice(&self.clean);
+            self.fx_drawn.clear();
+            self.resting = true;
+            None
+        } else {
+            self.clear_ai_rects();
+            self.clear_fx()
+        };
+        let union = union(union(self.blend_ai(phase), old_fx), self.draw_fx(seconds, false));
+        self.animated = true;
+        let r = self.rect();
+        match union {
+            Some((x0, y0, x1, y1)) if !full => Some(Rect {
+                left: r.left + x0 as i32,
+                top: r.top + y0 as i32,
+                right: r.left + x1 as i32,
+                bottom: r.top + y1 as i32,
+            }),
+            _ => Some(r),
+        }
+    }
+
+    /// Lays the AI loop frames over the live scene at `phase` (0..1) of the
+    /// cue's loop (the loop does not stop at the movement's rests): neighbouring
+    /// frames are blended for smooth playback at any frame rate, each part fades
+    /// in once when it arrives and toward its edges. Returns the parts' union
+    /// (x0, y0, x1, y1), patch-local.
+    fn blend_ai(&mut self, phase: f32) -> Option<(usize, usize, usize, usize)> {
+        // A part replaced by a later one on the same rect goes once that one
+        // has faded in.
+        let gone: Vec<bool> = (0..self.ai.len())
+            .map(|i| self.ai[i + 1..].iter().any(|q| q.rect == self.ai[i].rect && q.shown.elapsed().as_secs_f32() >= 0.3))
+            .collect();
+        let mut gone = gone.into_iter();
+        self.ai.retain(|_| !gone.next().unwrap_or(false));
+        let width = self.area.w as usize;
+        let mut union: Option<(usize, usize, usize, usize)> = None;
+        for part in &self.ai {
+            let (x, y, w, h) = part.rect;
+            union = Some(match union {
+                None => (x, y, x + w, y + h),
+                Some((a, b, c, e)) => (a.min(x), b.min(y), c.max(x + w), e.max(y + h)),
+            });
+            let env = smooth(part.shown.elapsed().as_secs_f32() / 0.3);
+            let n = part.frames.len();
+            if n == 0 || env <= 0. {
+                continue;
+            }
+            let pos = phase * n as f32;
+            let i0 = pos as usize % n;
+            let (f0, f1, t) = (&part.frames[i0], &part.frames[(i0 + 1) % n], pos.fract());
+            let feather = (w.min(h) / 8).max(4) as f32;
+            let edge = |i: usize, len: usize| smooth((i.min(len - 1 - i) as f32 + 0.5) / feather);
+            for yy in 0..h {
+                let ey = env * edge(yy, h);
+                let row = ((y + yy) * width + x) * 4;
+                for xx in 0..w {
+                    let a = ey * edge(xx, w);
+                    if a <= 0. {
+                        continue;
+                    }
+                    let (o, k) = (row + xx * 4, (yy * w + xx) * 4);
+                    for c in 0..3 {
+                        let ai = f32::from(f0[k + c]) * (1. - t) + f32::from(f1[k + c]) * t;
+                        let live = f32::from(self.pixels[o + c]);
+                        self.pixels[o + c] = (live + a * (ai - live)).round() as u8;
+                    }
+                }
+            }
+        }
+        union
+    }
+
     fn restore(&mut self) -> Option<Rect> {
         if !self.animated {
             return None;
         }
         self.pixels.copy_from_slice(&self.clean);
+        self.fx_drawn.clear();
         self.animated = false;
         Some(self.rect())
     }
@@ -1106,10 +1289,18 @@ impl Surface {
             updates.push((i, patch));
         }
         let mut dirty = Vec::new();
-        for (i, patch) in updates {
+        for (i, mut patch) in updates {
             if let Some(old) = self.motion.regions.get_mut(i) {
                 if old.animated {
                     dirty.push(old.rect());
+                }
+                // A fuller scene of the same panel keeps the AI parts drafted from it.
+                if old.area == patch.area && patch.scene.is_some() && !old.ai.is_empty() {
+                    patch.ai = std::mem::take(&mut old.ai);
+                    if let Some(last) = patch.ai.last() {
+                        let eyes = last.eyes.clone();
+                        crate::effects::set_eyes(&mut patch.fx, &eyes);
+                    }
                 }
                 *old = patch;
             } else {
@@ -1216,6 +1407,165 @@ impl Surface {
     }
 }
 
+/// Experimental AI loop: draws the moving parts of the page's rigged cues
+/// off screen on a thread, `FRAMES` frames `FRAME_MS` apart, each cue
+/// looping from its start. The largest `MAX_PARTS` parts are drafted;
+/// `whole` (a CG moving as one panel): its whole picture as one part;
+/// `faces`: a square around each face instead (the bodies keep the app's motion),
+/// overlapping squares as one; not when that makes more parts than the other mode.
+/// Drawn from `bgra` (`width` x `height`): the screen, or one drawn off screen from page files.
+pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole: bool, faces: bool, data: std::path::PathBuf) -> std::sync::mpsc::Receiver<crate::ai_loop::Drafting> {
+    use crate::ai_loop::{Draft, Drafting, FRAMES, MAX_PARTS};
+    // Page-sized drafts: at most one waits for the AI loop job.
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let jobs: Vec<_> = cues
+        .iter()
+        .enumerate()
+        .filter_map(|(i, cue)| {
+            let scene = cue.effect.scene.clone()?;
+            let patch = Patch::from_pixels(bgra, width, height, cue.effect.area())?;
+            let mut cue = cue.clone();
+            cue.delay = Duration::ZERO;
+            cue.repeat = Some(cue.loop_period());
+            Some((i, cue, patch, scene))
+        })
+        .collect();
+    std::thread::spawn(move || {
+        // The rigs and their moving boxes first, then only the largest parts are drawn.
+        let mut rigged = Vec::new();
+        let mut ranked = Vec::new();
+        let mut ranked_faces = Vec::new();
+        let mut face_count = 0;
+        // The face-part finder (CPU) finds the eyes that blink and the mouths that open.
+        let finder = if crate::ai_loop::BLINK { crate::ai_loop::face_parts(&data) } else { None };
+        // Each cue's rig and face parts on its own thread (they were most of the
+        // drafting time one after another), kept in the cues' order.
+        let rigs: Vec<_> = std::thread::scope(|sc| {
+            let work: Vec<_> = jobs
+                .into_iter()
+                .map(|(i, cue, patch, scene)| {
+                    let finder = finder.as_deref();
+                    sc.spawn(move || {
+                        let patch = patch.with_scene(Some(&scene))?;
+                        let (pw, ph) = (patch.area.w as usize, patch.area.h as usize);
+                        let (eyes, mouths) = match finder {
+                            Some(model) => {
+                                let boxes: Vec<_> = scene.faces.iter().map(|f| (f.x as usize, f.y as usize, f.w as usize, f.h as usize)).collect();
+                                let (eyes, mouths, notes) = crate::ai_loop::face_parts_in(model, &patch.clean, pw, ph, &boxes);
+                                crate::ai_loop::record_blinks(&patch.clean, pw, ph, &eyes, &notes, i);
+                                (eyes, mouths)
+                            }
+                            None => (Vec::new(), Vec::new()),
+                        };
+                        Some((i, cue, patch, scene, eyes, mouths))
+                    })
+                })
+                .collect();
+            work.into_iter().map(|h| h.join().ok().flatten()).collect()
+        });
+        for (i, cue, patch, scene, eyes, mouths) in rigs.into_iter().flatten() {
+            let (pw, ph) = (patch.area.w as usize, patch.area.h as usize);
+            if faces {
+                // Faces only: a square around each face found by the motion analysis.
+                let squares: Vec<_> = scene.faces.iter().filter_map(|f| crate::ai_loop::face_rect((f.x as usize, f.y as usize, f.w as usize, f.h as usize), pw, ph)).collect();
+                face_count += squares.len();
+                for r in crate::ai_loop::merge_faces(squares, pw, ph) {
+                    ranked_faces.push((rigged.len(), r));
+                }
+            }
+            // The other mode's parts too: faces only falls back to them when it has more.
+            if whole {
+                // A CG: the whole picture as one part.
+                ranked.push((rigged.len(), (0, 0, pw, ph)));
+            }
+            for b in patch.scene.as_ref().map(|s| s.warp.clone()).unwrap_or_default().into_iter().filter(|_| !whole) {
+                if let Some(r) = crate::ai_loop::fit_rect(b, pw, ph) {
+                    ranked.push((rigged.len(), r));
+                }
+            }
+            rigged.push((i, cue, patch, eyes, mouths));
+        }
+        ranked.sort_by_key(|&(_, r)| std::cmp::Reverse(r.2 * r.3));
+        ranked.truncate(MAX_PARTS);
+        ranked_faces.sort_by_key(|&(_, r)| std::cmp::Reverse(r.2 * r.3));
+        ranked_faces.truncate(MAX_PARTS);
+        // A face crop is faster than a part (about 35 s against 75 s a part with
+        // the batch), but more face crops than parts take longer in all.
+        let use_faces = faces && (ranked.is_empty() || ranked_faces.len() <= ranked.len());
+        let note = if faces && !use_faces {
+            format!("顔のみ: 顔のパーツ{}個がふつうのパーツ{}個より多いので、ふつうに作ります", ranked_faces.len(), ranked.len())
+        } else if faces && face_count != ranked_faces.len() {
+            format!("顔のみ: 顔{face_count}個 → パーツ{}個（重なりをまとめました）", ranked_faces.len())
+        } else {
+            String::new()
+        };
+        if use_faces {
+            ranked = ranked_faces;
+        }
+        if tx.send(Drafting::Count(ranked.len(), use_faces, note)).is_err() {
+            return;
+        }
+        // The drafted cues side by side; their parts go out in the cues' order.
+        let drawn: Vec<Vec<Draft>> = std::thread::scope(|sc| {
+            let work: Vec<_> = rigged.iter_mut().enumerate().filter_map(|(j, (i, cue, patch, eyes, mouths))| {
+            let rects: Vec<_> = ranked.iter().filter(|(k, _)| *k == j).map(|(_, r)| *r).collect();
+            if rects.is_empty() {
+                return None;
+            }
+            Some(sc.spawn(move || {
+            let pw = patch.area.w as usize;
+            let rgb = |src: &[u8], (x, y, w, h): (usize, usize, usize, usize)| {
+                let mut out = Vec::with_capacity(w * h * 3);
+                for row in y..y + h {
+                    for p in src[(row * pw + x) * 4..(row * pw + x + w) * 4].chunks_exact(4) {
+                        out.extend_from_slice(&[p[2], p[1], p[0]]);
+                    }
+                }
+                out
+            };
+            let mut parts: Vec<Draft> = rects
+                .iter()
+                .map(|&r| Draft { cue: *i, area: patch.area, rect: r, clean: rgb(&patch.clean, r), frames: Vec::with_capacity(FRAMES), eyes: eyes.len(), mouths: mouths.len(), eye_rects: eyes.iter().map(|e| (e.x, e.y, e.w, e.h)).collect(), whole: whole && !use_faces })
+                .collect();
+            for k in 0..FRAMES {
+                // A blink or an open mouth: the warp reads from a page with the
+                // eyes shut or the mouth opened, so they follow the head.
+                let (shut, opened) = (crate::ai_loop::blink_amount(k), crate::ai_loop::mouth_amount(k));
+                let (blink, talk) = (shut > 0. && !eyes.is_empty(), opened > 0. && !mouths.is_empty());
+                let open = (blink || talk).then(|| {
+                    let mut page = if blink { crate::ai_loop::close_eyes(&patch.clean, pw, eyes, shut) } else { patch.clean.clone() };
+                    if talk {
+                        page = crate::ai_loop::open_mouth(&page, pw, mouths, opened);
+                    }
+                    std::mem::replace(&mut patch.clean, page)
+                });
+                patch.draw(cue, crate::ai_loop::draft_time(k, cue.loop_period()));
+                // At rest the patch is not redrawn: show its page (shut or open).
+                if !patch.animated {
+                    patch.pixels.copy_from_slice(&patch.clean);
+                }
+                if let Some(open) = open {
+                    patch.clean = open;
+                }
+                for d in &mut parts {
+                    d.frames.push(rgb(&patch.pixels, d.rect));
+                }
+                // Leave the frame workers to the motion on screen in between.
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            parts
+            }))
+            }).collect();
+            work.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+        });
+        for d in drawn.into_iter().flatten() {
+            if tx.send(Drafting::Part(d)).is_err() {
+                return;
+            }
+        }
+    });
+    rx
+}
 impl Platform {
     // The original page stays live underneath a motion-only surface. At rest
     // the region is empty; while playing, expose just the characters, lettering,
@@ -1343,6 +1693,31 @@ impl Platform {
         }
         self.repaint_patches(dirty);
         self.surface.motion = Default::default();
+    }
+
+    /// Experimental AI loop: draws the moving parts of the page's rigged cues
+    /// off screen on a thread, `FRAMES` frames `FRAME_MS` apart, each cue
+    /// looping from its start. The largest `MAX_PARTS` parts are drafted;
+    /// `whole` (a CG moving as one panel): its whole picture as one part;
+    /// `faces`: a square around each face instead (the bodies keep the app's motion),
+    /// overlapping squares as one; not when that makes more parts than the other mode.
+    pub fn ai_drafts(&self, cues: &[Cue], whole: bool, faces: bool, data: std::path::PathBuf) -> std::sync::mpsc::Receiver<crate::ai_loop::Drafting> {
+        let width = u32::try_from(self.surface.info.width).unwrap_or(0);
+        ai_drafts_from(&self.surface.bgra, width, self.surface.info.height.unsigned_abs(), cues, whole, faces, data)
+    }
+
+    /// Plays a finished AI part over its cue; false when that patch has changed since.
+    pub fn add_ai_part(&mut self, part: crate::ai_loop::Part) -> bool {
+        match self.surface.motion.regions.get_mut(part.cue) {
+            Some(p) if p.area == part.area && p.scene.is_some() => {
+                // An earlier part on the same rect (the draft's preview) stays
+                // until this one has faded in over it (blend_ai).
+                crate::effects::set_eyes(&mut p.fx, &part.eyes);
+                p.ai.push(crate::ai_loop::Part { shown: std::time::Instant::now(), ..part });
+                true
+            }
+            _ => false,
+        }
     }
     fn repaint_patches(&self, dirty: Vec<Rect>) {
         // v0.4.0fix1: paint each changed area on its own. Invalidating them all
@@ -1576,7 +1951,9 @@ mod tests {
         let base = 48 * w + 104;
         let rod = 48 * w + 166;
         render.draw(&clean, &mut pixels, w, h, 0.15, 1.);
-        assert!(render.dy[face] < -2.);
+        // Already rising: the bounces ease in with sin² since 9395108 (|sin| rose
+        // past 2 px by now; sin² is at about 1.4 px).
+        assert!(render.dy[face] < -1., "face dy {}", render.dy[face]);
         assert_eq!(render.dx[rod], 0.);
         render.draw(&clean, &mut pixels, w, h, 0.25 + 0.55 * (2. / 4.5), 1.);
         assert!(render.dy[face] < -6.9);

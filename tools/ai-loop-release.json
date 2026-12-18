@@ -1,0 +1,15 @@
+{
+    "tag":  "ai-loop-pack-1",
+    "archives":  [
+                     {
+                         "name":  "ComiColorMate-ai-loop-pack-1-a.zip",
+                         "zip_bytes":  1839795900
+                     },
+                     {
+                         "name":  "ComiColorMate-ai-loop-pack-1-b.zip",
+                         "zip_bytes":  1644893806
+                     }
+                 ],
+    "manifest_sha256":  "51c6ef70f877ddc775d966df8bf88ce5f4a63eb2f648746875183c7870702134",
+    "payload_bytes":  3484146393
+}

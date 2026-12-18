@@ -27,6 +27,49 @@ pub enum Event {
     Probe(u64, bool),
     /// The light analysis's raw faces and bodies for a page.
     Judged(crate::judge::Judged),
+    /// A screen read ahead whose motion is ready (for the AI prebuild).
+    Ahead(AheadScreen),
+    /// A screen not read ahead (its files cannot be drawn like the screen), for the meter;
+    /// true: a screen of the folder prebuild.
+    AheadSkipped(bool),
+}
+
+/// A screen read ahead from its page files with its motion ready: the files in
+/// screen order (left to right), the capture it was drawn for, and its cues as
+/// the screen would play them.
+#[derive(Clone)]
+pub struct AheadScreen {
+    pub pages: Vec<String>,
+    pub width: u32,
+    pub height: u32,
+    pub background: [u8; 3],
+    pub illustration: bool,
+    pub cues: Vec<Cue>,
+    /// Asked by the folder prebuild (Ahead::batch).
+    pub batch: bool,
+}
+
+/// A plan's cues as the app keeps them on screen: a later scene of a panel
+/// replaces the earlier one; other moves overlapping an earlier one are dropped.
+fn ahead_cues(plan: &Plan) -> Vec<Cue> {
+    use crate::panel_motion::Kind;
+    let (tx, rx) = mpsc::channel();
+    plan.replay(0, &tx);
+    drop(tx);
+    let mut cues: Vec<Cue> = Vec::new();
+    for event in rx {
+        let Event::Panel(_, cue) = event else { continue };
+        if cue.effect.movement == Kind::Scene {
+            if let Some(i) = cues.iter().position(|p| p.panel == cue.panel && p.effect.movement == Kind::Scene) {
+                cues[i] = cue;
+                continue;
+            }
+        } else if cues.iter().any(|p| p.effect.movement != Kind::Scene && crate::panel_motion::mostly_overlaps(p.effect.area(), cue.effect.area())) {
+            continue;
+        }
+        cues.push(cue);
+    }
+    cues
 }
 
 /// A screen NeeView will show next, analysed from its page files while the
@@ -44,6 +87,9 @@ pub struct Ahead {
     pub height: u32,
     pub background: [u8; 3],
     pub illustration: bool,
+    /// A screen of the folder prebuild (P3): `pages` already left to right, nothing
+    /// saved to the database, no reading direction learned.
+    pub batch: bool,
 }
 
 /// A reading of a screen not yet shown. One left unfinished by a page turn
@@ -59,6 +105,67 @@ struct Ready {
     variant: String,
     adapter: u64,
     plan: Plan,
+    /// Its page files in screen order and the screen's background, to draw it again.
+    pages: Vec<String>,
+    background: [u8; 3],
+}
+
+/// P0 of the AI prebuild (NOTES 2026-12-18): how far the screen drawn from the
+/// page files is from the screen shown, per panel, in the near-match measure of
+/// the AI parts (scene::signature, luma). Parts made off screen from drawn
+/// screens are found on screen only when these are `near`.
+/// The shift (dx, dy within 6 px) of `shown` against `drawn` that matches a panel best,
+/// by the mean luma difference on every 2nd pixel; also the difference at no shift.
+fn best_shift(drawn: &Frame, shown: &Frame, a: &Area) -> (i32, i32, f32, f32) {
+    let luma = |f: &Frame, x: i64, y: i64| -> i32 {
+        let i = (y as usize * f.width as usize + x as usize) * 3;
+        (i32::from(f.rgb[i]) * 77 + i32::from(f.rgb[i + 1]) * 150 + i32::from(f.rgb[i + 2]) * 29) >> 8
+    };
+    const R: i64 = 6;
+    let (x0, y0, x1, y1) = (a.x as i64 + R, a.y as i64 + R, (a.x + a.w) as i64 - R, (a.y + a.h) as i64 - R);
+    if x1 - x0 < 8 || y1 - y0 < 8 || (a.x + a.w).max(a.y + a.h) == 0 {
+        return (0, 0, 0., 0.);
+    }
+    let score = |dx: i64, dy: i64| -> f32 {
+        let (mut sum, mut n) = (0i64, 0i64);
+        for y in (y0..y1).step_by(2) {
+            for x in (x0..x1).step_by(2) {
+                sum += i64::from((luma(drawn, x, y) - luma(shown, x + dx, y + dy)).abs());
+                n += 1;
+            }
+        }
+        sum as f32 / n.max(1) as f32
+    };
+    let zero = score(0, 0);
+    let mut best = (0, 0, zero);
+    for dy in -R..=R {
+        for dx in -R..=R {
+            let s = score(dx, dy);
+            if s < best.2 {
+                best = (dx, dy, s);
+            }
+        }
+    }
+    (best.0 as i32, best.1 as i32, best.2, zero)
+}
+
+fn drawn_vs_shown(drawn: &Frame, shown: &Frame, panels: &[Area]) -> Vec<(Area, (f32, u8))> {
+    let crop = |f: &Frame, a: &Area| -> Vec<u8> {
+        let (fw, x0, y0) = (f.width as usize, a.x as usize, a.y as usize);
+        let mut out = Vec::with_capacity(a.w as usize * a.h as usize * 3);
+        for y in y0..y0 + a.h as usize {
+            out.extend_from_slice(&f.rgb[(y * fw + x0) * 3..(y * fw + x0 + a.w as usize) * 3]);
+        }
+        out
+    };
+    panels
+        .iter()
+        .filter(|a| a.w >= 8 && a.h >= 8 && a.x + a.w <= drawn.width.min(shown.width) && a.y + a.h <= drawn.height.min(shown.height))
+        .filter_map(|a| {
+            let d = crate::scene::sign_distance(&crate::scene::signature(a.w, a.h, &crop(drawn, a)), &crate::scene::signature(a.w, a.h, &crop(shown, a)))?;
+            Some((*a, d))
+        })
+        .collect()
 }
 
 /// The record key of a screen read ahead: its book, files and capture size.
@@ -101,6 +208,10 @@ struct State {
     probe: Option<(u64, Arc<Frame>)>,
     /// Includes starting and tearing down the inference process.
     busy: bool,
+    /// The work in hand is a screen read ahead (meaningful while busy).
+    reading_ahead: bool,
+    /// Drop the inference session from the GPU (AniSora AI loop); answered when done.
+    release: Option<std::sync::mpsc::Sender<()>>,
     closed: bool,
 }
 
@@ -241,7 +352,23 @@ impl Worker {
     /// Nothing is being processed or waiting.
     pub fn idle(&self) -> bool {
         let state = self.control.state.lock().unwrap();
-        !state.busy && !state.forget && state.pending.is_none() && state.probe.is_none() && state.ahead.is_none()
+        !state.busy && !state.forget && state.pending.is_none() && state.probe.is_none() && state.ahead.is_none() && state.release.is_none()
+    }
+
+    /// A screen is being read ahead (not the page on screen).
+    pub fn reading_ahead(&self) -> bool {
+        let state = self.control.state.lock().unwrap();
+        state.busy && state.reading_ahead
+    }
+
+    /// Ends the inference session (its models leave the GPU); the receiver
+    /// gets () when it is gone. The next page starts it again.
+    pub fn release_gpu(&self) -> std::sync::mpsc::Receiver<()> {
+        let (done, rx) = std::sync::mpsc::channel();
+        let mut state = self.control.state.lock().unwrap();
+        state.release = Some(done);
+        self.control.changed.notify_one();
+        rx
     }
 
     /// Reads a screen ahead while nothing else runs. A page turn cancels it.
@@ -523,20 +650,22 @@ struct Plan {
 }
 
 /// Memory, partial scans and SQLite use the same three independent switches.
+/// v51: scenes carry face boxes ("F" parts) for the AI loop's blink.
+/// v52: an "F" part may end in "tears" / "sweat" / "tears+sweat" (tagger, any expression).
 fn motion_variant(head: bool, shaft: bool, hip: bool) -> &'static str {
     if hip {
         return match (head, shaft) {
-            (false, false) => "motion-v49-hip",
-            (true, false) => "motion-v49-head-hip",
-            (false, true) => "motion-v50-shaft-hip",
-            (true, true) => "motion-v50-head-shaft-hip",
+            (false, false) => "motion-v52-hip",
+            (true, false) => "motion-v52-head-hip",
+            (false, true) => "motion-v52-shaft-hip",
+            (true, true) => "motion-v52-head-shaft-hip",
         };
     }
     match (head, shaft) {
-        (false, false) => "motion-v44",
-        (true, false) => "motion-v44-head",
-        (false, true) => "motion-v50-shaft",
-        (true, true) => "motion-v50-head-shaft",
+        (false, false) => "motion-v52",
+        (true, false) => "motion-v52-head",
+        (false, true) => "motion-v52-shaft",
+        (true, true) => "motion-v52-head-shaft",
     }
 }
 
@@ -881,15 +1010,28 @@ fn scan(
             return Ok(());
         }
         analysed = session.answers_whole_page();
-        let detected = page_panels(&reply, &page.frame)
+        let mut detected = page_panels(&reply, &page.frame)
             .ok_or_else(|| crate::i18n::trf("アニメ解析のページ応答が不正です: {}", &[&reply]))?;
+        // A few small boxes (a barcode, a logo) on a page shown edge to edge, such as a
+        // cover alone, are no panels: the fallbacks below see the whole page.
+        let covered: u64 = detected.iter().map(|a| u64::from(a.w) * u64::from(a.h)).sum();
+        let page_area = u64::from(page.frame.width) * u64::from(page.frame.height);
+        if !detected.is_empty() && covered * 10 < page_area {
+            crate::record(log, &format!("動き: コマがページの{}%だけなので見つからない扱い gen={generation}", covered * 100 / page_area.max(1)));
+            detected.clear();
+        }
         // The page detector finds panels that gutter analysis of the screen misses.
         if plan.panels.is_empty() {
             // Scanning the full raster for gutters is only needed if the GPU
             // detector could not find panels on this page.
             plan.panels = if page.illustration && detected.is_empty() {
                 vec![Area::full(&page.frame)]
-            } else if detected.is_empty() { reading_panels(&page.frame) } else { detected };
+            } else if detected.is_empty() {
+                // The gutters may find the same small box (a cover alone): then the whole page.
+                let found = reading_panels(&page.frame);
+                let covered: u64 = found.iter().map(|a| u64::from(a.w) * u64::from(a.h)).sum();
+                if covered * 10 < page_area { vec![Area::full(&page.frame)] } else { found }
+            } else { detected };
             crate::record(
                 log,
                 &format!("Qwen gen={generation} panels={} shaft_bob_aggressive={}", plan.panels.len(), page.shaft_bob_aggressive),
@@ -1031,12 +1173,19 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
         // change must first dispose of the old child and all of its GPU work.
         state.busy = false;
         while !state.closed && !state.forget && state.revision == revision && state.pending.is_none() && state.probe.is_none()
-            && state.ahead.is_none()
+            && state.ahead.is_none() && state.release.is_none()
         {
             state = control.changed.wait(state).unwrap();
         }
         if state.closed {
             break;
+        }
+        if let Some(done) = state.release.take() {
+            state.busy = true;
+            drop(state);
+            session = None;
+            let _ = done.send(());
+            continue;
         }
         let adapter = state.adapter;
         let head_bob_aggressive = state.head_bob_aggressive;
@@ -1053,7 +1202,10 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
         let shaft_bob_aggressive = state.shaft_bob_aggressive;
         let probe = state.probe.take();
         state.busy = true;
+        state.reading_ahead = ahead.is_some();
         drop(state);
+        // The GPU may be lent to the AniSora AI loop: wait for it to come back.
+        crate::gpu::wait_returned();
         if changed {
             session = None;
         }
@@ -1104,7 +1256,8 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                 let base = motion_variant(head_bob_aggressive, shaft_bob_aggressive, hip_bob_aggressive);
                 let variant = format!("{base}{}{}", lite.tag(), if hip_bob_aggressive { "-hb2" } else { "" });
                 let side = (ahead.book.clone(), ahead.width, ahead.height);
-                let known = sides.as_ref().filter(|(k, _)| *k == side).map(|(_, v)| *v);
+                // The folder prebuild gives its pages left to right already.
+                let known = if ahead.batch { Some(Some(false)) } else { sides.as_ref().filter(|(k, _)| *k == side).map(|(_, v)| *v) };
                 let right_first = match known {
                     Some(v) => v,
                     None => {
@@ -1152,7 +1305,10 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                         decided.map(|right_first| right_first || files.len() == 1)
                     }
                 };
-                let Some(right_first) = right_first else { return Ok(()) };
+                let Some(right_first) = right_first else {
+                    let _ = out.send(Event::AheadSkipped(ahead.batch));
+                    return Ok(());
+                };
                 if right_first {
                     ahead.pages.reverse();
                 }
@@ -1176,6 +1332,7 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                                 Ok(frame) => files.push(frame),
                                 Err(e) => {
                                     crate::record(&log, &format!("動き: 先読みしない {names:?}: {e}"));
+                                    let _ = out.send(Event::AheadSkipped(ahead.batch));
                                     return Ok(());
                                 }
                             }
@@ -1185,6 +1342,7 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                             || crate::scene::inspect(f.width, f.height, &f.rgb).is_none_or(|i| i.blank))
                         {
                             crate::record(&log, &format!("動き: 先読みしない {names:?}: 見開きの画像か白紙"));
+                            let _ = out.send(Event::AheadSkipped(ahead.batch));
                             return Ok(());
                         }
                         let refs: Vec<&Frame> = files.iter().collect();
@@ -1200,8 +1358,10 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                             .filter(Plan::finished);
                         if let Some(plan) = saved {
                             crate::record(&log, &format!("動き: 先読み（保存から） {names:?} panels={}", plan.panels.len()));
+                            let _ = out.send(Event::Ahead(AheadScreen { pages: ahead.pages.clone(), width: ahead.width, height: ahead.height,
+                                background: ahead.background, illustration: ahead.illustration, cues: ahead_cues(&plan), batch: ahead.batch }));
                             ready.push_front(Ready { key, frame: None, sketch, cells, width: ahead.width, height: ahead.height,
-                                                     variant, adapter, plan });
+                                                     variant, adapter, plan, pages: ahead.pages.clone(), background: ahead.background });
                             ready.truncate(crate::prefetch::MAX_NEXT);
                             return Ok(());
                         }
@@ -1240,18 +1400,24 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                 scan(&page, &mut plan, worker, &control, revision, &sink, &log, || None)?;
                 let finished = plan.finished();
                 if finished {
-                    if let Some(s) = store.as_ref() {
+                    if let Some(s) = store.as_ref().filter(|_| !ahead.batch) {
                         if s.put_motion(&key, &variant, plan.encode().as_bytes()).is_ok() {
                             let _ = s.track_motion(&ahead.book, &key);
                         }
                     }
                     crate::record(&log, &format!("動き: 先読み解析 完了 {names:?} panels={} {:.2}秒",
                                                  plan.panels.len(), started.elapsed().as_secs_f64()));
+                    let _ = out.send(Event::Ahead(AheadScreen { pages: ahead.pages.clone(), width: ahead.width, height: ahead.height,
+                        background: ahead.background, illustration: ahead.illustration, cues: ahead_cues(&plan), batch: ahead.batch }));
                 } else if !plan.panels.is_empty() && plan.faces.len() == plan.panels.len() {
                     crate::record(&log, &format!("動き: 先読み解析を中断（ページが変わった・体の動きまで済み） {names:?} {:.2}秒",
                                                  started.elapsed().as_secs_f64()));
                 } else {
                     crate::record(&log, &format!("動き: 先読み解析を中断（ページが変わった） {names:?}"));
+                    return Ok(());
+                }
+                // The folder prebuild's screens would push the reader's own read-ahead out.
+                if ahead.batch {
                     return Ok(());
                 }
                 ready.push_front(Ready {
@@ -1264,6 +1430,8 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                     variant,
                     adapter,
                     plan,
+                    pages: ahead.pages.clone(),
+                    background: ahead.background,
                 });
                 ready.truncate(crate::prefetch::MAX_NEXT);
                 // Unfinished screens hold their drawn screen (about 13 MB each): keep a few.
@@ -1361,6 +1529,21 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                                 .min_by(|a, b| a.1.total_cmp(&b.1));
                             if let Some((i, d)) = closest.filter(|(_, d)| *d <= crate::prefetch::SKETCH_LIMIT) {
                                 let found = ready.remove(i).unwrap();
+                                // P0: the drawn screen against the one shown, per panel.
+                                let again = found.frame.clone().or_else(|| {
+                                    let files: Vec<Frame> = found.pages.iter().map(|p| loader.load(p)).collect::<Result<_, _>>().ok()?;
+                                    let refs: Vec<&Frame> = files.iter().collect();
+                                    Some(Arc::new(crate::prefetch::render(found.width, found.height, found.background, &refs)))
+                                });
+                                if let Some(again) = again {
+                                    let per = drawn_vs_shown(&again, &page.frame, &found.plan.panels);
+                                    let near = per.iter().filter(|(_, d)| crate::scene::near(*d)).count();
+                                    let list: Vec<String> = per.iter().map(|(a, d)| {
+                                        let (dx, dy, s, z) = best_shift(&again, &page.frame, a);
+                                        format!("{}x{}@{},{} {:.2}/{} ずれ({dx},{dy}) 差{z:.1}→{s:.1}", a.w, a.h, a.x, a.y, d.0, d.1)
+                                    }).collect();
+                                    crate::record(&log, &format!("P0: 先読み画面と表示画面の差 コマ{}個中 ほぼ同じ{near}個 [{}]（ほぼ同じ=平均1.5・最大12まで）", per.len(), list.join(", ")));
+                                }
                                 drawn = found.frame;
                                 let mut plan = found.plan;
                                 plan.page_key = key.clone();
@@ -1816,18 +1999,20 @@ mod tests {
         let variants: Vec<_> = (0..8).map(|bits| (bits & 4 != 0, bits & 2 != 0, bits & 1 != 0)).collect();
         let tags: std::collections::HashSet<_> = variants.iter().map(|&(h, s, p)| motion_variant(h, s, p)).collect();
         assert_eq!(tags.len(), 8);
-        assert_eq!(motion_variant(false, false, false), "motion-v44");
-        assert_eq!(motion_variant(true, false, false), "motion-v44-head");
-        assert_eq!(motion_variant(false, false, true), "motion-v49-hip");
-        assert_eq!(motion_variant(true, false, true), "motion-v49-head-hip");
-        assert_eq!(motion_variant(false, true, false), "motion-v50-shaft");
-        assert_eq!(motion_variant(true, true, false), "motion-v50-head-shaft");
-        assert_eq!(motion_variant(false, true, true), "motion-v50-shaft-hip");
-        assert_eq!(motion_variant(true, true, true), "motion-v50-head-shaft-hip");
+        assert_eq!(motion_variant(false, false, false), "motion-v52");
+        assert_eq!(motion_variant(true, false, false), "motion-v52-head");
+        assert_eq!(motion_variant(false, false, true), "motion-v52-hip");
+        assert_eq!(motion_variant(true, false, true), "motion-v52-head-hip");
+        assert_eq!(motion_variant(false, true, false), "motion-v52-shaft");
+        assert_eq!(motion_variant(true, true, false), "motion-v52-head-shaft");
+        assert_eq!(motion_variant(false, true, true), "motion-v52-shaft-hip");
+        assert_eq!(motion_variant(true, true, true), "motion-v52-head-shaft-hip");
         for &(head, shaft, hip) in &variants {
             let kind = if hip { "hop" } else { "bob" };
             let plan = format!("PANELS 0 0 100 80\nF 0 CUE {kind} 2 3 10 10\nL 0 NONE\nA 0 NONE\n");
-            db.put_motion(&key, motion_variant(head, shaft, hip), plan.as_bytes()).unwrap();
+            // Saved as the worker looks them up: hip_bob readings carry "-hb2" (fbb3629).
+            let variant = format!("{}{}", motion_variant(head, shaft, hip), if hip { "-hb2" } else { "" });
+            db.put_motion(&key, &variant, plan.as_bytes()).unwrap();
         }
         let worker = Worker::new(&dir).unwrap();
         {
@@ -1857,7 +2042,19 @@ mod tests {
             worker.submit(generation, Arc::clone(&frame), false, &key);
             let expected = if hip { "hop" } else { "bob" };
             let receive = || worker.events.recv_timeout(Duration::from_secs(3)).unwrap();
-            assert!(matches!(receive(), Event::Panel(g, cue) if g == generation && cue.effect.kind() == expected));
+            let got = receive();
+            let seen = match &got {
+                Event::Panel(g, cue) => format!("Panel({g}, {})", cue.effect.kind()),
+                Event::Complete(g) => format!("Complete({g})"),
+                Event::Preview(g, cue) => format!("Preview({g}, {})", cue.effect.kind()),
+                Event::Progress(g, a, b) => format!("Progress({g}, {a}/{b})"),
+                Event::Failed(g, _, e) => format!("Failed({g}, {e})"),
+                Event::Probe(g, v) => format!("Probe({g}, {v})"),
+                Event::Judged(_) => "Judged".to_owned(),
+                Event::Ahead(_) => "Ahead".to_owned(),
+                Event::AheadSkipped(_) => "AheadSkipped".to_owned(),
+            };
+            assert!(matches!(got, Event::Panel(g, ref cue) if g == generation && cue.effect.kind() == expected), "step {i} gen {generation} head {head} shaft {shaft} hip {hip}: expected Panel({generation}, {expected}), got {seen}");
             assert!(matches!(receive(), Event::Complete(g) if g == generation));
         }
         drop(worker);

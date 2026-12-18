@@ -212,6 +212,10 @@ pub struct Decal {
 pub struct Scene {
     pub puppets: Vec<Puppet>,
     pub decals: Vec<Decal>,
+    /// Face boxes of the characters (the AI loop's blink looks for eyes there).
+    pub faces: Vec<Area>,
+    /// Per face: (tears, sweat) the tagger saw on it, whatever its expression.
+    pub drops: Vec<(bool, bool)>,
 }
 
 impl Scene {
@@ -219,6 +223,7 @@ impl Scene {
     /// `P kind x y w h cols rows head-hex body-hex pivot-x pivot-y scale delay-ms`
     /// A mouth-held prop rig appends `mouth-x mouth-y tip-x tip-y radius` to the puppet.
     /// `S kind x y w h cols rows bits-hex delay-ms`
+    /// `F x y w h [tears|sweat|tears+sweat]`: a face box; one that does not fit is left out.
     pub fn parse(spec: &str, width: u32, height: u32) -> Option<Self> {
         let mut scene = Self::default();
         let rect = |x: &str, y: &str, w: &str, h: &str| -> Option<Area> {
@@ -303,6 +308,14 @@ impl Scene {
                         alpha: Shape::parse(cols, rows, bits)?,
                         delay: Duration::from_millis(delay.parse::<u64>().ok()?.min(60_000)),
                     });
+                }
+                ["F", x, y, w, h, drops @ ..] => {
+                    if let Some(face) = rect(x, y, w, h) {
+                        scene.faces.push(face);
+                        // An unknown word (a newer writer) shows nothing.
+                        let word = drops.first().copied().unwrap_or("");
+                        scene.drops.push((word.split('+').any(|w| w == "tears"), word.split('+').any(|w| w == "sweat")));
+                    }
                 }
                 _ => return None,
             }

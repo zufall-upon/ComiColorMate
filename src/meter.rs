@@ -5,16 +5,33 @@
 
 /// One row: the gauge's color, how full it is (None: busy, length unknown)
 /// and the number shown beside it.
+/// With `stages` the row is the stage strip instead of a gauge.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Row {
     pub color: [u8; 3],
     pub fraction: Option<f32>,
     pub number: u32,
+    pub stages: Option<[Stage; 3]>,
+}
+
+/// One step of coloring -> motion -> AI loop, for the stage strip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    /// Turned off, or nothing to do on this page.
+    Off,
+    Waiting,
+    Active,
+    Done,
 }
 
 pub const COLOR: [u8; 3] = [255, 176, 64];
 pub const MOTION: [u8; 3] = [80, 200, 230];
+pub const AI: [u8; 3] = [240, 110, 220];
 pub const AHEAD: [u8; 3] = [190, 190, 190];
+/// `number` drawn as an "x": the job was skipped (read ahead refused for this book).
+pub const SKIPPED: u32 = u32::MAX;
+/// The strip's colors, in stage order.
+pub const STAGE_COLORS: [[u8; 3]; 3] = [COLOR, MOTION, AI];
 
 const PAD: usize = 3;
 const GAUGE_W: usize = 40;
@@ -78,30 +95,51 @@ pub fn draw(rows: &[Row], scale: usize, phase: f32) -> (usize, usize, Vec<u8>) {
     }
     for (r, row) in rows.iter().enumerate() {
         let top = PAD + r * (ROW_H + GAP);
-        let gy = top + (ROW_H - GAUGE_H) / 2;
-        for y in gy..gy + GAUGE_H {
-            for x in PAD..PAD + GAUGE_W {
-                put(x, y, [255, 255, 255], 50);
+        if let Some(stages) = row.stages {
+            // Three blocks with a gap: dim slot, color pulsing while active, solid when done.
+            let (bw, bh) = ((GAUGE_W - 2 * 2) / 3, DIGIT_H);
+            let by = top + (ROW_H - bh) / 2;
+            let pulse = 0.5 + 0.5 * (phase * std::f32::consts::TAU).sin();
+            for (i, stage) in stages.iter().enumerate() {
+                let (rgb, a) = match stage {
+                    Stage::Off => ([255, 255, 255], 22),
+                    Stage::Waiting => ([255, 255, 255], 60),
+                    Stage::Active => (STAGE_COLORS[i], (90. + 150. * pulse) as u8),
+                    Stage::Done => (STAGE_COLORS[i], 235),
+                };
+                let bx = PAD + i * (bw + 2);
+                for y in by..by + bh {
+                    for x in bx..bx + bw {
+                        put(x, y, rgb, a);
+                    }
+                }
+            }
+        } else {
+            let gy = top + (ROW_H - GAUGE_H) / 2;
+            for y in gy..gy + GAUGE_H {
+                for x in PAD..PAD + GAUGE_W {
+                    put(x, y, [255, 255, 255], 50);
+                }
+            }
+            let (from, to) = match row.fraction {
+                Some(f) => (0, (f.clamp(0., 1.) * GAUGE_W as f32).round() as usize),
+                None => {
+                    let len = GAUGE_W / 4;
+                    let start = (phase.fract() * (GAUGE_W + len) as f32) as usize;
+                    (start.saturating_sub(len), start.min(GAUGE_W))
+                }
+            };
+            for y in gy..gy + GAUGE_H {
+                for x in PAD + from..PAD + to {
+                    put(x, y, row.color, 220);
+                }
             }
         }
-        let (from, to) = match row.fraction {
-            Some(f) => (0, (f.clamp(0., 1.) * GAUGE_W as f32).round() as usize),
-            None => {
-                let len = GAUGE_W / 4;
-                let start = (phase.fract() * (GAUGE_W + len) as f32) as usize;
-                (start.saturating_sub(len), start.min(GAUGE_W))
-            }
-        };
-        for y in gy..gy + GAUGE_H {
-            for x in PAD + from..PAD + to {
-                put(x, y, row.color, 220);
-            }
-        }
-        let text = row.number.min(999).to_string();
+        let text = if row.number == SKIPPED { "x".to_owned() } else { row.number.min(999).to_string() };
         let dx0 = PAD + GAUGE_W + PAD + (DIGITS - text.len()) * (DIGIT_W + 1);
         let dy0 = top + (ROW_H - DIGIT_H) / 2;
         for (i, ch) in text.bytes().enumerate() {
-            let glyph = FONT[(ch - b'0') as usize];
+            let glyph = if ch == b'x' { [0b101, 0b101, 0b010, 0b101, 0b101] } else { FONT[(ch - b'0') as usize] };
             for (y, bits) in glyph.iter().enumerate() {
                 for x in 0..DIGIT_W {
                     if bits >> (DIGIT_W - 1 - x) & 1 == 1 {
@@ -300,7 +338,8 @@ mod platform {
         let px = x + w as i32 - mw as i32 - margin;
         let py = y + margin;
         let step = (phase * 20.).floor() as u32;
-        let key = (px, py, rows.to_vec(), scale, if rows.iter().any(|r| r.fraction.is_none()) { step } else { 0 });
+        let moving = rows.iter().any(|r| r.fraction.is_none() || r.stages.is_some_and(|s| s.contains(&Stage::Active)));
+        let key = (px, py, rows.to_vec(), scale, if moving { step } else { 0 });
         if STATE.with(|s| s.borrow().shown.as_ref() == Some(&key)) {
             return;
         }
@@ -340,7 +379,7 @@ mod tests {
 
     #[test]
     fn draws_gauges_and_digits() {
-        let rows = [Row { color: COLOR, fraction: Some(0.5), number: 42 }, Row { color: AHEAD, fraction: None, number: 7 }];
+        let rows = [Row { color: COLOR, fraction: Some(0.5), number: 42, stages: None }, Row { color: AHEAD, fraction: None, number: 7, stages: None }];
         let (w, h, px) = draw(&rows, 2, 0.3);
         assert_eq!((w, h), size(2, 2));
         assert_eq!(px.len(), w * h * 4);
@@ -350,6 +389,29 @@ mod tests {
         let at = |x: usize, y: usize| &px[(y * w + x) * 4..(y * w + x) * 4 + 4];
         let gy = (PAD + (ROW_H - GAUGE_H) / 2) * 2;
         assert!(at((PAD + 1) * 2, gy)[2] > at((PAD + GAUGE_W - 2) * 2, gy)[2]);
+    }
+
+    #[test]
+    fn a_skipped_job_shows_an_x_in_the_last_digit() {
+        let (w, _, px) = draw(&[Row { color: MOTION, fraction: Some(0.), number: SKIPPED, stages: None }], 1, 0.);
+        let lit = |x: usize, y: usize| px[(y * w + x) * 4 + 3] > 200;
+        let (x0, y0) = (PAD + GAUGE_W + PAD + (DIGITS - 1) * (DIGIT_W + 1), PAD + (ROW_H - DIGIT_H) / 2);
+        // Corners and the middle lit, the top middle dark.
+        assert!(lit(x0, y0) && lit(x0 + 2, y0) && lit(x0 + 1, y0 + 2) && lit(x0, y0 + 4));
+        assert!(!lit(x0 + 1, y0));
+    }
+
+    #[test]
+    fn stage_strip_shows_done_active_and_off() {
+        let strip = Row { color: AI, fraction: None, number: 2, stages: Some([Stage::Done, Stage::Active, Stage::Off]) };
+        let (w, _, px) = draw(&[strip], 2, 0.25);
+        let at = |x: usize, y: usize| &px[(y * w + x) * 4..(y * w + x) * 4 + 4];
+        let (bw, y) = ((GAUGE_W - 4) / 3, (PAD + 3) * 2);
+        let (done, active, off) = (at((PAD + 1) * 2, y), at((PAD + bw + 3) * 2, y), at((PAD + 2 * bw + 5) * 2, y));
+        // Done is the coloring orange (red over blue, BGRA), active the motion cyan at full pulse, off barely lit.
+        assert!(done[2] > done[0] + 60);
+        assert!(active[0] > active[2] + 60);
+        assert!(off[3] < done[3] && off[3] < active[3]);
     }
 
     #[test]

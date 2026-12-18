@@ -30,6 +30,10 @@ pub struct Rig {
     pub scale: i64,
     /// Prop axis (joint x, joint y, tip x, tip y, radius), panel pixels.
     pub prop: Option<[f64; 5]>,
+    /// The face box it was built around, panel pixels (written as "F" parts).
+    pub face: Option<Box4>,
+    /// Tears / sweat seen on that face (`expression::drops`), the "F" part's extra word.
+    pub drops: &'static str,
 }
 
 pub fn head_from_body(b: Box4) -> Box4 {
@@ -200,6 +204,8 @@ pub fn rig_tuned(c: &Character, width: usize, height: usize, silhouette: &[f32],
         pivot: ((cx - x0 as f32).round() as i64, (fy1 + 0.15 * fh - y0 as f32).round() as i64),
         scale: ((fh / 70.).clamp(0.6, 4.) * 100.) as i64,
         prop: None,
+        face: Some(c.face),
+        drops: "",
     })
 }
 
@@ -246,6 +252,17 @@ pub fn scene_line_with(rigs: &[Rig], decals: &[crate::sfx::Decal]) -> Option<Str
         if let Some([mx, my, tx, ty, radius]) = r.prop {
             let n = |v: f64| v as i64;
             write!(s, " {} {} {} {} {}", n(mx) - x, n(my) - y, n(tx) - x, n(ty) - y, n(radius)).ok()?;
+        }
+    }
+    // Face boxes, clipped to the scene: the AI loop finds the eyes in them.
+    for (f, drops) in rigs.iter().filter_map(|r| r.face.map(|f| (f, r.drops))) {
+        let (x0, y0) = ((f[0].round() as i64).max(ux0), (f[1].round() as i64).max(uy0));
+        let (x1, y1) = ((f[2].round() as i64).min(ux1), (f[3].round() as i64).min(uy1));
+        if x1 - x0 >= 2 && y1 - y0 >= 2 {
+            write!(s, " | F {} {} {} {}", x0 - ux0, y0 - uy0, x1 - x0, y1 - y0).ok()?;
+            if !drops.is_empty() {
+                write!(s, " {drops}").ok()?;
+            }
         }
     }
     for (j, d) in decals.iter().enumerate() {

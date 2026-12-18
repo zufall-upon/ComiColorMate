@@ -164,3 +164,48 @@ pub fn physical_integrated_adapter() -> Option<(i32, IDXGIAdapter)> {
 pub fn adapter_index(luid: u64) -> Option<i32> {
     adapters().into_iter().find(|a| a.luid == luid).map(|a| a.index)
 }
+
+/// The GPU lent to the AniSora AI loop tool (about 11 GB of VRAM): the app's
+/// own models leave the GPU first and its GPU work waits until the lease is
+/// dropped. With them resident the card ran over its 16 GB and the driver
+/// reset (TDR, NOTES 2026-12-18 15:23).
+static LENT: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+static RETURNED: std::sync::Condvar = std::sync::Condvar::new();
+
+pub struct Lease(());
+
+/// Lends the GPU; only one lease at a time (see `lent`).
+pub fn lend() -> Lease {
+    *LENT.lock().unwrap() = true;
+    Lease(())
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        *LENT.lock().unwrap() = false;
+        RETURNED.notify_all();
+    }
+}
+
+pub fn lent() -> bool {
+    *LENT.lock().unwrap()
+}
+
+/// Blocks while the GPU is lent (call before the app's own GPU work).
+pub fn wait_returned() {
+    let mut lent = LENT.lock().unwrap();
+    while *lent {
+        lent = RETURNED.wait(lent).unwrap();
+    }
+}
+
+/// The largest dedicated VRAM among the hardware adapters, in GB (1e9 bytes):
+/// the card the AI loop tool picks.
+pub fn largest_vram_gb() -> f64 {
+    adapters()
+        .iter()
+        .filter_map(|a| a.handle.cast::<IDXGIAdapter1>().ok())
+        .filter_map(|a| unsafe { a.GetDesc1() }.ok())
+        .map(|d| d.DedicatedVideoMemory as f64 / 1e9)
+        .fold(0.0, f64::max)
+}
