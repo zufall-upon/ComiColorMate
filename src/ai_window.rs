@@ -111,6 +111,8 @@ pub struct View {
     pub mode: usize,
     /// GPU 50 % instead of 75 %.
     pub gentle: bool,
+    /// The AI parts play at double speed.
+    pub fast: bool,
     /// The folder prebuild also runs while the reader is in front.
     pub while_reading: bool,
     pub folder: String,
@@ -130,6 +132,7 @@ pub struct View {
 pub enum Change {
     Mode(usize),
     Gentle(bool),
+    Fast(bool),
     WhileReading(bool),
     Folder(String),
     Depth(usize),
@@ -149,7 +152,7 @@ static PICKING: AtomicBool = AtomicBool::new(false);
 
 const CLASS: &str = "ComiColorMate.AiWindow";
 const CLIENT_W: i32 = 340;
-const CLIENT_H: i32 = 300;
+const CLIENT_H: i32 = 324;
 const ID_MODE: usize = 10;
 const ID_GENTLE: usize = 11;
 const ID_WHILE: usize = 12;
@@ -162,6 +165,7 @@ const ID_STOP: usize = 19;
 const ID_BAR: usize = 20;
 const ID_STATUS: usize = 21;
 const ID_GUIDE: usize = 22;
+const ID_FAST: usize = 23;
 const ID_LABEL: usize = 90;
 
 #[derive(Default)]
@@ -323,22 +327,23 @@ fn build(hwnd: Handle) {
     combo(hwnd, 104, 10, full - 92, ID_MODE, &[tr("オフ"), tr("体と顔（VRAM13GB要）"), tr("顔のみ（VRAM13GB要）")]);
     check(hwnd, tr("GPU控えめ（50%）"), x0, 38, 150, ID_GENTLE);
     check(hwnd, tr("読書中も作る"), 176, 38, 150, ID_WHILE);
-    label(hwnd, tr("作り置き（フォルダの本を先に作っておく）"), x0, 68, full);
+    check(hwnd, tr("2倍速で再生（アクション向け）"), x0, 62, full, ID_FAST);
+    label(hwnd, tr("作り置き（フォルダの本を先に作っておく）"), x0, 92, full);
     // ES_AUTOHSCROLL | ES_READONLY, WS_EX_CLIENTEDGE
-    create(hwnd, "EDIT", "", 0x80 | 0x800, 0x200, x0, 92, full - 72, 22, ID_FOLDER);
-    button(hwnd, tr("選ぶ…"), CLIENT_W - x0 - 66, 90, 66, ID_PICK);
-    label(hwnd, tr("サブフォルダ"), x0, 122, 74);
-    combo(hwnd, x0 + 76, 122, 84, ID_DEPTH, &[tr("なし"), tr("1階層"), tr("すべて")]);
+    create(hwnd, "EDIT", "", 0x80 | 0x800, 0x200, x0, 116, full - 72, 22, ID_FOLDER);
+    button(hwnd, tr("選ぶ…"), CLIENT_W - x0 - 66, 114, 66, ID_PICK);
+    label(hwnd, tr("サブフォルダ"), x0, 146, 74);
+    combo(hwnd, x0 + 76, 146, 84, ID_DEPTH, &[tr("なし"), tr("1階層"), tr("すべて")]);
     let bw = (full - 16) / 3;
-    button(hwnd, tr("開始"), x0, 156, bw, ID_START);
-    button(hwnd, tr("一時停止"), x0 + bw + 8, 156, bw, ID_PAUSE);
-    button(hwnd, tr("停止"), x0 + 2 * (bw + 8), 156, bw, ID_STOP);
-    let bar = create(hwnd, "msctls_progress32", "", 0, 0, x0, 192, full, 10, ID_BAR);
+    button(hwnd, tr("開始"), x0, 180, bw, ID_START);
+    button(hwnd, tr("一時停止"), x0 + bw + 8, 180, bw, ID_PAUSE);
+    button(hwnd, tr("停止"), x0 + 2 * (bw + 8), 180, bw, ID_STOP);
+    let bar = create(hwnd, "msctls_progress32", "", 0, 0, x0, 216, full, 10, ID_BAR);
     unsafe {
         SendMessageW(bar, 0x0406, 0, 1000); // PBM_SETRANGE32
     }
-    create(hwnd, "STATIC", "", 0, 0, x0, 208, full, 36, ID_STATUS);
-    create(hwnd, "STATIC", "", 0, 0, x0, 246, full, 50, ID_GUIDE);
+    create(hwnd, "STATIC", "", 0, 0, x0, 232, full, 36, ID_STATUS);
+    create(hwnd, "STATIC", "", 0, 0, x0, 270, full, 50, ID_GUIDE);
 }
 
 fn ctl(id: usize) -> Handle {
@@ -387,6 +392,9 @@ pub fn refresh(view: &View) {
     if first || old.as_ref().is_some_and(|o| o.mode != view.mode) {
         set_combo(ID_MODE, view.mode);
     }
+    if changed(&|v| v.fast) {
+        set_check(ID_FAST, view.fast);
+    }
     if changed(&|v| v.gentle) {
         set_check(ID_GENTLE, view.gentle);
     }
@@ -416,6 +424,7 @@ pub fn refresh(view: &View) {
     let on = view.ai_ready && view.mode != 0;
     enable(ID_MODE, view.ai_ready);
     enable(ID_GENTLE, on);
+    enable(ID_FAST, on);
     enable(ID_WHILE, on);
     for id in [ID_FOLDER, ID_PICK, ID_DEPTH] {
         enable(id, !view.running);
@@ -436,6 +445,7 @@ fn command(id: usize, code: u32) {
         ID_MODE if selected => push(Change::Mode(combo_selection(ID_MODE).unwrap_or(0).min(2))),
         ID_GENTLE if clicked => push(Change::Gentle(get_check(ID_GENTLE))),
         ID_WHILE if clicked => push(Change::WhileReading(get_check(ID_WHILE))),
+        ID_FAST if clicked => push(Change::Fast(get_check(ID_FAST))),
         ID_DEPTH if selected => push(Change::Depth(combo_selection(ID_DEPTH).unwrap_or(0).min(2))),
         ID_START if clicked => push(Change::Start),
         ID_PAUSE if clicked => push(Change::PauseResume),

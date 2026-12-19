@@ -810,12 +810,28 @@ fn union(a: Option<(usize, usize, usize, usize)>, b: Option<(usize, usize, usize
 /// Where the AI loop of `cue` is, `since` seconds after its start: its
 /// frames hold one loop period of the cue (ai_loop::draft_time). A cue played
 /// once holds the end of that period, its rest, until it plays again.
+/// With the AI window's double speed (set_ai_fast) the frames play twice a period.
 fn ai_phase(cue: &Cue, since: f32) -> f32 {
-    let period = cue.loop_period().as_secs_f32().max(0.1);
-    match cue.repeat {
-        Some(_) => (since / period).rem_euclid(1.),
-        None => (since / period).min(0.97),
+    let times = if AI_FAST.load(std::sync::atomic::Ordering::Relaxed) { 2. } else { 1. };
+    loop_phase(since, cue.loop_period().as_secs_f32(), cue.repeat.is_some(), times)
+}
+
+/// `ai_phase` for a loop of `period` seconds played `times` a period.
+fn loop_phase(since: f32, period: f32, repeats: bool, times: f32) -> f32 {
+    let period = period.max(0.1);
+    if repeats {
+        (since * times / period).rem_euclid(1.)
+    } else if since / period >= 0.97 {
+        0.97
+    } else {
+        (since * times / period).rem_euclid(1.).min(0.97)
     }
+}
+
+/// The AI parts at double speed (settings::MotionProfile::ai_fast).
+static AI_FAST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn set_ai_fast(on: bool) {
+    AI_FAST.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 fn smooth(s: f32) -> f32 {
     let s = s.clamp(0., 1.);
@@ -1789,6 +1805,18 @@ impl Platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ai_parts_at_double_speed_play_twice_a_period() {
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
+        assert!(near(loop_phase(1., 4., true, 1.), 0.25));
+        assert!(near(loop_phase(1., 4., true, 2.), 0.5));
+        assert!(near(loop_phase(3., 4., true, 2.), 0.5));
+        // Played once: twice through, then held at the end.
+        assert!(near(loop_phase(3., 4., false, 2.), 0.5));
+        assert!(near(loop_phase(3.9, 4., false, 2.), 0.97));
+        assert!(near(loop_phase(9., 4., false, 1.), 0.97));
+    }
     use std::sync::Arc;
 
     #[test]

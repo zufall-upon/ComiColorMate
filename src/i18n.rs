@@ -146,6 +146,7 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("顔のみ（VRAM13GB要）", "Faces only (needs 13 GB VRAM)", "仅脸部（需13GB显存）"),
     ("GPU控えめ（50%）", "Gentle on the GPU (50%)", "GPU节制（50%）"),
     ("読書中も作る", "Also while reading", "阅读时也生成"),
+    ("2倍速で再生（アクション向け）", "Play at double speed (for action)", "2倍速播放（适合动作场景）"),
     ("作り置き（フォルダの本を先に作っておく）", "Make ahead (the books in a folder)", "预先生成（文件夹中的书）"),
     ("選ぶ…", "Choose…", "选择…"),
     ("サブフォルダ", "Subfolders", "子文件夹"),

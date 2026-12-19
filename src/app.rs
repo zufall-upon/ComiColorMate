@@ -169,6 +169,7 @@ fn apply_profile_to(
     platform.set_motion_pace(profile.pace());
     platform.set_motion_size(profile.size);
     crate::panel_motion::set_speed(profile.speed);
+    crate::window::set_ai_fast(profile.ai_fast);
     for (mode, size) in profile.mode_sizes.iter().enumerate() {
         crate::panel_motion::set_mode_size(mode, *size);
     }
@@ -690,6 +691,10 @@ impl Reader {
                 profile.ai_gentle = on;
                 self.handle_profile_change(crate::settings_window::Change::Profile(profile));
             }
+            Change::Fast(on) => {
+                profile.ai_fast = on;
+                self.handle_profile_change(crate::settings_window::Change::Profile(profile));
+            }
             Change::WhileReading(on) => {
                 prefs.while_reading = on;
                 self.save_pref("ai_batch_while_reading", if on { "1" } else { "0" });
@@ -838,6 +843,7 @@ impl Reader {
             ai_ready,
             mode,
             gentle: p.ai_gentle,
+            fast: p.ai_fast,
             while_reading: prefs.while_reading,
             folder,
             depth: prefs.depth,
