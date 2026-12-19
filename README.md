@@ -44,6 +44,7 @@ NeeView・Chrome・Edge・Firefoxで開いた白黒漫画に、元の線と明�
 1. ZIPを展開して `ComiColorMate.exe` を起動します。通知領域に犬のアイコンが出ます。`motion-lite` フォルダーはexeの隣に置いたままにしてください。
 2. NeeViewか対応ブラウザで白黒ページを開くと色がつき、コマが動きます。オフラインで使えます。
 3. GPUでより細かく動かしたいときは、設定の「セットアップ」タブでGPUパックをダウンロードし、「着色」タブの推論デバイスでGPUを選びます。
+4. AI生成補完を使うときは、設定の「セットアップ」タブでAI生成補完パック（約11.4 GB）をダウンロードし、通知領域メニューの「AI生成補完・作り置き…」でオンにします。専用VRAMが13GB以上のGPUが必要です。動きのパーツをAI（Index-AniSora）が裏で作り、できたものは保存されて次からすぐ表示されます。同じ画面からフォルダーの本をまとめて作り置きすることもできます。
 
 着色とアニメーションのオン・オフは全作品共通です。特定の作品だけ止めたいときは、設定の「この作品」タブで「この作品では着色しない／アニメしない」を選びます。
 
@@ -96,6 +97,7 @@ ComiColorMate adds soft colors to black-and-white manga in NeeView, Chrome, Edge
 1. Extract the ZIP and run `ComiColorMate.exe`. A dog icon appears in the notification area. Keep the `motion-lite` folder next to the EXE.
 2. Open a black-and-white page in NeeView or a supported browser. It is colored and its panels move. No internet connection is needed.
 3. For finer GPU motion, download the GPU pack on the Setup tab in Settings, then choose your GPU under Device on the Coloring tab.
+4. For AI generation, download the AI generation pack (about 11.4 GB) on the Setup tab in Settings, then turn it on in "AI generation and make-ahead…" in the notification area menu. It needs a GPU with 13 GB or more of dedicated VRAM. The AI (Index-AniSora) makes the moving parts in the background; finished parts are saved and show at once next time. The same window can also make them ahead for the books in a folder.
 
 Color and animation are turned on or off for all books at once. To skip one book, tick "Don't color this title" or "Don't animate this title" on the This title tab in Settings.
 
@@ -148,6 +150,7 @@ ComiColorMate 为在 NeeView、Chrome、Edge、Firefox 中打开的黑白漫画�
 1. 解压 ZIP 并运行 `ComiColorMate.exe`。通知区域会出现小狗图标。请把 `motion-lite` 文件夹保留在 exe 旁边。
 2. 在 NeeView 或支持的浏览器中打开黑白页面，即可上色并让分格动起来。无需联网。
 3. 想用 GPU 获得更细致的动画时，在设置的"安装"标签页下载 GPU 包，再在"上色"标签页的"推理设备"中选择 GPU。
+4. 使用 AI 生成补全时，在设置的"安装"标签页下载 AI 生成补全包（约 11.4 GB），再在通知区域菜单的"AI生成补全・预先生成…"中开启。需要专用显存 13GB 以上的 GPU。AI（Index-AniSora）会在后台生成动作部件，完成后会保存，下次立即显示。在同一窗口中还可以为文件夹中的书预先生成。
 
 上色和动画的开关对所有作品通用。只想停用某部作品时，在设置的"此作品"标签页中勾选"此作品不上色"或"此作品不播放动画"。
 
@@ -174,6 +177,10 @@ ComiColorMate 为在 NeeView、Chrome、Edge、Firefox 中打开的黑白漫画�
 Chromeで表示し、標準モデルの濃さを80%にした実画面です。白黒原稿はこの作例用にAIで生成しました。 / A real screen in Chrome with the default model at 80% strength. The black-and-white page was generated with AI for this example. / 在 Chrome 中以默认模型 80% 浓度显示的实际画面。黑白原稿为此示例由 AI 生成。
 [白黒原稿 / Original page (PNG)](docs/flower-shop-page.png) · [Sanaで着色 / Colored with Sana](docs/flower-shop-sana-80.jpg) · [白黒のまま動かす / Animation without color (GIF)](docs/animation-original.gif)
 
+![同じページをAI生成補完で動かしたNeeViewの画面 / The same page in NeeView with AI generation on / 同一页面在 NeeView 中开启 AI 生成补全后的画面](docs/ai-generation-demo.gif)
+
+AI生成補完をオンにしてNeeViewで表示した実画面から、ページ部分を切り出しました。店員と子猫の動きはAI（Index-AniSora）が作ったものです。 / A real NeeView screen with AI generation on, cropped to the page. The AI (Index-AniSora) made the florist's and the kitten's motion. / 从开启 AI 生成补全后在 NeeView 中显示的实际画面裁剪出页面部分。店员和小猫的动作由 AI（Index-AniSora）生成。
+
 ### 葛飾北斎『北斎漫画』 / Katsushika Hokusai, *Hokusai Manga* / 葛饰北斋《北斋漫画》
 
 ![葛飾北斎の描いた旅人と馬。左は着色オフ、右は標準モデルの着色を45%重ねた画面 / A traveler and a horse by Hokusai. Left: color off. Right: the default model at 45% strength](docs/hokusai-comparison.jpg)
@@ -184,4 +191,4 @@ Chromeで表示し、標準モデルの濃さを80%にした実画面です。�
 ## ライセンス / License / 许可
 
 ComiColorMateの自作コードはMITライセンスです。モデルと外部ライブラリには各配布元の条件が適用されます。 / ComiColorMate's own code is under the MIT License. Models and third-party libraries follow their own terms. / ComiColorMate 自身的代码采用 MIT 许可。模型和第三方库遵循各自的条款。
-[MITライセンス / MIT License](LICENSE) · [Sanaモデルの表記 / Sana model notice](tools/sana-NOTICE.txt)
+[MITライセンス / MIT License](LICENSE) · [Sanaモデルの表記 / Sana model notice](tools/sana-NOTICE.txt) · [AI生成補完パック（Index-AniSora・Wan2.1、Apache 2.0）の表記 / AI generation pack notice (Index-AniSora, Wan2.1, Apache 2.0)](third-party/AniSora-NOTICE.txt)
