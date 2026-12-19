@@ -1,0 +1,9 @@
+Koharu Layout HighRes
+Copyright (c) 2026 Mayo Takanashi
+
+This model is fine-tuned from RF-DETR Seg 2XL
+(https://github.com/roboflow/rf-detr), Copyright (c) 2025 Roboflow, whose code
+and pretrained weights are licensed under the Apache License, Version 2.0.
+
+The model was trained on images from Manga109, which are not distributed with
+it and remain subject to Manga109's own terms (http://www.manga109.org/).

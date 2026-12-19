@@ -1,0 +1,22 @@
+﻿軽量アニメ用モデル（motion-lite フォルダー）の出典とライセンス
+Light animation models (motion-lite folder): sources and licenses
+
+- motion-lite/rtdetr-1280-int8.onnx
+  元: RT-DETRv4-X Manga109-s v2（Hugging Face tori29umai/rtdetrv4-x-manga109s_v2、Apache-2.0、licenses/RT-DETR-Apache-2.0.txt）。
+  改変: ONNX Runtimeで静的INT8量子化しました。元のモデルとは出力が少し異なります。
+  Source: RT-DETRv4-X Manga109-s v2 (Apache-2.0). Modified: statically quantized to INT8 with ONNX Runtime; outputs differ slightly from the original.
+
+- motion-lite/wd-convnext-int8.onnx / motion-lite/selected_tags.csv
+  元: wd-convnext-tagger-v3（SmilingWolf、Hugging Face SmilingWolf/wd-convnext-tagger-v3、Apache-2.0、licenses/wd-tagger-Apache-2.0.txt）。
+  改変: ONNX RuntimeでINT8量子化しました。元のモデルとは出力が少し異なります。selected_tags.csv は元のまま。
+  Source: wd-convnext-tagger-v3 by SmilingWolf (Apache-2.0). Modified: quantized to INT8 with ONNX Runtime. selected_tags.csv is unchanged.
+
+- motion-lite/koharu-layout-768-int8.onnx
+  元: Koharu Layout HighRes（Mayo Takanashi、Hugging Face mayocream/koharu-layout-highres rev 68077eb、Apache-2.0、
+  licenses/Koharu-Layout-Apache-2.0.txt・licenses/Koharu-Layout-NOTICE.txt）。RF-DETR（Roboflow、Apache-2.0）を元に学習されたモデルです。
+  改変: RF-DETR 1.7.0 で入力768pxとして書き出し直し、マスク出力を外して検出部だけをONNX RuntimeでINT8量子化しました。元のモデルとは出力が異なります。
+  Source: Koharu Layout HighRes by Mayo Takanashi (Apache-2.0), fine-tuned from RF-DETR (Roboflow, Apache-2.0).
+  Modified: re-exported for 768 px input with RF-DETR 1.7.0, mask output removed, detector quantized to INT8 with ONNX Runtime.
+
+これらのモデルは ComiColorMate.exe に組み込んだ解析処理（MIT）から、exeに同梱の ONNX Runtime で CPU 実行します。
+These models run on the CPU through the ONNX Runtime bundled in ComiColorMate.exe.

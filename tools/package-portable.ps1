@@ -3,6 +3,8 @@
 param(
     [string]$OutputDirectory = (Join-Path $PSScriptRoot '..\dist'),
     [string]$ReleaseVersion,
+    # The light animation models (not in git): the folder shipped next to the EXE.
+    [string]$MotionLiteDirectory,
     [switch]$NeeViewSetupOnly
 )
 $ErrorActionPreference = 'Stop'
@@ -12,8 +14,9 @@ $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 if (!$NeeViewSetupOnly -or !$ReleaseVersion) { $exe = Get-Item -LiteralPath (Join-Path $root 'dist\ComiColorMate.exe') }
 if (!$ReleaseVersion) { $ReleaseVersion = $exe.VersionInfo.FileVersion }
 $motionRelease = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'motion-release.json') -Raw | ConvertFrom-Json
-if ($ReleaseVersion -notmatch '^\d+\.\d+\.\d+$' -or $motionRelease.tag -ne "v$ReleaseVersion") {
-    throw 'The portable release version must match the prepared motion pack.'
+# The GPU motion pack is reused across app releases (install-motion.ps1 downloads it from its own tag).
+if ($ReleaseVersion -notmatch '^\d+\.\d+\.\d+$' -or $motionRelease.tag -notmatch '^v\d+\.\d+\.\d+$') {
+    throw 'The portable release version and the motion pack tag must look like 1.2.3 / v1.2.3.'
 }
 $null = [IO.Directory]::CreateDirectory($OutputDirectory)
 $suffix = if ($NeeViewSetupOnly) { 'NeeView-Setup' } else { 'windows-x64' }
@@ -45,6 +48,15 @@ if ($NeeViewSetupOnly) {
         if ($image.Extension -in @('.jpg', '.png', '.gif')) { $files['docs/' + $image.Name] = $image.FullName }
     }
     foreach ($notice in (Get-ChildItem -LiteralPath (Join-Path $root 'portable-assets\licenses') -File)) {
+        $files['licenses/' + $notice.Name] = $notice.FullName
+    }
+    # The light animation models and their notices (motion-lite/README.txt points to licenses/motion-lite-NOTICE.txt).
+    # wd-tagger-int8.onnx is only a fallback when wd-convnext-int8.onnx is missing (src/lite.rs), so it stays out.
+    if (!$MotionLiteDirectory) { $MotionLiteDirectory = Join-Path $root 'motion-lite' }
+    foreach ($name in @('README.txt', 'animeface-2009.bin', 'koharu-layout-768-int8.onnx', 'rtdetr-1280-int8.onnx', 'selected_tags.csv', 'wd-convnext-int8.onnx')) {
+        $files['motion-lite/' + $name] = (Get-Item -LiteralPath (Join-Path $MotionLiteDirectory $name)).FullName
+    }
+    foreach ($notice in (Get-ChildItem -LiteralPath (Join-Path $root 'third-party\motion-lite-licenses') -File)) {
         $files['licenses/' + $notice.Name] = $notice.FullName
     }
 }
