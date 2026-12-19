@@ -1043,6 +1043,13 @@ impl Reader {
     /// motion), then these, one screen at a time. They are saved by page file and
     /// found when the screen comes up.
     fn poll_ai_prebuild(&mut self) {
+        // With no reader to follow (closed or minimized) track() returns before
+        // poll_ai_loop, which drops the AI of a page gone from the screen: its job,
+        // never finished, held the prebuild back for ever (Second 2026-12-19 13:18).
+        if self.ai_loop.as_ref().is_some_and(|r| r.generation != self.generation) {
+            crate::record(&self.log, "AIループ: 表示中のページが変わったのでやめます（作り置きを続けます）");
+            self.ai_loop = None;
+        }
         let page_ai = self.ai_loop.as_ref().is_some_and(|r| r.job.is_some() && !r.finished);
         let off = !self.motion_profile.ai_loop || self.motion_profile.ai_draft_only;
         if off {
