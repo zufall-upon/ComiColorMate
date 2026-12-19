@@ -261,7 +261,6 @@ impl AiLoopRun {
 struct BatchPrefs {
     folder: Option<String>,
     depth: usize,
-    spread: bool,
     while_reading: bool,
 }
 
@@ -273,7 +272,6 @@ struct BatchRun {
     plan: Option<crate::prebuild_batch::Plan>,
     screen: usize,
     stage: BatchStage,
-    spread: bool,
     started: Instant,
     made: usize,
     /// Screens finished or skipped, for the progress bar.
@@ -372,6 +370,8 @@ struct Reader {
     batch_ready: Option<crate::qwen::AheadScreen>,
     batch_pick: Option<std::sync::mpsc::Receiver<Option<(std::path::PathBuf, crate::prebuild_batch::Depth, Vec<crate::prebuild_batch::Book>)>>>,
     view_box: Option<(u32, u32)>,
+    /// The reader's view width and where the current capture starts in it (left).
+    reader_view: Option<(u32, u32)>,
     /// The AI window's folder prebuild choices (loaded on first use) and its last
     /// result line; when the window was last refreshed.
     batch_prefs: Option<BatchPrefs>,
@@ -602,7 +602,8 @@ impl Reader {
         let screen = match (&self.pages, &self.view, self.motion_screen) {
             (Some(p), Some(v), Some((width, height, background, _))) if reader_pages(p, v, &self.book) && !p.view.is_empty() => {
                 let capture = self.motion_capture.as_ref().filter(|(g, _)| *g == self.generation).map(|(_, f)| Arc::clone(f));
-                Some(crate::ai_loop::ScreenFiles { files: p.view.clone(), width, height, background, check: None, capture })
+                let view = self.reader_view.unwrap_or((width, 0));
+                Some(crate::ai_loop::ScreenFiles { files: p.view.clone(), width, height, view, background, check: None, capture })
             }
             _ => None,
         };
@@ -612,7 +613,7 @@ impl Reader {
                 *c = cue.clone();
             }
         }
-        let job = Some(crate::ai_loop::start(data.clone(), exe, self.platform.ai_drafts(&cues, whole, faces, data), if self.motion_profile.ai_gentle { 0.5 } else { 0.75 }, screen));
+        let job = Some(crate::ai_loop::start(data.clone(), exe, self.platform.ai_drafts(&cues, whole, faces, data, screen.clone()), if self.motion_profile.ai_gentle { 0.5 } else { 0.75 }, screen));
         self.ai_loop = Some(AiLoopRun { job, draft_only, faces, ..AiLoopRun::idle(self.generation, play.cues.len()) });
     }
 
@@ -635,7 +636,6 @@ impl Reader {
             self.batch_prefs = Some(BatchPrefs {
                 folder: set("ai_batch_folder").filter(|f| !f.is_empty()),
                 depth: set("ai_batch_depth").and_then(|v| v.parse().ok()).unwrap_or(0usize).min(2),
-                spread: set("ai_batch_layout").as_deref() != Some("single"),
                 while_reading: set("ai_batch_while_reading").as_deref() == Some("1"),
             });
         }
@@ -699,10 +699,6 @@ impl Reader {
             Change::Depth(d) => {
                 prefs.depth = d.min(2);
                 self.save_pref("ai_batch_depth", &prefs.depth.to_string());
-            }
-            Change::Spread(on) => {
-                prefs.spread = on;
-                self.save_pref("ai_batch_layout", if on { "spread" } else { "single" });
             }
             Change::Start => {
                 let folder = self.batch_folder();
@@ -792,7 +788,7 @@ impl Reader {
         let (mut progress, mut status) = (0, self.batch_message.clone());
         if let Some(b) = &self.batch {
             let screens = b.plan.as_ref().map_or(0, |p| p.screens.len());
-            let unread = |k: &crate::prebuild_batch::Book| k.pages.len().div_ceil(2);
+            let unread = |k: &crate::prebuild_batch::Book| k.pages.len();
             let later: usize = b.books.iter().skip(b.book + 1).map(unread).sum();
             let current = if b.plan.is_some() { screens.saturating_sub(b.screen) } else { b.books.get(b.book).map_or(0, unread) };
             let left = current + later;
@@ -840,7 +836,6 @@ impl Reader {
             while_reading: prefs.while_reading,
             folder,
             depth: prefs.depth,
-            spread: prefs.spread,
             running: self.batch.is_some() || self.batch_pick.is_some(),
             paused,
             progress,
@@ -867,8 +862,7 @@ impl Reader {
                         self.batch_message = crate::i18n::tr("本が見つかりませんでした（jpg・png・webpの入ったフォルダか、zip・cbz）。").to_owned();
                     } else {
                         self.batch_message.clear();
-                        let spread = self.prefs().spread;
-                        self.batch = Some(BatchRun { root, books, book: 0, plan: None, screen: 0, stage: BatchStage::Next, spread, started: Instant::now(), made: 0, done: 0, told: false, paused: false, busy: Duration::ZERO, screen_started: None });
+                        self.batch = Some(BatchRun { root, books, book: 0, plan: None, screen: 0, stage: BatchStage::Next, started: Instant::now(), made: 0, done: 0, told: false, paused: false, busy: Duration::ZERO, screen_started: None });
                     }
                 }
             }
@@ -900,10 +894,12 @@ impl Reader {
                 self.batch = None;
                 return;
             }
-            let (book, spread) = (b.books[b.book].clone(), b.spread);
+            // One page at a time, however NeeView pairs them: the parts are filed by page
+            // and found on any screen showing that page (ai_loop::place finds the pages).
+            let book = b.books[b.book].clone();
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
-                let _ = tx.send(crate::prebuild_batch::plan(&book, spread, true));
+                let _ = tx.send(crate::prebuild_batch::plan(&book, false, true));
             });
             b.stage = BatchStage::Plan(rx);
             return;
@@ -972,7 +968,10 @@ impl Reader {
         if !send || !self.qwen.idle() {
             return;
         }
-        let size = crate::prebuild_batch::screen_size(view, &screen.sizes);
+        // The reader's whole view with the pages centered, as the capture mostly is
+        // (2590x1675 with margins): analysed on the pages alone, the same page found
+        // other faces and other parts, and none were found on display (NOTES P3b hits).
+        let size = view;
         let background = self.motion_screen.map_or([0; 3], |m| m.2);
         self.qwen.ahead(crate::qwen::Ahead {
             generation: self.generation,
@@ -1160,7 +1159,7 @@ impl Reader {
             exe,
             if self.motion_profile.ai_gentle { 0.5 } else { 0.75 },
             crate::ai_loop::Prebuild {
-                screen: crate::ai_loop::ScreenFiles { files: screen.pages.clone(), width: screen.width, height: screen.height, background: screen.background, check: None, capture: None },
+                screen: crate::ai_loop::ScreenFiles { files: screen.pages.clone(), width: screen.width, height: screen.height, view: (screen.width, 0), background: screen.background, check: None, capture: None },
                 cues: screen.cues.clone(),
                 whole,
                 faces,
@@ -2032,10 +2031,19 @@ impl Reader {
                         self.generation, c.first_seen.elapsed().as_millis()));
                     let corner = [frame.rgb[0], frame.rgb[1], frame.rgb[2]];
                     self.motion_screen = Some((frame.width, frame.height, corner, c.illustration));
-                    self.view_box = Some(self.view_box.map_or((frame.width, frame.height), |(w, h)| (w.max(frame.width), h.max(frame.height))));
+                    // The view the screens off screen are drawn in: NeeView's whole width at the
+                    // capture's height (the pages fill that height, or the capture is the page).
+                    self.reader_view = Some((v.width.max(frame.width), c.area.x));
+                    // As tall as the tallest capture in this view: a wide picture fit to the
+                    // width shows lower than the pages fit to the height.
+                    let wide = v.width.max(frame.width);
+                    let tall = self.view_box.filter(|b| b.0 == wide).map_or(0, |b| b.1);
+                    self.view_box = Some((wide, frame.height.max(tall)));
                     self.motion_capture = Some((self.generation, Arc::clone(&frame)));
+                    let views = self.pages.as_ref().filter(|p| reader_pages(p, &v, &self.book)).map(|p| p.view.clone()).unwrap_or_default();
+                    let view = (v.width.max(frame.width), c.area.x);
                     self.qwen.submit_page(self.generation, frame, c.illustration, &c.exact,
-                        &self.book, c.inference_after);
+                        &self.book, c.inference_after, views, view);
                 }
             }
         }
@@ -2604,9 +2612,11 @@ impl Reader {
         let motion_due = self.motion_queue.front()
             .is_some_and(|screen| !color_ok || !screen.iter().any(|p| self.prefetch_queue.contains(p)));
         if motion_ok && motion_due {
-            if let (Some(pages), Some((width, height, background, illustration))) =
+            if let (Some(pages), Some((_, height, background, illustration))) =
                 (self.motion_queue.pop_front(), self.motion_screen)
             {
+                // Drawn in the reader's whole view (cut to the pages by the worker).
+                let width = self.view_box.map_or(height, |v| v.0);
                 self.qwen.ahead(crate::qwen::Ahead {
                     generation: self.generation,
                     book: self.book.clone(),
@@ -3253,6 +3263,7 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         batch_ready: None,
         batch_pick: None,
         view_box: None,
+        reader_view: None,
         batch_prefs: None,
         batch_message: String::new(),
         ai_view_at: Instant::now(),

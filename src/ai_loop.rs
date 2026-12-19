@@ -35,7 +35,7 @@ pub const BLINK: bool = true;
 const VARIANT: &str = "ai-loop-anisora-2";
 /// The same with the faces only ("AI生成補完（顔のみ）"): square face crops on
 /// the pack's "face" grid (the tool's --face).
-const VARIANT_FACES: &str = "ai-loop-anisora-face-1";
+const VARIANT_FACES: &str = "ai-loop-anisora-face-2";
 /// AniSora needs 12.0 GB free on the card beside the other processes (the
 /// tool checks it before loading); with about 1 GB for the desktop the card
 /// needs this much dedicated VRAM, so smaller cards are not tried at all.
@@ -96,11 +96,12 @@ pub fn fit_rect(b: (usize, usize, usize, usize), pw: usize, ph: usize) -> Option
 }
 
 /// A square around a face (x, y, w, h) inside a patch of `pw` x `ph` for the
-/// faces-only AI: 1.6 times the face's longer side, so the AI and the seam's
-/// feather (an eighth of the side) stay off the face; None for tiny faces.
+/// faces-only AI: 2.75 times the face's longer side (user, 2026-12-19; was 1.6),
+/// so the head the AI moves stays inside and the seam's feather (an eighth of the
+/// side) falls on the hair and shoulders; None for tiny faces.
 pub fn face_rect(f: (usize, usize, usize, usize), pw: usize, ph: usize) -> Option<(usize, usize, usize, usize)> {
     let (fx, fy, fw, fh) = f;
-    let side = (fw.max(fh) * 8 / 5).min(pw).min(ph);
+    let side = (fw.max(fh) * 11 / 4).min(pw).min(ph);
     if fw < 12 || fh < 12 || side < 48 {
         return None;
     }
@@ -677,6 +678,10 @@ pub struct Part {
     pub shown: std::time::Instant,
     /// The eyes found in its patch (patch-local x, y, w, h), for the tears and sweat.
     pub eyes: Vec<(usize, usize, usize, usize)>,
+    /// The motion between neighbouring frames (interp::flows), for in-between frames
+    /// of a face crop (faces only: the AI moves the head far between its frames);
+    /// empty: a plain cross-fade.
+    pub flows: Vec<crate::interp::Flow>,
 }
 
 pub enum Event {
@@ -1154,6 +1159,9 @@ pub struct ScreenFiles {
     pub files: Vec<String>,
     pub width: u32,
     pub height: u32,
+    /// The reader's view width and where this screen starts in it (prefetch::render_in);
+    /// (width, 0) for a screen drawn whole.
+    pub view: (u32, u32),
     pub background: [u8; 3],
     /// Step 2 check: the page's cues and modes (whole, faces), to draw the
     /// drafts again from the screen drawn off screen and compare them.
@@ -1169,7 +1177,7 @@ pub struct ScreenFiles {
 fn check_drafts(p: &Placed, cues: &[crate::panel_motion::Cue], whole: bool, faces: bool, data: &Path, shown: &[Draft]) -> String {
     let d = &p.drawn;
     let bgra: Vec<u8> = d.rgb.chunks_exact(3).flat_map(|c| [c[2], c[1], c[0], 255]).collect();
-    let rx = crate::window::ai_drafts_from(&bgra, d.width, d.height, cues, whole, faces, data.to_path_buf());
+    let rx = crate::window::ai_drafts_from(&bgra, d.width, d.height, cues, whole, faces, data.to_path_buf(), None);
     let Ok(Drafting::Count(n, _, _)) = rx.recv() else { return "下絵なし".into() };
     let hidden: Vec<Draft> = rx.iter().take(n).filter_map(|m| match m {
         Drafting::Part(d) => Some(d),
@@ -1310,7 +1318,7 @@ fn prebuild_drafts(p: Prebuild, data: PathBuf) -> Result<(mpsc::Receiver<Draftin
     let rects = crate::prefetch::page_rects(sf.width, sf.height, &refs);
     let pages = frames.iter().zip(&sf.files).zip(rects).map(|((f, path), r)| (page_id(path, f.width, f.height), r.0, r.1, r.2 / f64::from(f.width), r.2)).collect();
     let bgra: Vec<u8> = drawn.rgb.chunks_exact(3).flat_map(|c| [c[2], c[1], c[0], 255]).collect();
-    let rx = crate::window::ai_drafts_from(&bgra, drawn.width, drawn.height, &p.cues, p.whole, p.faces, data);
+    let rx = crate::window::ai_drafts_from(&bgra, drawn.width, drawn.height, &p.cues, p.whole, p.faces, data, None);
     Ok((rx, Placed { drawn, pages, fit: (0, 0, 0.), shown: None }))
 }
 
@@ -1328,15 +1336,28 @@ fn place(sf: &ScreenFiles, first: &Draft) -> Result<Placed, String> {
         orders = vec![vec![0, 1], vec![1, 0]];
     }
     let (sx, sy) = (first.area.x as usize + first.rect.0, first.area.y as usize + first.rect.1);
+    // The pages found on the capture, wherever NeeView put them (prefetch::locate).
+    if let Some(capture) = sf.capture.as_ref() {
+        let refs: Vec<&crate::window::Frame> = files.iter().collect();
+        let (order, rects) = crate::prefetch::locate(capture, &refs).map_err(|d| format!("ページが画面に見つからない 差{d:.1}"))?;
+        let refs: Vec<&crate::window::Frame> = order.iter().map(|&i| &files[i]).collect();
+        let drawn = crate::prefetch::render_at(capture.width, capture.height, sf.background, &refs, &rects);
+        let fit = part_shift(&drawn, &shown_part(Some(&**capture), first), sx, sy, first.rect.2, first.rect.3);
+        if !fits(fit) {
+            return Err(format!("見つけたページの位置で合わない（ずれ({},{}) 差 平均{:.1}）", fit.0, fit.1, fit.2));
+        }
+        let pages = order.iter().zip(rects).map(|(&i, r)| (id(&sf.files[i], &files[i]), r.0, r.1, r.2 / f64::from(files[i].width), r.2)).collect();
+        return Ok(Placed { drawn, pages, fit, shown: Some(Arc::clone(capture)) });
+    }
     let mut best: Option<(f32, Placed)> = None;
     for order in orders {
         let refs: Vec<&crate::window::Frame> = order.iter().map(|&i| &files[i]).collect();
-        let drawn = crate::prefetch::render(sf.width, sf.height, sf.background, &refs);
+        let drawn = crate::prefetch::render_in(sf.view.0, sf.view.1, sf.width, sf.height, sf.background, &refs);
         let shown = shown_part(sf.capture.as_deref(), first);
         let fit = part_shift(&drawn, &shown, sx, sy, first.rect.2, first.rect.3);
         let s = fit.2;
         if best.as_ref().is_none_or(|b| s < b.0) {
-            let rects = crate::prefetch::page_rects(sf.width, sf.height, &refs);
+            let rects = crate::prefetch::page_rects_in(sf.view.0, sf.view.1, sf.width, sf.height, &refs);
             let pages = order.iter().zip(rects).map(|(&i, r)| (id(&sf.files[i], &files[i]), r.0, r.1, r.2 / f64::from(files[i].width), r.2)).collect();
             best = Some((s, Placed { drawn, pages, fit, shown: sf.capture.clone() }));
         }
@@ -1374,42 +1395,110 @@ fn page_spot(p: &Placed, d: &Draft) -> Option<Spot> {
 }
 
 /// A part filed under the draft's page at its place (within 2 screen pixels):
-/// its key and how far to move its frames (screen pixels) to sit on the screen.
-fn on_page(c: &crate::ai_cache::Cache, p: &Placed, d: &Draft, spot: &Spot, variant: &str) -> Option<(String, i32, i32)> {
+/// its key and where it sits on this screen (x, y, w, h in screen pixels).
+///
+/// The same face found on the screen shown and on the page drawn from its file
+/// comes out a few pixels apart (another resampling: 1189 vs 1197 wide, 198 vs 190),
+/// and NeeView shows the same page at other sizes (its menu shown or hidden: 1684 or
+/// 1715 tall), so the part filed nearest by overlap is taken and fit to the draft.
+fn on_page(c: &crate::ai_cache::Cache, p: &Placed, spot: &Spot, variant: &str) -> Option<(String, [f64; 4])> {
     let (_, px, py, scale, _) = p.pages.iter().find(|q| q.0 == spot.page)?;
-    let tol = 2. / scale;
-    let (key, r) = c
+    let (key, r, overlap) = c
         .page_parts(&spot.page, variant)
         .into_iter()
-        .map(|(r, k)| (k, r))
-        .filter(|(_, r)| (0..4).all(|i| (r[i] - spot.rect[i]).abs() <= tol))
-        .min_by(|a, b| {
-            let e = |r: &[f64; 4]| (0..4).map(|i| (r[i] - spot.rect[i]).abs()).sum::<f64>();
-            e(&a.1).total_cmp(&e(&b.1))
-        })?;
+        .map(|(r, k)| {
+            let o = overlap(&r, &spot.rect);
+            (k, r, o)
+        })
+        .max_by(|a, b| a.2.total_cmp(&b.2))?;
+    let size = (r[2] / spot.rect[2]).max(spot.rect[2] / r[2]).max((r[3] / spot.rect[3]).max(spot.rect[3] / r[3]));
+    if overlap < PAGE_OVERLAP || size > 1.15 {
+        return None;
+    }
     // Drawn place of the saved part, then onto the screen by this screen's shift.
-    let ox = (px + r[0] * scale).round() as i32 + spot.shift.0 - (d.area.x as usize + d.rect.0) as i32;
-    let oy = (py + r[1] * scale).round() as i32 + spot.shift.1 - (d.area.y as usize + d.rect.1) as i32;
-    (ox.abs() <= 4 && oy.abs() <= 4).then_some((key, ox, oy))
+    Some((key, [px + r[0] * scale + f64::from(spot.shift.0), py + r[1] * scale + f64::from(spot.shift.1), r[2] * scale, r[3] * scale]))
 }
 
-/// Moves raw AI frames by (ox, oy) screen pixels of a rect `rw` x `rh` wide (bilinear, edges held).
-fn shift_raw(raw: &[u8], ox: i32, oy: i32, rw: usize, rh: usize) -> Option<Vec<u8>> {
-    if (ox, oy) == (0, 0) {
+/// Overlap (intersection over union) a part filed on a page needs with the draft.
+const PAGE_OVERLAP: f64 = 0.8;
+
+/// Overlap a draft needs with a saved part's rect to take that rect (snap_rect).
+const SNAP_OVERLAP: f64 = 0.5;
+
+/// The parts filed on the pages of a screen shown, where they sit on it (x, y, w, h in
+/// screen pixels): (normal parts, face parts). The drafts take these rects
+/// (snap_rect): drawn off screen, the same face comes out a few pixels apart or the
+/// faces-only mode falls back to the other one (NOTES 2026-12-19).
+pub fn saved_rects(sf: &ScreenFiles, data: &Path) -> (Vec<[f64; 4]>, Vec<[f64; 4]>) {
+    let none = (Vec::new(), Vec::new());
+    let Some(capture) = sf.capture.as_ref() else { return none };
+    if sf.files.is_empty() || sf.files.len() > 2 {
+        return none;
+    }
+    let mut loader = crate::prefetch::Loader::default();
+    let Ok(files) = sf.files.iter().map(|p| loader.load(p)).collect::<Result<Vec<crate::window::Frame>, _>>() else { return none };
+    let refs: Vec<&crate::window::Frame> = files.iter().collect();
+    let Ok((order, rects)) = crate::prefetch::locate(capture, &refs) else { return none };
+    let Ok(cache) = crate::ai_cache::Cache::open(data) else { return none };
+    let on = |variant: &str| -> Vec<[f64; 4]> {
+        let mut out = Vec::new();
+        for (&i, &(x, y, w, _)) in order.iter().zip(&rects) {
+            let scale = w / f64::from(files[i].width);
+            for (p, _) in cache.page_parts(&page_id(&sf.files[i], files[i].width, files[i].height), variant) {
+                out.push([x + p[0] * scale, y + p[1] * scale, p[2] * scale, p[3] * scale]);
+            }
+        }
+        out
+    };
+    (on(VARIANT), on(VARIANT_FACES))
+}
+
+/// The saved part's rect (screen pixels) a draft's rect `r` (in its area at
+/// (x, y), w x h) overlaps most, when by half or more: in the area's pixels,
+/// clipped to it.
+pub fn snap_rect(r: (usize, usize, usize, usize), area: (f64, f64, f64, f64), saved: &[[f64; 4]]) -> Option<(usize, usize, usize, usize)> {
+    let d = [area.0 + r.0 as f64, area.1 + r.1 as f64, r.2 as f64, r.3 as f64];
+    let (o, s) = saved.iter().map(|s| (overlap(&d, s), s)).max_by(|a, b| a.0.total_cmp(&b.0))?;
+    if o < SNAP_OVERLAP {
+        return None;
+    }
+    let (x0, y0) = ((s[0] - area.0).round().max(0.), (s[1] - area.1).round().max(0.));
+    let (x1, y1) = ((s[0] + s[2] - area.0).round().min(area.2), (s[1] + s[3] - area.1).round().min(area.3));
+    (x1 - x0 >= 16. && y1 - y0 >= 16.).then(|| (x0 as usize, y0 as usize, (x1 - x0) as usize, (y1 - y0) as usize))
+}
+
+/// Intersection over union of two rects (x, y, w, h).
+fn overlap(a: &[f64; 4], b: &[f64; 4]) -> f64 {
+    let w = (a[0] + a[2]).min(b[0] + b[2]) - a[0].max(b[0]);
+    let h = (a[1] + a[3]).min(b[1] + b[3]) - a[1].max(b[1]);
+    if w <= 0. || h <= 0. {
+        return 0.;
+    }
+    let i = w * h;
+    i / (a[2] * a[3] + b[2] * b[3] - i)
+}
+
+/// Raw AI frames of a part at `from` on the screen redrawn for the draft at `to`
+/// (x, y, w, h in screen pixels; bilinear, edges held): moved, and scaled when the
+/// page is shown at another size.
+fn fit_raw(raw: &[u8], from: [f64; 4], to: [f64; 4]) -> Option<Vec<u8>> {
+    if (0..4).all(|i| (from[i] - to[i]).abs() < 0.01) {
         return Some(raw.to_vec());
     }
     let (w, h, frame_ms, frames) = decode(raw)?;
-    let (gx, gy) = (ox as f32 * w as f32 / rw.max(1) as f32, oy as f32 * h as f32 / rh.max(1) as f32);
+    // Frame pixel of the draft -> screen -> frame pixel of the saved part.
+    let (ax, bx) = ((to[2] / from[2]) as f32, ((to[0] - from[0]) / from[2] * w as f64) as f32);
+    let (ay, by) = ((to[3] / from[3]) as f32, ((to[1] - from[1]) / from[3] * h as f64) as f32);
     let moved: Vec<Vec<u8>> = frames
         .iter()
         .map(|f| {
             let mut out = vec![0u8; f.len()];
             for y in 0..h {
-                let sy = (y as f32 - gy).clamp(0., (h - 1) as f32);
+                let sy = (y as f32 * ay + by).clamp(0., (h - 1) as f32);
                 let (y0, ty) = (sy as usize, sy.fract());
                 let y1 = (y0 + 1).min(h - 1);
                 for x in 0..w {
-                    let sx = (x as f32 - gx).clamp(0., (w - 1) as f32);
+                    let sx = (x as f32 * ax + bx).clamp(0., (w - 1) as f32);
                     let (x0, tx) = (sx as usize, sx.fract());
                     let x1 = (x0 + 1).min(w - 1);
                     for c in 0..3 {
@@ -1524,7 +1613,7 @@ fn launch(data: PathBuf, exe: Option<PathBuf>, util: f32, screen: Option<ScreenF
                 say(format!("AIループ: パーツ{n} まばたき（目{}個） 口{}個", d.eyes, d.mouths));
             }
             if !hidden {
-                let part = Part { cue: d.cue, area: d.area, rect: d.rect, frame_ms: FRAME_MS, frames: preview(&d, true), shown: std::time::Instant::now(), eyes: d.eye_rects.clone() };
+                let part = Part { cue: d.cue, area: d.area, rect: d.rect, frame_ms: FRAME_MS, frames: preview(&d, true), shown: std::time::Instant::now(), eyes: d.eye_rects.clone(), flows: Vec::new() };
                 if tx.send(if exe.is_some() { Event::Preview(part) } else { Event::Part(part) }).is_err() {
                     return;
                 }
@@ -1551,8 +1640,9 @@ fn launch(data: PathBuf, exe: Option<PathBuf>, util: f32, screen: Option<ScreenF
             };
             let t = std::time::Instant::now();
             let frames = finish(&frames, w, h, d, true);
+            let flows = if faces { crate::interp::flows(&frames, d.rect.2, d.rect.3) } else { Vec::new() };
             say(format!("AIループ: パーツ{n} 仕上げ {:.2}秒 {}x{}→{}x{}", t.elapsed().as_secs_f32(), w, h, d.rect.2, d.rect.3));
-            tx.send(Event::Part(Part { cue: d.cue, area: d.area, rect: d.rect, frame_ms, frames, shown: std::time::Instant::now(), eyes: d.eye_rects.clone() })).is_ok()
+            tx.send(Event::Part(Part { cue: d.cue, area: d.area, rect: d.rect, frame_ms, frames, shown: std::time::Instant::now(), eyes: d.eye_rects.clone(), flows })).is_ok()
         };
         // Where the screen's pages are (NeeView's page files drawn again): parts
         // are filed by page and found by page, whatever the capture's pixels.
@@ -1588,9 +1678,10 @@ fn launch(data: PathBuf, exe: Option<PathBuf>, util: f32, screen: Option<ScreenF
             // Filed under its page at its place (made off screen, or the capture changed).
             let by_page = || {
                 let (c, p, s) = (cache.as_ref()?, placed.as_ref()?, spot?);
-                let (from, ox, oy) = on_page(c, p, &d, s, variant)?;
-                let raw = shift_raw(&c.read(&from, variant)?, ox, oy, d.rect.2, d.rect.3)?;
-                say(format!("AIループ: パーツ{n} 同じページの保存 ずれ({ox},{oy})"));
+                let (from, at) = on_page(c, p, s, variant)?;
+                let to = [(d.area.x as usize + d.rect.0) as f64, (d.area.y as usize + d.rect.1) as f64, d.rect.2 as f64, d.rect.3 as f64];
+                let raw = fit_raw(&c.read(&from, variant)?, at, to)?;
+                say(format!("AIループ: パーツ{n} 同じページの保存 ずれ({:.0},{:.0}) 大きさ{:.3}倍", at[0] - to[0], at[1] - to[1], to[2] / at[2]));
                 Some((from, raw, false, true))
             };
             let in_cache = || cache.as_ref().and_then(|c| cached(&c.index, &d, &key, variant).and_then(|(from, _, near)| c.read(&from, variant).map(|raw| (from, raw, near, true))));
@@ -1602,6 +1693,14 @@ fn launch(data: PathBuf, exe: Option<PathBuf>, util: f32, screen: Option<ScreenF
                     // it at once; parts from the main database move to the AI cache.
                     if from != key || !moved {
                         save(&key, &raw, &d, spot);
+                    } else if let (Some(c), Some(s)) = (cache.as_ref(), spot) {
+                        // Found by its own key: filed again where it is on its page now. Parts
+                        // filed before the pages were found on screen sat where a centred page
+                        // would be, and no draft overlapped them (NOTES 2026-12-19).
+                        let filed = c.page_parts(&s.page, variant).into_iter().any(|(r, k)| k == key && (0..4).all(|i| (r[i] - s.rect[i]).abs() < 1.));
+                        if !filed {
+                            let _ = c.add_page_part(&s.page, variant, s.rect, &key);
+                        }
                     }
                     hits.push((n, d, raw));
                 }
@@ -1617,17 +1716,21 @@ fn launch(data: PathBuf, exe: Option<PathBuf>, util: f32, screen: Option<ScreenF
             let ready: Vec<_> = std::thread::scope(|sc| {
                 let jobs: Vec<_> = hits
                     .iter()
-                    .map(|(_, d, raw)| sc.spawn(move || decode(raw).map(|(w, h, frame_ms, frames)| (w, h, frame_ms, finish(&frames, w, h, d, true)))))
+                    .map(|(_, d, raw)| sc.spawn(move || decode(raw).map(|(w, h, frame_ms, frames)| {
+                        let frames = finish(&frames, w, h, d, true);
+                        let flows = if faces { crate::interp::flows(&frames, d.rect.2, d.rect.3) } else { Vec::new() };
+                        (frame_ms, frames, flows)
+                    })))
                     .collect();
                 jobs.into_iter().map(|j| j.join().ok().flatten()).collect()
             });
             say(format!("AIループ: 保存パーツ{}個 仕上げ {:.2}秒（並列）", hits.len(), t.elapsed().as_secs_f32()));
             for ((n, d, _), r) in hits.iter().zip(ready) {
-                let Some((_, _, frame_ms, frames)) = r else {
+                let Some((frame_ms, frames, flows)) = r else {
                     say(format!("AIループ: パーツ{n} の結果を読めません"));
                     continue;
                 };
-                if tx.send(Event::Part(Part { cue: d.cue, area: d.area, rect: d.rect, frame_ms, frames, shown: std::time::Instant::now(), eyes: d.eye_rects.clone() })).is_err() {
+                if tx.send(Event::Part(Part { cue: d.cue, area: d.area, rect: d.rect, frame_ms, frames, shown: std::time::Instant::now(), eyes: d.eye_rects.clone(), flows })).is_err() {
                     return;
                 }
             }
@@ -1894,16 +1997,39 @@ mod tests {
         let c = crate::ai_cache::Cache::open(&dir).unwrap();
         // A part made off screen from the drawn screen at x 40 (page x 60).
         c.add_page_part("page/x", "v", [60., 60., 128., 96.], "ai-loop/64x48-made-off-screen").unwrap();
-        let (key, ox, oy) = on_page(&c, &placed, &d, &spot, "v").unwrap();
-        assert_eq!((key.as_str(), ox, oy), ("ai-loop/64x48-made-off-screen", 1, 0));
-        assert!(on_page(&c, &placed, &d, &spot, "other").is_none());
+        let (key, at) = on_page(&c, &placed, &spot, "v").unwrap();
+        // Page x 60 drawn at 10 + 60 * 0.5 = 40, shown 1 px right.
+        assert_eq!((key.as_str(), at), ("ai-loop/64x48-made-off-screen", [41., 30., 64., 48.]));
+        assert!(on_page(&c, &placed, &spot, "other").is_none());
+        // Made a little bigger elsewhere (another size or resampling): still that face.
+        c.add_page_part("page/x", "w", [56., 58., 134., 100.], "ai-loop/near").unwrap();
+        assert_eq!(on_page(&c, &placed, &spot, "w").unwrap().0, "ai-loop/near");
+        // Another face beside it on the same page: not taken.
+        c.add_page_part("page/x", "u", [130., 60., 128., 96.], "ai-loop/beside").unwrap();
+        assert!(on_page(&c, &placed, &spot, "u").is_none());
         drop(c);
         let _ = std::fs::remove_dir_all(&dir);
         // Moved one pixel to the right at the same size.
         let f: Vec<u8> = (0..8 * 4 * 3).map(|i| ((i / 3) % 8 * 30) as u8).collect();
-        let moved = shift_raw(&encode_raw(8, 4, 100, &[f]), 1, 0, 8, 4).unwrap();
+        let moved = fit_raw(&encode_raw(8, 4, 100, &[f.clone()]), [1., 0., 8., 4.], [0., 0., 8., 4.]).unwrap();
         let (_, _, _, m) = decode(&moved).unwrap();
         assert_eq!(&m[0][..12], &[0, 0, 0, 0, 0, 0, 30, 30, 30, 60, 60, 60]);
+        // Saved twice as big as the draft (the page shown smaller): its left half fills the draft.
+        let scaled = fit_raw(&encode_raw(8, 4, 100, &[f]), [0., 0., 16., 8.], [0., 0., 8., 4.]).unwrap();
+        let (_, _, _, m) = decode(&scaled).unwrap();
+        assert_eq!(&m[0][..9], &[0, 0, 0, 15, 15, 15, 30, 30, 30]);
+    }
+
+    #[test]
+    fn a_draft_takes_the_rect_of_the_saved_part_it_overlaps() {
+        // Shown at 190 where the part was made at 198 a few px off (log gen=12), in an
+        // area at (100, 50).
+        let saved = [[340., 66., 198., 198.], [700., 200., 330., 330.]];
+        assert_eq!(snap_rect((244, 21, 190, 190), (100., 50., 1191., 1684.), &saved), Some((240, 16, 198, 198)));
+        // Nothing near: kept.
+        assert_eq!(snap_rect((0, 900, 190, 190), (100., 50., 1191., 1684.), &saved), None);
+        // Past the area's edge: clipped to it.
+        assert_eq!(snap_rect((0, 0, 200, 200), (330., 60., 150., 600.), &saved), Some((10, 6, 140, 198)));
     }
 
     #[test]
@@ -1996,10 +2122,13 @@ mod tests {
         assert_eq!((clip_frame(0), clip_frame(23), clip_frame(24), clip_frame(25)), (0, 23, 24, 26));
         assert_eq!(draft_sources(0, 37), (38, 0, 0.2));
         // Faces only: a square 1.6x the face around its centre, kept inside the patch; tiny faces skipped.
-        assert_eq!(face_rect((100, 100, 50, 40), 400, 400), Some((85, 80, 80, 80)));
-        assert_eq!(face_rect((0, 0, 50, 50), 400, 400), Some((0, 0, 80, 80)));
-        assert_eq!(face_rect((380, 380, 20, 20), 400, 400), None);
-        assert_eq!(face_rect((350, 350, 50, 50), 400, 400), Some((320, 320, 80, 80)));
+        assert_eq!(face_rect((100, 100, 50, 40), 400, 400), Some((57, 52, 137, 137)));
+        assert_eq!(face_rect((0, 0, 50, 50), 400, 400), Some((0, 0, 137, 137)));
+        assert_eq!(face_rect((380, 380, 10, 10), 400, 400), None);
+        assert_eq!(face_rect((380, 380, 16, 16), 400, 400), None);
+        assert_eq!(face_rect((350, 350, 50, 50), 400, 400), Some((263, 263, 137, 137)));
+        // Never wider than the patch.
+        assert_eq!(face_rect((40, 40, 100, 100), 200, 300), Some((0, 0, 200, 200)));
         // AniSora: same counts map one to one; 28 AI frames spread over 44 drafts.
         assert!((0..FRAMES).all(|o| direct_frame(o, FRAMES, FRAMES) == o));
         assert_eq!((direct_frame(0, 28, FRAMES), direct_frame(14, 28, FRAMES), direct_frame(27, 28, FRAMES)), (0, 22, 42));

@@ -39,12 +39,11 @@ pub struct Book {
     pub pages: Vec<String>,
 }
 
-/// One screen: its pages left to right, their sizes as loaded, and whether all of
-/// them are color pictures already (an illustration).
+/// One screen: its pages left to right, and whether all of them are color
+/// pictures already (an illustration).
 #[derive(Clone, Debug)]
 pub struct Screen {
     pub pages: Vec<String>,
-    pub sizes: Vec<(u32, u32)>,
     /// None until the screen comes up (inspect: decoding every page up front was
     /// too slow for big folders).
     pub color: Option<bool>,
@@ -157,15 +156,6 @@ pub fn screens(n: usize, wide: impl Fn(usize) -> bool, spread: bool, right_to_le
     out
 }
 
-/// The screen's size inside the reader's view (width, height): pages side by side at
-/// the view's height, all smaller when that is wider than the view.
-pub fn screen_size(view: (u32, u32), pages: &[(u32, u32)]) -> (u32, u32) {
-    let h = f64::from(view.1);
-    let total: f64 = pages.iter().map(|&(w, ph)| f64::from(w) * h / f64::from(ph.max(1))).sum();
-    let s = if total > f64::from(view.0) { f64::from(view.0) / total } else { 1. };
-    ((total * s).round() as u32, (h * s).round() as u32)
-}
-
 /// A book's screens from the pages' header sizes (on a thread). GIF pages and pages
 /// that do not read are left out.
 pub fn plan(book: &Book, spread: bool, right_to_left: bool) -> Plan {
@@ -179,7 +169,7 @@ pub fn plan(book: &Book, spread: bool, right_to_left: bool) -> Plan {
     let order = screens(pages.len(), |i| pages[i].1 .0 > pages[i].1 .1, spread, right_to_left);
     let screens = order
         .into_iter()
-        .map(|s| Screen { pages: s.iter().map(|&i| pages[i].0.clone()).collect(), sizes: s.iter().map(|&i| pages[i].1).collect(), color: None })
+        .map(|s| Screen { pages: s.iter().map(|&i| pages[i].0.clone()).collect(), color: None })
         .collect();
     Plan { name: book.name.clone(), screens }
 }
@@ -215,14 +205,6 @@ mod tests {
         assert_eq!(screens(7, wide, true, true), vec![vec![0], vec![2, 1], vec![3], vec![4], vec![6, 5]]);
         assert_eq!(screens(4, |_| false, true, false), vec![vec![0], vec![1, 2], vec![3]]);
         assert_eq!(screens(3, |_| false, false, true), vec![vec![0], vec![1], vec![2]]);
-    }
-
-    #[test]
-    fn screens_fit_the_view_height_or_its_width() {
-        // NeeView's spread of two 1125x1600 pages in a 2590x1675 view: 2355x1675 (measured).
-        assert_eq!(screen_size((2590, 1675), &[(1125, 1600), (1125, 1600)]), (2355, 1675));
-        // Too wide for the view: smaller.
-        assert_eq!(screen_size((1000, 1000), &[(1000, 500)]), (1000, 500));
     }
 
     #[test]

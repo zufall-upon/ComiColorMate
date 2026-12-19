@@ -368,6 +368,50 @@ fn layout(width: u32, height: u32, pages: &[&Prepared]) -> Vec<Rect> {
     layout_aspects(width, height, &aspects)
 }
 
+/// The pages' bounds (x, y, w, h) on a `width` x `height` screen laid out as
+/// NeeView does (whole pixels, centered): the cut the motion is analysed on.
+pub fn page_union(width: u32, height: u32, pages: &[&Frame]) -> (u32, u32, u32, u32) {
+    let aspects: Vec<f64> = pages.iter().map(|p| p.width as f64 / p.height.max(1) as f64).collect();
+    let rects = layout_aspects(width, height, &aspects);
+    let x0 = rects.iter().map(|r| r.x).fold(f64::MAX, f64::min).max(0.);
+    let y0 = rects.iter().map(|r| r.y).fold(f64::MAX, f64::min).max(0.);
+    let x1 = rects.iter().map(|r| r.x + r.w).fold(0., f64::max).min(f64::from(width));
+    let y1 = rects.iter().map(|r| r.y + r.h).fold(0., f64::max).min(f64::from(height));
+    if rects.is_empty() || x1 <= x0 || y1 <= y0 {
+        return (0, 0, width, height);
+    }
+    (x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32)
+}
+
+/// A capture usually shows part of the reader's view (what is not plain margin), while
+/// NeeView centres the pages in its whole view. These take the view's width
+/// `view_w` (as tall as the capture) and where the capture starts in it, `left`.
+///
+/// `page_rects` on such a capture.
+pub fn page_rects_in(view_w: u32, left: u32, width: u32, height: u32, pages: &[&Frame]) -> Vec<(f64, f64, f64, f64)> {
+    page_rects(view_w.max(left + width), height, pages).into_iter().map(|(x, y, w, h)| (x - f64::from(left), y, w, h)).collect()
+}
+
+/// `render` of such a capture: the view drawn whole, cut to the capture.
+pub fn render_in(view_w: u32, left: u32, width: u32, height: u32, background: [u8; 3], pages: &[&Frame]) -> Frame {
+    if left == 0 && view_w <= width {
+        return render(width, height, background, pages);
+    }
+    crop(&render(view_w.max(left + width), height, background, pages), (left, 0, width, height))
+}
+
+/// `frame` cut to (x, y, w, h), which must lie inside it.
+pub fn crop(frame: &Frame, (x, y, w, h): (u32, u32, u32, u32)) -> Frame {
+    let fw = frame.width as usize;
+    let rgb = (y as usize..(y + h) as usize)
+        .flat_map(|r| {
+            let s = (r * fw + x as usize) * 3;
+            frame.rgb[s..s + w as usize * 3].iter().copied()
+        })
+        .collect();
+    Frame { width: w, height: h, rgb }
+}
+
 fn layout_aspects(width: u32, height: u32, aspects: &[f64]) -> Vec<Rect> {
     let total: f64 = aspects.iter().sum();
     let (sw, sh) = (f64::from(width), f64::from(height));
@@ -532,12 +576,22 @@ pub fn render_rgb(width: u32, height: u32, background: [u8; 3], pages: &[&Frame]
 fn render_with(width: u32, height: u32, background: [u8; 3], pages: &[&Frame], color: bool) -> Frame {
     let aspects: Vec<f64> = pages.iter().map(|p| f64::from(p.width) / f64::from(p.height)).collect();
     let rects = layout_aspects(width, height, &aspects);
+    draw(width, height, background, pages, &rects, color)
+}
+
+/// The pages drawn gray at the rects (x, y, w, h) given, as `locate` found them.
+pub fn render_at(width: u32, height: u32, background: [u8; 3], pages: &[&Frame], rects: &[(f64, f64, f64, f64)]) -> Frame {
+    let rects: Vec<Rect> = rects.iter().map(|&(x, y, w, h)| Rect { x, y, w, h }).collect();
+    draw(width, height, background, pages, &rects, false)
+}
+
+fn draw(width: u32, height: u32, background: [u8; 3], pages: &[&Frame], rects: &[Rect], color: bool) -> Frame {
     let (sw, sh) = (width as usize, height as usize);
     let mut rgb = Vec::with_capacity(sw * sh * 3);
     for _ in 0..sw * sh {
         rgb.extend_from_slice(&background);
     }
-    for (page, r) in pages.iter().zip(&rects) {
+    for (page, r) in pages.iter().zip(rects) {
         let (pw, ph) = (page.width as usize, page.height as usize);
         let x0 = r.x.ceil().max(0.) as usize;
         let x1 = ((r.x + r.w).floor() as usize).min(sw);
@@ -631,9 +685,293 @@ pub fn sketch_distance_on(a: &[u8], b: &[u8], cells: &[bool]) -> f64 {
 /// The largest sketch distance at which a rendered page counts as the screen.
 pub const SKETCH_LIMIT: f64 = MATCH_LIMIT;
 
+/// Mean luma difference (0-255) on the shrunk capture above which `locate` finds
+/// no pages: the page files are not what is shown.
+pub const LOCATE_LIMIT: f64 = MATCH_LIMIT;
+
+fn gray(frame: &Frame) -> Vec<u8> {
+    frame.rgb.chunks_exact(3).map(luma).collect()
+}
+
+/// `g` (w x h) averaged over k x k blocks: (pixels, width, height).
+fn shrink(g: &[u8], w: usize, h: usize, k: usize) -> (Vec<u8>, usize, usize) {
+    let (cw, ch) = (w / k, h / k);
+    let mut out = vec![0u8; cw * ch];
+    for y in 0..ch {
+        for x in 0..cw {
+            let s: u32 = (y * k..(y + 1) * k)
+                .map(|r| g[r * w + x * k..r * w + (x + 1) * k].iter().map(|&v| u32::from(v)).sum::<u32>())
+                .sum();
+            out[y * cw + x] = (s / (k * k) as u32) as u8;
+        }
+    }
+    (out, cw, ch)
+}
+
+/// Mean absolute difference of `part` (pw x ph) laid at (ox, oy) on `base` (bw
+/// wide), every `step` pixels.
+#[allow(clippy::too_many_arguments)]
+fn difference_at(base: &[u8], bw: usize, part: &[u8], pw: usize, ph: usize, ox: usize, oy: usize, step: usize) -> f64 {
+    let (mut sum, mut n) = (0u64, 0u64);
+    for y in (0..ph).step_by(step) {
+        let (b, p) = (&base[(oy + y) * bw + ox..], &part[y * pw..]);
+        for x in (0..pw).step_by(step) {
+            sum += u64::from(b[x].abs_diff(p[x]));
+            n += 1;
+        }
+    }
+    if n == 0 { f64::MAX } else { sum as f64 / n as f64 }
+}
+
+/// `difference_at` (every pixel) leaving out the quarter that differs most.
+fn trimmed_difference_at(base: &[u8], bw: usize, part: &[u8], pw: usize, ph: usize, ox: usize, oy: usize) -> f64 {
+    let mut counts = [0usize; 256];
+    for y in 0..ph {
+        let (b, p) = (&base[(oy + y) * bw + ox..], &part[y * pw..]);
+        for x in 0..pw {
+            counts[usize::from(b[x].abs_diff(p[x]))] += 1;
+        }
+    }
+    let mut keep = pw * ph * 3 / 4;
+    let n = keep.max(1);
+    let mut sum = 0usize;
+    for (d, &c) in counts.iter().enumerate() {
+        let take = c.min(keep);
+        sum += take * d;
+        keep -= take;
+        if keep == 0 {
+            break;
+        }
+    }
+    sum as f64 / n as f64
+}
+
+/// A page file's gray shrunk near the size it is drawn at, `k` times smaller than
+/// `gh` tall: drawn small straight from a big file, the screentone and fine lines alias.
+fn shrunk_for(p: &Frame, gh: usize, k: usize) -> Frame {
+    let m = (p.height as usize * k / gh.max(1) / 2).max(1);
+    if m == 1 {
+        return p.clone();
+    }
+    let (g, w, h) = shrink(&gray(p), p.width as usize, p.height as usize, m);
+    Frame { width: w.max(1) as u32, height: h.max(1) as u32, rgb: g.iter().flat_map(|&v| [v; 3]).collect() }
+}
+
+/// The page files' gray drawn as a strip side by side at page height `gh` (screen
+/// pixels), shrunk `k` times, drawn from `src` (the files, or shrunk_for them):
+/// gray, width, height, and the full-size rects.
+fn strip(pages: &[&Frame], src: &[&Frame], gh: usize, k: usize) -> (Vec<u8>, usize, usize, Vec<Rect>) {
+    let h = gh as f64;
+    let mut x = 0.;
+    let full: Vec<Rect> = pages
+        .iter()
+        .map(|p| {
+            // Whole pixels like layout_aspects.
+            let w = (h * f64::from(p.width) / f64::from(p.height)).floor();
+            let r = Rect { x, y: 0., w, h };
+            x += w;
+            r
+        })
+        .collect();
+    let s = k as f64;
+    let small: Vec<Rect> = full.iter().map(|r| Rect { x: r.x / s, y: 0., w: r.w / s, h: h / s }).collect();
+    let (sw, sh) = ((x / s).floor().max(1.) as u32, (h / s).floor().max(1.) as u32);
+    (gray(&draw(sw, sh, [0; 3], src, &small, false)), sw as usize, sh as usize, full)
+}
+
+/// Where the page files are on a capture, found by looking for them instead of
+/// assuming NeeView's layout (it centres pages in its own view, not in the capture,
+/// shows them at other sizes as its bars come and go, fits a wide picture to the
+/// width, and pairs pages by itself): the pages side by side at equal heights, at
+/// any size from the largest that fits the capture down to 80 % of it, anywhere on it.
+/// Looked for on the capture shrunk about 100 px wide, then about 400, then to the
+/// pixel. Returns the screen order (indexes into `pages`) and each page's rect in
+/// that order, or the best difference when the files are not on the capture.
+pub fn locate(frame: &Frame, pages: &[&Frame]) -> Result<(Vec<usize>, Vec<(f64, f64, f64, f64)>), f64> {
+    let (fw, fh) = (frame.width as usize, frame.height as usize);
+    if pages.is_empty() || pages.len() > 2 || fw < 32 || fh < 32 || pages.iter().any(|p| p.width == 0 || p.height == 0) {
+        return Err(f64::MAX);
+    }
+    let shown = gray(frame);
+    let (k1, k2) = ((fw.max(fh) / 100).max(1), (fw.max(fh) / 400).max(1));
+    let (l1, w1, h1) = shrink(&shown, fw, fh, k1);
+    let (l2, w2, h2) = shrink(&shown, fw, fh, k2);
+    let orders: Vec<Vec<usize>> = if pages.len() == 2 { vec![vec![0, 1], vec![1, 0]] } else { vec![vec![0]] };
+    let total: f64 = pages.iter().map(|p| f64::from(p.width) / f64::from(p.height)).sum();
+    let top = (fh as f64).min(fw as f64 / total).floor() as usize;
+    let low = (top * 4 / 5).max(16);
+    if top < 16 {
+        return Err(f64::MAX);
+    }
+    // Best place of a strip on a level near (x, y) (full pixels) within `reach` blocks
+    // (None: anywhere): (difference, x, y) in full pixels.
+    let place = |level: &[u8], lw: usize, lh: usize, k: usize, s: &[u8], sw: usize, sh: usize, near: Option<(usize, usize, usize)>| {
+        let mut best = (f64::MAX, 0, 0);
+        if sw > lw || sh > lh {
+            return best;
+        }
+        let (xs, ys) = match near {
+            Some((x, y, reach)) => ((x / k).saturating_sub(reach)..=(x / k + reach).min(lw - sw), (y / k).saturating_sub(reach)..=(y / k + reach).min(lh - sh)),
+            None => (0..=lw - sw, 0..=lh - sh),
+        };
+        let step = ((sw * sh) as f64 / if near.is_some() { 5000. } else { 3000. }).sqrt().max(1.) as usize;
+        for oy in ys {
+            for ox in xs.clone() {
+                let d = difference_at(level, lw, s, sw, sh, ox, oy, step);
+                if d < best.0 {
+                    best = (d, ox * k, oy * k);
+                }
+            }
+        }
+        best
+    };
+    // The files shrunk once for each level.
+    let small1: Vec<Frame> = pages.iter().map(|p| shrunk_for(p, top, k1)).collect();
+    let small2: Vec<Frame> = pages.iter().map(|p| shrunk_for(p, top, k2)).collect();
+    let pick = |list: &[Frame], o: usize| -> Vec<Frame> { orders[o].iter().map(|&i| list[i].clone()).collect() };
+    // 1: every size (a block apart) anywhere; the three best go on.
+    let mut found: Vec<(f64, usize, usize, usize, usize)> = Vec::new();
+    for (o, order) in orders.iter().enumerate() {
+        let refs: Vec<&Frame> = order.iter().map(|&i| pages[i]).collect();
+        let src = pick(&small1, o);
+        let src: Vec<&Frame> = src.iter().collect();
+        let mut gh = top;
+        while gh >= low {
+            let (s, sw, sh, _) = strip(&refs, &src, gh, k1);
+            let (d, x, y) = place(&l1, w1, h1, k1, &s, sw, sh, None);
+            found.push((d, o, gh, x, y));
+            gh = gh.saturating_sub(k1.max(1));
+            if k1 == 0 {
+                break;
+            }
+        }
+    }
+    found.sort_by(|a, b| a.0.total_cmp(&b.0));
+    found.truncate(3);
+    // 2: around each, sizes a level-2 block apart.
+    let mut best: Option<(f64, usize, usize, usize, usize)> = None;
+    for &(_, o, gh, x, y) in &found {
+        let refs: Vec<&Frame> = orders[o].iter().map(|&i| pages[i]).collect();
+        let src = pick(&small2, o);
+        let src: Vec<&Frame> = src.iter().collect();
+        let mut g = (gh + k1).min(top);
+        while g + k1 >= gh && g >= low {
+            let (s, sw, sh, _) = strip(&refs, &src, g, k2);
+            let (d, px, py) = place(&l2, w2, h2, k2, &s, sw, sh, Some((x, y, k1 / k2 + 1)));
+            let d = if d < f64::MAX { d.min(trimmed_difference_at(&l2, w2, &s, sw, sh, px / k2, py / k2)) } else { d };
+            if best.is_none_or(|b| d < b.0) {
+                best = Some((d, o, g, px, py));
+            }
+            if g < k2 {
+                break;
+            }
+            g -= k2;
+        }
+    }
+    let Some((d, o, gh, x, y)) = best else {
+        return Err(f64::MAX);
+    };
+    if d > LOCATE_LIMIT {
+        return Err(d);
+    }
+    // 3: to the pixel. The size first, a level-1 block either way, keeping the middle
+    // (where level 2 is surest), compared on the largest strip scaled to each size; then
+    // the place at that size; then drawn at that size and placed exactly.
+    let refs: Vec<&Frame> = orders[o].iter().map(|&i| pages[i]).collect();
+    let dims = |g: usize| (refs.iter().map(|p| (g as f64 * f64::from(p.width) / f64::from(p.height)).floor() as usize).sum::<usize>(), g);
+    let (big, bw, bh, _) = strip(&refs, &refs, top, 1);
+    let scaled = |g: usize, ox: usize, oy: usize| -> f64 {
+        let (sw, sh) = dims(g);
+        if sw == 0 || ox + sw > fw || oy + sh > fh {
+            return f64::MAX;
+        }
+        let (nu, nv) = (sw.min(150), sh.min(110));
+        let xs: Vec<(usize, usize)> = (0..nu).map(|u| {
+            let x = u * sw / nu;
+            (x, (x * bw / sw).min(bw - 1))
+        }).collect();
+        let mut sum = 0u64;
+        for v in 0..nv {
+            let y = v * sh / nv;
+            let (shown_row, big_row) = (&shown[(oy + y) * fw + ox..], &big[(y * bh / sh).min(bh - 1) * bw..]);
+            for &(x, bx) in &xs {
+                sum += u64::from(shown_row[x].abs_diff(big_row[bx]));
+            }
+        }
+        sum as f64 / (nu * nv) as f64
+    };
+    let (sw, sh) = dims(gh);
+    let middle = (x + sw / 2, y + sh / 2);
+    let mut at = (f64::MAX, gh, x, y);
+    for g in gh.saturating_sub(k1).max(low)..=(gh + k1).min(top) {
+        let (sw, sh) = dims(g);
+        let (px, py) = (middle.0.saturating_sub(sw / 2), middle.1.saturating_sub(sh / 2));
+        for oy in py.saturating_sub(2)..=py + 2 {
+            for ox in px.saturating_sub(2)..=px + 2 {
+                let d = scaled(g, ox, oy);
+                if d < at.0 {
+                    at = (d, g, ox, oy);
+                }
+            }
+        }
+    }
+    let (_, size, cx, cy) = at;
+    let reach = k2 + 1;
+    for oy in cy.saturating_sub(reach)..=cy + reach {
+        for ox in cx.saturating_sub(reach)..=cx + reach {
+            let d = scaled(size, ox, oy);
+            if d < at.0 {
+                at = (d, size, ox, oy);
+            }
+        }
+    }
+    // Drawn exactly at that size and two pixels either way (the scaled strip is a
+    // pixel or two unsure), each placed within a pixel of the same middle.
+    let (size, cx, cy) = (at.1, at.2, at.3);
+    let middle = (cx + dims(size).0 / 2, cy + size / 2);
+    let mut exact: Option<(f64, usize, usize, Vec<Rect>)> = None;
+    for g in size.saturating_sub(2).max(low)..=(size + 2).min(top) {
+        let (s, sw, sh, rects) = strip(&refs, &refs, g, 1);
+        if sw > fw || sh > fh {
+            continue;
+        }
+        let (px, py) = (middle.0.saturating_sub(sw / 2), middle.1.saturating_sub(sh / 2));
+        let step = ((sw * sh) as f64 / 40_000.).sqrt().max(1.) as usize;
+        for oy in py.saturating_sub(1)..=(py + 1).min(fh - sh) {
+            for ox in px.saturating_sub(1)..=(px + 1).min(fw - sw) {
+                let e = difference_at(&shown, fw, &s, sw, sh, ox, oy, step);
+                if exact.as_ref().is_none_or(|b| e < b.0) {
+                    exact = Some((e, ox, oy, rects.clone()));
+                }
+            }
+        }
+    }
+    let Some(at) = exact else {
+        return Err(f64::MAX);
+    };
+    Ok((orders[o].clone(), at.3.iter().map(|r| (r.x + at.1 as f64, r.y + at.2 as f64, r.w, r.h)).collect()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_union_is_where_neeview_puts_the_pages() {
+        // Measured (AI loop log): a spread of 1125x1600 pages in 2590x1675 at x 117 and
+        // 1294, 1177 wide; one 1184 wide page at x 702.
+        let page = Frame { width: 1125, height: 1600, rgb: Vec::new() };
+        assert_eq!(page_union(2590, 1675, &[&page, &page]), (117, 0, 2354, 1675));
+        let one = Frame { width: 1184, height: 1675, rgb: Vec::new() };
+        assert_eq!(page_union(2590, 1675, &[&one]), (703, 0, 1184, 1675));
+        // A capture of part of a 2707 wide view starting at x 162 (measured): the page
+        // sits where NeeView centres it in the view.
+        let page = Frame { width: 1000, height: 1415, rgb: Vec::new() };
+        let (x, _, _, _) = page_union(2707, 1684, &[&page]);
+        assert_eq!(page_rects_in(2707, 162, 2383, 1684, &[&page])[0].0, f64::from(x) - 162.);
+        let f = Frame { width: 4, height: 3, rgb: (0..36).collect() };
+        assert_eq!(crop(&f, (1, 1, 2, 2)).rgb, vec![15, 16, 17, 18, 19, 20, 27, 28, 29, 30, 31, 32]);
+    }
 
     #[test]
     fn header_size_reads_the_size_without_decoding() {
@@ -752,6 +1090,72 @@ mod tests {
         let swapped = render(900, 500, [40; 3], &[&a, &b]);
         let d = sketch_distance_on(&sketch(&screen), &sketch(&swapped), &cells);
         assert!(d > SKETCH_LIMIT, "swapped pages {d}");
+    }
+
+    #[test]
+    fn pages_are_found_wherever_the_reader_puts_them() {
+        // A spread as tall as the capture, off centre, over a busy background (the
+        // user's reader shows the windows behind it in its margins).
+        let (a, b) = (page(300, 420, 0), page(300, 420, 1));
+        // Another page with no repeating pattern (a shifted page() is another page()).
+        let mut seed = 7u32;
+        let c = Frame { width: 300, height: 420, rgb: (0..300 * 420).flat_map(|i| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            [((seed >> 16) as u8 / 2).wrapping_add((i % 300 / 3) as u8); 3]
+        }).collect() };
+        let mut capture = page(1000, 600, 3);
+        let strip = render_at(856, 600, [0; 3], &[&b, &a], &[(0., 0., 428., 600.), (428., 0., 428., 600.)]);
+        for y in 0..600usize {
+            let d = (y * 1000 + 137) * 3;
+            capture.rgb[d..d + 856 * 3].copy_from_slice(&strip.rgb[y * 856 * 3..(y + 1) * 856 * 3]);
+        }
+        let (order, rects) = locate(&capture, &[&a, &b]).unwrap();
+        assert_eq!(order, vec![1, 0]);
+        assert_eq!(rects, vec![(137., 0., 428., 600.), (565., 0., 428., 600.)]);
+        assert!(locate(&capture, &[&c]).is_err());
+        // A reader bar over the bottom of the pages: still found there.
+        for v in &mut capture.rgb[520 * 1000 * 3..] {
+            *v = 250;
+        }
+        assert_eq!(locate(&capture, &[&a, &b]).unwrap().1[0], (137., 0., 428., 600.));
+        // Shown smaller than the capture (the reader's bars came into it): found at its size.
+        let mut capture = page(1000, 600, 3);
+        let strip = render_at(814, 570, [0; 3], &[&a, &b], &[(0., 0., 407., 570.), (407., 0., 407., 570.)]);
+        for y in 0..570usize {
+            let d = ((y + 13) * 1000 + 90) * 3;
+            capture.rgb[d..d + 814 * 3].copy_from_slice(&strip.rgb[y * 814 * 3..(y + 1) * 814 * 3]);
+        }
+        assert_eq!(locate(&capture, &[&a, &b]).unwrap(), (vec![0, 1], vec![(90., 13., 407., 570.), (497., 13., 407., 570.)]));
+        // A wide picture fit to the capture's width, lower than its middle.
+        let wide = page(640, 360, 1);
+        let mut capture = page(800, 600, 2);
+        let strip = render_at(800, 450, [0; 3], &[&wide], &[(0., 0., 800., 450.)]);
+        capture.rgb[100 * 800 * 3..550 * 800 * 3].copy_from_slice(&strip.rgb);
+        assert_eq!(locate(&capture, &[&wide]).unwrap().1, vec![(0., 100., 800., 450.)]);
+    }
+
+    /// Timing on a reader-sized capture (2707x1715, one page 1684 tall at y 31).
+    #[test]
+    #[ignore]
+    fn locate_time_on_a_reader_sized_capture() {
+        let mut seed = 3u32;
+        let mut noise = |w: u32, h: u32| Frame { width: w, height: h, rgb: (0..w * h).flat_map(|i| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            [((seed >> 16) as u8 / 3).wrapping_add(((i % w) / 9 + (i / w) / 13) as u8); 3]
+        }).collect() };
+        let p = noise(1200, 1700);
+        let mut capture = noise(2707, 1715);
+        let gh = 1684usize;
+        let pw = (gh as f64 * 1200. / 1700.).floor() as usize;
+        let s = render_at(pw as u32, gh as u32, [0; 3], &[&p], &[(0., 0., pw as f64, gh as f64)]);
+        for y in 0..gh {
+            let d = ((y + 31) * 2707 + 700) * 3;
+            capture.rgb[d..d + pw * 3].copy_from_slice(&s.rgb[y * pw * 3..(y + 1) * pw * 3]);
+        }
+        let t = std::time::Instant::now();
+        let r = locate(&capture, &[&p]);
+        println!("locate {:?} in {} ms", r, t.elapsed().as_millis());
+        assert_eq!(r.unwrap().1, vec![(700., 31., pw as f64, gh as f64)]);
     }
 
     #[test]

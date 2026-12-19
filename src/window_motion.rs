@@ -1172,20 +1172,42 @@ impl Patch {
             }
             let pos = phase * n as f32;
             let i0 = pos as usize % n;
-            let (f0, f1, t) = (&part.frames[i0], &part.frames[(i0 + 1) % n], pos.fract());
+            let t = pos.fract();
+            let (f0, f1) = (&part.frames[i0], &part.frames[(i0 + 1) % n]);
+            // A face crop: both frames moved along the motion between them (interp), so
+            // the head goes between them instead of two heads cross-fading (GIF
+            // 2026-12-19 115056: the AI moves it tens of pixels a frame, ~8 frames a second).
+            let flow = part.flows.get(i0 % n).filter(|_| part.flows.len() == n);
             let feather = (w.min(h) / 8).max(4) as f32;
             let edge = |i: usize, len: usize| smooth((i.min(len - 1 - i) as f32 + 0.5) / feather);
             for yy in 0..h {
                 let ey = env * edge(yy, h);
                 let row = ((y + yy) * width + x) * 4;
+                let mut step = [0f32; 2];
                 for xx in 0..w {
                     let a = ey * edge(xx, w);
                     if a <= 0. {
                         continue;
                     }
-                    let (o, k) = (row + xx * 4, (yy * w + xx) * 4);
+                    let o = row + xx * 4;
+                    let (k0, k1) = match flow {
+                        Some(fl) => {
+                            // The motion is smooth: looked up every 4 pixels of a row.
+                            if xx % 4 == 0 || xx == 0 {
+                                step = fl.at(xx as f32 + 2., yy as f32 + 0.5);
+                            }
+                            let d = step;
+                            let at = |s: f32| {
+                                let (sx, sy) = (xx as f32 + s * d[0], yy as f32 + s * d[1]);
+                                let (sx, sy) = (sx.round().clamp(0., (w - 1) as f32) as usize, sy.round().clamp(0., (h - 1) as f32) as usize);
+                                (sy * w + sx) * 4
+                            };
+                            (at(-t), at(1. - t))
+                        }
+                        None => ((yy * w + xx) * 4, (yy * w + xx) * 4),
+                    };
                     for c in 0..3 {
-                        let ai = f32::from(f0[k + c]) * (1. - t) + f32::from(f1[k + c]) * t;
+                        let ai = f32::from(f0[k0 + c]) * (1. - t) + f32::from(f1[k1 + c]) * t;
                         let live = f32::from(self.pixels[o + c]);
                         self.pixels[o + c] = (live + a * (ai - live)).round() as u8;
                     }
@@ -1414,7 +1436,11 @@ impl Surface {
 /// `faces`: a square around each face instead (the bodies keep the app's motion),
 /// overlapping squares as one; not when that makes more parts than the other mode.
 /// Drawn from `bgra` (`width` x `height`): the screen, or one drawn off screen from page files.
-pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole: bool, faces: bool, data: std::path::PathBuf) -> std::sync::mpsc::Receiver<crate::ai_loop::Drafting> {
+///
+/// `snap`: the screen's page files; parts made for those pages before (off screen) give
+/// the drafts their rects (ai_loop::snap_rect), and their mode when faces only fell back.
+pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole: bool, faces: bool, data: std::path::PathBuf,
+                      snap: Option<crate::ai_loop::ScreenFiles>) -> std::sync::mpsc::Receiver<crate::ai_loop::Drafting> {
     use crate::ai_loop::{Draft, Drafting, FRAMES, MAX_PARTS};
     // Page-sized drafts: at most one waits for the AI loop job.
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
@@ -1489,10 +1515,38 @@ pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole:
         ranked.truncate(MAX_PARTS);
         ranked_faces.sort_by_key(|&(_, r)| std::cmp::Reverse(r.2 * r.3));
         ranked_faces.truncate(MAX_PARTS);
+        // Rects of the parts made for these pages before, taken by the drafts near them.
+        let (saved, saved_faces) = snap.as_ref().map(|sf| crate::ai_loop::saved_rects(sf, &data)).unwrap_or_default();
+        let snapped = |list: &mut Vec<(usize, (usize, usize, usize, usize))>, saved: &[[f64; 4]]| -> usize {
+            let mut n = 0;
+            for (j, r) in list.iter_mut() {
+                let a = rigged[*j].2.area;
+                if let Some(s) = crate::ai_loop::snap_rect(*r, (f64::from(a.x), f64::from(a.y), f64::from(a.w), f64::from(a.h)), saved) {
+                    *r = s;
+                    n += 1;
+                }
+            }
+            // Two drafts on one saved part: one draft.
+            let mut seen = Vec::new();
+            list.retain(|e| !seen.contains(e) && {
+                seen.push(*e);
+                true
+            });
+            n
+        };
+        let hit = snapped(&mut ranked, &saved);
+        let hit_faces = snapped(&mut ranked_faces, &saved_faces);
         // A face crop is faster than a part (about 35 s against 75 s a part with
-        // the batch), but more face crops than parts take longer in all.
-        let use_faces = faces && (ranked.is_empty() || ranked_faces.len() <= ranked.len());
-        let note = if faces && !use_faces {
+        // the batch), but more face crops than parts take longer in all. Parts made
+        // before decide the mode: theirs is the one found.
+        let by_count = ranked.is_empty() || ranked_faces.len() <= ranked.len();
+        let use_faces = if faces && hit + hit_faces > 0 { hit_faces >= hit } else { faces && by_count };
+        let snapped_note = if hit + hit_faces > 0 { format!("作り置きの枠に合わせました（{}個）", if use_faces { hit_faces } else { hit }) } else { String::new() };
+        let note = if !snapped_note.is_empty() && (!faces || use_faces == by_count) {
+            snapped_note
+        } else if !snapped_note.is_empty() {
+            format!("顔のみ: 作り置きに合わせて{}で作ります・{snapped_note}", if use_faces { "顔のみ" } else { "ふつう" })
+        } else if faces && !use_faces {
             format!("顔のみ: 顔のパーツ{}個がふつうのパーツ{}個より多いので、ふつうに作ります", ranked_faces.len(), ranked.len())
         } else if faces && face_count != ranked_faces.len() {
             format!("顔のみ: 顔{face_count}個 → パーツ{}個（重なりをまとめました）", ranked_faces.len())
@@ -1701,9 +1755,9 @@ impl Platform {
     /// `whole` (a CG moving as one panel): its whole picture as one part;
     /// `faces`: a square around each face instead (the bodies keep the app's motion),
     /// overlapping squares as one; not when that makes more parts than the other mode.
-    pub fn ai_drafts(&self, cues: &[Cue], whole: bool, faces: bool, data: std::path::PathBuf) -> std::sync::mpsc::Receiver<crate::ai_loop::Drafting> {
+    pub fn ai_drafts(&self, cues: &[Cue], whole: bool, faces: bool, data: std::path::PathBuf, snap: Option<crate::ai_loop::ScreenFiles>) -> std::sync::mpsc::Receiver<crate::ai_loop::Drafting> {
         let width = u32::try_from(self.surface.info.width).unwrap_or(0);
-        ai_drafts_from(&self.surface.bgra, width, self.surface.info.height.unsigned_abs(), cues, whole, faces, data)
+        ai_drafts_from(&self.surface.bgra, width, self.surface.info.height.unsigned_abs(), cues, whole, faces, data, snap)
     }
 
     /// Plays a finished AI part over its cue; false when that patch has changed since.

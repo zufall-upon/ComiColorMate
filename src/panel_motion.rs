@@ -421,6 +421,15 @@ impl Cue {
             repeat: None,
         })
     }
+    /// The cue moved by (dx, dy) pixels: analysed on the pages' cut of the screen,
+    /// played on the whole screen (scene rectangles are relative to the area).
+    pub fn moved(mut self, dx: u32, dy: u32) -> Self {
+        self.panel.x += dx;
+        self.panel.y += dy;
+        self.effect.area.x += dx;
+        self.effect.area.y += dy;
+        self
+    }
     pub fn with_shape(mut self, shape: Option<Arc<Shape>>) -> Self {
         self.effect.shape = shape;
         self

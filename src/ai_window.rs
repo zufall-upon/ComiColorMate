@@ -1,5 +1,5 @@
 //! The small AI window: the AI loop's mode and the folder prebuild (P3b): its
-//! folder, subfolders and layout, start / pause-resume / stop, progress, and one
+//! folder and subfolders, start / pause-resume / stop, progress, and one
 //! line on what it is waiting for. Modeless and topmost, so it can stay open while
 //! reading; it has a taskbar button and can be minimized. Like the settings window it shows a `View` the
 //! app hands it and queues `Change`s that the app takes on its next poll.
@@ -116,7 +116,6 @@ pub struct View {
     pub folder: String,
     /// 0 this folder only, 1 one level of subfolders, 2 all.
     pub depth: usize,
-    pub spread: bool,
     pub running: bool,
     pub paused: bool,
     /// Per mille.
@@ -134,7 +133,6 @@ pub enum Change {
     WhileReading(bool),
     Folder(String),
     Depth(usize),
-    Spread(bool),
     Start,
     PauseResume,
     Stop,
@@ -158,7 +156,6 @@ const ID_WHILE: usize = 12;
 const ID_FOLDER: usize = 13;
 const ID_PICK: usize = 14;
 const ID_DEPTH: usize = 15;
-const ID_LAYOUT: usize = 16;
 const ID_START: usize = 17;
 const ID_PAUSE: usize = 18;
 const ID_STOP: usize = 19;
@@ -332,8 +329,6 @@ fn build(hwnd: Handle) {
     button(hwnd, tr("選ぶ…"), CLIENT_W - x0 - 66, 90, 66, ID_PICK);
     label(hwnd, tr("サブフォルダ"), x0, 122, 74);
     combo(hwnd, x0 + 76, 122, 84, ID_DEPTH, &[tr("なし"), tr("1階層"), tr("すべて")]);
-    label(hwnd, tr("並べ方"), 186, 122, 50);
-    combo(hwnd, 238, 122, CLIENT_W - x0 - 238, ID_LAYOUT, &[tr("見開き"), tr("1ページ")]);
     let bw = (full - 16) / 3;
     button(hwnd, tr("開始"), x0, 156, bw, ID_START);
     button(hwnd, tr("一時停止"), x0 + bw + 8, 156, bw, ID_PAUSE);
@@ -404,9 +399,6 @@ pub fn refresh(view: &View) {
     if first || old.as_ref().is_some_and(|o| o.depth != view.depth) {
         set_combo(ID_DEPTH, view.depth);
     }
-    if changed(&|v| v.spread) {
-        set_combo(ID_LAYOUT, usize::from(!view.spread));
-    }
     if changed(&|v| v.paused) {
         set_text(ID_PAUSE, tr(if view.paused { "再開" } else { "一時停止" }));
     }
@@ -425,7 +417,7 @@ pub fn refresh(view: &View) {
     enable(ID_MODE, view.ai_ready);
     enable(ID_GENTLE, on);
     enable(ID_WHILE, on);
-    for id in [ID_FOLDER, ID_PICK, ID_DEPTH, ID_LAYOUT] {
+    for id in [ID_FOLDER, ID_PICK, ID_DEPTH] {
         enable(id, !view.running);
     }
     enable(ID_START, on && !view.running && !view.folder.is_empty());
@@ -445,7 +437,6 @@ fn command(id: usize, code: u32) {
         ID_GENTLE if clicked => push(Change::Gentle(get_check(ID_GENTLE))),
         ID_WHILE if clicked => push(Change::WhileReading(get_check(ID_WHILE))),
         ID_DEPTH if selected => push(Change::Depth(combo_selection(ID_DEPTH).unwrap_or(0).min(2))),
-        ID_LAYOUT if selected => push(Change::Spread(combo_selection(ID_LAYOUT) != Some(1))),
         ID_START if clicked => push(Change::Start),
         ID_PAUSE if clicked => push(Change::PauseResume),
         ID_STOP if clicked => push(Change::Stop),

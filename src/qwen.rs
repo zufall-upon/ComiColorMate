@@ -105,67 +105,83 @@ struct Ready {
     variant: String,
     adapter: u64,
     plan: Plan,
-    /// Its page files in screen order and the screen's background, to draw it again.
-    pages: Vec<String>,
-    background: [u8; 3],
+    /// Where its pages' cut (the frame analysed) sits on the screen.
+    at: (u32, u32),
 }
 
-/// P0 of the AI prebuild (NOTES 2026-12-18): how far the screen drawn from the
-/// page files is from the screen shown, per panel, in the near-match measure of
-/// the AI parts (scene::signature, luma). Parts made off screen from drawn
-/// screens are found on screen only when these are `near`.
-/// The shift (dx, dy within 6 px) of `shown` against `drawn` that matches a panel best,
-/// by the mean luma difference on every 2nd pixel; also the difference at no shift.
-fn best_shift(drawn: &Frame, shown: &Frame, a: &Area) -> (i32, i32, f32, f32) {
-    let luma = |f: &Frame, x: i64, y: i64| -> i32 {
-        let i = (y as usize * f.width as usize + x as usize) * 3;
-        (i32::from(f.rgb[i]) * 77 + i32::from(f.rgb[i + 1]) * 150 + i32::from(f.rgb[i + 2]) * 29) >> 8
-    };
-    const R: i64 = 6;
-    let (x0, y0, x1, y1) = (a.x as i64 + R, a.y as i64 + R, (a.x + a.w) as i64 - R, (a.y + a.h) as i64 - R);
-    if x1 - x0 < 8 || y1 - y0 < 8 || (a.x + a.w).max(a.y + a.h) == 0 {
-        return (0, 0, 0., 0.);
-    }
-    let score = |dx: i64, dy: i64| -> f32 {
-        let (mut sum, mut n) = (0i64, 0i64);
-        for y in (y0..y1).step_by(2) {
-            for x in (x0..x1).step_by(2) {
-                sum += i64::from((luma(drawn, x, y) - luma(shown, x + dx, y + dy)).abs());
-                n += 1;
-            }
-        }
-        sum as f32 / n.max(1) as f32
-    };
-    let zero = score(0, 0);
-    let mut best = (0, 0, zero);
-    for dy in -R..=R {
-        for dx in -R..=R {
-            let s = score(dx, dy);
-            if s < best.2 {
-                best = (dx, dy, s);
-            }
-        }
-    }
-    (best.0 as i32, best.1 as i32, best.2, zero)
+/// A plan's cues as the screen plays them, from the pages' cut at `at` on it.
+fn moved_cues(plan: &Plan, at: (u32, u32)) -> Vec<Cue> {
+    ahead_cues(plan).into_iter().map(|c| c.moved(at.0, at.1)).collect()
 }
 
-fn drawn_vs_shown(drawn: &Frame, shown: &Frame, panels: &[Area]) -> Vec<(Area, (f32, u8))> {
-    let crop = |f: &Frame, a: &Area| -> Vec<u8> {
-        let (fw, x0, y0) = (f.width as usize, a.x as usize, a.y as usize);
-        let mut out = Vec::with_capacity(a.w as usize * a.h as usize * 3);
-        for y in y0..y0 + a.h as usize {
-            out.extend_from_slice(&f.rgb[(y * fw + x0) * 3..(y * fw + x0 + a.w as usize) * 3]);
-        }
-        out
+/// Where NeeView's page files sit on a screen: laid out as NeeView does
+/// (prefetch::page_union) and checked by drawing them against the screen (either
+/// order, on the pages only). None keeps the whole screen: no margin, or files that
+/// do not load or do not match (zoomed or scrolled, another reader). What shows in
+/// the margins (the desktop behind a see-through background) then no longer changes
+/// the analysis, and the screens drawn off screen (read-ahead, folder prebuild) are
+/// analysed on the same cut (NOTES P3b hits).
+fn page_cut(frame: &Frame, views: &[String], loader: &mut crate::prefetch::Loader) -> Result<Option<((u32, u32, u32, u32), Vec<String>)>, f64> {
+    if views.is_empty() || views.len() > 2 {
+        return Ok(None);
+    }
+    let Ok(files) = views.iter().map(|p| loader.load(p)).collect::<Result<Vec<Frame>, _>>() else {
+        return Ok(None);
     };
-    panels
-        .iter()
-        .filter(|a| a.w >= 8 && a.h >= 8 && a.x + a.w <= drawn.width.min(shown.width) && a.y + a.h <= drawn.height.min(shown.height))
-        .filter_map(|a| {
-            let d = crate::scene::sign_distance(&crate::scene::signature(a.w, a.h, &crop(drawn, a)), &crate::scene::signature(a.w, a.h, &crop(shown, a)))?;
-            Some((*a, d))
-        })
-        .collect()
+    let refs: Vec<&Frame> = files.iter().collect();
+    // Found on the capture, wherever NeeView put them (prefetch::locate).
+    let (order, rects) = crate::prefetch::locate(frame, &refs)?;
+    let x0 = rects.iter().map(|r| r.0).fold(f64::MAX, f64::min);
+    let y0 = rects.iter().map(|r| r.1).fold(f64::MAX, f64::min);
+    let x1 = rects.iter().map(|r| r.0 + r.2).fold(0., f64::max);
+    let y1 = rects.iter().map(|r| r.1 + r.3).fold(0., f64::max);
+    let cut = (x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32);
+    // No margin to leave out: the whole screen is the cut.
+    Ok((cut.2 + 4 < frame.width || cut.3 + 4 < frame.height).then(|| (cut, order.iter().map(|&i| views[i].clone()).collect())))
+}
+
+/// The events of a page analysed on its pages' cut, put back onto the whole screen:
+/// cues and the detector's boxes move by the cut's corner; the boxes get the
+/// screen's size and pixel key (the app matches them to the screen by it).
+fn moved_back(out: mpsc::Sender<Event>, at: (u32, u32), full: (u32, u32), exact: String) -> (mpsc::Sender<Event>, std::thread::JoinHandle<()>) {
+    let (tx, rx) = mpsc::channel::<Event>();
+    let handle = std::thread::spawn(move || {
+        for event in rx {
+            let event = match event {
+                Event::Preview(g, c) => Event::Preview(g, c.moved(at.0, at.1)),
+                Event::Panel(g, c) => Event::Panel(g, c.moved(at.0, at.1)),
+                Event::Judged(mut j) => {
+                    let (dx, dy) = (at.0 as f32, at.1 as f32);
+                    for (_, b) in j.faces.iter_mut().chain(j.bodies.iter_mut()) {
+                        b[0] += dx;
+                        b[1] += dy;
+                        b[2] += dx;
+                        b[3] += dy;
+                    }
+                    (j.width, j.height) = full;
+                    j.exact = exact.clone();
+                    Event::Judged(j)
+                }
+                other => other,
+            };
+            if out.send(event).is_err() {
+                break;
+            }
+        }
+    });
+    (tx, handle)
+}
+
+/// The record key of a page cut by its files (screen order) and height: the same pages
+/// at the same size share a motion plan whatever the capture's pixels (NeeView's
+/// resampling, a screen read ahead or prebuilt from the files).
+fn cut_key(files: &[String], height: u32) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for f in files {
+        f.replace('/', "\\").to_lowercase().hash(&mut h);
+    }
+    format!("pagecut-{height}-{:016x}", h.finish())
 }
 
 /// The record key of a screen read ahead: its book, files and capture size.
@@ -189,6 +205,11 @@ struct Page {
     lite: crate::lite::Options,
     generation: u64,
     frame: Arc<Frame>,
+    /// NeeView's page files on this screen (empty: unknown); the motion is analysed
+    /// on the pages' cut when they match the screen (page_cut).
+    views: Vec<String>,
+    /// The reader's view width and where the capture starts in it (prefetch::render_in).
+    view: (u32, u32),
 }
 
 #[derive(Default)]
@@ -394,11 +415,11 @@ impl Worker {
 
     #[cfg(test)]
     fn submit(&self, generation: u64, frame: Arc<Frame>, illustration: bool, exact: &str) {
-        self.submit_page(generation, frame, illustration, exact, "test", Instant::now());
+        self.submit_page(generation, frame, illustration, exact, "test", Instant::now(), Vec::new(), (0, 0));
     }
 
     pub fn submit_page(&self, generation: u64, frame: Arc<Frame>, illustration: bool, exact: &str,
-                       book: &str, inference_after: Instant) {
+                       book: &str, inference_after: Instant, views: Vec<String>, view: (u32, u32)) {
         let mut state = self.control.state.lock().unwrap();
         if state.adapter.is_some() && state.generation == generation {
             state.pending = Some(Page {
@@ -407,6 +428,8 @@ impl Worker {
                 exact: exact.to_owned(),
                 generation, frame, illustration, shaft_bob_aggressive: state.shaft_bob_aggressive,
                 lite: state.lite,
+                views,
+                view,
             });
             self.control.changed.notify_one();
         }
@@ -1163,10 +1186,13 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
     let mut ready = VecDeque::<Ready>::new();
     let mut loader = crate::prefetch::Loader::default();
     // The last screen handed in for display, to check how page files map onto it.
-    let mut screen: Option<(u64, Arc<Frame>)> = None;
+    let mut screen: Option<(u64, Arc<Frame>, (u32, u32))> = None;
     // Per book and capture size: Some(true) when the first page of a spread sits
     // on the right, None when drawn files do not match the screen (no reading ahead).
     let mut sides: Option<((String, u32, u32), Option<bool>)> = None;
+    // NeeView's page height, from the last page cut with room beside it (fit to the
+    // height): the folder prebuild draws its pages this tall, as they will be shown.
+    let mut page_height: Option<u32> = None;
     loop {
         let mut state = control.state.lock().unwrap();
         // Publish idle only while actually waiting. A pending configuration
@@ -1196,7 +1222,7 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
         revision = state.revision;
         let page = state.pending.take();
         if let Some(p) = page.as_ref() {
-            screen = Some((p.generation, p.frame.clone()));
+            screen = Some((p.generation, p.frame.clone(), p.view));
         }
         let ahead = state.ahead.take().filter(|_| page.is_none());
         let shaft_bob_aggressive = state.shaft_bob_aggressive;
@@ -1216,6 +1242,33 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
             sides = None;
         }
         let Some(adapter) = adapter else { continue };
+        let mut page = page;
+        let mut back = None;
+        // The page's files and height on screen (cut_key).
+        let mut alias: Option<(Vec<String>, u32)> = None;
+        if let Some(p) = page.as_mut() {
+            let started = Instant::now();
+            match page_cut(&p.frame, &p.views, &mut loader) {
+                Ok(Some((cut, files))) => {
+                    if cut.2 + 4 < p.frame.width {
+                        page_height = Some(cut.3);
+                    }
+                    alias = Some((files, cut.3));
+                    let frame = Arc::new(crate::prefetch::crop(&p.frame, cut));
+                    crate::record(&log, &format!("動き: ページ部分で解析 {}x{} → {}x{} 位置({},{}) {}ms gen={}",
+                        p.frame.width, p.frame.height, cut.2, cut.3, cut.0, cut.1, started.elapsed().as_millis(), p.generation));
+                    back = Some(moved_back(out.clone(), (cut.0, cut.1), (p.frame.width, p.frame.height), p.exact.clone()));
+                    p.exact = crate::scene::pixel_key(frame.width, frame.height, &frame.rgb);
+                    p.frame = frame;
+                }
+                Ok(None) => {}
+                Err(d) if d < 256. => crate::record(&log, &format!("動き: 画面全体で解析（ページのファイルが画面に見つからない 差 平均{d:.1}、上限{}） gen={}",
+                    crate::prefetch::LOCATE_LIMIT, p.generation)),
+                Err(_) => crate::record(&log, &format!("動き: 画面全体で解析（ページのファイルが画面より大きい） gen={}", p.generation)),
+            }
+        }
+        // Events of a cut page go through `back` (moved onto the whole screen), in order.
+        let out = back.as_ref().map_or(&out, |(tx, _)| tx);
         let request_generation = page.as_ref().map(|p| p.generation);
         let result = (|| -> Result<(), String> {
             let launch = || -> Result<Session, String> {
@@ -1252,6 +1305,11 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                 if !control.begin_panel(revision, ahead.generation) {
                     return Ok(());
                 }
+                // The prebuild's pages as tall as NeeView shows pages (its view's height
+                // counts bars that come and go).
+                if let Some(h) = page_height.filter(|&h| ahead.batch && h <= ahead.height) {
+                    ahead.height = h;
+                }
                 let lite = lite_options;
                 let base = motion_variant(head_bob_aggressive, shaft_bob_aggressive, hip_bob_aggressive);
                 let variant = format!("{base}{}{}", lite.tag(), if hip_bob_aggressive { "-hb2" } else { "" });
@@ -1264,8 +1322,9 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                         // Draw the screen on display from its files: which order matches
                         // tells the reading direction, and no match means drawn screens
                         // would not match either (margins, zoom, a cover shown alone).
-                        let Some((_, shown)) = screen.as_ref()
-                            .filter(|(g, f)| *g == ahead.generation && f.width == ahead.width && f.height == ahead.height)
+                        // Same view: as wide as the screen read ahead is drawn and as tall.
+                        let Some((_, shown, _)) = screen.as_ref()
+                            .filter(|(g, f, v)| *g == ahead.generation && v.0 == ahead.width && f.height == ahead.height)
                         else {
                             return Ok(());
                         };
@@ -1282,21 +1341,18 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                             // A spread file or a blank page decides nothing; try the next screen.
                             return Ok(());
                         }
-                        let target = crate::prefetch::sketch(shown);
-                        let distance = |order: Vec<&Frame>| crate::prefetch::sketch_distance_on(
-                            &target,
-                            &crate::prefetch::sketch(&crate::prefetch::render(ahead.width, ahead.height, ahead.background, &order)),
-                            &crate::prefetch::page_cells(ahead.width, ahead.height, &order));
-                        let left_first = distance(files.iter().collect());
-                        let right = if files.len() == 2 { distance(files.iter().rev().collect()) } else { left_first };
-                        let limit = crate::prefetch::SKETCH_LIMIT;
-                        let decided = (left_first.min(right) <= limit).then_some(right <= left_first);
-                        crate::record(&log, &match decided {
-                            Some(_) if files.len() == 1 => format!("動き: 先読みできる画面（差 平均{left_first:.1}、上限{limit}）"),
-                            Some(true) => format!("動き: 先読みの並び 右から左（差 平均{right:.1}・逆{left_first:.1}、上限{limit}）"),
-                            Some(false) => format!("動き: 先読みの並び 左から右（差 平均{left_first:.1}・逆{right:.1}、上限{limit}）"),
-                            None => format!("動き: 先読みしない（表示中の画面をページのファイルから作っても合わない 差 平均{:.1}、上限{limit}）",
-                                            left_first.min(right)),
+                        // Found on the capture wherever NeeView put them (prefetch::locate): the
+                        // first file on the right means right to left.
+                        let refs: Vec<&Frame> = files.iter().collect();
+                        let found = crate::prefetch::locate(shown, &refs);
+                        let decided = found.as_ref().ok().map(|(order, _)| order.first() == Some(&1));
+                        crate::record(&log, &match (decided, &found) {
+                            (Some(_), _) if files.len() == 1 => "動き: 先読みできる画面（ページが画面に見つかった）".to_owned(),
+                            (Some(true), _) => "動き: 先読みの並び 右から左".to_owned(),
+                            (Some(false), _) => "動き: 先読みの並び 左から右".to_owned(),
+                            (None, Err(d)) => format!("動き: 先読みしない（ページのファイルが画面に見つからない 差 平均{d:.1}、上限{}）",
+                                                      crate::prefetch::LOCATE_LIMIT),
+                            (None, Ok(_)) => String::new(),
                         });
                         if files.len() == 2 {
                             sides = Some((side, decided));
@@ -1312,7 +1368,8 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                 if right_first {
                     ahead.pages.reverse();
                 }
-                let key = ahead_key(&ahead);
+                // "-cut": analysed on the pages' cut (plans before were in screen pixels).
+                let key = format!("{}-cut", ahead_key(&ahead));
                 let names: Vec<_> = ahead.pages.iter().map(|p| p.rsplit(['\\', '/']).next().unwrap_or_default()).collect();
                 let earlier = ready.iter().position(|r| r.key == key && r.variant == variant && r.adapter == adapter);
                 if earlier.is_some_and(|i| ready[i].plan.finished()) {
@@ -1320,10 +1377,10 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                 }
                 let started = Instant::now();
                 // A screen left unfinished goes on from its characters.
-                let (frame, sketch, cells, plan) = match earlier.and_then(|i| ready.remove(i)) {
-                    Some(Ready { frame: Some(frame), sketch, cells, plan, .. }) => {
+                let (frame, sketch, cells, plan, at) = match earlier.and_then(|i| ready.remove(i)) {
+                    Some(Ready { frame: Some(frame), sketch, cells, plan, at, .. }) => {
                         crate::record(&log, &format!("動き: 先読み解析を再開 {names:?}"));
-                        (frame, sketch, cells, Some(plan))
+                        (frame, sketch, cells, Some(plan), at)
                     }
                     _ => {
                         let mut files = Vec::new();
@@ -1338,7 +1395,8 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                             }
                         }
                         // A spread file shown alone, a blank or a color page: leave it to the screen.
-                        if files.iter().any(|f| f.width > f.height
+                        // The folder prebuild makes wide pictures too (one page at a time).
+                        if files.iter().any(|f| (!ahead.batch && f.width > f.height)
                             || crate::scene::inspect(f.width, f.height, &f.rgb).is_none_or(|i| i.blank))
                         {
                             crate::record(&log, &format!("動き: 先読みしない {names:?}: 見開きの画像か白紙"));
@@ -1346,27 +1404,32 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                             return Ok(());
                         }
                         let refs: Vec<&Frame> = files.iter().collect();
-                        let frame = crate::prefetch::render(ahead.width, ahead.height, ahead.background, &refs);
-                        let cells = crate::prefetch::page_cells(ahead.width, ahead.height, &refs);
+                        // Drawn whole, then cut to the pages like the screen shown (page_cut).
+                        let cut = crate::prefetch::page_union(ahead.width, ahead.height, &refs);
+                        let frame = crate::prefetch::crop(&crate::prefetch::render(ahead.width, ahead.height, ahead.background, &refs), cut);
+                        let cells = crate::prefetch::page_cells(frame.width, frame.height, &refs);
+                        let at = (cut.0, cut.1);
                         drop(files);
                         let sketch = crate::prefetch::sketch(&frame);
                         if store.is_none() {
                             store = crate::store::Store::open(&database).ok();
                         }
-                        let saved = store.as_ref().and_then(|s| s.motion(&key, &variant).ok().flatten())
+                        let by_cut = cut_key(&ahead.pages, frame.height);
+                        // The pages' plan first, as on display (one plan for both, one set of drafts).
+                        let saved = store.as_ref().and_then(|s| s.motion(&by_cut, &variant).ok().flatten().or_else(|| s.motion(&key, &variant).ok().flatten()))
                             .and_then(|data| Plan::decode(&String::from_utf8_lossy(&data), key.clone(), adapter, frame.width, frame.height))
                             .filter(Plan::finished);
                         if let Some(plan) = saved {
                             crate::record(&log, &format!("動き: 先読み（保存から） {names:?} panels={}", plan.panels.len()));
                             let _ = out.send(Event::Ahead(AheadScreen { pages: ahead.pages.clone(), width: ahead.width, height: ahead.height,
-                                background: ahead.background, illustration: ahead.illustration, cues: ahead_cues(&plan), batch: ahead.batch }));
-                            ready.push_front(Ready { key, frame: None, sketch, cells, width: ahead.width, height: ahead.height,
-                                                     variant, adapter, plan, pages: ahead.pages.clone(), background: ahead.background });
+                                background: ahead.background, illustration: ahead.illustration, cues: moved_cues(&plan, at), batch: ahead.batch }));
+                            ready.push_front(Ready { key, frame: None, sketch, cells, width: frame.width, height: frame.height,
+                                                     variant, adapter, plan, at });
                             ready.truncate(crate::prefetch::MAX_NEXT);
                             return Ok(());
                         }
                         crate::record(&log, &format!("動き: 先読み解析を開始 {names:?}"));
-                        (Arc::new(frame), sketch, cells, None)
+                        (Arc::new(frame), sketch, cells, None, at)
                     }
                 };
                 if session.is_none() {
@@ -1382,6 +1445,8 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                     lite,
                     generation: ahead.generation,
                     frame: frame.clone(),
+                    views: Vec::new(),
+                    view: (frame.width, 0),
                 };
                 let mut plan = plan.unwrap_or_else(|| Plan {
                     page_key: key.clone(),
@@ -1400,15 +1465,18 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                 scan(&page, &mut plan, worker, &control, revision, &sink, &log, || None)?;
                 let finished = plan.finished();
                 if finished {
-                    if let Some(s) = store.as_ref().filter(|_| !ahead.batch) {
-                        if s.put_motion(&key, &variant, plan.encode().as_bytes()).is_ok() {
+                    if let Some(s) = store.as_ref() {
+                        // Prebuilt screens only by their pages (found when shown at this size).
+                        let by_cut = cut_key(&ahead.pages, frame.height);
+                        let _ = s.put_motion(&by_cut, &variant, plan.encode().as_bytes());
+                        if !ahead.batch && s.put_motion(&key, &variant, plan.encode().as_bytes()).is_ok() {
                             let _ = s.track_motion(&ahead.book, &key);
                         }
                     }
                     crate::record(&log, &format!("動き: 先読み解析 完了 {names:?} panels={} {:.2}秒",
                                                  plan.panels.len(), started.elapsed().as_secs_f64()));
                     let _ = out.send(Event::Ahead(AheadScreen { pages: ahead.pages.clone(), width: ahead.width, height: ahead.height,
-                        background: ahead.background, illustration: ahead.illustration, cues: ahead_cues(&plan), batch: ahead.batch }));
+                        background: ahead.background, illustration: ahead.illustration, cues: moved_cues(&plan, at), batch: ahead.batch }));
                 } else if !plan.panels.is_empty() && plan.faces.len() == plan.panels.len() {
                     crate::record(&log, &format!("動き: 先読み解析を中断（ページが変わった・体の動きまで済み） {names:?} {:.2}秒",
                                                  started.elapsed().as_secs_f64()));
@@ -1422,16 +1490,15 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                 }
                 ready.push_front(Ready {
                     key,
-                    frame: (!finished).then_some(frame),
+                    width: frame.width,
+                    height: frame.height,
                     sketch,
                     cells,
-                    width: ahead.width,
-                    height: ahead.height,
+                    frame: (!finished).then_some(frame),
                     variant,
                     adapter,
                     plan,
-                    pages: ahead.pages.clone(),
-                    background: ahead.background,
+                    at,
                 });
                 ready.truncate(crate::prefetch::MAX_NEXT);
                 // Unfinished screens hold their drawn screen (about 13 MB each): keep a few.
@@ -1494,8 +1561,21 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                     // mode reads the page again rather than mixing the two.
                     .filter(|plan| adapter != LITE || plan.lite || plan.finished());
                 let exact = store.as_ref().and_then(|s| s.motion(&key, variant).ok().flatten()).and_then(usable);
-                match exact {
-                    Some(plan) => Some((plan, "ディスク".to_owned())),
+                // The same pages at this height or a pixel or two off (the cut found a pixel
+                // apart): saved from another capture or made off screen.
+                let by_cut = || {
+                    let (files, h) = alias.as_ref()?;
+                    let s = store.as_ref()?;
+                    [0i64, -1, 1, -2, 2].iter().find_map(|d| {
+                        let plan = s.motion(&cut_key(files, (i64::from(*h) + d) as u32), variant).ok().flatten().and_then(usable)?;
+                        Some((plan, format!("同じページの保存・高さの差{d}")))
+                    })
+                };
+                // The pages' plan first: the folder prebuild made its AI parts from it, and a
+                // plan of this capture alone (another reading, other panels) gave other
+                // drafts that found none of them (1746221976693: 1 panel vs 2, NOTES 2026-12-19).
+                match by_cut().or_else(|| exact.map(|plan| (plan, "ディスク".to_owned()))) {
+                    Some(found) => Some(found),
                     None => {
                         // The reader may resample a page a little differently on return.
                         let sig = sign.get_or_insert_with(|| crate::scene::signature(
@@ -1529,21 +1609,6 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                                 .min_by(|a, b| a.1.total_cmp(&b.1));
                             if let Some((i, d)) = closest.filter(|(_, d)| *d <= crate::prefetch::SKETCH_LIMIT) {
                                 let found = ready.remove(i).unwrap();
-                                // P0: the drawn screen against the one shown, per panel.
-                                let again = found.frame.clone().or_else(|| {
-                                    let files: Vec<Frame> = found.pages.iter().map(|p| loader.load(p)).collect::<Result<_, _>>().ok()?;
-                                    let refs: Vec<&Frame> = files.iter().collect();
-                                    Some(Arc::new(crate::prefetch::render(found.width, found.height, found.background, &refs)))
-                                });
-                                if let Some(again) = again {
-                                    let per = drawn_vs_shown(&again, &page.frame, &found.plan.panels);
-                                    let near = per.iter().filter(|(_, d)| crate::scene::near(*d)).count();
-                                    let list: Vec<String> = per.iter().map(|(a, d)| {
-                                        let (dx, dy, s, z) = best_shift(&again, &page.frame, a);
-                                        format!("{}x{}@{},{} {:.2}/{} ずれ({dx},{dy}) 差{z:.1}→{s:.1}", a.w, a.h, a.x, a.y, d.0, d.1)
-                                    }).collect();
-                                    crate::record(&log, &format!("P0: 先読み画面と表示画面の差 コマ{}個中 ほぼ同じ{near}個 [{}]（ほぼ同じ=平均1.5・最大12まで）", per.len(), list.join(", ")));
-                                }
                                 drawn = found.frame;
                                 let mut plan = found.plan;
                                 plan.page_key = key.clone();
@@ -1667,6 +1732,13 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                 }
             }
             if status.is_ok() && plan.finished() {
+                // Filed by its pages too (cut_key), when not there yet.
+                if let (Some((files, h)), Some(s)) = (alias.as_ref(), store.as_ref()) {
+                    let by_cut = cut_key(files, *h);
+                    if s.motion(&by_cut, variant).ok().flatten().is_none() {
+                        let _ = s.put_motion(&by_cut, variant, plan.encode().as_bytes());
+                    }
+                }
                 let saved = if plan.persisted {
                     Ok(())
                 } else {
@@ -1719,6 +1791,11 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                 let _ = out.send(Event::Failed(adapter, request_generation, error));
             }
         }
+        // A cut page's events all reach the app before the next request's.
+        if let Some((tx, handle)) = back {
+            drop(tx);
+            let _ = handle.join();
+        }
     }
 }
 
@@ -1736,6 +1813,16 @@ mod tests {
     use super::*;
     use crate::scene;
     use std::fs;
+
+    #[test]
+    fn a_page_cut_is_filed_by_its_files_and_height() {
+        let a = cut_key(&["Z:/Book/A.jpg".into()], 1684);
+        assert_eq!(a, cut_key(&["z:\\book\\a.jpg".into()], 1684));
+        assert_ne!(a, cut_key(&["Z:/Book/A.jpg".into()], 1715));
+        let pair = |x: &str, y: &str| cut_key(&[x.into(), y.into()], 1684);
+        assert_ne!(pair("a.jpg", "b.jpg"), pair("b.jpg", "a.jpg"));
+        assert!(a.starts_with("pagecut-1684-"));
+    }
 
     #[test]
     fn enabling_motion_does_not_start_a_model_until_work_is_requested() {
@@ -1901,7 +1988,7 @@ mod tests {
         };
         let timeout = Duration::from_secs(3);
         let later = Instant::now() + Duration::from_secs(30);
-        worker.submit_page(0, frame.clone(), false, &key, "book:a", later);
+        worker.submit_page(0, frame.clone(), false, &key, "book:a", later, Vec::new(), (0, 0));
         assert!(matches!(worker.events.recv_timeout(timeout), Ok(Event::Panel(0, _))));
         assert!(matches!(worker.events.recv_timeout(timeout), Ok(Event::Complete(0))));
         worker.invalidate(1);
@@ -1911,7 +1998,7 @@ mod tests {
         assert!(db.motion(&key, variant).unwrap().is_none());
         assert!(db.motion("other", variant).unwrap().is_some());
         // A miss must wait, then cancel without trying to load a model.
-        worker.submit_page(1, frame.clone(), false, &key, "book:a", later);
+        worker.submit_page(1, frame.clone(), false, &key, "book:a", later, Vec::new(), (0, 0));
         assert!(matches!(worker.events.recv_timeout(Duration::from_millis(100)), Err(mpsc::RecvTimeoutError::Timeout)));
         worker.invalidate(2);
         wait_idle(&worker);

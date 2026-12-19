@@ -26,6 +26,7 @@ mod jobs;
 mod judge;
 #[cfg(windows)]
 mod illustration;
+mod interp;
 #[allow(dead_code)]
 mod install_progress;
 #[allow(dead_code)]
