@@ -20,6 +20,9 @@ NeeView・Chrome・Edge・Firefoxで開いた白黒漫画に、元の線と明�
   - 「体と顔」と「顔のみ」を選べます。1パーツにかかる時間は、RX 6950 XTで約60〜75秒です。「GPU控えめ（50%）」も選べます。
   - AIがGPUを使っている間は、画面の動きが止まります。
   - できたパーツはページごとに保存され、次からはすぐに表示されます（最大100GB、古いものから自動で消えます）。
+  - 「2倍速で再生（アクション向け）」をオンにすると、AIのパーツを同じ時間で2回再生します（作り直しはしません）。
+  - **お試しの実験機能です。** 保存の仕組みは今後の版で変わることがあり、そのときは作り置きしたパーツが使えなくなって、作り直しになることがあります。
+  - 要望や不具合は、なるべく[GitHubのIssues](https://github.com/zufall-upon/ComiColorMate/issues)に書いてください（GitHubのアカウントが必要です）。
 - **AI生成補完・作り置き画面**: とても時間がかかるため（数百画面で十数時間かかることがあります）、フォルダーの本をまとめて作り置きできます（サブフォルダーの扱い、一時停止・再開・停止、進み具合の表示）。NeeViewを閉じても作り置きは続きます。読書中は待ち、NeeViewを最小化しているときや5分操作がないときに作ります（「読書中も作る」をオンにすると読書中も進めます）。先読みしたページのパーツも、同じ条件で裏で作ります。AIが使えないとき（パックがない・VRAMが足りないなど）は、その理由を表示します。
 - 設定画面を小さくし（タブはスクロール）、AIの項目はAI生成補完の画面に移しました。
 - 推論デバイスの「自動」は、Radeon 780Mに限らず内蔵GPUを優先し、古いIntel UHD / HD Graphicsは使いません。
@@ -85,6 +88,9 @@ ComiColorMate adds soft colors to black-and-white manga in NeeView, Chrome, Edge
   - Choose "Body and face" or "Faces only". A part takes about 60-75 seconds on an RX 6950 XT. "Gentle on the GPU (50%)" is also available.
   - The screen's motion pauses while the AI uses the GPU.
   - Finished parts are saved by page and show at once next time (up to 100 GB; the oldest go first).
+  - "Play at double speed (for action)" plays the AI parts twice in the same time (nothing is made again).
+  - **This is an experimental trial feature.** How parts are saved may change in later versions; parts made ahead may then no longer be used and have to be made again.
+  - Please post requests and problems to [GitHub Issues](https://github.com/zufall-upon/ComiColorMate/issues) where you can (a GitHub account is needed).
 - **The AI generation and make-ahead window**: because AI generation is very slow (a few hundred screens can take over ten hours), it makes parts ahead for the books in a folder (subfolder options, pause, resume and stop, progress). It keeps going after NeeView closes. It waits while you read and works while NeeView is minimized or nobody has used the PC for 5 minutes ("Also while reading" lets it go on while you read). Parts for the pages read ahead are made in the background under the same rule. When the AI cannot run (no pack, too little VRAM etc.), the window says why.
 - The settings window is smaller (its tabs scroll); the AI items moved to the AI generation window.
 - Auto device now prefers any built-in GPU, not only the Radeon 780M, and skips old Intel UHD / HD Graphics.
@@ -150,6 +156,9 @@ ComiColorMate 为在 NeeView、Chrome、Edge、Firefox 中打开的黑白漫画�
   - 可选择"身体和脸"或"仅脸部"。在 RX 6950 XT 上每个部件约需 60～75 秒。也可选择"GPU节制（50%）"。
   - AI 使用 GPU 期间，画面的动画会暂停。
   - 完成的部件按页面保存，下次立即显示（最多 100GB，从最旧的开始自动删除）。
+  - 开启"2倍速播放（适合动作场景）"后，AI 部件会在相同时间内播放两次（不会重新生成）。
+  - **这是试验性的体验功能。** 保存方式在今后的版本中可能改变，届时预先生成的部件可能无法再使用，需要重新生成。
+  - 需求和问题请尽量写在 [GitHub Issues](https://github.com/zufall-upon/ComiColorMate/issues)（需要 GitHub 账号）。
 - **AI 生成补全・预先生成窗口**：由于 AI 生成补全非常耗时（几百个画面可能需要十几个小时），可为文件夹中的书批量预先生成（子文件夹选项、暂停・继续・停止、进度显示）。关闭 NeeView 后也会继续。阅读期间会等待，在 NeeView 最小化或 5 分钟无操作时生成（开启"阅读时也生成"后阅读期间也会继续）。预读页面的部件也按同样的条件在后台生成。AI 无法运行时（没有包、显存不足等）会显示原因。
 - 缩小了设置窗口（标签页可滚动），AI 相关项目移到了 AI 生成补全窗口。
 - 推理设备的"自动"现在优先使用任何内置 GPU（不限于 Radeon 780M），并跳过旧的 Intel UHD / HD Graphics。
