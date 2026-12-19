@@ -888,6 +888,24 @@ fn parse_panels(list: &str, width: u32, height: u32) -> Option<Vec<Area>> {
         .collect()
 }
 
+/// Two panels that are one picture split by the detector (NOTES 2026-12-19: a wide
+/// picture as halves overlapping by 238 px, its face found in both): they overlap by
+/// more than a sliver (mostly_overlaps), less than 80 % of the smaller is in the other
+/// (an inset panel is all in) and together they cover 60 % of the page. Then their union.
+fn overlapping_halves(panels: &[Area], page_w: u32, page_h: u32) -> Option<Area> {
+    let [a, b] = panels else { return None };
+    let w = (a.x + a.w).min(b.x + b.w).saturating_sub(a.x.max(b.x));
+    let h = (a.y + a.h).min(b.y + b.h).saturating_sub(a.y.max(b.y));
+    let smaller = (u64::from(a.w) * u64::from(a.h)).min(u64::from(b.w) * u64::from(b.h));
+    if !crate::panel_motion::mostly_overlaps(*a, *b) || u64::from(w) * u64::from(h) * 100 >= smaller * 80 {
+        return None;
+    }
+    let (x0, y0) = (a.x.min(b.x), a.y.min(b.y));
+    let (x1, y1) = ((a.x + a.w).max(b.x + b.w).min(page_w), (a.y + a.h).max(b.y + b.h).min(page_h));
+    let one = Area { x: x0, y: y0, w: x1.saturating_sub(x0), h: y1.saturating_sub(y0) };
+    (u64::from(one.w) * u64::from(one.h) * 100 >= u64::from(page_w) * u64::from(page_h) * 60).then_some(one)
+}
+
 fn reading_panels(frame: &Frame) -> Vec<Area> {
     let boxes = panels::detect(frame);
     let size = |a: &Area| u64::from(a.w) * u64::from(a.h);
@@ -1055,6 +1073,10 @@ fn scan(
                 let covered: u64 = found.iter().map(|a| u64::from(a.w) * u64::from(a.h)).sum();
                 if covered * 10 < page_area { vec![Area::full(&page.frame)] } else { found }
             } else { detected };
+            if let Some(one) = overlapping_halves(&plan.panels, page.frame.width, page.frame.height) {
+                crate::record(log, &format!("動き: 重なった2コマを1コマにしました（1枚絵） gen={generation}"));
+                plan.panels = vec![one];
+            }
             crate::record(
                 log,
                 &format!("Qwen gen={generation} panels={} shaft_bob_aggressive={}", plan.panels.len(), page.shaft_bob_aggressive),
@@ -1813,6 +1835,20 @@ mod tests {
     use super::*;
     use crate::scene;
     use std::fs;
+
+    #[test]
+    fn overlapping_halves_of_one_picture_become_one_panel() {
+        let a = |x, y, w, h| Area { x, y, w, h };
+        // The picture of NOTES 2026-12-19, and the halves of app.rs's one_picture test.
+        assert_eq!(overlapping_halves(&[a(1072, 1, 1309, 1682), a(1, 1, 1309, 1681)], 2382, 1684), Some(a(1, 1, 2380, 1682)));
+        assert_eq!(overlapping_halves(&[a(1176, 0, 1435, 1685), a(0, 0, 1951, 1682)], 2615, 1707), Some(a(0, 0, 2611, 1685)));
+        // Panels apart or a few pixels over, an inset panel, three panels, a small pair.
+        assert_eq!(overlapping_halves(&[a(1588, 1, 937, 1676), a(0, 1, 1507, 1676)], 2525, 1677), None);
+        assert_eq!(overlapping_halves(&[a(0, 0, 905, 900), a(900, 0, 900, 900)], 1800, 900), None);
+        assert_eq!(overlapping_halves(&[a(0, 0, 1000, 1000), a(600, 600, 300, 300)], 1000, 1000), None);
+        assert_eq!(overlapping_halves(&[a(0, 0, 600, 900), a(400, 0, 600, 900), a(0, 900, 1000, 100)], 1000, 1000), None);
+        assert_eq!(overlapping_halves(&[a(0, 0, 300, 300), a(200, 0, 300, 300)], 1000, 1000), None);
+    }
 
     #[test]
     fn a_page_cut_is_filed_by_its_files_and_height() {
