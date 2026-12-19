@@ -280,6 +280,8 @@ struct BatchRun {
     told: bool,
     /// Paused in the AI window: nothing new starts and its AI run stops.
     paused: bool,
+    /// Paused by a GPU error (Job::gpu_failed) until the user resumes.
+    gpu_error: bool,
     /// Time spent on screens (for the estimate) and when the current one began.
     busy: Duration,
     screen_started: Option<Instant>,
@@ -723,6 +725,7 @@ impl Reader {
             Change::PauseResume => {
                 if let Some(b) = self.batch.as_mut() {
                     b.paused = !b.paused;
+                    b.gpu_error = false;
                     crate::record(&self.log, if b.paused { "AI一括: 一時停止" } else { "AI一括: 再開" });
                 }
             }
@@ -816,6 +819,8 @@ impl Reader {
             }
         } else if self.batch.is_none() {
             tr("フォルダの本を探しています…")
+        } else if paused && self.batch.as_ref().is_some_and(|b| b.gpu_error) {
+            tr("GPUでエラーが出たので一時停止しました。PCの様子を確かめてから「再開」を押してください。")
         } else if paused {
             tr("一時停止中です。「再開」で続きから作ります。")
         } else if self.view_box.is_none() {
@@ -862,7 +867,7 @@ impl Reader {
                         self.batch_message = crate::i18n::tr("本が見つかりませんでした（jpg・png・webpの入ったフォルダか、zip・cbz）。").to_owned();
                     } else {
                         self.batch_message.clear();
-                        self.batch = Some(BatchRun { root, books, book: 0, plan: None, screen: 0, stage: BatchStage::Next, started: Instant::now(), made: 0, done: 0, told: false, paused: false, busy: Duration::ZERO, screen_started: None });
+                        self.batch = Some(BatchRun { root, books, book: 0, plan: None, screen: 0, stage: BatchStage::Next, started: Instant::now(), made: 0, done: 0, told: false, paused: false, gpu_error: false, busy: Duration::ZERO, screen_started: None });
                     }
                 }
             }
@@ -1095,7 +1100,20 @@ impl Reader {
                     _ => {}
                 }
             }
-            if finished {
+            if finished && run.job.gpu_failed() {
+                // No more starts after a GPU error: the read-ahead queue goes and the folder
+                // prebuild pauses on this screen (its finished parts are saved).
+                crate::record(&self.log, "AI作り置き: GPUエラーのため一時停止しました（「再開」で続けます）");
+                let run = self.prebuild.take().unwrap();
+                self.prebuild_queue.clear();
+                if run.screen.batch {
+                    self.batch_ready = Some(run.screen);
+                    if let Some(b) = self.batch.as_mut() {
+                        b.paused = true;
+                        b.gpu_error = true;
+                    }
+                }
+            } else if finished {
                 let names: Vec<_> = run.screen.pages.iter().map(|p| p.rsplit(['\\', '/']).next().unwrap_or_default().to_owned()).collect();
                 crate::record(&self.log, &format!("AI作り置き: 完了 {names:?} 残り{}画面", self.prebuild_queue.len()));
                 let batch = run.screen.batch;
@@ -1627,9 +1645,20 @@ impl Reader {
             std::thread::sleep(Duration::from_millis(500));
         }
         if pack == Pack::AiLoop {
-            // Stop the AI loop tool before its files go away.
+            // Stop every AI run before its files go away: the page's, the read-ahead
+            // and the folder prebuild (installer::Pack::remove waits for the tool).
             self.ai_loop = None;
-            std::thread::sleep(Duration::from_millis(500));
+            self.prebuild = None;
+            self.prebuild_queue.clear();
+            self.batch_ready = None;
+            if let Some(stop) = self.batch_scan_stop.take() {
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            self.batch_pick = None;
+            if let Some(b) = self.batch.take() {
+                crate::record(&self.log, &format!("AI一括: 停止（AI生成補完パックを削除） 画面{}個作成", b.made));
+                self.batch_message = trf("停止しました（{}画面を作り置き）", &[&b.made]);
+            }
         }
         if pack == Pack::Sana && self.platform.model() == crate::engine::Model::Sana {
             self.platform.select_model(crate::engine::Model::ColorUnet);

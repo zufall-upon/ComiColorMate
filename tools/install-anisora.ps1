@@ -71,10 +71,27 @@ function Confirm-Installed {
 
 $lock = [IO.File]::Open((Join-Path $dataDir 'anisora-install.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
 $stage = Join-Path $dataDir ('anisora-install-' + [Guid]::NewGuid().ToString('N'))
+# Downloaded ZIPs stay here until the pack is in place: a failed or stopped install
+# goes on from them (and from a part file) next time instead of 11 GB from scratch.
+$downloads = Join-Path $dataDir 'anisora-download'
 $archives = @()
 try {
     Set-Progress @{ stage = 'check' }
     if (Confirm-Installed) { Write-Host 'The AniSora pack is ready.'; return }
+    $downloads = [IO.Directory]::CreateDirectory($downloads).FullName
+    function Get-Length([string]$Path) { if ([IO.File]::Exists($Path)) { (Get-Item -LiteralPath $Path).Length } else { [int64]0 } }
+    # Free space for what is still to download, the unpacked pack and 1 GB to spare.
+    $needed = [int64]$release.payload_bytes + 1GB
+    foreach ($part in $release.archives) {
+        $kept = Join-Path $downloads $part.name
+        if (-not [IO.File]::Exists((Join-Path $ArchiveDirectory $part.name)) -and (Get-Length $kept) -ne [int64]$part.zip_bytes) {
+            $needed += [int64]$part.zip_bytes - (Get-Length "$kept.partial")
+        }
+    }
+    $free = ([IO.DriveInfo]::new([IO.Path]::GetPathRoot($dataDir))).AvailableFreeSpace
+    if ($free -lt $needed) {
+        throw ('Not enough free space for the AniSora pack: {0:N1} GB needed, {1:N1} GB free on {2}' -f ($needed / 1GB), ($free / 1GB), [IO.Path]::GetPathRoot($dataDir))
+    }
     $payload = [IO.Directory]::CreateDirectory((Join-Path $stage 'payload')).FullName
     $downloadTotal = [int64]0
     foreach ($part in $release.archives) { $downloadTotal += [int64]$part.zip_bytes }
@@ -82,16 +99,29 @@ try {
     foreach ($part in $release.archives) {
         $zip = Join-Path $ArchiveDirectory $part.name
         if (-not [IO.File]::Exists($zip)) {
-            $zip = Join-Path $stage $part.name
-            $url = "https://github.com/zufall-upon/ComiColorMate/releases/download/$($release.tag)/$($part.name)"
-            Write-Host "Downloading $($part.name) ..."
-            Set-Progress @{ stage = 'download'; file = $zip; base = $base; total = $downloadTotal }
-            if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
-                & curl.exe --fail --location --silent --show-error --retry 3 --output $zip $url
-                if ($LASTEXITCODE) { throw 'AniSora pack download failed' }
-            } else {
-                $ProgressPreference = 'SilentlyContinue'
-                Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $zip
+            $zip = Join-Path $downloads $part.name
+            if ((Get-Length $zip) -ne [int64]$part.zip_bytes) {
+                if ([IO.File]::Exists($zip)) { Remove-Item -LiteralPath $zip }
+                $partial = "$zip.partial"
+                $url = "https://github.com/zufall-upon/ComiColorMate/releases/download/$($release.tag)/$($part.name)"
+                Write-Host "Downloading $($part.name) ..."
+                Set-Progress @{ stage = 'download'; file = $partial; base = $base; total = $downloadTotal }
+                if ((Get-Length $partial) -gt [int64]$part.zip_bytes) { Remove-Item -LiteralPath $partial }
+                if ((Get-Length $partial) -lt [int64]$part.zip_bytes) {
+                    if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
+                        # --continue-at -: on from the part file left by a stopped download.
+                        & curl.exe --fail --location --silent --show-error --retry 3 --continue-at - --output $partial $url
+                        if ($LASTEXITCODE) { throw 'AniSora pack download failed (it goes on from here next time)' }
+                    } else {
+                        $ProgressPreference = 'SilentlyContinue'
+                        Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $partial
+                    }
+                }
+                if ((Get-Length $partial) -ne [int64]$part.zip_bytes) {
+                    Remove-Item -LiteralPath $partial -ErrorAction SilentlyContinue
+                    throw "Unexpected size: $($part.name)"
+                }
+                Move-Item -LiteralPath $partial -Destination $zip
             }
         }
         if ((Get-Item -LiteralPath $zip).Length -ne [int64]$part.zip_bytes) { throw "Unexpected size: $($part.name)" }
@@ -143,8 +173,9 @@ try {
         if ($backup) { [IO.Directory]::Move($backup, $destination) }
         throw
     }
-    # The old pack is several GB: removed once the new one is in place.
+    # The old pack is several GB: removed once the new one is in place, as are the downloads.
     if ($backup) { Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue }
+    Remove-Item -LiteralPath $downloads -Recurse -Force -ErrorAction SilentlyContinue
     Write-Host 'AniSora pack installed.'
 } finally {
     foreach ($archive in $archives) { $archive.Dispose() }

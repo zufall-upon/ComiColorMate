@@ -10,6 +10,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Disk budget for the parts (user choice, 2026-12-18): about 140,000 whole
 /// parts at 0.8 MB (推測 from the q90 test); trimmed to 90 % when passed.
 pub const BUDGET: u64 = 100 * 1024 * 1024 * 1024;
+/// Free space left on the cache's drive (review 2026-12-19): below it the oldest
+/// parts go to make room, and a part is not saved when that is not enough.
+const FREE_MIN: u64 = 10 * 1024 * 1024 * 1024;
 /// JPEG quality of the frames: 0.81 MB a whole part, 0.37 MB a face (PSNR 38-39 dB).
 const QUALITY: u8 = 90;
 /// Bytes of parts on disk, counted once per run (u64::MAX: not yet).
@@ -49,6 +52,13 @@ impl Cache {
     pub fn put(&self, key: &str, variant: &str, raw: &[u8], look: &[u8]) -> Result<(), String> {
         let (w, h, frame_ms, frames) = crate::ai_loop::decode(raw).ok_or("AI part unreadable")?;
         let avi = write_avi(w, h, frame_ms, &frames)?;
+        let need = FREE_MIN + avi.len() as u64;
+        if free_bytes(&self.dir).is_some_and(|free| free < need) {
+            self.make_room(need);
+            if free_bytes(&self.dir).is_some_and(|free| free < need) {
+                return Err("ディスクの空きが10GB未満なので保存しません".into());
+            }
+        }
         let p = self.file(key, variant);
         if let Some(d) = p.parent() {
             std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
@@ -83,22 +93,40 @@ impl Cache {
         self.index.put_motion(page, variant, text.as_bytes())
     }
 
-    /// Keeps the parts under BUDGET: the files used longest ago go first.
-    fn trim(&self, added: u64) {
-        let files = || -> Vec<(std::time::SystemTime, u64, PathBuf)> {
-            let mut out = Vec::new();
-            for v in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
-                for f in std::fs::read_dir(v.path()).into_iter().flatten().flatten() {
-                    let p = f.path();
-                    if p.extension().is_some_and(|e| e == "avi") {
-                        if let Ok(m) = f.metadata() {
-                            out.push((m.modified().unwrap_or(std::time::UNIX_EPOCH), m.len(), p));
-                        }
+    /// The saved parts: (last used, bytes, file).
+    fn files(&self) -> Vec<(std::time::SystemTime, u64, PathBuf)> {
+        let mut out = Vec::new();
+        for v in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
+            for f in std::fs::read_dir(v.path()).into_iter().flatten().flatten() {
+                let p = f.path();
+                if p.extension().is_some_and(|e| e == "avi") {
+                    if let Ok(m) = f.metadata() {
+                        out.push((m.modified().unwrap_or(std::time::UNIX_EPOCH), m.len(), p));
                     }
                 }
             }
-            out
-        };
+        }
+        out
+    }
+
+    /// Deletes the parts used longest ago until the drive has `need` bytes free
+    /// (or none are left).
+    fn make_room(&self, need: u64) {
+        let mut all = self.files();
+        all.sort();
+        for (_, _, p) in all {
+            if free_bytes(&self.dir).is_none_or(|free| free >= need) {
+                break;
+            }
+            let _ = std::fs::remove_file(&p);
+        }
+        // Counted again on the next save.
+        TOTAL.store(u64::MAX, Ordering::Relaxed);
+    }
+
+    /// Keeps the parts under BUDGET: the files used longest ago go first.
+    fn trim(&self, added: u64) {
+        let files = || self.files();
         let mut total = TOTAL.load(Ordering::Relaxed);
         if total == u64::MAX {
             total = files().iter().map(|f| f.1).sum();
@@ -120,6 +148,20 @@ impl Cache {
         }
         TOTAL.store(total, Ordering::Relaxed);
     }
+}
+
+/// Bytes free for this user on the drive holding `dir`.
+fn free_bytes(dir: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDiskFreeSpaceExW(dir: *const u16, available: *mut u64, total: *mut u64, free: *mut u64) -> i32;
+    }
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut available = 0u64;
+    // SAFETY: a NUL-terminated path and one out value; the others may be null.
+    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut available, std::ptr::null_mut(), std::ptr::null_mut()) };
+    (ok != 0).then_some(available)
 }
 
 fn fourcc(out: &mut Vec<u8>, tag: &[u8; 4]) {
@@ -233,6 +275,12 @@ pub fn read_avi(b: &[u8]) -> Option<(usize, usize, u32, Vec<Vec<u8>>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_drive_reports_its_free_space() {
+        let free = free_bytes(&std::env::temp_dir()).unwrap();
+        assert!(free > 0);
+    }
 
     #[test]
     fn avi_round_trip_keeps_size_timing_and_pictures() {

@@ -44,6 +44,9 @@ impl Pack {
     }
     /// Deletes the downloaded pack. The app must not be using it.
     pub fn remove(self, data: &Path) -> Result<(), String> {
+        if self == Self::AiLoop {
+            return remove_moved(&data.join("ai-pack-anisora"), data);
+        }
         let dir = match self {
             Self::Motion => data.join("qwen-motion"),
             Self::Sana => crate::engine::sana::directory(&data.join("runtime-0.1")),
@@ -107,9 +110,50 @@ impl Pack {
     }
 }
 
+/// Deletes a pack by moving it aside first: the move fails while the AI tool still
+/// has its files open (it stops within about 13 s: the stop file's 10 s, then 3 s
+/// to exit), so a pack is never left half deleted; leftovers of the moved copy
+/// go on the next delete.
+fn remove_moved(dir: &Path, data: &Path) -> Result<(), String> {
+    for old in std::fs::read_dir(data).into_iter().flatten().flatten() {
+        if old.file_name().to_string_lossy().starts_with("ai-pack-anisora-delete-") {
+            let _ = std::fs::remove_dir_all(old.path());
+        }
+    }
+    if !dir.exists() {
+        return Ok(());
+    }
+    let trash = data.join(format!("ai-pack-anisora-delete-{}", std::process::id()));
+    let started = std::time::Instant::now();
+    loop {
+        match std::fs::rename(dir, &trash) {
+            Ok(()) => break,
+            Err(e) if started.elapsed() > std::time::Duration::from_secs(15) => {
+                return Err(crate::i18n::trf("削除できませんでした: {}", &[&e]));
+            }
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(300)),
+        }
+    }
+    std::fs::remove_dir_all(&trash).map_err(|e| crate::i18n::trf("削除できませんでした: {}", &[&e]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_ai_pack_is_moved_aside_then_deleted() {
+        let data = std::env::temp_dir().join(format!("ccm-remove-{}", std::process::id()));
+        let pack = data.join("ai-pack-anisora");
+        std::fs::create_dir_all(pack.join("sub")).unwrap();
+        std::fs::write(pack.join("sub").join("a.bin"), b"x").unwrap();
+        std::fs::create_dir_all(data.join("ai-pack-anisora-delete-1")).unwrap();
+        Pack::AiLoop.remove(&data).unwrap();
+        assert!(!pack.exists());
+        assert_eq!(std::fs::read_dir(&data).unwrap().count(), 0);
+        Pack::AiLoop.remove(&data).unwrap();
+        std::fs::remove_dir_all(&data).unwrap();
+    }
 
     #[test]
     fn old_motion_workers_cannot_run_with_the_serial_scheduler() {

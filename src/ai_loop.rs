@@ -712,8 +712,16 @@ pub struct Job {
     want: Arc<AtomicBool>,
     leases: mpsc::Sender<crate::gpu::Lease>,
     pub events: mpsc::Receiver<Event>,
+    /// The tool hit a GPU error the device does not come back from (gpu_fatal).
+    gpu_error: Arc<AtomicBool>,
 }
 impl Job {
+    /// A GPU error ended the run (hung, removed or reset device, too little VRAM):
+    /// the folder prebuild pauses instead of starting the tool again on the next
+    /// screen (each start could reset the driver again, NOTES 2026-12-18 15:23).
+    pub fn gpu_failed(&self) -> bool {
+        self.gpu_error.load(Ordering::Relaxed)
+    }
     /// The tool is ready to start once it has the GPU to itself.
     pub fn wants_gpu(&self) -> bool {
         self.want.load(Ordering::Relaxed)
@@ -1541,6 +1549,8 @@ fn launch(data: PathBuf, exe: Option<PathBuf>, util: f32, screen: Option<ScreenF
     let want = Arc::new(AtomicBool::new(false));
     let wanting = want.clone();
     let (leases, lease_rx) = mpsc::channel::<crate::gpu::Lease>();
+    let gpu_error = Arc::new(AtomicBool::new(false));
+    let failed = gpu_error.clone();
     std::thread::spawn(move || {
         let drafting = std::time::Instant::now();
         let (drafts, given) = match drafts(data.clone()) {
@@ -1808,6 +1818,7 @@ fn launch(data: PathBuf, exe: Option<PathBuf>, util: f32, screen: Option<ScreenF
                     }
                     say(format!("AIループ: 残り{}個 失敗 {e}", todo.len()));
                     if gpu_fatal(&e) {
+                        failed.store(true, Ordering::Relaxed);
                         // Going on hung the GPU again for every part (3 TDRs, NOTES 2026-12-18 15:23).
                         say("AIループ: GPUエラーのため、このページの残りのパーツは作りません".to_string());
                     }
@@ -1818,7 +1829,7 @@ fn launch(data: PathBuf, exe: Option<PathBuf>, util: f32, screen: Option<ScreenF
         drop(server);
         let _ = tx.send(Event::Finished);
     });
-    Job { cancel, gpu_free, want, leases, events }
+    Job { cancel, gpu_free, want, leases, events, gpu_error }
 }
 
 /// The tool running resident (--serve) for a page's parts: one job line per

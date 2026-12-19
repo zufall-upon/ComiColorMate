@@ -165,6 +165,7 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("AI生成補完はオフです。上でオンにすると、表示中のページの動きをAIが作ります。", "AI generation is off. Turn it on above and the AI makes the motion of the page on screen.", "AI生成补全已关闭。在上方开启后，AI会为显示中的页面生成动作。"),
     ("「選ぶ…」で本のあるフォルダを選んで、「開始」を押してください。", "Choose the folder with your books in \"Choose…\", then press \"Start\".", "请用“选择…”选择书所在的文件夹，然后按“开始”。"),
     ("「開始」を押すと、フォルダの本を1画面ずつ作り置きします。作り置きした画面は、開くとすぐ動きます。", "\"Start\" makes the folder's books ahead, one screen at a time. Screens made ahead move as soon as you open them.", "按“开始”后，会逐屏预先生成文件夹中的书。预先生成的画面打开后立即动起来。"),
+    ("GPUでエラーが出たので一時停止しました。PCの様子を確かめてから「再開」を押してください。", "Paused after a GPU error. Check the PC, then press \"Resume\".", "GPU出现错误，已暂停。请确认电脑状态后按“继续”。"),
     ("一時停止中です。「再開」で続きから作ります。", "Paused. \"Resume\" goes on from where it stopped.", "已暂停。按“继续”从中断处继续生成。"),
     ("NeeViewでページを1回表示してください（画面の大きさを覚えます）。", "Show a page in NeeView once (to learn the screen size).", "请在NeeView中显示一次页面（用于记住画面大小）。"),
     ("読書中は待ちます。NeeViewを最小化するか、5分操作しないと作り始めます。読書中も作るときは「読書中も作る」をオンにしてください。", "Waiting while you read. It starts when NeeView is minimized or after 5 minutes without input. Turn on \"Also while reading\" to make them while reading.", "阅读时等待。最小化NeeView或5分钟无操作后开始生成。若要阅读时也生成，请开启“阅读时也生成”。"),
