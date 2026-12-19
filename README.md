@@ -19,11 +19,11 @@ NeeView・Chrome・Edge・Firefoxで開いた白黒漫画に、元の線と明�
   - 「体と顔」と「顔のみ」を選べます。1パーツにかかる時間は、RX 6950 XTで約60〜75秒です。「GPU控えめ（50%）」も選べます。
   - AIがGPUを使っている間は、画面の動きが止まります。
   - できたパーツはページごとに保存され、次からはすぐに表示されます（最大100GB、古いものから自動で消えます）。
-- **AI生成補完・作り置き画面**: とても時間がかかるため（数百画面で十数時間かかることがあります）、フォルダーの本をまとめて作り置きできます（サブフォルダーの扱い、一時停止・再開・停止、進み具合の表示）。NeeViewを閉じても作り置きは続きます。読んでいる間も、先読みしたページのパーツを裏で作ります。AIが使えないとき（パックがない・VRAMが足りないなど）は、その理由を表示します。
+- **AI生成補完・作り置き画面**: とても時間がかかるため（数百画面で十数時間かかることがあります）、フォルダーの本をまとめて作り置きできます（サブフォルダーの扱い、一時停止・再開・停止、進み具合の表示）。NeeViewを閉じても作り置きは続きます。読書中は待ち、NeeViewを最小化しているときや5分操作がないときに作ります（「読書中も作る」をオンにすると読書中も進めます）。先読みしたページのパーツも、同じ条件で裏で作ります。AIが使えないとき（パックがない・VRAMが足りないなど）は、その理由を表示します。
 - 設定画面を小さくし（タブはスクロール）、AIの項目はAI生成補完の画面に移しました。
 - 推論デバイスの「自動」は、Radeon 780Mに限らず内蔵GPUを優先し、古いIntel UHD / HD Graphicsは使いません。
 - 追加のモデル（lookx2・Manga Light Colorizer V6）は、`models` フォルダーの中ならどこに置いても見つかるようにしました。
-- 動きの先読みが表示中のページの邪魔をしないようにしました。ページをめくったら表情と擬音の先読みを止め、ページの余白ではなくページそのものを画面と比べます。
+- exeのファイル情報のバージョンが0.4.0のままだったのを直しました（v0.4.1）。
 
 ### v0.4.1 の変更点
 
@@ -81,14 +81,14 @@ ComiColorMate adds soft colors to black-and-white manga in NeeView, Chrome, Edge
 ### What's new in v0.5.0
 
 - **AI generation is new (separate download, needs a GPU with 13 GB or more of dedicated VRAM).** The AI (Index-AniSora V3.1) remakes the moving parts of the page on screen in the background and lays them over the motion. It runs entirely on your PC without Python. Download the AI generation pack (about 11.4 GB) on the Setup tab in Settings, then turn it on in "AI generation and make-ahead…" in the notification area menu.
-  - Choose "body and face" or "faces only". A part takes about 60-75 seconds on an RX 6950 XT. A quieter GPU setting (50%) is available.
+  - Choose "Body and face" or "Faces only". A part takes about 60-75 seconds on an RX 6950 XT. "Gentle on the GPU (50%)" is also available.
   - The screen's motion pauses while the AI uses the GPU.
   - Finished parts are saved by page and show at once next time (up to 100 GB; the oldest go first).
-- **The AI generation and make-ahead window**: because AI generation is very slow (a few hundred screens can take over ten hours), it makes parts ahead for the books in a folder (subfolder options, pause, resume and stop, progress). It keeps going after NeeView closes. While you read, parts for the pages read ahead are made in the background. When the AI cannot run (no pack, too little VRAM etc.), the window says why.
+- **The AI generation and make-ahead window**: because AI generation is very slow (a few hundred screens can take over ten hours), it makes parts ahead for the books in a folder (subfolder options, pause, resume and stop, progress). It keeps going after NeeView closes. It waits while you read and works while NeeView is minimized or nobody has used the PC for 5 minutes ("Also while reading" lets it go on while you read). Parts for the pages read ahead are made in the background under the same rule. When the AI cannot run (no pack, too little VRAM etc.), the window says why.
 - The settings window is smaller (its tabs scroll); the AI items moved to the AI generation window.
 - Auto device now prefers any built-in GPU, not only the Radeon 780M, and skips old Intel UHD / HD Graphics.
 - Added models (lookx2, Manga Light Colorizer V6) are found anywhere inside the `models` folder.
-- Motion read-ahead stays out of the shown page's way: expressions and sound effects read ahead stop on a page turn, and the pages themselves (not the reader's margins) are compared with the screen.
+- The EXE's file version said 0.4.0 in v0.4.1; it now matches the release.
 
 ### What's new in v0.4.1
 
@@ -146,14 +146,14 @@ ComiColorMate 为在 NeeView、Chrome、Edge、Firefox 中打开的黑白漫画�
 ### v0.5.0 更新内容
 
 - **新增 AI 生成补全（需另行下载，需要专用显存 13GB 以上的 GPU）。** AI（Index-AniSora V3.1）会在后台重新生成当前页面的动作部件并叠加显示。不使用 Python，全部在本机运行。在设置的"安装"标签页下载 AI 生成补全包（约 11.4 GB），再在通知区域菜单的"AI生成补全・预先生成…"中开启。
-  - 可选择"身体和面部"或"仅面部"。在 RX 6950 XT 上每个部件约需 60～75 秒。也可选择"GPU 节制（50%）"。
+  - 可选择"身体和脸"或"仅脸部"。在 RX 6950 XT 上每个部件约需 60～75 秒。也可选择"GPU节制（50%）"。
   - AI 使用 GPU 期间，画面的动画会暂停。
   - 完成的部件按页面保存，下次立即显示（最多 100GB，从最旧的开始自动删除）。
-- **AI 生成补全・预先生成窗口**：由于 AI 生成补全非常耗时（几百个画面可能需要十几个小时），可为文件夹中的书批量预先生成（子文件夹选项、暂停・继续・停止、进度显示）。关闭 NeeView 后也会继续。阅读期间也会在后台为预读的页面生成部件。AI 无法运行时（没有包、显存不足等）会显示原因。
+- **AI 生成补全・预先生成窗口**：由于 AI 生成补全非常耗时（几百个画面可能需要十几个小时），可为文件夹中的书批量预先生成（子文件夹选项、暂停・继续・停止、进度显示）。关闭 NeeView 后也会继续。阅读期间会等待，在 NeeView 最小化或 5 分钟无操作时生成（开启"阅读时也生成"后阅读期间也会继续）。预读页面的部件也按同样的条件在后台生成。AI 无法运行时（没有包、显存不足等）会显示原因。
 - 缩小了设置窗口（标签页可滚动），AI 相关项目移到了 AI 生成补全窗口。
 - 推理设备的"自动"现在优先使用任何内置 GPU（不限于 Radeon 780M），并跳过旧的 Intel UHD / HD Graphics。
 - 追加的模型（lookx2、Manga Light Colorizer V6）放在 `models` 文件夹中的任意位置都能找到。
-- 动作预读不再妨碍当前页面：翻页时停止表情和拟声词的预读，并用页面本身（而不是阅读器的边距）与画面比较。
+- 修正了 v0.4.1 中 exe 文件信息的版本仍显示为 0.4.0 的问题。
 
 ### v0.4.1 更新内容
 
