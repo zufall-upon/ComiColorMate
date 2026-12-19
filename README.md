@@ -19,7 +19,7 @@ NeeView・Chrome・Edge・Firefoxで開いた白黒漫画に、元の線と明�
   - 「体と顔」と「顔のみ」を選べます。1パーツにかかる時間は、RX 6950 XTで約60〜75秒です。「GPU控えめ（50%）」も選べます。
   - AIがGPUを使っている間は、画面の動きが止まります。
   - できたパーツはページごとに保存され、次からはすぐに表示されます（最大100GB、古いものから自動で消えます）。
-- **AI生成補完・作り置き画面**: フォルダーの本をまとめて作り置きできます（サブフォルダーの扱い、一時停止・再開・停止、進み具合の表示）。NeeViewを閉じても作り置きは続きます。読んでいる間も、先読みしたページのパーツを裏で作ります。AIが使えないとき（パックがない・VRAMが足りないなど）は、その理由を表示します。
+- **AI生成補完・作り置き画面**: とても時間がかかるため（数百画面で十数時間かかることがあります）、フォルダーの本をまとめて作り置きできます（サブフォルダーの扱い、一時停止・再開・停止、進み具合の表示）。NeeViewを閉じても作り置きは続きます。読んでいる間も、先読みしたページのパーツを裏で作ります。AIが使えないとき（パックがない・VRAMが足りないなど）は、その理由を表示します。
 - 設定画面を小さくし（タブはスクロール）、AIの項目はAI生成補完の画面に移しました。
 - 推論デバイスの「自動」は、Radeon 780Mに限らず内蔵GPUを優先し、古いIntel UHD / HD Graphicsは使いません。
 - 追加のモデル（lookx2・Manga Light Colorizer V6）は、`models` フォルダーの中ならどこに置いても見つかるようにしました。
@@ -84,7 +84,7 @@ ComiColorMate adds soft colors to black-and-white manga in NeeView, Chrome, Edge
   - Choose "body and face" or "faces only". A part takes about 60-75 seconds on an RX 6950 XT. A quieter GPU setting (50%) is available.
   - The screen's motion pauses while the AI uses the GPU.
   - Finished parts are saved by page and show at once next time (up to 100 GB; the oldest go first).
-- **The AI generation and make-ahead window** makes parts ahead for the books in a folder (subfolder options, pause, resume and stop, progress). It keeps going after NeeView closes. While you read, parts for the pages read ahead are made in the background. When the AI cannot run (no pack, too little VRAM etc.), the window says why.
+- **The AI generation and make-ahead window**: because AI generation is very slow (a few hundred screens can take over ten hours), it makes parts ahead for the books in a folder (subfolder options, pause, resume and stop, progress). It keeps going after NeeView closes. While you read, parts for the pages read ahead are made in the background. When the AI cannot run (no pack, too little VRAM etc.), the window says why.
 - The settings window is smaller (its tabs scroll); the AI items moved to the AI generation window.
 - Auto device now prefers any built-in GPU, not only the Radeon 780M, and skips old Intel UHD / HD Graphics.
 - Added models (lookx2, Manga Light Colorizer V6) are found anywhere inside the `models` folder.
@@ -149,7 +149,7 @@ ComiColorMate 为在 NeeView、Chrome、Edge、Firefox 中打开的黑白漫画�
   - 可选择"身体和面部"或"仅面部"。在 RX 6950 XT 上每个部件约需 60～75 秒。也可选择"GPU 节制（50%）"。
   - AI 使用 GPU 期间，画面的动画会暂停。
   - 完成的部件按页面保存，下次立即显示（最多 100GB，从最旧的开始自动删除）。
-- **AI 生成补全・预先生成窗口**：可为文件夹中的书批量预先生成（子文件夹选项、暂停・继续・停止、进度显示）。关闭 NeeView 后也会继续。阅读期间也会在后台为预读的页面生成部件。AI 无法运行时（没有包、显存不足等）会显示原因。
+- **AI 生成补全・预先生成窗口**：由于 AI 生成补全非常耗时（几百个画面可能需要十几个小时），可为文件夹中的书批量预先生成（子文件夹选项、暂停・继续・停止、进度显示）。关闭 NeeView 后也会继续。阅读期间也会在后台为预读的页面生成部件。AI 无法运行时（没有包、显存不足等）会显示原因。
 - 缩小了设置窗口（标签页可滚动），AI 相关项目移到了 AI 生成补全窗口。
 - 推理设备的"自动"现在优先使用任何内置 GPU（不限于 Radeon 780M），并跳过旧的 Intel UHD / HD Graphics。
 - 追加的模型（lookx2、Manga Light Colorizer V6）放在 `models` 文件夹中的任意位置都能找到。
@@ -216,6 +216,10 @@ Chromeで表示し、標準モデルの濃さを80%にした実画面です。�
 ![同じページをAI生成補完で動かしたNeeViewの画面 / The same page in NeeView with AI generation on / 同一页面在 NeeView 中开启 AI 生成补全后的画面](docs/ai-generation-demo.gif)
 
 AI生成補完をオンにしてNeeViewで表示した実画面から、ページ部分を切り出しました。店員と子猫の動きはAI（Index-AniSora）が作ったものです。 / A real NeeView screen with AI generation on, cropped to the page. The AI (Index-AniSora) made the florist's and the kitten's motion. / 从开启 AI 生成补全后在 NeeView 中显示的实际画面裁剪出页面部分。店员和小猫的动作由 AI（Index-AniSora）生成。
+
+![AI生成補完・作り置きの画面。334画面で残り約1002分と表示 / The AI generation and make-ahead window showing about 1002 minutes left for 334 screens / AI 生成补全・预先生成窗口，334 个画面显示剩余约 1002 分钟](docs/ai-window.png)
+
+AI生成補完はとても時間がかかります。この例では、フォルダーの334画面を作り置きするのに、残り約1002分（約17時間、目安）と表示されています（RX 6950 XT）。フォルダー名は伏せています。 / AI generation is very slow. Here, making 334 screens of a folder ahead shows about 1002 minutes (about 17 hours, an estimate) left on an RX 6950 XT. The folder name is hidden. / AI 生成补全非常耗时。此例中为文件夹预先生成 334 个画面，显示剩余约 1002 分钟（约 17 小时，估计值，RX 6950 XT）。文件夹名已隐去。
 
 ### 葛飾北斎『北斎漫画』 / Katsushika Hokusai, *Hokusai Manga* / 葛饰北斋《北斋漫画》
 
