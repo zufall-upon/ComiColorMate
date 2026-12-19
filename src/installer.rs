@@ -25,7 +25,7 @@ impl Pack {
         match self {
             Self::Motion => crate::i18n::tr("アニメモデル"),
             Self::Sana => crate::i18n::tr("Sana着色モデル"),
-            Self::AiLoop => crate::i18n::tr("AIループパック"),
+            Self::AiLoop => crate::i18n::tr("AI生成補完パック"),
         }
     }
     pub fn ready(self, data: &Path) -> bool {
@@ -38,9 +38,8 @@ impl Pack {
                     && crate::lite::gpu_installed(data)
             }
             Self::Sana => crate::engine::sana::installed(&data.join("runtime-0.1")),
-            // install-ai-loop.ps1 writes the release tag once every file checked out.
-            Self::AiLoop => std::fs::read_to_string(data.join("ai-pack").join("installed-ai-loop.txt"))
-                .is_ok_and(|tag| !tag.trim().is_empty()),
+            // The AniSora pack (install-anisora.ps1 moves it in only once every file checked out).
+            Self::AiLoop => crate::ai_loop::anisora_pack(data).is_some(),
         }
     }
     /// Deletes the downloaded pack. The app must not be using it.
@@ -48,7 +47,7 @@ impl Pack {
         let dir = match self {
             Self::Motion => data.join("qwen-motion"),
             Self::Sana => crate::engine::sana::directory(&data.join("runtime-0.1")),
-            Self::AiLoop => data.join("ai-pack"),
+            Self::AiLoop => data.join("ai-pack-anisora"),
         };
         if dir.exists() {
             std::fs::remove_dir_all(&dir).map_err(|e| crate::i18n::trf("削除できませんでした: {}", &[&e]))?;
@@ -66,7 +65,7 @@ impl Pack {
         let script = app.join("tools").join(match self {
             Self::Motion => "install-motion.ps1",
             Self::Sana => "install-sana.ps1",
-            Self::AiLoop => "install-ai-loop.ps1",
+            Self::AiLoop => "install-anisora.ps1",
         });
         if !script.is_file() {
             return Err(

@@ -2523,7 +2523,7 @@ impl Reader {
                     Pack::Motion if self.motion_profile.auto_engine && !self.platform.motion_lite() => tr("導入完了。アニメは高品質（GPU）に切り替わりました。"),
                     Pack::Motion => tr("導入完了。設定の「動き」タブで方式を「自動」か「高品質（GPU）」にすると使えます。"),
                     Pack::Sana => tr("導入完了。設定の「着色」タブのモデルで選べます。"),
-                    Pack::AiLoop => tr("導入完了。設定の「動き」タブで「AIループ（実験的）」をオンにすると使えます。"),
+                    Pack::AiLoop => tr("導入完了。トレイメニューの「AI生成補完・作り置き…」の画面でオンにすると使えます。"),
                 }
             } else {
                 tr("導入できませんでした。空き容量と通信を確認して再度お試しください。（ComiColorMate-data/model-install.log）")

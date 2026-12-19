@@ -1125,13 +1125,10 @@ pub fn refresh(view: &View) {
     set_text(ID_SANA_STATE, &text);
     set_text(ID_SANA_BTN, btn);
     enable(ID_SANA_BTN, view.installing.is_none());
-    let (text, btn) = state(view.ai_ready, Pack::AiLoop, "AIループパック（実験的）", "3.5 GB");
+    let (text, btn) = state(view.ai_ready, Pack::AiLoop, "AI生成補完パック・VRAM13GB要", "11.4 GB");
     set_text(ID_AI_STATE, &text);
     set_text(ID_AI_BTN, btn);
     enable(ID_AI_BTN, view.installing.is_none());
-    // The Kandinsky AI loop is retired: its pack row goes with it (the AniSora pack has no download yet).
-    show(ID_AI_STATE, false);
-    show(ID_AI_BTN, false);
     for (pack, bar, detail) in [(Pack::Motion, ID_GPU_BAR, ID_GPU_DETAIL), (Pack::Sana, ID_SANA_BAR, ID_SANA_DETAIL), (Pack::AiLoop, ID_AI_BAR, ID_AI_DETAIL)] {
         let progress = view.installing.filter(|p| *p == pack).and(view.install_progress.as_ref());
         show(bar, progress.is_some());
@@ -1314,7 +1311,7 @@ fn command(id: usize, code: u32) {
         }
         ID_AI_BTN if clicked => {
             if view.ai_ready {
-                if confirm(tr("AIループパック（約3.5 GB）を削除しますか？")) {
+                if confirm(tr("AI生成補完パック（約11.4 GB）を削除しますか？")) {
                     push(Change::Uninstall(Pack::AiLoop));
                 }
             } else {
