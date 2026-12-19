@@ -823,6 +823,11 @@ impl Plan {
         }
         let mut lines = text.lines();
         let panels = parse_panels(lines.next()?.strip_prefix("PANELS ")?, width, height)?;
+        // Saved before one picture's overlapping halves became one panel (NOTES
+        // 2026-12-19): only those pages are read again.
+        if overlapping_halves(&panels, width, height).is_some() {
+            return None;
+        }
         let mut plan = Plan {
             page_key,
             adapter,
@@ -1848,6 +1853,10 @@ mod tests {
         assert_eq!(overlapping_halves(&[a(0, 0, 1000, 1000), a(600, 600, 300, 300)], 1000, 1000), None);
         assert_eq!(overlapping_halves(&[a(0, 0, 600, 900), a(400, 0, 600, 900), a(0, 900, 1000, 100)], 1000, 1000), None);
         assert_eq!(overlapping_halves(&[a(0, 0, 300, 300), a(200, 0, 300, 300)], 1000, 1000), None);
+        // A plan saved with such halves is read again; panels apart are kept.
+        let saved = |panels: &str| format!("PANELS {panels}\nF 0 NONE\nF 1 NONE\nL 0 NONE\nL 1 NONE\nA 0 NONE\nA 1 NONE\n");
+        assert!(Plan::decode(&saved("1072 1 1309 1682;1 1 1309 1681"), "k".into(), 1, 2382, 1684).is_none());
+        assert!(Plan::decode(&saved("1588 1 937 1676;0 1 1507 1676"), "k".into(), 1, 2525, 1677).is_some());
     }
 
     #[test]
