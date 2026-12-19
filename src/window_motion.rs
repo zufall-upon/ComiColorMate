@@ -1445,6 +1445,40 @@ impl Surface {
     }
 }
 
+/// Which face squares to make (faces only): a face found by two areas (the
+/// boxes on the screen overlap by half, or one's centre is in the other) is made
+/// once, in the area whose square holds more of it; on a tie the later area,
+/// which is painted over the earlier one.
+fn one_square_per_face(faces: &[(usize, [f64; 4], (usize, usize, usize, usize))]) -> Vec<bool> {
+    let same = |a: [f64; 4], b: [f64; 4]| {
+        let (x0, y0) = (a[0].max(b[0]), a[1].max(b[1]));
+        let (x1, y1) = ((a[0] + a[2]).min(b[0] + b[2]), (a[1] + a[3]).min(b[1] + b[3]));
+        let inter = (x1 - x0).max(0.) * (y1 - y0).max(0.);
+        let iou = inter / (a[2] * a[3] + b[2] * b[3] - inter).max(1.);
+        let inside = |p: [f64; 4], q: [f64; 4]| {
+            let (cx, cy) = (p[0] + p[2] / 2., p[1] + p[3] / 2.);
+            cx >= q[0] && cx <= q[0] + q[2] && cy >= q[1] && cy <= q[1] + q[3]
+        };
+        iou >= 0.5 || inside(a, b) || inside(b, a)
+    };
+    let mut keep = vec![true; faces.len()];
+    for i in 0..faces.len() {
+        for j in i + 1..faces.len() {
+            let ((ci, fi, si), (cj, fj, sj)) = (faces[i], faces[j]);
+            if ci == cj || !keep[i] || !keep[j] || !same(fi, fj) {
+                continue;
+            }
+            // The later area (j) wins unless its square is smaller.
+            if si.2 * si.3 > sj.2 * sj.3 {
+                keep[j] = false;
+            } else {
+                keep[i] = false;
+            }
+        }
+    }
+    keep
+}
+
 /// Experimental AI loop: draws the moving parts of the page's rigged cues
 /// off screen on a thread, `FRAMES` frames `FRAME_MS` apart, each cue
 /// looping from its start. The largest `MAX_PARTS` parts are drafted;
@@ -1477,7 +1511,6 @@ pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole:
         let mut rigged = Vec::new();
         let mut ranked = Vec::new();
         let mut ranked_faces = Vec::new();
-        let mut face_count = 0;
         // The face-part finder (CPU) finds the eyes that blink and the mouths that open.
         let finder = if crate::ai_loop::BLINK { crate::ai_loop::face_parts(&data) } else { None };
         // Each cue's rig and face parts on its own thread (they were most of the
@@ -1505,14 +1538,17 @@ pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole:
                 .collect();
             work.into_iter().map(|h| h.join().ok().flatten()).collect()
         });
+        // Faces only: (draft cue, the face on the screen, its square in the cue).
+        let mut face_squares: Vec<(usize, [f64; 4], (usize, usize, usize, usize))> = Vec::new();
         for (i, cue, patch, scene, eyes, mouths) in rigs.into_iter().flatten() {
             let (pw, ph) = (patch.area.w as usize, patch.area.h as usize);
             if faces {
                 // Faces only: a square around each face found by the motion analysis.
-                let squares: Vec<_> = scene.faces.iter().filter_map(|f| crate::ai_loop::face_rect((f.x as usize, f.y as usize, f.w as usize, f.h as usize), pw, ph)).collect();
-                face_count += squares.len();
-                for r in crate::ai_loop::merge_faces(squares, pw, ph) {
-                    ranked_faces.push((rigged.len(), r));
+                for f in &scene.faces {
+                    if let Some(r) = crate::ai_loop::face_rect((f.x as usize, f.y as usize, f.w as usize, f.h as usize), pw, ph) {
+                        let on_screen = [f64::from(patch.area.x) + f.x as f64, f64::from(patch.area.y) + f.y as f64, f.w as f64, f.h as f64];
+                        face_squares.push((rigged.len(), on_screen, r));
+                    }
                 }
             }
             // The other mode's parts too: faces only falls back to them when it has more.
@@ -1526,6 +1562,17 @@ pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole:
                 }
             }
             rigged.push((i, cue, patch, eyes, mouths));
+        }
+        // A face in the overlap of two areas is found by both: made once (NOTES 2026-12-19,
+        // one face made twice on a picture split in two), then the squares of a cue merged.
+        let face_count = face_squares.len();
+        let keep = one_square_per_face(&face_squares);
+        let twice = keep.iter().filter(|k| !**k).count();
+        for (j, (pw, ph)) in rigged.iter().map(|r| (r.2.area.w as usize, r.2.area.h as usize)).enumerate() {
+            let squares: Vec<_> = face_squares.iter().zip(&keep).filter(|((k, _, _), kept)| *k == j && **kept).map(|((_, _, r), _)| *r).collect();
+            for r in crate::ai_loop::merge_faces(squares, pw, ph) {
+                ranked_faces.push((j, r));
+            }
         }
         ranked.sort_by_key(|&(_, r)| std::cmp::Reverse(r.2 * r.3));
         ranked.truncate(MAX_PARTS);
@@ -1564,6 +1611,8 @@ pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole:
             format!("顔のみ: 作り置きに合わせて{}で作ります・{snapped_note}", if use_faces { "顔のみ" } else { "ふつう" })
         } else if faces && !use_faces {
             format!("顔のみ: 顔のパーツ{}個がふつうのパーツ{}個より多いので、ふつうに作ります", ranked_faces.len(), ranked.len())
+        } else if faces && twice > 0 {
+            format!("顔のみ: 顔{face_count}個 → パーツ{}個（重なった範囲の同じ顔{twice}個は1回だけ作ります）", ranked_faces.len())
         } else if faces && face_count != ranked_faces.len() {
             format!("顔のみ: 顔{face_count}個 → パーツ{}個（重なりをまとめました）", ranked_faces.len())
         } else {
@@ -1805,6 +1854,24 @@ impl Platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_face_found_by_two_overlapping_areas_is_made_once() {
+        // The picture of NOTES 2026-12-19: one face in the overlap of two areas.
+        let faces = [
+            (0, [1100., 300., 420., 420.], (0, 195, 1156, 1156)),
+            (1, [1104., 296., 416., 424.], (0, 176, 1220, 1220)),
+            // Another face elsewhere in the first area stays.
+            (0, [2000., 200., 200., 200.], (1700, 0, 550, 550)),
+        ];
+        assert_eq!(one_square_per_face(&faces), vec![false, true, true]);
+        // Equal squares: the later area, painted on top.
+        let tie = [(0, [0., 0., 100., 100.], (0, 0, 275, 275)), (1, [5., 5., 100., 100.], (0, 0, 275, 275))];
+        assert_eq!(one_square_per_face(&tie), vec![false, true]);
+        // Two faces in one area are merged later, not dropped here.
+        let one_area = [(0, [0., 0., 100., 100.], (0, 0, 275, 275)), (0, [10., 10., 100., 100.], (0, 0, 275, 275))];
+        assert_eq!(one_square_per_face(&one_area), vec![true, true]);
+    }
 
     #[test]
     fn ai_parts_at_double_speed_play_twice_a_period() {
