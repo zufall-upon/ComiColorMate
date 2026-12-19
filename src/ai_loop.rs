@@ -1489,7 +1489,7 @@ fn overlap(a: &[f64; 4], b: &[f64; 4]) -> f64 {
 /// Raw AI frames of a part at `from` on the screen redrawn for the draft at `to`
 /// (x, y, w, h in screen pixels; bilinear, edges held): moved, and scaled when the
 /// page is shown at another size.
-fn fit_raw(raw: &[u8], from: [f64; 4], to: [f64; 4]) -> Option<Vec<u8>> {
+pub fn fit_raw(raw: &[u8], from: [f64; 4], to: [f64; 4]) -> Option<Vec<u8>> {
     if (0..4).all(|i| (from[i] - to[i]).abs() < 0.01) {
         return Some(raw.to_vec());
     }
@@ -1684,7 +1684,8 @@ fn launch(data: PathBuf, exe: Option<PathBuf>, util: f32, screen: Option<ScreenF
             }
             let key = key(&d);
             let spot = spots[n].as_ref();
-            let exact = cache.as_ref().and_then(|c| c.read(&key, variant)).map(|raw| (key.clone(), raw, false, true));
+            // (key found, frames, near look, in the AI cache, moved and scaled from -> to)
+            let exact = cache.as_ref().and_then(|c| c.read(&key, variant)).map(|raw| (key.clone(), raw, false, true, None));
             // Filed under its page at its place (made off screen, or the capture changed).
             let by_page = || {
                 let (c, p, s) = (cache.as_ref()?, placed.as_ref()?, spot?);
@@ -1692,17 +1693,28 @@ fn launch(data: PathBuf, exe: Option<PathBuf>, util: f32, screen: Option<ScreenF
                 let to = [(d.area.x as usize + d.rect.0) as f64, (d.area.y as usize + d.rect.1) as f64, d.rect.2 as f64, d.rect.3 as f64];
                 let raw = fit_raw(&c.read(&from, variant)?, at, to)?;
                 say(format!("AIループ: パーツ{n} 同じページの保存 ずれ({:.0},{:.0}) 大きさ{:.3}倍", at[0] - to[0], at[1] - to[1], to[2] / at[2]));
-                Some((from, raw, false, true))
+                Some((from, raw, false, true, Some((at, to))))
             };
-            let in_cache = || cache.as_ref().and_then(|c| cached(&c.index, &d, &key, variant).and_then(|(from, _, near)| c.read(&from, variant).map(|raw| (from, raw, near, true))));
-            let found = exact.or_else(by_page).or_else(in_cache).or_else(|| store.as_ref().and_then(|s| cached(s, &d, &key, variant)).map(|(from, raw, near)| (from, raw, near, false)));
+            let in_cache = || cache.as_ref().and_then(|c| cached(&c.index, &d, &key, variant).and_then(|(from, _, near)| c.read(&from, variant).map(|raw| (from, raw, near, true, None))));
+            let found = exact.or_else(by_page).or_else(in_cache).or_else(|| store.as_ref().and_then(|s| cached(s, &d, &key, variant)).map(|(from, raw, near)| (from, raw, near, false, None)));
             match found {
-                Some((from, raw, near, moved)) => {
+                Some((from, raw, near, moved, fit)) => {
                     say(format!("AIループ: パーツ{n} 保存データから{} {from}", if near { "（ほぼ同じ下絵）" } else { "" }));
                     // Under this draft's own key too (with its look), so the next return finds
-                    // it at once; parts from the main database move to the AI cache.
+                    // it at once: a link to the saved part (no second AVI); parts from the main
+                    // database move to the AI cache.
+                    let linked = || {
+                        let c = cache.as_ref().filter(|_| moved)?;
+                        let filed = c.link(&key, variant, &from, fit, &look(&d)).and_then(|()| match spot {
+                            Some(s) => c.add_page_part(&s.page, variant, s.rect, &key),
+                            None => Ok(()),
+                        });
+                        filed.map_err(|e| say(format!("AIループ: パーツ{n} リンクにできません（{e}）"))).ok()
+                    };
                     if from != key || !moved {
-                        save(&key, &raw, &d, spot);
+                        if linked().is_none() {
+                            save(&key, &raw, &d, spot);
+                        }
                     } else if let (Some(c), Some(s)) = (cache.as_ref(), spot) {
                         // Found by its own key: filed again where it is on its page now. Parts
                         // filed before the pages were found on screen sat where a centred page

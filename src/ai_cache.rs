@@ -18,6 +18,35 @@ const QUALITY: u8 = 90;
 /// Bytes of parts on disk, counted once per run (u64::MAX: not yet).
 static TOTAL: AtomicU64 = AtomicU64::new(u64::MAX);
 
+/// A key filed in the index as another part's frames instead of its own AVI:
+/// "ref <key>", or "fit <key> x y w h x y w h" (moved and scaled from the first
+/// rect to the second, screen pixels). Other index entries ("avi") are files.
+#[derive(Debug, PartialEq)]
+enum Link {
+    Same(String),
+    Fit(String, [f64; 4], [f64; 4]),
+}
+
+impl Link {
+    fn parse(entry: &[u8]) -> Option<Self> {
+        let text = std::str::from_utf8(entry).ok()?;
+        let f: Vec<&str> = text.split(' ').collect();
+        let n = |i: usize| f.get(i)?.parse::<f64>().ok();
+        match (f.first()?, f.get(1)) {
+            (&"ref", Some(k)) if f.len() == 2 => Some(Self::Same((*k).to_owned())),
+            (&"fit", Some(k)) if f.len() == 10 => Some(Self::Fit((*k).to_owned(), [n(2)?, n(3)?, n(4)?, n(5)?], [n(6)?, n(7)?, n(8)?, n(9)?])),
+            _ => None,
+        }
+    }
+
+    fn text(&self) -> String {
+        match self {
+            Self::Same(k) => format!("ref {k}"),
+            Self::Fit(k, a, t) => format!("fit {k} {} {} {} {} {} {} {} {}", a[0], a[1], a[2], a[3], t[0], t[1], t[2], t[3]),
+        }
+    }
+}
+
 pub struct Cache {
     dir: PathBuf,
     /// motion_cache: key -> b"avi" marker, page_signs: the looks (book "ai-loop").
@@ -37,8 +66,34 @@ impl Cache {
         self.dir.join(variant).join(format!("{name}.avi"))
     }
 
-    /// The part saved under `key` as the tool's raw frames (CCMAL001), marked as used now.
+    /// The part saved under `key` as the tool's raw frames (CCMAL001), marked as used now;
+    /// a key filed as a link (see `link`) reads its part's file.
     pub fn read(&self, key: &str, variant: &str) -> Option<Vec<u8>> {
+        self.read_file(key, variant).or_else(|| match Link::parse(&self.index.peek_motion(key, variant).ok()??)? {
+            Link::Same(from) => self.read_file(&from, variant),
+            Link::Fit(from, at, to) => crate::ai_loop::fit_raw(&self.read_file(&from, variant)?, at, to),
+        })
+    }
+
+    /// Files `key` as a link to the saved part `from` instead of another AVI (user
+    /// choice 2026-12-19): the same frames, or (`fit`) moved and scaled from `at` to `to`
+    /// on the screen; with the look for near matches. Links lead to a file in one step:
+    /// Err when `from` is a fitted link and this one is fitted too (save the frames then).
+    pub fn link(&self, key: &str, variant: &str, from: &str, fit: Option<([f64; 4], [f64; 4])>, look: &[u8]) -> Result<(), String> {
+        let text = match (self.index.peek_motion(from, variant)?.as_deref().and_then(Link::parse), fit) {
+            (None, _) if !self.file(from, variant).exists() => return Err(format!("{from} はありません")),
+            (None, None) => Link::Same(from.to_owned()),
+            (None, Some((at, to))) => Link::Fit(from.to_owned(), at, to),
+            (Some(Link::Fit(..)), Some(_)) => return Err("ずらした保存をさらにずらすので動画で保存します".into()),
+            (Some(same @ Link::Same(_)), None) | (Some(same @ Link::Fit(..)), None) => same,
+            (Some(Link::Same(root)), Some((at, to))) => Link::Fit(root, at, to),
+        }
+        .text();
+        self.index.put_motion(key, variant, text.as_bytes())?;
+        self.index.put_sign(crate::ai_loop::AI_BOOK, key, look)
+    }
+
+    fn read_file(&self, key: &str, variant: &str) -> Option<Vec<u8>> {
         let p = self.file(key, variant);
         let bytes = std::fs::read(&p).ok()?;
         let (w, h, frame_ms, frames) = read_avi(&bytes)?;
@@ -275,6 +330,39 @@ pub fn read_avi(b: &[u8]) -> Option<(usize, usize, u32, Vec<Vec<u8>>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn links_read_their_part_without_another_file() {
+        let data = std::env::temp_dir().join("opencode").join(format!("ccm-link-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        let c = Cache::open(&data).unwrap();
+        let (w, h) = (40, 40);
+        let frames: Vec<Vec<u8>> = (0..3).map(|k| (0..w * h * 3).map(|i| ((i / 3 % w) * 5 + k * 30) as u8).collect()).collect();
+        let raw = crate::ai_loop::encode_raw(w, h, 100, &frames);
+        c.put("ai-loop/40x40-a", "v", &raw, b"look").unwrap();
+        // The same frames under another key: no new file.
+        c.link("ai-loop/40x40-b", "v", "ai-loop/40x40-a", None, b"look").unwrap();
+        assert!(!c.file("ai-loop/40x40-b", "v").exists());
+        assert_eq!(crate::ai_loop::decode(&c.read("ai-loop/40x40-b", "v").unwrap()).unwrap().3.len(), 3);
+        // Moved a pixel and scaled: the frames redrawn (fit_raw keeps their size).
+        let fit = Some(([0., 0., 40., 40.], [1., 0., 39., 39.]));
+        c.link("ai-loop/39x39-c", "v", "ai-loop/40x40-b", fit, b"look").unwrap();
+        assert_eq!(c.index.peek_motion("ai-loop/39x39-c", "v").unwrap().unwrap(), b"fit ai-loop/40x40-a 0 0 40 40 1 0 39 39");
+        let (fw, fh, ms, back) = crate::ai_loop::decode(&c.read("ai-loop/39x39-c", "v").unwrap()).unwrap();
+        assert_eq!((fw, fh, ms, back.len()), (40, 40, 100, 3));
+        let (_, _, _, orig) = crate::ai_loop::decode(&c.read("ai-loop/40x40-a", "v").unwrap()).unwrap();
+        assert_ne!(back[0], orig[0]);
+        // A fitted link is not fitted again; a link of it keeps its fit.
+        assert!(c.link("ai-loop/38x38-d", "v", "ai-loop/39x39-c", fit, b"look").is_err());
+        c.link("ai-loop/39x39-e", "v", "ai-loop/39x39-c", None, b"look").unwrap();
+        assert!(c.read("ai-loop/39x39-e", "v").is_some());
+        // The part gone (trimmed): its links read nothing.
+        std::fs::remove_file(c.file("ai-loop/40x40-a", "v")).unwrap();
+        assert!(c.read("ai-loop/40x40-b", "v").is_none() && c.read("ai-loop/39x39-c", "v").is_none());
+        assert!(c.link("ai-loop/40x40-f", "v", "ai-loop/40x40-a", None, b"look").is_err());
+        drop(c);
+        let _ = std::fs::remove_dir_all(&data);
+    }
 
     #[test]
     fn the_drive_reports_its_free_space() {
