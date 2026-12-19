@@ -37,6 +37,9 @@
 <p>本の表紙ファイル（またはカラーページ）の色を覚えて、どの着色モデルでも塗ったあとに色味を表紙へ寄せます。全体の色味をそろえ、髪や服などは表紙に近い色があるときだけ弱めに寄せます。近い色がないところは変えません。表紙が見つかると、保存済みのページにもすぐ反映されます。</p>
 <h3>GPUでより細かく動かす</h3>
 <p>「セットアップ」タブでGPUパックをダウンロードし（導入時は約3 GBの空きが必要）、「着色」タブの推論デバイスでGPUを選びます。方式が「自動」なら高品質（GPU）で動きます。GPUで解析済みのページはその結果を優先して使います。高品質も軽量と同じ解析をアプリ内で行うので、検出の調整や判定表示も使えます。</p>
+<h3>AI生成補完（専用VRAM 13GB以上）</h3>
+<p>表示中のページの動きのパーツを、AI（Index-AniSora V3.1）が裏で作り直して重ねます。「セットアップ」タブでAI生成補完パック（約11.4 GB、導入時は約23 GBの空きが必要）をダウンロードし、通知領域メニューか「動き」タブの「AI生成補完・作り置き…」で「体と顔」か「顔のみ」を選びます。1パーツに約1分（RX 6950 XT）かかり、AIがGPUを使っている間は画面の動きが止まります。できたパーツはページごとに保存され、次に開くとすぐ動きます。</p>
+<p>同じ画面で、フォルダーの本を先に作り置きできます。とても時間がかかり、数百画面で十数時間になることがあります。読書中は待ち、NeeViewを最小化しているときや5分操作がないときに進めます（「読書中も作る」で読書中も進めます）。NeeViewを閉じても続き、終わるとアプリも終了します。</p>
 <h3>NeeView</h3>
 <p>「セットアップ」タブの「NeeViewに登録…」で、ページ送り・メニュー（再開・一時停止・終了）・先読み・GIF録画を登録します。NeeViewの設定でスクリプトを有効にしてください。GIF録画には別途 <a href="https://ffmpeg.org/download.html#build-windows">Windows用FFmpeg</a> が必要です。<a href="neeview-scripts/README.txt">登録手順とコマンド一覧</a></p>
 <h3>GIFに保存</h3>
@@ -70,6 +73,9 @@
 <p>The app remembers the colors of the book's cover file (or a color page) and, with every coloring model, nudges each colored page toward them. The overall color balance is matched, and hair, clothes and the like move only a little, and only when the cover has a close color. Colors with no close match on the cover are left alone. Once a cover is found, pages colored earlier show the change right away.</p>
 <h3>Finer motion on the GPU</h3>
 <p>Download the GPU pack on the Setup tab (about 3 GB of free space is needed while installing), then choose your GPU under Device on the Coloring tab. With the method on Auto, motion uses high quality (GPU). Pages already analysed on the GPU keep that result. High quality runs the same analysis as light inside the app, so detection tuning and its overlay work there too.</p>
+<h3>AI generation (13 GB or more of dedicated VRAM)</h3>
+<p>The AI (Index-AniSora V3.1) remakes the moving parts of the page on screen in the background and lays them over the motion. Download the AI generation pack on the Setup tab (about 11.4 GB; about 23 GB of free space is needed while installing), then choose "Body and face" or "Faces only" in "AI generation and make-ahead…" from the notification area menu or the Motion tab. A part takes about a minute (RX 6950 XT), and the screen's motion pauses while the AI uses the GPU. Finished parts are saved by page and move at once the next time you open it.</p>
+<p>The same window makes parts ahead for the books in a folder. It is very slow: a few hundred screens can take over ten hours. It waits while you read and works while NeeView is minimized or nobody has used the PC for 5 minutes ("Also while reading" lets it go on while you read). It keeps going after NeeView closes, and the app exits when it is done.</p>
 <h3>NeeView</h3>
 <p>Use Register… on the Setup tab to add page turning, a menu (resume, pause, exit), prefetch and GIF recording to NeeView, then enable scripts in NeeView's settings. GIF recording also needs <a href="https://ffmpeg.org/download.html#build-windows">FFmpeg for Windows</a>. <a href="neeview-scripts/README.txt">Setup steps and commands (Japanese)</a></p>
 <h3>Save GIF</h3>
@@ -103,6 +109,9 @@
 <p>应用会记住本书封面文件（或彩页）的颜色，并在任何上色模型上色后，把颜色往封面方向调整。整体色调会对齐，头发、衣服等只有在封面上有相近颜色时才会轻微靠近；封面上没有相近颜色的部分保持不变。找到封面后，已保存的页面也会立即反映。</p>
 <h3>用 GPU 获得更细致的动画</h3>
 <p>在"安装"标签页下载 GPU 包（安装时需要约 3 GB 空闲空间），再在"上色"标签页的"推理设备"中选择 GPU。方式为"自动"时会使用高质量（GPU）。已用 GPU 分析过的页面会优先使用该结果。高质量与轻量在应用内进行相同的分析，因此检测调整及其显示也可使用。</p>
+<h3>AI 生成补全（需要专用显存 13GB 以上）</h3>
+<p>AI（Index-AniSora V3.1）会在后台重新生成当前页面的动作部件并叠加显示。在"安装"标签页下载 AI 生成补全包（约 11.4 GB，安装时需要约 23 GB 空闲空间），再在通知区域菜单或"动作"标签页的"AI生成补全・预先生成…"中选择"身体和脸"或"仅脸部"。每个部件约需 1 分钟（RX 6950 XT），AI 使用 GPU 期间画面的动画会暂停。完成的部件按页面保存，下次打开时立即动起来。</p>
+<p>在同一窗口中可以为文件夹中的书预先生成。这非常耗时，几百个画面可能需要十几个小时。阅读期间会等待，在 NeeView 最小化或 5 分钟无操作时进行（开启"阅读时也生成"后阅读期间也会继续）。关闭 NeeView 后也会继续，完成后应用也会退出。</p>
 <h3>NeeView</h3>
 <p>使用"安装"标签页中的"注册…"，可在 NeeView 中注册翻页、菜单（继续、暂停、退出）、预读和 GIF 录制。请在 NeeView 的设置中启用脚本。GIF 录制还需要另外下载 <a href="https://ffmpeg.org/download.html#build-windows">Windows 版 FFmpeg</a>。<a href="neeview-scripts/README.txt">注册步骤与命令一览（日语）</a></p>
 <h3>保存 GIF</h3>
