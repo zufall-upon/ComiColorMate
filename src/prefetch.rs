@@ -95,6 +95,43 @@ impl Pages {
     }
 }
 
+/// The pages last shown of each book (newest first, at most 50 books), in `file`:
+/// NeeView sends the pages only on a page turn, so the screen shown when the app
+/// starts is matched against these (app.rs, checked by `locate`).
+pub fn remember(file: &Path, pages: &Pages) -> Result<(), String> {
+    if pages.view.is_empty() || pages.book.is_empty() {
+        return Ok(());
+    }
+    let same = |p: &Pages| p.book.to_lowercase() == pages.book.to_lowercase();
+    let mut all = remembered(file);
+    if all.first().is_some_and(|p| same(p) && p.view == pages.view) {
+        return Ok(());
+    }
+    all.retain(|p| !same(p));
+    all.insert(0, Pages { pid: 0, book: pages.book.clone(), view: pages.view.clone(), next: Vec::new(), version: pages.version });
+    all.truncate(50);
+    let text: String = all.iter().map(|p| p.encode() + "--\n").collect();
+    let tmp = file.with_extension("tmp");
+    std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, file)).map_err(|e| e.to_string())
+}
+
+/// The page lists saved by `remember`, newest first.
+pub fn remembered(file: &Path) -> Vec<Pages> {
+    let Ok(text) = std::fs::read_to_string(file) else { return Vec::new() };
+    let mut out = Vec::new();
+    let mut entry = String::new();
+    for line in text.lines() {
+        if line == "--" {
+            out.extend(Pages::parse(&entry));
+            entry.clear();
+        } else {
+            entry += line;
+            entry.push('\n');
+        }
+    }
+    out
+}
+
 /// Reads page images from folders and zip/cbz archives, keeping the last archive open.
 #[derive(Default)]
 pub struct Loader {
@@ -955,6 +992,20 @@ pub fn locate(frame: &Frame, pages: &[&Frame]) -> Result<(Vec<usize>, Vec<(f64, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_last_pages_of_each_book_are_remembered() {
+        let file = std::env::temp_dir().join("opencode").join(format!("ccm-pages-test-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let pages = |book: &str, view: &[&str]| Pages { pid: 7, book: book.into(), view: view.iter().map(|v| (*v).into()).collect(), next: vec!["n".into()], version: 2 };
+        remember(&file, &pages(r"D:\a.zip", &[r"D:\a.zip\1.jpg"])).unwrap();
+        remember(&file, &pages(r"D:\b", &[r"D:\b\2.jpg", r"D:\b\3.jpg"])).unwrap();
+        remember(&file, &pages(r"d:\A.zip", &[r"D:\a.zip\5.jpg"])).unwrap();
+        let back = remembered(&file);
+        assert_eq!(back.iter().map(|p| (p.book.as_str(), p.view.len(), p.pid, p.next.len())).collect::<Vec<_>>(), [(r"d:\A.zip", 1, 0, 0), (r"D:\b", 2, 0, 0)]);
+        assert_eq!(back[0].view, [r"D:\a.zip\5.jpg"]);
+        let _ = std::fs::remove_file(&file);
+    }
 
     #[test]
     fn page_union_is_where_neeview_puts_the_pages() {

@@ -94,6 +94,38 @@ fn count_turn(neeview: bool, same_turn: bool, elapsed: Option<Duration>) -> bool
     !(neeview && same_turn && elapsed.is_some_and(|age| age < TURN_TRANSITION))
 }
 
+/// NeeView sends the pages only on a page turn: for the screen shown before the first
+/// one, the pages last shown of this book (prefetch::remember) when the capture shows
+/// them (prefetch::locate); else none, as before. Tried once a book.
+fn restore_pages(log: &std::path::Path, book: &str, view: &View, frame: &crate::window::Frame, tried: &mut Option<String>) -> Option<crate::prefetch::Pages> {
+    if view.kind != crate::browser::ReaderKind::NeeView || book.is_empty() || tried.as_deref() == Some(book) {
+        return None;
+    }
+    *tried = Some(book.to_owned());
+    let mut pages = crate::prefetch::remembered(&log.parent()?.join("neeview-pages.txt")).into_iter().find(|p| reader_pages(p, view, book))?;
+    let names: Vec<_> = pages.view.iter().map(|p| p.rsplit(['\\', '/']).next().unwrap_or_default().to_owned()).collect();
+    let mut loader = crate::prefetch::Loader::default();
+    let files = match pages.view.iter().map(|p| loader.load(p)).collect::<Result<Vec<_>, _>>() {
+        Ok(f) => f,
+        Err(e) => {
+            crate::record(log, &format!("動き: 覚えていたページ {names:?} を読めません（{e}）"));
+            return None;
+        }
+    };
+    let refs: Vec<&crate::window::Frame> = files.iter().collect();
+    match crate::prefetch::locate(frame, &refs) {
+        Ok(_) => {
+            crate::record(log, &format!("動き: 起動後の画面を覚えていたページ {names:?} と確認しました"));
+            pages.pid = view.pid;
+            Some(pages)
+        }
+        Err(d) => {
+            crate::record(log, &format!("動き: 覚えていたページ {names:?} と画面が合いません（差{d:.1}）"));
+            None
+        }
+    }
+}
+
 fn reader_pages(pages: &crate::prefetch::Pages, view: &View, book: &str) -> bool {
     if view.kind != crate::browser::ReaderKind::NeeView || (pages.pid != 0 && pages.pid != view.pid) {
         return false;
@@ -421,6 +453,8 @@ struct Reader {
     recent_pages: std::collections::VecDeque<Instant>,
     /// The latest page list from NeeView's OnPageChanged script.
     pages: Option<crate::prefetch::Pages>,
+    /// The book whose remembered pages were tried for the screen before a page turn.
+    pages_tried: Option<String>,
     /// Pages to color ahead, handed to the worker one at a time while the GPU is idle.
     prefetch_queue: std::collections::VecDeque<String>,
     /// Screens (page files, left to right) whose motion to read ahead, nearest first.
@@ -616,7 +650,8 @@ impl Reader {
                 *c = cue.clone();
             }
         }
-        let job = Some(crate::ai_loop::start(data.clone(), exe, self.platform.ai_drafts(&cues, whole, faces, data, screen.clone()), if self.motion_profile.ai_gentle { 0.5 } else { 0.75 }, screen));
+        let neeview = self.view.as_ref().is_some_and(|v| v.kind == crate::browser::ReaderKind::NeeView);
+        let job = Some(crate::ai_loop::start(data.clone(), exe, self.platform.ai_drafts(&cues, whole, faces, data, screen.clone()), if self.motion_profile.ai_gentle { 0.5 } else { 0.75 }, screen, neeview));
         self.ai_loop = Some(AiLoopRun { job, draft_only, faces, ..AiLoopRun::idle(self.generation, play.cues.len()) });
     }
 
@@ -2083,6 +2118,11 @@ impl Reader {
                     let tall = self.view_box.filter(|b| b.0 == wide).map_or(0, |b| b.1);
                     self.view_box = Some((wide, frame.height.max(tall)));
                     self.motion_capture = Some((self.generation, Arc::clone(&frame)));
+                    if self.pages.as_ref().is_none_or(|p| !reader_pages(p, &v, &self.book)) {
+                        if let Some(p) = restore_pages(&self.log, &self.book, &v, &frame, &mut self.pages_tried) {
+                            self.pages = Some(p);
+                        }
+                    }
                     let views = self.pages.as_ref().filter(|p| reader_pages(p, &v, &self.book)).map(|p| p.view.clone()).unwrap_or_default();
                     let view = (v.width.max(frame.width), c.area.x);
                     self.qwen.submit_page(self.generation, frame, c.illustration, &c.exact,
@@ -2624,6 +2664,11 @@ impl Reader {
         // first page sits on is checked against the screen by the motion worker.
         let per_screen = pages.view.len().clamp(1, 2);
         self.motion_queue = wanted.chunks(per_screen).map(<[String]>::to_vec).collect();
+        if let Some(data) = self.log.parent() {
+            if let Err(e) = crate::prefetch::remember(&data.join("neeview-pages.txt"), &pages) {
+                crate::record(&self.log, &format!("pages: 覚えられません（{e}）"));
+            }
+        }
         self.pages = Some(pages);
     }
     /// Colors one page ahead only when nothing else uses the GPU: the view has been
@@ -3283,6 +3328,7 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         scope_title: String::new(),
         cache_target: None,
         pages: None,
+        pages_tried: None,
         prefetch_queue: Default::default(),
         motion_queue: Default::default(),
         motion_screen: None,

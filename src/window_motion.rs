@@ -1580,11 +1580,13 @@ pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole:
         ranked_faces.truncate(MAX_PARTS);
         // Rects of the parts made for these pages before, taken by the drafts near them.
         let (saved, saved_faces) = snap.as_ref().map(|sf| crate::ai_loop::saved_rects(sf, &data)).unwrap_or_default();
-        let snapped = |list: &mut Vec<(usize, (usize, usize, usize, usize))>, saved: &[[f64; 4]]| -> usize {
+        let snapped = |list: &mut Vec<(usize, (usize, usize, usize, usize))>, saved: &[[f64; 4]], face: bool| -> usize {
             let mut n = 0;
             for (j, r) in list.iter_mut() {
                 let a = rigged[*j].2.area;
-                if let Some(s) = crate::ai_loop::snap_rect(*r, (f64::from(a.x), f64::from(a.y), f64::from(a.w), f64::from(a.h)), saved) {
+                let area = (f64::from(a.x), f64::from(a.y), f64::from(a.w), f64::from(a.h));
+                let found = crate::ai_loop::snap_rect(*r, area, saved).or_else(|| face.then(|| crate::ai_loop::snap_face(*r, area, saved)).flatten());
+                if let Some(s) = found {
                     *r = s;
                     n += 1;
                 }
@@ -1597,8 +1599,8 @@ pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole:
             });
             n
         };
-        let hit = snapped(&mut ranked, &saved);
-        let hit_faces = snapped(&mut ranked_faces, &saved_faces);
+        let hit = snapped(&mut ranked, &saved, false);
+        let hit_faces = snapped(&mut ranked_faces, &saved_faces, true);
         // A face crop is faster than a part (about 35 s against 75 s a part with
         // the batch), but more face crops than parts take longer in all. Parts made
         // before decide the mode: theirs is the one found.

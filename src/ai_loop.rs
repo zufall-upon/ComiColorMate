@@ -1470,6 +1470,36 @@ pub fn snap_rect(r: (usize, usize, usize, usize), area: (f64, f64, f64, f64), sa
     if o < SNAP_OVERLAP {
         return None;
     }
+    clip_rect(s, area)
+}
+
+/// Faces only, when snap_rect finds none: the saved face square on the same face as
+/// the draft's (centres within a quarter of the larger side, sides within 1.5x). A
+/// reading that changed draws the same face's square at another size (two panels
+/// made one: 1220 then 1677, NOTES 2026-12-19); its part is used again.
+pub fn snap_face(r: (usize, usize, usize, usize), area: (f64, f64, f64, f64), saved: &[[f64; 4]]) -> Option<(usize, usize, usize, usize)> {
+    let d = [area.0 + r.0 as f64, area.1 + r.1 as f64, r.2 as f64, r.3 as f64];
+    let centre = |s: &[f64; 4]| (s[0] + s[2] / 2., s[1] + s[3] / 2.);
+    let (cd, sd) = (centre(&d), d[2].max(d[3]));
+    let (dist, s) = saved
+        .iter()
+        .filter(|s| {
+            let side = s[2].max(s[3]);
+            side.max(sd) <= side.min(sd) * 1.5
+        })
+        .map(|s| {
+            let c = centre(s);
+            (((c.0 - cd.0).powi(2) + (c.1 - cd.1).powi(2)).sqrt(), s)
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))?;
+    if dist > s[2].max(s[3]).max(sd) / 4. {
+        return None;
+    }
+    clip_rect(s, area)
+}
+
+/// A saved rect (screen pixels) in an area's pixels, clipped to it (16 px or more).
+fn clip_rect(s: &[f64; 4], area: (f64, f64, f64, f64)) -> Option<(usize, usize, usize, usize)> {
     let (x0, y0) = ((s[0] - area.0).round().max(0.), (s[1] - area.1).round().max(0.));
     let (x1, y1) = ((s[0] + s[2] - area.0).round().min(area.2), (s[1] + s[3] - area.1).round().min(area.3));
     (x1 - x0 >= 16. && y1 - y0 >= 16.).then(|| (x0 as usize, y0 as usize, (x1 - x0) as usize, (y1 - y0) as usize))
@@ -1527,21 +1557,24 @@ pub fn fit_raw(raw: &[u8], from: [f64; 4], to: [f64; 4]) -> Option<Vec<u8>> {
 /// `faces`: the drafts are face crops, made on the pack's face grid.
 /// `util`: the tool's GPU duty (0.75, or 0.5 for the quieter setting).
 /// `screen`: the page files on screen, to file and find parts by page.
-pub fn start(data: PathBuf, exe: Option<PathBuf>, drafts: mpsc::Receiver<Drafting>, util: f32, screen: Option<ScreenFiles>) -> Job {
-    launch(data, exe, util, screen, false, Box::new(move |_| Ok((drafts, None))))
+/// `page_needed` (NeeView): no part is made for a draft not found on a page (it could
+/// not be filed by page, and the page found later would not find it; NeeView sends
+/// the pages only on a page turn): saved parts are still used.
+pub fn start(data: PathBuf, exe: Option<PathBuf>, drafts: mpsc::Receiver<Drafting>, util: f32, screen: Option<ScreenFiles>, page_needed: bool) -> Job {
+    launch(data, exe, util, screen, false, page_needed, Box::new(move |_| Ok((drafts, None))))
 }
 
 /// Makes the AI parts of a screen not shown yet and saves them (filed by page):
 /// nothing goes on screen; the log and Finished come back.
 pub fn prebuild(data: PathBuf, exe: PathBuf, util: f32, job: Prebuild) -> Job {
     let screen = ScreenFiles { check: None, capture: None, ..job.screen.clone() };
-    launch(data, Some(exe), util, Some(screen), true, Box::new(move |data| prebuild_drafts(job, data).map(|(rx, p)| (rx, Some(p)))))
+    launch(data, Some(exe), util, Some(screen), true, false, Box::new(move |data| prebuild_drafts(job, data).map(|(rx, p)| (rx, Some(p)))))
 }
 
 type Drafts = Box<dyn FnOnce(PathBuf) -> Result<(mpsc::Receiver<Drafting>, Option<Placed>), String> + Send>;
 
 /// `hidden`: a prebuild (no previews or parts sent).
-fn launch(data: PathBuf, exe: Option<PathBuf>, util: f32, screen: Option<ScreenFiles>, hidden: bool, drafts: Drafts) -> Job {
+fn launch(data: PathBuf, exe: Option<PathBuf>, util: f32, screen: Option<ScreenFiles>, hidden: bool, page_needed: bool, drafts: Drafts) -> Job {
     let cancel = Arc::new(AtomicBool::new(false));
     let gpu_free = Arc::new(AtomicBool::new(false));
     let (tx, events) = mpsc::channel();
@@ -1725,6 +1758,9 @@ fn launch(data: PathBuf, exe: Option<PathBuf>, util: f32, screen: Option<ScreenF
                         }
                     }
                     hits.push((n, d, raw));
+                }
+                None if page_needed && spot.is_none() => {
+                    say(format!("AIループ: パーツ{n} 保存なし・ページが分からないので作りません（ページをめくると作ります） {key}"));
                 }
                 None => {
                     say(format!("AIループ: パーツ{n} 保存なし {key} rect={:?}{}", d.rect, if spot.is_some() { " ページ位置あり" } else { "" }));
@@ -1979,6 +2015,20 @@ fn run_batch(server: &mut Server, dir: &Path, todo: &[(usize, Draft, String)], s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_face_square_drawn_another_size_takes_the_saved_one() {
+        let area = (163., 31., 2382., 1684.);
+        // The face's square saved smaller from two panels, drafted at 1677 from one
+        // (centres 60 px apart): too little overlap for snap_rect, the same face.
+        let saved = [[383. + 308., 31. + 248., 1180., 1180.]];
+        let r = (220, 0, 1677, 1677);
+        assert_eq!(snap_rect(r, area, &saved), None);
+        assert_eq!(snap_face(r, area, &saved), Some((528, 248, 1180, 1180)));
+        // Another face beside it, or a square twice the size, stays apart.
+        assert_eq!(snap_face(r, area, &[[383. + 1300., 31., 1677., 1677.]]), None);
+        assert_eq!(snap_face((220, 0, 600, 600), area, &[[383., 31., 1300., 1300.]]), None);
+    }
 
     /// A drawn screen with texture, and the same screen shown `dx` px to the right.
     fn screens(dx: i64) -> (crate::window::Frame, crate::window::Frame) {
