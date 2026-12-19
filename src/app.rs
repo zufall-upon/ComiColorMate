@@ -1112,8 +1112,9 @@ impl Reader {
         if page_ai
             || !(reader_ok || batch_ok)
             || self.paused
-            || !self.prefetch_queue.is_empty()
-            || !self.motion_queue.is_empty()
+            // The reader's read-ahead drains only while a reader is followed (feed_prefetch):
+            // with NeeView closed or minimized it waited there for ever (Second 2026-12-19 13:25).
+            || (self.view.is_some() && (!self.prefetch_queue.is_empty() || !self.motion_queue.is_empty()))
             || !gpu_free
             || self.page_changed.elapsed() < QUIET
         {
