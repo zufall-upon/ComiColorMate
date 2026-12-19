@@ -8,6 +8,7 @@
 
 - [ComiColorMate v0.5.0（着色＋軽量アニメ / Coloring + light animation / 上色＋轻量动画）](https://github.com/zufall-upon/ComiColorMate/releases/download/v0.5.0/ComiColorMate-v0.5.0-windows-x64.zip)
 - [前の版 / Previous version / 上一版本 v0.4.1](https://github.com/zufall-upon/ComiColorMate/releases/tag/v0.4.1)
+- [Android版（ComittoNxX-CCMver）のAPKとソース / Android version (ComittoNxX-CCMver): APK and source / Android 版（ComittoNxX-CCMver）：APK 与源码](https://github.com/zufall-upon/ComittoNxX-CCMver-oss/releases)
 
 ## 日本語
 
@@ -231,4 +232,4 @@ AI生成補完はとても時間がかかります。この例では、フォル
 ## ライセンス / License / 许可
 
 ComiColorMateの自作コードはMITライセンスです。モデルと外部ライブラリには各配布元の条件が適用されます。 / ComiColorMate's own code is under the MIT License. Models and third-party libraries follow their own terms. / ComiColorMate 自身的代码采用 MIT 许可。模型和第三方库遵循各自的条款。
-[MITライセンス / MIT License](LICENSE) · [Sanaモデルの表記 / Sana model notice](tools/sana-NOTICE.txt) · [AI生成補完パック（Index-AniSora・Wan2.1、Apache 2.0）の表記 / AI generation pack notice (Index-AniSora, Wan2.1, Apache 2.0)](third-party/AniSora-NOTICE.txt)
+[MITライセンス / MIT License](LICENSE) · [Sanaモデルの表記 / Sana model notice](tools/sana-NOTICE.txt) · [AI生成補完パック（Index-AniSora・Wan2.1、Apache 2.0）の表記 / AI generation pack notice (Index-AniSora, Wan2.1, Apache 2.0)](third-party/AniSora-NOTICE.txt) · [Android版のAIモデルとライセンス / Android version's AI models and licenses](https://github.com/zufall-upon/ComittoNxX-CCMver-models)
