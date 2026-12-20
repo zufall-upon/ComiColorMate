@@ -305,7 +305,7 @@ const CLIENT_H: i32 = 420;
 const VIEW_TOP: i32 = TOP + 32;
 const VIEW_BOTTOM: i32 = CLIENT_H - 14;
 const ID_SCROLL: usize = 12;
-const ID_AI_WINDOW: usize = 212;
+const ID_AI_WINDOW: usize = 207;
 /// Room above the tabs for the summary line.
 const TOP: i32 = 24;
 const ID_SUMMARY: usize = 11;
@@ -337,7 +337,7 @@ const ID_DET_VALUE: usize = 245; // ..250
 const ID_DET_RESET: usize = 230;
 const ID_DET_LABEL: usize = 250; // ..255
 const ID_DET_HEAD: usize = 235;
-const ID_LANG: usize = 410;
+const ID_LANG: usize = 420;
 const ID_MODEL: usize = 300;
 const ID_STRENGTH: usize = 301;
 const ID_DEVICE: usize = 302;
@@ -1442,6 +1442,24 @@ unsafe extern "system" fn proc_(hwnd: Handle, msg: u32, wp: usize, lp: isize) ->
                 0
             }
             _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_ids_do_not_share_a_number() {
+        // (first id, how many in a row). Two controls on one id lose their settings:
+        // hip_bob_aggressive and the language list were left empty in v0.5.0.
+        let ids = [(ID_SCROLL, 1), (ID_AI_WINDOW, 1), (ID_SUMMARY, 1), (ID_TAB, 1), (ID_BOOK, 1), (ID_OWN, 1), (ID_COLOR_ON, 1), (ID_MOTION_ON, 1), (ID_TO_GLOBAL, 1), (ID_LIST, 1), (ID_DELETE_BOOK, 1), (ID_GIF, 1), (ID_GIF_OPEN, 1), (ID_GIF_STATE, 1), (ID_ENGINE, 1), (ID_FREQ, 1), (ID_SIZE, 1), (ID_SPEED, 1), (ID_SPEED_VALUE, 1), (ID_EXPR, 1), (ID_SFX, 1), (ID_FPS60, 1), (ID_MODE, 3), (ID_MODE_SIZE, 3), (ID_DET, 5), (ID_DET_VALUE, 5), (ID_DET_RESET, 1), (ID_DET_LABEL, 5), (ID_DET_HEAD, 1), (ID_LANG, 1), (ID_MODEL, 1), (ID_STRENGTH, 1), (ID_DEVICE, 1), (ID_WEB, 1), (ID_GENERIC, 1), (ID_SANA, 5), (ID_LITE_STATE, 1), (ID_GPU_STATE, 1), (ID_GPU_BTN, 1), (ID_SANA_STATE, 1), (ID_SANA_BTN, 1), (ID_NEEVIEW, 1), (ID_GPU_BAR, 1), (ID_GPU_DETAIL, 1), (ID_SANA_BAR, 1), (ID_SANA_DETAIL, 1), (ID_AI_STATE, 1), (ID_AI_BTN, 1), (ID_AI_BAR, 1), (ID_AI_DETAIL, 1), (ID_CACHE_STATE, 1), (ID_CLEAR_BOOK, 1), (ID_CLEAR_ALL, 1), (ID_CLEAR_ALL_YES, 1), (ID_CLEAR_ALL_NO, 1), (ID_CACHE_NOTE, 1), (ID_CACHE_RESULT, 1), (ID_OPEN_LOG, 1), (ID_LOG_NOTE, 1), (ID_PREFETCH, 1), (ID_PREFETCH_NOTE, 1), (ID_PREFETCH_WARN, 1)];
+        let mut used = std::collections::HashSet::new();
+        for (first, count) in ids {
+            for id in first..first + count {
+                assert!(used.insert(id), "control id {id} used twice");
+            }
         }
     }
 }
