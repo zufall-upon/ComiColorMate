@@ -16,6 +16,7 @@ NeeView・Chrome・Edge・Firefoxで開いた白黒漫画に、元の線と明�
 
 ### v0.5.0 の変更点
 
+- **v0.5.0fix1（2026-12-20）:** 設定画面の「hip_bob_aggressive」と「表示言語」の選択欄が空欄になっていた不具合を修正しました（別の項目と内部の番号が重なっていました）。
 - **AI生成補完を追加しました（別途ダウンロード、専用VRAM 13GB以上のGPUが必要）**。表示中のページの動きのパーツを、AI（Index-AniSora V3.1）が裏で作り直して重ねます。Pythonは使わず、すべて手元のPCで動きます。設定の「セットアップ」タブでAI生成補完パック（約11.4 GB）をダウンロードし、通知領域メニューの「AI生成補完・作り置き…」でオンにします。
   - 「体と顔」と「顔のみ」を選べます。1パーツにかかる時間は、RX 6950 XTで約60〜75秒です。「GPU控えめ（50%）」も選べます。
   - AIがGPUを使っている間は、画面の動きが止まります。
@@ -84,6 +85,7 @@ ComiColorMate adds soft colors to black-and-white manga in NeeView, Chrome, Edge
 
 ### What's new in v0.5.0
 
+- **v0.5.0fix1 (2026-12-20):** Fixed the "hip_bob_aggressive" and "Language" lists in Settings showing empty (they shared internal ids with other items).
 - **AI generation is new (separate download, needs a GPU with 13 GB or more of dedicated VRAM).** The AI (Index-AniSora V3.1) remakes the moving parts of the page on screen in the background and lays them over the motion. It runs entirely on your PC without Python. Download the AI generation pack (about 11.4 GB) on the Setup tab in Settings, then turn it on in "AI generation and make-ahead…" in the notification area menu.
   - Choose "Body and face" or "Faces only". A part takes about 60-75 seconds on an RX 6950 XT. "Gentle on the GPU (50%)" is also available.
   - The screen's motion pauses while the AI uses the GPU.
@@ -152,6 +154,7 @@ ComiColorMate 为在 NeeView、Chrome、Edge、Firefox 中打开的黑白漫画�
 
 ### v0.5.0 更新内容
 
+- **v0.5.0fix1（2026-12-20）：** 修复了设置窗口中"hip_bob_aggressive"和"显示语言"下拉列表显示为空的问题（与其他项目的内部编号重复）。
 - **新增 AI 生成补全（需另行下载，需要专用显存 13GB 以上的 GPU）。** AI（Index-AniSora V3.1）会在后台重新生成当前页面的动作部件并叠加显示。不使用 Python，全部在本机运行。在设置的"安装"标签页下载 AI 生成补全包（约 11.4 GB），再在通知区域菜单的"AI生成补全・预先生成…"中开启。
   - 可选择"身体和脸"或"仅脸部"。在 RX 6950 XT 上每个部件约需 60～75 秒。也可选择"GPU节制（50%）"。
   - AI 使用 GPU 期间，画面的动画会暂停。
