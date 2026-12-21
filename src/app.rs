@@ -2113,7 +2113,7 @@ impl Reader {
                 Some(run) if run.finished => if run.done > 0 { Stage::Done } else { Stage::Off },
                 Some(run) if run.job.is_none() => Stage::Off,
                 Some(run) => {
-                    ai_row = Some(Row::generation(run.job.as_ref().unwrap().progress()).with_parts(run.done, run.planned));
+                    ai_row = Some(Row::generation(run.job.as_ref().unwrap().progress()).with_total_parts(run.planned));
                     Stage::Active
                 }
             }

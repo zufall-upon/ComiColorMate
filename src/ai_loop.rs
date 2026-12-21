@@ -1941,10 +1941,8 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
             }, &mut |j, res| {
                 let (n, d, key) = &todo[j];
                 handled.push(j);
-                if handled.len() == count {
-                    // Saving and CPU finishing have no fixed duration.
-                    meter.store(0, Ordering::Relaxed);
-                }
+                // Hold the last reported worker percent while finishing
+                // and saving; the view keeps it below 100 until done.
                 match res {
                     Ok(raw) => {
                         say(format!("AIループ: パーツ{n} 作成 {:.1}秒（{count}個まとめて） rect={:?}", started.elapsed().as_secs_f32(), d.rect));

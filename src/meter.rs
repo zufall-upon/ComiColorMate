@@ -12,7 +12,7 @@ pub struct Row {
     pub fraction: Option<f32>,
     pub number: u32,
     pub stages: Option<[Stage; 3]>,
-    pub parts: Option<(usize, usize)>,
+    pub parts: Option<usize>,
 }
 
 /// One step of coloring -> motion -> AI loop, for the stage strip.
@@ -37,16 +37,25 @@ impl Row {
     pub fn generation(fraction: Option<f32>) -> Self {
         Self { color: AI, fraction, number: fraction.map_or(BUSY, |f| (f * 100.) as u32), stages: None, parts: None }
     }
-    /// Keep the worker gauge, but label it with actually presented parts.
-    pub fn with_parts(mut self, done: usize, total: Option<usize>) -> Self {
-        self.parts = total.filter(|&n| (1..=9).contains(&n)).map(|n| (done.min(n), n));
+    /// Show the total planned parts after the worker percentage.
+    pub fn with_total_parts(mut self, total: Option<usize>) -> Self {
+        self.parts = total.filter(|&n| (1..=9).contains(&n));
         self
     }
 
+    fn is_generation(&self) -> bool { self.color == AI && self.stages.is_none() }
+
     fn label(&self) -> String {
-        if let Some((done, total)) = self.parts {
-            format!("{done}/{total}")
-        } else if self.number == BUSY {
+        if self.is_generation() {
+            let pct = self.fraction.filter(|f| f.is_finite()).map(|f| (f.clamp(0., 1.) * 100.).floor().min(99.) as u32);
+            return match (pct, self.parts) {
+                (Some(pct), Some(total)) => format!("{pct}%/{total}"),
+                (Some(pct), None) => format!("{pct}%"),
+                (None, Some(total)) => format!("-/{total}"),
+                (None, None) => String::new(),
+            };
+        }
+        if self.number == BUSY {
             String::new()
         } else if self.number == SKIPPED {
             "x".to_string()
@@ -65,6 +74,7 @@ const GAUGE_H: usize = 3;
 const DIGIT_W: usize = 3;
 const DIGIT_H: usize = 5;
 const DIGITS: usize = 3;
+const AI_DIGITS: usize = 5;
 const ROW_H: usize = 7;
 const GAP: usize = 2;
 
@@ -82,15 +92,19 @@ const FONT: [[u8; 5]; 10] = [
 ];
 
 /// Size in pixels at `scale` (whole pixels per design pixel).
-pub fn size(rows: usize, scale: usize) -> (usize, usize) {
-    let w = PAD + GAUGE_W + PAD + DIGITS * (DIGIT_W + 1) - 1 + PAD;
-    let h = PAD + rows * ROW_H + rows.saturating_sub(1) * GAP + PAD;
+fn columns(rows: &[Row]) -> usize {
+    if rows.iter().any(Row::is_generation) { AI_DIGITS } else { DIGITS }
+}
+
+pub fn size(rows: &[Row], scale: usize) -> (usize, usize) {
+    let w = PAD + GAUGE_W + PAD + columns(rows) * (DIGIT_W + 1) - 1 + PAD;
+    let h = PAD + rows.len() * ROW_H + rows.len().saturating_sub(1) * GAP + PAD;
     (w * scale, h * scale)
 }
 
 /// Premultiplied BGRA, top row first. `phase` (0..1) moves the busy gauges.
 pub fn draw(rows: &[Row], scale: usize, phase: f32) -> (usize, usize, Vec<u8>) {
-    let (w, h) = size(rows.len(), scale);
+    let (w, h) = size(rows, scale);
     let mut px = vec![0u8; w * h * 4];
     let mut put = |x: usize, y: usize, rgb: [u8; 3], a: u8| {
         for dy in 0..scale {
@@ -162,13 +176,16 @@ pub fn draw(rows: &[Row], scale: usize, phase: f32) -> (usize, usize, Vec<u8>) {
             }
         }
         let text = row.label();
-        let dx0 = PAD + GAUGE_W + PAD + (DIGITS - text.len()) * (DIGIT_W + 1);
+        let dx0 = PAD + GAUGE_W + PAD + (columns(rows) - text.len()) * (DIGIT_W + 1);
         let dy0 = top + (ROW_H - DIGIT_H) / 2;
         for (i, ch) in text.bytes().enumerate() {
             let glyph = match ch {
                 b'x' => [0b101, 0b101, 0b010, 0b101, 0b101],
                 b'/' => [0b001, 0b001, 0b010, 0b100, 0b100],
-                _ => FONT[(ch - b'0') as usize],
+                b'-' => [0, 0, 0b111, 0, 0],
+                b'%' => [0b101, 0b001, 0b010, 0b100, 0b101],
+                b'0'..=b'9' => FONT[(ch - b'0') as usize],
+                _ => [0; 5],
             };
             for (y, bits) in glyph.iter().enumerate() {
                 for x in 0..DIGIT_W {
@@ -367,7 +384,7 @@ mod platform {
         }
         let dpi = unsafe { GetDpiForWindow(reader) }.max(96);
         let scale = ((dpi as f32 / 96. * 2.).round() as usize).max(2);
-        let (mw, _) = size(rows.len(), scale);
+        let (mw, _) = size(rows, scale);
         let margin = (8 * dpi / 96) as i32;
         let px = x + w as i32 - mw as i32 - margin;
         let py = y + margin;
@@ -415,7 +432,7 @@ mod tests {
     fn draws_gauges_and_digits() {
         let rows = [Row { color: COLOR, fraction: Some(0.5), number: 42, stages: None, parts: None }, Row { color: AHEAD, fraction: None, number: 7, stages: None, parts: None }];
         let (w, h, px) = draw(&rows, 2, 0.3);
-        assert_eq!((w, h), size(2, 2));
+        assert_eq!((w, h), size(&rows, 2));
         assert_eq!(px.len(), w * h * 4);
         // Premultiplied: no channel above alpha.
         assert!(px.chunks(4).all(|p| p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]));
@@ -466,8 +483,21 @@ mod tests {
 #[cfg(test)]
 #[test]
 fn part_count_fits_meter_even_when_worker_has_no_estimate() {
-    let row = Row::generation(None).with_parts(1, Some(3));
-    assert_eq!(row.label(), "1/3");
+    let row = Row::generation(None).with_total_parts(Some(3));
+    assert_eq!(row.label(), "-/3");
     assert!(!draw(&[row], 1, 0.).2.is_empty());
-    assert_eq!(Row::generation(Some(0.5)).with_parts(0, None).label(), "50");
+    assert_eq!(Row::generation(Some(0.5)).with_total_parts(None).label(), "50%");
+}
+
+#[cfg(test)]
+#[test]
+fn worker_progress_is_visible_before_the_first_part_finishes() {
+    let row = Row::generation(Some(0.63)).with_total_parts(Some(4));
+    assert_eq!(row.label(), "63%/4");
+    let (w, h, px) = draw(&[row], 2, 0.);
+    assert_eq!(px.len(), w * h * 4);
+    let finishing = Row::generation(Some(1.)).with_total_parts(Some(4));
+    assert_eq!(finishing.label(), "99%/4");
+    assert_eq!(size(&[finishing], 2), (w, h));
+    assert_eq!(size(&[Row::generation(None).with_total_parts(Some(4))], 2), (w, h));
 }
