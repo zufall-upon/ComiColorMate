@@ -744,6 +744,8 @@ pub enum Event {
     Part(Part),
     /// A display-ready cache hit; skip the provisional animation/fade.
     CachedPart(Part),
+    /// A complete temporary preview, available for explicit saving.
+    Saveable(Box<PreviewSave>),
     /// Every part is done or failed.
     Finished,
     /// A line for the log (Japanese, like the rest of it).
@@ -1172,7 +1174,7 @@ pub fn encode_raw(w: usize, h: usize, frame_ms: u32, frames: &[Vec<u8>]) -> Vec<
     b
 }
 
-fn raw_layout(bytes: &[u8]) -> Option<(usize, usize, u32, usize, &[u8])> {
+pub(crate) fn raw_layout(bytes: &[u8]) -> Option<(usize, usize, u32, usize, &[u8])> {
     let rest = bytes.strip_prefix(MAGIC)?;
     let num = |i: usize| rest.get(i * 4..i * 4 + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
     let (w, h, n, ms) = (num(0)? as usize, num(1)? as usize, num(2)? as usize, num(3)?);
@@ -1627,21 +1629,21 @@ pub fn fit_raw(raw: &[u8], from: [f64; 4], to: [f64; 4]) -> Option<Vec<u8>> {
 /// `util`: model-specific GPU duty, with 1.0 denoting unpaced Wan inference.
 /// `screen`: the page files on screen, to file and find parts by page.
 /// Without a reliable page match the draft's own key still identifies the part.
-pub fn start(data: PathBuf, model: Model, exe: Option<PathBuf>, drafts: mpsc::Receiver<Drafting>, util: f32, screen: Option<ScreenFiles>, fast17: bool, fresh: bool, expression: u8, prompt: Option<crate::ai_prompt::Context>) -> Job {
-    launch(data, model, exe, util, screen, false, fast17, fresh, expression.min(100), prompt, Box::new(move |_| Ok((drafts, None))))
+pub fn start(data: PathBuf, model: Model, exe: Option<PathBuf>, drafts: mpsc::Receiver<Drafting>, util: f32, screen: Option<ScreenFiles>, fast17: bool, fresh: bool, expression: u8, prompt: Option<crate::ai_prompt::Context>, saved: Option<u64>) -> Job {
+    launch(data, model, exe, util, screen, false, fast17, fresh, expression.min(100), prompt, saved, Box::new(move |_| Ok((drafts, None))))
 }
 
 /// Makes the AI parts of a screen not shown yet and saves them (filed by page):
 /// nothing goes on screen; the log and Finished come back.
 pub fn prebuild(data: PathBuf, model: Model, exe: PathBuf, util: f32, job: Prebuild) -> Job {
     let screen = ScreenFiles { check: None, capture: None, ..job.screen.clone() };
-    launch(data, model, Some(exe), util, Some(screen), true, job.screen.fast17, false, 0, None, Box::new(move |data| prebuild_drafts(job, data).map(|(rx, p)| (rx, Some(p)))))
+    launch(data, model, Some(exe), util, Some(screen), true, job.screen.fast17, false, 0, None, None, Box::new(move |data| prebuild_drafts(job, data).map(|(rx, p)| (rx, Some(p)))))
 }
 
 type Drafts = Box<dyn FnOnce(PathBuf) -> Result<(mpsc::Receiver<Drafting>, Option<Placed>), String> + Send>;
 
 /// `hidden`: a prebuild (no previews or parts sent).
-fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: Option<ScreenFiles>, hidden: bool, fast17: bool, fresh: bool, expression: u8, prompt: Option<crate::ai_prompt::Context>, drafts: Drafts) -> Job {
+fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: Option<ScreenFiles>, hidden: bool, fast17: bool, fresh: bool, expression: u8, prompt: Option<crate::ai_prompt::Context>, saved: Option<u64>, drafts: Drafts) -> Job {
     let cancel = Arc::new(AtomicBool::new(false));
     let gpu_free = Arc::new(AtomicBool::new(false));
     let (tx, events) = mpsc::channel();
@@ -1668,7 +1670,9 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
             return;
         };
         let base_variant = model.variant(faces, fast17);
-        let tuning_variant = if let Some(prompt) = &prompt {
+        let tuning_variant = if let Some(id) = saved {
+            Some(saved_variant(base_variant, id))
+        } else if let Some(prompt) = &prompt {
             Some(format!("{base_variant}-text{:016x}", prompt.id))
         } else {
             (expression > 0).then(|| format!("{base_variant}-expr{expression}"))
@@ -1709,7 +1713,7 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
         // Shared by every copy of the app for the lock; the files per process.
         let root = std::env::temp_dir().join("comicolormate-ai-loop");
         let normal_dir = root.join(std::process::id().to_string());
-        let scratch = if fresh {
+        let mut scratch = if fresh {
             match RerunScratch::create(&normal_dir) {
                 Ok(s) => Some(s),
                 Err(e) => {
@@ -1720,6 +1724,7 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
             }
         } else { None };
         let dir = scratch.as_ref().map_or(normal_dir, |s| s.0.clone());
+        let mut staged_preview = Vec::new();
         let stop_file = dir.join("stop");
         let pack = data.join(model.directory());
         let ckpt_dir = if fresh { dir.join("ckpt") } else {
@@ -1944,6 +1949,12 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
                     Ok(raw) => {
                         say(format!("AIループ: パーツ{n} 作成 {:.1}秒（{count}個まとめて） rect={:?}", started.elapsed().as_secs_f32(), d.rect));
                         save(key, &raw, d, spots[*n].as_ref());
+                        if fresh {
+                            let path = dir.join(format!("save-part-{n}.rgb"));
+                            if raw_layout(&raw).is_some() && std::fs::write(&path, &raw).is_ok() {
+                                staged_preview.push((key.clone(), path, look(d)));
+                            }
+                        }
                         gone = !show(*n, d, &raw, false);
                         !gone
                     }
@@ -1987,9 +1998,75 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
             }
         }
         drop(server);
+        if fresh && total != 0 && staged_preview.len() == total && !stop.load(Ordering::Relaxed) {
+            if let Some(scratch) = scratch.take() {
+                let _ = tx.send(Event::Saveable(Box::new(PreviewSave { _scratch: scratch, base: base_variant, parts: staged_preview })));
+            }
+        }
         let _ = tx.send(Event::Finished);
     });
     Job { model, progress, cancel, gpu_free, want, leases, events, gpu_error }
+}
+
+fn saved_variant(base: &str, id: u64) -> String {
+    format!("{base}-page-{id:016x}")
+}
+
+pub struct PreviewSave {
+    _scratch: RerunScratch,
+    base: &'static str,
+    parts: Vec<(String, PathBuf, Vec<u8>)>,
+}
+
+impl PreviewSave {
+    // Each save gets its own namespace. The caller changes the page's pointer
+    // only after every part is on disk, so a failed save preserves the prior one.
+    pub fn persist(&self, data: &Path, id: u64) -> Result<(), String> {
+        let cache = crate::ai_cache::Cache::open(data)?;
+        let variant = saved_variant(self.base, id);
+        let mut seen: std::collections::HashMap<&str, &Path> = std::collections::HashMap::new();
+        for (key, path, look) in &self.parts {
+            let raw = std::fs::read(path).map_err(|_| "preview part missing")?;
+            if let Some(previous) = seen.insert(key, path) {
+                if std::fs::read(previous).map_err(|_| "preview part missing")? != raw {
+                    return Err("preview parts had a duplicate identity".into());
+                }
+            } else {
+                cache.put_selected(key, &variant, &raw, look)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn selected_preview_keeps_exact_frames_and_older_selection_on_failure() {
+    let root = std::env::temp_dir().join(format!("ccm-preview-save-test-{}", std::process::id()));
+    let guard = RerunScratch::create(&root).unwrap();
+    let data = guard.0.join("data");
+    let dir = RerunScratch::create(&root).unwrap();
+    let raw = encode_raw(2, 2, 70, &[vec![82; 12], vec![97; 12]]);
+    let staged = dir.0.join("test.rgb");
+    std::fs::write(&staged, &raw).unwrap();
+    let preview = PreviewSave { _scratch: dir, base: "ai-loop-test", parts: vec![("a".into(), staged.clone(), vec![0; 8])] };
+    let cache = crate::ai_cache::Cache::open(&data).unwrap();
+    if let Err(error) = preview.persist(&data, 12) {
+        assert!(error.contains("ディスク"), "{error}");
+    } else {
+        let old = saved_variant("ai-loop-test", 12);
+        assert_eq!(cache.read("a", &old), Some(raw.clone()));
+        std::fs::write(&staged, b"bad").unwrap();
+        assert!(preview.persist(&data, 13).is_err());
+        assert_eq!(cache.read("a", &old), Some(raw));
+        assert!(cache.read("a", &saved_variant("ai-loop-test", 13)).is_none());
+        cache.retire_selected(12);
+        assert!(cache.read("a", &old).is_none());
+    }
+    drop(cache);
+    drop(preview);
+    let _ = std::fs::remove_dir_all(&data);
+    drop(guard);
+    let _ = std::fs::remove_dir(root);
 }
 
 /// Private scratch, isolated from both regular checkpoint memory and AVI data.
@@ -2232,7 +2309,7 @@ mod tests {
         tx.send(Drafting::Count(1, false, String::new())).unwrap();
         tx.send(Drafting::Part(d)).unwrap();
         drop(tx);
-        let job = start(dir.clone(), model, Some(dir.join("worker-does-not-exist.exe")), rx, 0.75, None, false, false, 0, None);
+        let job = start(dir.clone(), model, Some(dir.join("worker-does-not-exist.exe")), rx, 0.75, None, false, false, 0, None, None);
         let mut cache_parts = 0;
         loop {
             match job.events.recv_timeout(std::time::Duration::from_secs(5)).unwrap() {

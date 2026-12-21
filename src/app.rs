@@ -273,6 +273,7 @@ struct ReplayKey {
     profile: crate::settings::MotionProfile,
     expression: u8,
     prompt: Option<u64>,
+    saved: Option<u64>,
 }
 
 struct ReplayScreen {
@@ -283,7 +284,7 @@ struct ReplayScreen {
     bytes: usize,
 }
 
-fn decode_tuning_binding(value: &str) -> Option<(crate::ai_window::Tuning, usize, Option<u64>)> {
+fn decode_tuning_binding(value: &str) -> Option<(crate::ai_window::Tuning, usize, Option<u64>, Option<u64>)> {
     let mut values = value.split(';');
     let tuning = crate::ai_window::Tuning::decode(values.next()?)?;
     let mode = values.next().unwrap_or("0").parse::<usize>().ok().filter(|&i| i < 3)?;
@@ -292,8 +293,13 @@ fn decode_tuning_binding(value: &str) -> Option<(crate::ai_window::Tuning, usize
         Some(text) if text.len() == 16 => Some(u64::from_str_radix(text, 16).ok()?),
         _ => return None,
     };
+    let saved = match values.next() {
+        None | Some("-") => None,
+        Some(text) if text.len() == 16 => Some(u64::from_str_radix(text, 16).ok()?),
+        _ => return None,
+    };
     if values.next().is_some() { return None; }
-    Some((tuning, mode, prompt))
+    Some((tuning, mode, prompt, saved))
 }
 
 #[test]
@@ -304,6 +310,8 @@ fn tuning_binding_modes_round_trip_with_legacy_default() {
     assert!(decode_tuning_binding("90,15;3").is_none());
     assert_eq!(decode_tuning_binding("90,15;2;000000000000000a").unwrap().2, Some(10));
     assert!(decode_tuning_binding("90,15;2;private.cbz").is_none());
+    assert_eq!(decode_tuning_binding("90,15;2;-;000000000000002a").unwrap().3, Some(42));
+    assert!(decode_tuning_binding("90,15;2;-;../other").is_none());
 }
 
 fn tuning_key(salt: u64, book: &str, screen: Option<&str>) -> String {
@@ -350,6 +358,15 @@ impl ReplayCache {
 
 /// The experimental AI loop of one page: its generation, the playlist length
 /// it was drafted from, and the running tool (None: the pack is missing).
+struct PagePreviewTask {
+    generation: u64,
+    key: String,
+    previous: Option<String>,
+    id: u64,
+    binding: String,
+    done: std::sync::mpsc::Receiver<Result<(), String>>,
+}
+
 struct AiLoopRun {
     generation: u64,
     cues: usize,
@@ -359,7 +376,8 @@ struct AiLoopRun {
     done: usize,
     finished: bool,
     fresh: bool,
-    /// A manual rerun is presented only after every part succeeded.
+    preview_save: Option<Box<crate::ai_loop::PreviewSave>>,
+    preview_choice: Option<(u8, Option<u64>)>,
     replacements: Vec<AiPart>,
     /// Same immutable drawing for the whole run or it cannot be memoized.
     replay_base: Option<u64>,
@@ -377,7 +395,7 @@ struct AiLoopRun {
 impl AiLoopRun {
     /// A page the AI loop does not run on (or has not started on yet).
     fn idle(generation: u64, cues: usize) -> Self {
-        Self { generation, cues, job: None, planned: None, done: 0, finished: false, fresh: false, replacements: Vec::new(), replay_base: None, replay_parts: Vec::new(), replayed: false, draft_only: false, faces: false, lending: None }
+        Self { generation, cues, job: None, planned: None, done: 0, finished: false, fresh: false, preview_save: None, preview_choice: None, replacements: Vec::new(), replay_base: None, replay_parts: Vec::new(), replayed: false, draft_only: false, faces: false, lending: None }
     }
 }
 
@@ -486,6 +504,9 @@ struct Reader {
     replay_cache: ReplayCache,
     ai_rerun: Option<u64>,
     ai_rerun_expression: u8,
+    ai_saved_preview: Option<u64>,
+    ai_save_task: Option<PagePreviewTask>,
+    ai_save_status: Option<&'static str>,
     ai_tuning: crate::ai_window::Tuning,
     ai_tuning_slot: usize,
     ai_tuning_saved: [Option<crate::ai_window::Tuning>; 3],
@@ -500,6 +521,7 @@ struct Reader {
     ai_prompt_draft: Option<u64>,
     ai_prompt_task: Option<std::sync::mpsc::Receiver<Result<u64, ()>>>,
     ai_prompt_status: Option<&'static str>,
+    ai_prompt_import: Option<PathBuf>,
     /// Screens read ahead waiting for their AI parts, and the one being made (off screen).
     prebuild_queue: std::collections::VecDeque<crate::qwen::AheadScreen>,
     prebuild: Option<PrebuildRun>,
@@ -641,7 +663,7 @@ impl Reader {
     fn replay_key(&self) -> Option<ReplayKey> {
         let c = self.candidate.as_ref()?;
         Some(ReplayKey { book: self.book.clone(), exact: c.exact.clone(),
-            area: c.area, profile: self.page_motion_profile(), expression: self.ai_bound_expression, prompt: self.effective_prompt().map(|p| p.id) })
+            area: c.area, profile: self.page_motion_profile(), expression: self.ai_bound_expression, prompt: self.effective_prompt().map(|p| p.id), saved: self.ai_saved_preview })
     }
 
     fn remember_ai_replay(&mut self) {
@@ -715,7 +737,7 @@ impl Reader {
                 || !self.motion_profile.ai_loop
                 || self.motion_profile.ai_draft_only
                 || (run.job.is_some() && run.draft_only != self.motion_profile.ai_draft_only)
-                || (run.job.is_some() && run.faces != faces)
+                || (run.job.is_some() && !run.fresh && run.faces != faces)
         }) {
             self.ai_loop = None;
         }
@@ -766,11 +788,13 @@ impl Reader {
                             crate::record(&self.log, &format!("AIループ: パーツ {rect:?} は表示が変わったので使いません"));
                         }
                     }
+                    crate::ai_loop::Event::Saveable(preview) => run.preview_save = Some(preview),
                     crate::ai_loop::Event::Finished => {
                         if run.fresh {
                             let parts = std::mem::take(&mut run.replacements);
                             if !self.platform.replace_ai_parts(parts, run.planned) {
                                 run.done = 0;
+                                run.preview_save = None;
                                 crate::record(&self.log, "AI rerun incomplete; kept previous animation");
                             }
                         }
@@ -836,13 +860,13 @@ impl Reader {
             (c.illustration || c.scene.is_color) && one_picture(&panels, c.area.w, c.area.h)
         };
         let draft_only = self.motion_profile.ai_draft_only;
-        let faces = self.page_motion_profile().ai_faces;
+        let fresh = self.ai_rerun.take() == Some(self.generation);
+        let faces = if fresh && self.ai_binding_mode != 0 { self.ai_binding_mode == 1 } else { self.page_motion_profile().ai_faces };
         crate::record(&self.log, &format!("AIループ: 開始 gen={} cues={} ページ表示から{:.1}秒{}{}{}", self.generation, play.cues.len(), self.page_changed.elapsed().as_secs_f32(), if whole { " 1枚絵まるごと" } else { "" }, if draft_only { " 下絵のみ" } else { "" }, if faces { " 顔のみ" } else { "" }));
         let exe = if draft_only { None } else { crate::ai_loop::exe(&data) };
         if !draft_only && exe.is_none() {
             crate::record(&self.log, "AIループ: ComiColorMate-AiLoop.exe がありません（ComiColorMate-data\\ai-pack）。下絵のみで動かします");
         }
-        let fresh = self.ai_rerun.take() == Some(self.generation);
         let expression = if fresh { self.ai_rerun_expression } else { self.ai_bound_expression };
         let prompt = if fresh { self.ai_prompt_draft.and_then(|id| crate::ai_prompt::context(&data, id)) } else { self.effective_prompt() };
         let fast17 = self.motion_profile.ai_fast17 && model.supports_fast17(&data);
@@ -862,8 +886,9 @@ impl Reader {
             }
         }
         let replay_base = (!fresh && exe.is_some()).then(|| self.platform.animation_base());
-        let job = Some(crate::ai_loop::start(data.clone(), model, exe, self.platform.ai_drafts(&cues, whole, faces, data, screen.clone()), model.gpu_duty(self.motion_profile.ai_gentle), screen, fast17, fresh, expression, prompt));
-        self.ai_loop = Some(AiLoopRun { job, draft_only, faces, fresh, replay_base, ..AiLoopRun::idle(self.generation, play.cues.len()) });
+        let job = Some(crate::ai_loop::start(data.clone(), model, exe, self.platform.ai_drafts(&cues, whole, faces, data, screen.clone()), model.gpu_duty(self.motion_profile.ai_gentle), screen, fast17, fresh, expression, prompt.clone(), if fresh { None } else { self.ai_saved_preview }));
+        let preview_choice = fresh.then_some((expression, prompt.map(|p| p.id)));
+        self.ai_loop = Some(AiLoopRun { job, draft_only, faces, fresh, preview_choice, replay_base, ..AiLoopRun::idle(self.generation, play.cues.len()) });
     }
 
     /// The AI may run off screen: the reader is behind other windows, or nobody has
@@ -909,12 +934,13 @@ impl Reader {
         let found = [0, 1].into_iter().find_map(|scope| {
             let key = self.current_tuning_key(scope)?;
             let value = self.settings.setting(&key).ok().flatten()?;
-            decode_tuning_binding(&value).map(|(tuning, mode, prompt)| (scope, tuning, mode, prompt))
+            decode_tuning_binding(&value).map(|(tuning, mode, prompt, saved)| (scope, tuning, mode, prompt, saved))
         });
-        self.ai_binding_source = found.map(|(scope, _, _, _)| scope);
-        self.ai_tuning = found.map_or_else(crate::ai_window::Tuning::default, |(_, values, _, _)| values);
-        self.ai_bound_mode = found.map_or(0, |(_, _, mode, _)| mode);
-        self.ai_prompt_bound = found.and_then(|(_, _, _, prompt)| prompt);
+        self.ai_binding_source = found.map(|(scope, _, _, _, _)| scope);
+        self.ai_tuning = found.map_or_else(crate::ai_window::Tuning::default, |(_, values, _, _, _)| values);
+        self.ai_bound_mode = found.map_or(0, |(_, _, mode, _, _)| mode);
+        self.ai_prompt_bound = found.and_then(|(_, _, _, prompt, _)| prompt);
+        self.ai_saved_preview = found.and_then(|(scope, _, _, _, saved)| if scope == 0 { saved } else { None });
         self.ai_prompt_draft = self.effective_prompt().map(|p| p.id);
         self.ai_binding_mode = self.ai_bound_mode;
         self.ai_bound_expression = self.ai_tuning.expression;
@@ -933,7 +959,65 @@ impl Reader {
     }
 
     /// The AI window's changes, and its view refreshed twice a second.
+    fn start_save_page_preview(&mut self, generation: u64) {
+        if generation != self.generation || self.ai_save_task.is_some() { return; }
+        let Some(key) = self.current_tuning_key(0) else { return };
+        let previous = match self.settings.setting(&key) {
+            Ok(value) => value,
+            Err(e) => { self.error(e, Instant::now()); return; }
+        };
+        let Some(run) = self.ai_loop.as_mut().filter(|r| r.finished && r.fresh && r.done > 0) else { return };
+        let Some((expression, prompt)) = run.preview_choice else { return };
+        let Some(preview) = run.preview_save.take() else { return };
+        let mode = if run.faces { 1 } else { 2 };
+        let data = self.log.parent().unwrap().to_path_buf();
+        let t = crate::ai_window::Tuning { blend: self.ai_tuning.blend, expression };
+        let prompt = prompt.map_or_else(|| "-".to_owned(), |id| format!("{id:016x}"));
+        let id = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() as u64;
+        let binding = format!("{};{mode};{prompt};{id:016x}", t.encode());
+        let (tx, done) = std::sync::mpsc::channel();
+        std::thread::spawn(move || { let _ = tx.send(preview.persist(&data, id)); });
+        self.ai_save_status = Some("このページに保存中…");
+        self.ai_save_task = Some(PagePreviewTask { generation, key, previous, id, binding, done });
+    }
+
     fn poll_ai_window(&mut self) {
+        if let Some(result) = self.ai_save_task.as_ref().and_then(|task| match task.done.try_recv() {
+            Ok(result) => Some(result),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err("preview save disconnected".into())),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+        }) {
+            let task = self.ai_save_task.take().unwrap();
+            let result = result.and_then(|()| {
+                if self.settings.setting(&task.key)? != task.previous {
+                    return Err("page assignment changed while saving".into());
+                }
+                self.settings.save_setting(&task.key, &task.binding)
+            });
+            if let Err(e) = &result {
+                crate::record(&self.log, &format!("AIページ保存: {e}"));
+            }
+            let retire = if result.is_err() { Some(task.id) } else {
+                task.previous.as_deref().and_then(decode_tuning_binding).and_then(|(_, _, _, id)| id)
+            };
+            if let Some(id) = retire {
+                if let Ok(cache) = crate::ai_cache::Cache::open(self.log.parent().unwrap()) {
+                    cache.retire_selected(id);
+                }
+            }
+            if task.generation == self.generation {
+                if result.is_ok() {
+                    self.restore_tuning_binding();
+                    // Keep the already displayed preview alive even when its
+                    // explicit generation range differs from the old default.
+                }
+                self.ai_save_status = Some(if result.is_ok() {
+                    "このページの設定とアニメを保存しました。"
+                } else {
+                    "保存できませんでした。前の保存データはそのままです。"
+                });
+            }
+        }
         if let Some(result) = self.ai_prompt_task.as_ref().and_then(|task| match task.try_recv() {
             Ok(result) => Some(result),
             Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err(())),
@@ -1023,8 +1107,20 @@ impl Reader {
                 crate::window::set_ai_blend(self.ai_tuning.blend);
             }
             Change::ImportTuning => {
-                match crate::ai_preset_file::import(crate::ai_window::hwnd()) {
-                    Some(Ok(value)) => {
+                match crate::ai_preset_file::import_with_prompt(crate::ai_window::hwnd()) {
+                    Some(Ok((value, prompt))) => {
+                        if let Some(prompt) = prompt {
+                            match crate::ai_prompt::stage_import(self.log.parent().unwrap(), &prompt) {
+                                Ok(path) => {
+                                    self.ai_prompt_import = Some(path);
+                                    self.ai_prompt_status = Some("共有された自由文を編集用に読み込みました。使うには「変換して適用」。");
+                                }
+                                Err(()) => {
+                                    self.platform.notify(crate::i18n::tr("設定ファイルを読み込めませんでした。"));
+                                    return;
+                                }
+                            }
+                        }
                         self.ai_tuning = value;
                         crate::window::set_ai_blend(value.blend);
                     }
@@ -1037,26 +1133,41 @@ impl Reader {
                     self.platform.notify(crate::i18n::tr("設定ファイルを書き出せませんでした。"));
                 }
             }
+            Change::ExportPromptTuning => {
+                let text = crate::ai_prompt::editor_text(self.log.parent().unwrap(), self.ai_prompt_import.as_deref());
+                match text {
+                    Ok(text) if matches!(crate::ai_preset_file::export_with_prompt(crate::ai_window::hwnd(), self.ai_tuning, &text), Some(Err(()))) =>
+                        self.platform.notify(crate::i18n::tr("設定ファイルを書き出せませんでした。")),
+                    Ok(_) => {},
+                    Err(()) => self.ai_prompt_status = Some("書き出す自由文がありません。「標準文を編集」で保存してください。"),
+                }
+            }
             Change::BindingScope(scope) => self.ai_binding_scope = scope.min(1),
             Change::BindingMode(mode) => self.ai_binding_mode = mode.min(2),
             Change::EditPrompt => {
-                if self.log.parent().is_none_or(|p| crate::ai_prompt::edit(p).is_err()) {
+                if self.log.parent().is_none_or(|p| crate::ai_prompt::edit(p, self.ai_prompt_import.as_deref()).is_err()) {
                     self.ai_prompt_status = Some("プロンプトを開けませんでした。");
                 }
             }
             Change::ApplyPrompt => {
                 if self.ai_prompt_task.is_none() {
-                    match crate::ai_prompt::start(self.log.parent().unwrap()) {
+                    match crate::ai_prompt::start(self.log.parent().unwrap(), self.ai_prompt_import.as_deref()) {
                         Ok(task) => { self.ai_prompt_task = Some(task); self.ai_prompt_status = None; }
                         Err(message) => self.ai_prompt_status = Some(message),
                     }
                 }
             }
-            Change::ResetPrompt => self.set_custom_prompt(None),
+            Change::OpenPromptSetup => {
+                if crate::ai_prompt::open_setup().is_err() {
+                    self.ai_prompt_status = Some("セットアップ案内を開けませんでした。");
+                }
+            }
+            Change::ResetPrompt => { self.ai_prompt_import = None; self.set_custom_prompt(None); }
+            Change::SavePagePreview(generation) => self.start_save_page_preview(generation),
             Change::SaveBinding(generation) | Change::ClearBinding(generation) => {
                 if generation == self.generation && self.view.is_some() {
                     if let Some(key) = self.current_tuning_key(self.ai_binding_scope) {
-                        let old = (self.ai_bound_expression, self.page_motion_profile().ai_faces, self.effective_prompt().map(|p| p.id));
+                        let old = (self.ai_bound_expression, self.page_motion_profile().ai_faces, self.effective_prompt().map(|p| p.id), self.ai_saved_preview);
                         let result = if matches!(change, Change::SaveBinding(_)) {
                             let prompt = self.ai_prompt_draft.map_or_else(|| "-".to_owned(), |id| format!("{id:016x}"));
                             self.settings.save_setting(&key, &format!("{};{};{prompt}", self.ai_tuning.encode(), self.ai_binding_mode))
@@ -1066,7 +1177,7 @@ impl Reader {
                         match result {
                             Ok(()) => {
                                 self.restore_tuning_binding();
-                                if old != (self.ai_bound_expression, self.page_motion_profile().ai_faces, self.effective_prompt().map(|p| p.id)) {
+                                if old != (self.ai_bound_expression, self.page_motion_profile().ai_faces, self.effective_prompt().map(|p| p.id), self.ai_saved_preview) {
                                     self.last_motion_scene = None;
                                     self.invalidate("AI page assignment");
                                     self.next_capture = Instant::now();
@@ -1118,6 +1229,7 @@ impl Reader {
                 if self.rerun_generation() == Some(generation) && self.ai_model().is_ok() {
                     self.ai_loop = None;
                     self.ai_rerun = Some(generation);
+                    self.ai_save_status = None;
                     self.ai_rerun_expression = self.ai_tuning.expression;
                 }
             }
@@ -1201,11 +1313,15 @@ impl Reader {
         let paused = self.batch.as_ref().is_some_and(|b| b.paused);
         let page_ai = self.ai_loop.as_ref().and_then(|r| r.job.as_ref()).is_some_and(|j| j.wants_gpu());
         let fresh_run = self.ai_loop.as_ref().filter(|r| r.generation == self.generation && r.fresh);
-        let guide = if self.ai_rerun == Some(self.generation) || fresh_run.is_some_and(|r| !r.finished) {
+        let guide = if let Some(status) = self.ai_save_status { tr(status) } else if self.ai_rerun == Some(self.generation) || fresh_run.is_some_and(|r| !r.finished) {
             tr("この画面を再生成中です。ページをめくると中止します。")
         } else if let Some(r) = fresh_run {
             if r.planned.is_some_and(|p| p != 0 && p == r.done) {
-                tr("この画面の再生成が完了しました。保存データは変更していません。")
+                tr(if r.preview_save.is_some() {
+                    "試しの再生成が完了しました。残すには「このページに保存」。"
+                } else {
+                    "再生成は完了しましたが、この結果は保存できません。"
+                })
             } else {
                 tr("この画面の再生成は一部または全部が完了しませんでした。")
             }
@@ -1239,6 +1355,8 @@ impl Reader {
         crate::ai_window::View {
             ai_ready: model.is_ok(),
             rerun_generation: self.rerun_generation(),
+            save_page_generation: (self.ai_save_task.is_none() && self.current_tuning_key(0).is_some()
+                && fresh_run.is_some_and(|r| r.finished && r.preview_save.is_some())).then_some(self.generation),
             mode,
             gentle: p.ai_gentle,
             fast: p.ai_fast,
@@ -1260,7 +1378,7 @@ impl Reader {
             } else if self.ai_binding_source.is_some() && self.effective_prompt().map(|p| p.id) != self.ai_prompt_draft {
                 "この画面に使うには再生成または割り当て"
             } else if self.ai_prompt_draft.is_some() {
-                "自由文を使用（表情の指示は無効）"
+                "自由文を使用（まばたき・口の動きの調整は無効）"
             } else {
                 "標準プロンプトを使用"
             })).to_owned(),
@@ -1534,6 +1652,7 @@ impl Reader {
                 match event {
                     crate::ai_loop::Event::Log(line) => crate::record(&self.log, &line.replacen("AIループ:", "AI作り置き:", 1)),
                     crate::ai_loop::Event::Finished => finished = true,
+                    crate::ai_loop::Event::Saveable(_) => {},
                     _ => {}
                 }
             }
@@ -2151,6 +2270,8 @@ impl Reader {
         }
         self.generation = self.generation.wrapping_add(1);
         self.ai_rerun = None;
+        self.ai_saved_preview = None;
+        self.ai_save_status = None;
         self.ai_binding_source = None;
         self.ai_bound_expression = 0;
         self.ai_bound_mode = 0;
@@ -3808,6 +3929,9 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         replay_cache: ReplayCache::default(),
         ai_rerun: None,
         ai_rerun_expression: 0,
+        ai_saved_preview: None,
+        ai_save_task: None,
+        ai_save_status: None,
         ai_tuning: crate::ai_window::Tuning::default(),
         ai_tuning_slot: 0,
         ai_tuning_saved,
@@ -3822,6 +3946,7 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         ai_prompt_draft: ai_prompt_active,
         ai_prompt_task: None,
         ai_prompt_status: None,
+        ai_prompt_import: None,
         prebuild_queue: Default::default(),
         prebuild: None,
         ahead_skipped: None,
@@ -3899,7 +4024,7 @@ mod scheduling_tests {
         let on = MotionProfile { ai_loop: true, ai_draft_only: false, ..Default::default() };
         let off = MotionProfile { ai_loop: false, ..on };
         let area = Area { x: 5, y: 2, w: 8, h: 8 };
-        let key = || ReplayKey { book: "sample".into(), exact: "page pixels".into(), area, profile: on, expression: 0, prompt: None };
+        let key = || ReplayKey { book: "sample".into(), exact: "page pixels".into(), area, profile: on, expression: 0, prompt: None, saved: None };
         let part = crate::ai_loop::Part {
             cue: 0, area, rect: (0, 0, 8, 8), frame_ms: 80,
             frames: vec![vec![33; 8 * 8 * 4]].into(), shown: std::time::Instant::now(),

@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<title>自由文プロンプトの準備 | ComiColorMate</title>
+<style>
+body{max-width:54rem;margin:2rem auto;padding:0 1.25rem;line-height:1.65;font-family:system-ui,sans-serif}
+pre{background:#8882;padding:1rem;overflow:auto}code{overflow-wrap:anywhere}h2{margin-top:2rem}
+</style>
+</head>
+<body>
+<h1>自由文プロンプトの準備（任意）</h1>
+<p><strong>通常の生成・調整・プリセットに追加ダウンロードはありません。</strong> 自由文を変換して使いたいときだけ、この手順で準備します。準備後の変換はCPUで行い、入力した文章や画像は外部に送信しません。</p>
+<h2>1. ローカルのPython環境を用意する</h2>
+<p>Windows用64ビットの<a href="https://www.python.org/downloads/windows/" rel="noreferrer">Python（3.11または3.12）</a>を用意します。以下はPowerShellの例です。ComiColorMate.exe のあるフォルダで実行してください。</p>
+<pre><code>$data = Join-Path $PWD 'ComiColorMate-data'
+$lab = Join-Path $data 'prompt-lab'
+New-Item -ItemType Directory -Force $lab
+py -3.11 -m venv "$lab\.venv"
+$python = Join-Path $lab '.venv\Scripts\python.exe'
+&amp; $python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+&amp; $python -m pip install transformers sentencepiece safetensors accelerate protobuf</code></pre>
+<p>Python 3.12を使う場合は <code>py -3.12</code> とします。仮想環境の有効化は不要です。</p>
+<h2>2. 公式のWanテキストエンコーダーを配置する</h2>
+<p>Wan-AIの <a href="https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B-Diffusers/tree/main/tokenizer" rel="noreferrer">tokenizer</a> と <a href="https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B-Diffusers/tree/main/text_encoder" rel="noreferrer">text_encoder</a> の中身を、それぞれ下の位置に保存します。テキストエンコーダーだけで約11.4 GBあり、config、インデックス、safetensorsの3分割ファイルがすべて必要です。Wanの動画モデル本体、VAE、その他のフォルダは不要です。</p>
+<pre><code>ComiColorMate-data/
+  prompt-lab/
+    .venv/Scripts/python.exe
+    encoder/
+      tokenizer/     （tokenizer_config.json など）
+      text_encoder/  （config.json、model.safetensors.index.json、3分割の重み）
+    projection.safetensors</code></pre>
+<h2>3. AniSoraの投影ファイルを用意する</h2>
+<p>対応する <code>projection.safetensors</code> が手元にあれば、そのまま <code>prompt-lab</code> に置きます。なければ次の2ファイルから一度だけ作成します。通常アプリで使う変換済みモデルパックは、投影ファイルの作成元にはなりません。</p>
+<ul>
+<li><a href="https://huggingface.co/IndexTeam/Index-anisora/tree/main/V3.1" rel="noreferrer">IndexTeam公式 AniSora V3.1</a> の <code>diffusion_pytorch_model.safetensors</code>（約65.6 GB。他のファイルは不要）。</li>
+<li><a href="https://huggingface.co/lightx2v/Wan2.1-I2V-14B-480P-StepDistill-CfgDistill-Lightx2v/tree/main/loras" rel="noreferrer">LightX2V公式LoRA</a> の <code>Wan21_I2V_14B_lightx2v_cfg_step_distill_lora_rank64.safetensors</code>。</li>
+</ul>
+<p>以下の2か所を保存した場所に置き換えて実行します。<code>--anisora-dir</code> にはファイル名ではなく、チェックポイントが入ったフォルダを指定します。</p>
+<pre><code>&amp; $python -I '.\tools\anisora-prompt-encode.py' --build-projection `
+  --anisora-dir 'D:\Models\AniSora-V3.1' `
+  --lora 'D:\Models\Wan21_I2V_14B_lightx2v_cfg_step_distill_lora_rank64.safetensors' `
+  --output "$lab\projection.safetensors"</code></pre>
+<p>投影ファイルは約180 MiBです。作成後、自由文の変換に元のAniSoraチェックポイントとLoRAは不要です。準備前の取得にはインターネットが必要ですが、アプリが自動で取得することはありません。</p>
+<h2>4. アプリで編集して適用する</h2>
+<p>AI生成設定の「自由文（上級者向け）」から「標準文を編集」を開き、UTF-8で保存して「変換して適用」を押します。空欄不可、最大4096文字・512トークンです。変換には十分な空きメモリが必要なので、重い生成やゲームと同時に行わないでください。失敗しても直前の適用内容は変わりません。共有プリセットに本文は含まれません。</p>
+</body>
+</html>

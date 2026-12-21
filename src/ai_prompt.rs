@@ -20,9 +20,66 @@ pub fn context(data: &Path, id: u64) -> Option<Context> {
         .then_some(Context { id, path })
 }
 
+
+const WAN_MODEL_URL: &str = "https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B-Diffusers";
+
+pub const ERR_SETUP_HELPER: &str = "自由文の変換ツールが見つかりません。準備ガイドを参照してください。";
+pub const ERR_SETUP_PYTHON: &str = "自由文の変換に使うPython環境がありません。準備ガイドを参照してください。";
+pub const ERR_SETUP_ENCODER: &str = "Wanのテキストエンコーダーがありません。準備ガイドを参照してください。";
+pub const ERR_SETUP_PROJECTION: &str = "AniSoraの投影ファイルがありません。準備ガイドを参照してください。";
+
+/// Open only the shipped guide (or the official model page if it is missing).
+/// No shell command line or user-supplied URL is involved.
+pub fn open_setup() -> Result<(), ()> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::null;
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(hwnd: isize, operation: *const u16, file: *const u16,
+            parameters: *const u16, directory: *const u16, show: i32) -> isize;
+    }
+    fn open(target: &OsStr) -> Result<(), ()> {
+        let action = [b'o' as u16, b'p' as u16, b'e' as u16, b'n' as u16, 0];
+        let target: Vec<u16> = target.encode_wide().chain(Some(0)).collect();
+        let result = unsafe { ShellExecuteW(0, action.as_ptr(), target.as_ptr(), null(), null(), 1) };
+        if result > 32 { Ok(()) } else { Err(()) }
+    }
+    let guide = std::env::current_exe().ok().and_then(|p| {
+        p.parent().map(|p| p.join("docs").join("prompt-setup.html"))
+    });
+    if let Some(path) = guide.filter(|p| p.is_file()) {
+        return open(path.as_os_str());
+    }
+    open(OsStr::new(WAN_MODEL_URL))
+}
 fn edit_path(dir: &Path) -> PathBuf { dir.join("default-prompt.txt") }
 
-pub fn edit(data: &Path) -> Result<(), ()> {
+pub fn stage_import(data: &Path, text: &str) -> Result<PathBuf, ()> {
+    let dir = lab(data);
+    std::fs::create_dir_all(&dir).map_err(|_| ())?;
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| ())?.as_nanos();
+    let path = dir.join(format!("shared-{}-{stamp}.txt", std::process::id()));
+    std::fs::OpenOptions::new().write(true).create_new(true).open(&path)
+        .and_then(|mut f| f.write_all(text.as_bytes())).map_err(|_| ())?;
+    Ok(path)
+}
+
+pub fn editor_text(data: &Path, imported: Option<&Path>) -> Result<String, ()> {
+    let fallback = edit_path(&lab(data));
+    let mut bytes = Vec::new();
+    std::fs::File::open(imported.unwrap_or(&fallback)).map_err(|_| ())?
+        .take((TEXT_LIMIT + 1) as u64).read_to_end(&mut bytes).map_err(|_| ())?;
+    if bytes.len() > TEXT_LIMIT { return Err(()); }
+    let text = std::str::from_utf8(&bytes).map_err(|_| ())?.trim_start_matches('\u{feff}');
+    if text.trim().is_empty() || text.chars().count() > 4096 || text.contains('\0') { return Err(()); }
+    Ok(text.to_owned())
+}
+
+pub fn edit(data: &Path, imported: Option<&Path>) -> Result<(), ()> {
+    if let Some(path) = imported {
+        return Command::new("notepad.exe").arg(path).spawn().map(|_| ()).map_err(|_| ());
+    }
     let dir = lab(data);
     std::fs::create_dir_all(&dir).map_err(|_| ())?;
     let path = edit_path(&dir);
@@ -38,25 +95,29 @@ pub fn edit(data: &Path) -> Result<(), ()> {
 }
 
 /// Error codes are translated by the caller; no user text or paths in logs.
-pub fn start(data: &Path) -> Result<mpsc::Receiver<Result<u64, ()>>, &'static str> {
+pub fn start(data: &Path, imported: Option<&Path>) -> Result<mpsc::Receiver<Result<u64, ()>>, &'static str> {
     let dir = lab(data);
     let python = dir.join(".venv").join("Scripts").join("python.exe");
     let encoder = dir.join("encoder");
     let projection = dir.join("projection.safetensors");
     let script = std::env::current_exe().ok().and_then(|p| p.parent()
         .map(|p| p.join("tools").join("anisora-prompt-encode.py")));
-    let script = script.filter(|p| p.is_file()).ok_or("自由文の準備が必要です。調整ガイドを参照してください。")?;
-    if !python.is_file() || !encoder.is_dir() || !projection.is_file() {
-        return Err("自由文の準備が必要です。調整ガイドを参照してください。");
+    let script = script.filter(|p| p.is_file()).ok_or(ERR_SETUP_HELPER)?;
+    if !python.is_file() { return Err(ERR_SETUP_PYTHON); }
+    let tokenizer = encoder.join("tokenizer");
+    let text_encoder = encoder.join("text_encoder");
+    let encoder_files = [
+        "config.json", "model.safetensors.index.json", "model-00001-of-00003.safetensors",
+        "model-00002-of-00003.safetensors", "model-00003-of-00003.safetensors",
+    ];
+    if !tokenizer.join("tokenizer_config.json").is_file()
+        || !tokenizer.join("tokenizer.json").is_file()
+        || !encoder_files.iter().all(|name| text_encoder.join(name).is_file()) {
+        return Err(ERR_SETUP_ENCODER);
     }
+    if !projection.is_file() { return Err(ERR_SETUP_PROJECTION); }
     let bad = "プロンプトをUTF-8で保存してください（空欄不可）。";
-    let mut content = Vec::new();
-    std::fs::File::open(edit_path(&dir)).map_err(|_| bad)?.take((TEXT_LIMIT + 1) as u64)
-        .read_to_end(&mut content).map_err(|_| bad)?;
-    let text = std::str::from_utf8(&content).map_err(|_| bad)?.trim_start_matches('\u{feff}').trim();
-    if content.len() > TEXT_LIMIT || text.is_empty() || text.chars().count() > 4096 {
-        return Err(bad);
-    }
+    let text = editor_text(data, imported).map_err(|_| bad)?;
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| bad)?.as_nanos();
     let input = dir.join(format!("prompt-{}-{stamp}.txt", std::process::id()));
     let work = dir.join(format!("prompt-{}-{stamp}.f16", std::process::id()));

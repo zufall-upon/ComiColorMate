@@ -58,7 +58,7 @@ if ($NeeViewSetupOnly) {
             }
         }
     }
-    foreach ($relative in @('README.md', 'docs/details-ja.md', 'docs/animation-tuning.md', 'neeview-scripts/README.txt', 'Install-Motion.cmd', 'tools/install-motion.ps1', 'tools/motion-release.json', 'tools/install-sana.ps1', 'tools/sana-directml.json', 'tools/sana-NOTICE.txt', 'third-party/Rust-NOTICES.txt',
+    foreach ($relative in @('README.md', 'docs/details-ja.md', 'docs/animation-tuning.md', 'docs/prompt-setup.html', 'neeview-scripts/README.txt', 'Install-Motion.cmd', 'tools/install-motion.ps1', 'tools/motion-release.json', 'tools/install-sana.ps1', 'tools/sana-directml.json', 'tools/sana-NOTICE.txt', 'third-party/Rust-NOTICES.txt',
                           'tools/install-anisora.ps1', 'tools/anisora-release.json', 'tools/anisora-prompt-encode.py', 'third-party/AniSora-NOTICE.txt')) {
         $files[$relative] = Join-Path $root $relative
     }

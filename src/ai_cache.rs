@@ -61,9 +61,15 @@ impl Cache {
         Ok(Self { dir, index })
     }
 
+    fn selected_variant(variant: &str) -> bool {
+        variant.rsplit_once("-page-").is_some_and(|(base, id)|
+            base.starts_with("ai-loop-") && id.len() == 16 && id.bytes().all(|c| c.is_ascii_hexdigit()))
+    }
+
     fn file(&self, key: &str, variant: &str) -> PathBuf {
         let name: String = key.rsplit('/').next().unwrap_or(key).chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
-        self.dir.join(variant).join(format!("{name}.avi"))
+        let ext = if Self::selected_variant(variant) { "rgb" } else { "avi" };
+        self.dir.join(variant).join(format!("{name}.{ext}"))
     }
 
     /// The part saved under `key` as the tool's raw frames (CCMAL001), marked as used now;
@@ -96,6 +102,10 @@ impl Cache {
     fn read_file(&self, key: &str, variant: &str) -> Option<Vec<u8>> {
         let p = self.file(key, variant);
         let bytes = std::fs::read(&p).ok()?;
+        if Self::selected_variant(variant) {
+            crate::ai_loop::decode(&bytes)?;
+            return Some(bytes);
+        }
         let (w, h, frame_ms, frames) = read_avi(&bytes)?;
         if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&p) {
             let _ = f.set_modified(std::time::SystemTime::now());
@@ -105,6 +115,28 @@ impl Cache {
 
     /// Saves a part (raw frames from the tool) with its look for near matches.
     pub fn put(&self, key: &str, variant: &str, raw: &[u8], look: &[u8]) -> Result<(), String> {
+        if Self::selected_variant(variant) { self.put_selected(key, variant, raw, look) }
+        else { self.put_inner(key, variant, raw, look) }
+    }
+
+    // Do not evict an older result to make room for a replacement which
+    // may not finish. Namespaced files only become visible after commit.
+    pub fn put_selected(&self, key: &str, variant: &str, raw: &[u8], look: &[u8]) -> Result<(), String> {
+        if !Self::selected_variant(variant) || crate::ai_loop::raw_layout(raw).is_none() {
+            return Err("invalid selected animation".into());
+        }
+        if free_bytes(&self.dir).is_some_and(|free| free < FREE_MIN + raw.len() as u64) {
+            return Err("ディスクの空きを確保してください".into());
+        }
+        let p = self.file(key, variant);
+        std::fs::create_dir_all(p.parent().unwrap()).map_err(|e| e.to_string())?;
+        let tmp = p.with_extension("tmp");
+        std::fs::write(&tmp, raw).and_then(|()| std::fs::rename(&tmp, &p)).map_err(|e| e.to_string())?;
+        self.index.put_motion(key, variant, b"raw")?;
+        self.index.put_sign(crate::ai_loop::AI_BOOK, key, look)
+    }
+
+    fn put_inner(&self, key: &str, variant: &str, raw: &[u8], look: &[u8]) -> Result<(), String> {
         let (w, h, frame_ms, frames) = crate::ai_loop::decode(raw).ok_or("AI part unreadable")?;
         let avi = write_avi(w, h, frame_ms, &frames)?;
         let need = FREE_MIN + avi.len() as u64;
@@ -124,6 +156,26 @@ impl Cache {
         self.index.put_sign(crate::ai_loop::AI_BOOK, key, look)?;
         self.trim(avi.len() as u64);
         Ok(())
+    }
+
+    /// After an explicit replacement, retire only the old selection's
+    /// regular raw parts. Never walk links or remove neighboring caches.
+    pub fn retire_selected(&self, id: u64) {
+        let suffix = format!("-page-{id:016x}");
+        for entry in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            if !name.to_str().is_some_and(|v| Self::selected_variant(v) && v.ends_with(&suffix))
+                || !entry.file_type().is_ok_and(|t| t.is_dir()) { continue; }
+            let dir = entry.path();
+            for part in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let p = part.path();
+                if p.extension().is_some_and(|e| e == "rgb" || e == "tmp")
+                    && part.file_type().is_ok_and(|t| t.is_file()) {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+            let _ = std::fs::remove_dir(dir);
+        }
     }
 
     /// Parts filed under a page file: (rect in the page's pixels, part key).

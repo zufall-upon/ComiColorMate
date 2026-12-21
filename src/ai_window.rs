@@ -73,6 +73,10 @@ unsafe extern "system" {
     fn IsWindowVisible(hwnd: Handle) -> Bool;
     fn GetWindowRect(hwnd: Handle, rect: *mut Rect) -> Bool;
     fn GetParent(hwnd: Handle) -> Handle;
+    fn CreatePopupMenu() -> Handle;
+    fn AppendMenuW(menu: Handle, flags: u32, id: usize, text: *const u16) -> Bool;
+    fn TrackPopupMenu(menu: Handle, flags: u32, x: i32, y: i32, reserved: i32, hwnd: Handle, rect: *const Rect) -> Bool;
+    fn DestroyMenu(menu: Handle) -> Bool;
 }
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -137,6 +141,7 @@ pub struct View {
     pub ai_ready: bool,
     /// Generation of the ready screen on which this one-shot action is allowed.
     pub rerun_generation: Option<u64>,
+    pub save_page_generation: Option<u64>,
     /// 0 off, 1 whole figures, 2 faces only.
     pub mode: usize,
     /// GPU 50 % instead of 75 %.
@@ -180,6 +185,7 @@ pub enum Change {
     ResetTuning,
     ImportTuning,
     ExportTuning,
+    ExportPromptTuning,
     BindingScope(usize),
     BindingMode(usize),
     SaveBinding(u64),
@@ -187,11 +193,13 @@ pub enum Change {
     EditPrompt,
     ApplyPrompt,
     ResetPrompt,
+    OpenPromptSetup,
     WhileReading(bool),
     Folder(String),
     Depth(usize),
     Start,
     Rerun(u64),
+    SavePagePreview(u64),
     PauseResume,
     Stop,
     /// The window was moved or closed here (screen pixels, top left).
@@ -207,7 +215,7 @@ static PICKING: AtomicBool = AtomicBool::new(false);
 
 const CLASS: &str = "ComiColorMate.AiWindow";
 const CLIENT_W: i32 = 340;
-const CLIENT_H: i32 = 615;
+const CLIENT_H: i32 = 595;
 const ID_MODE: usize = 10;
 const ID_GENTLE: usize = 11;
 const ID_WHILE: usize = 12;
@@ -237,10 +245,9 @@ const ID_BIND_SAVE: usize = 41;
 const ID_BIND_CLEAR: usize = 42;
 const ID_BIND_LABEL: usize = 43;
 const ID_BIND_MODE: usize = 44;
-const ID_PROMPT_EDIT: usize = 45;
-const ID_PROMPT_APPLY: usize = 46;
-const ID_PROMPT_RESET: usize = 47;
+const ID_PROMPT_ADVANCED: usize = 45;
 const ID_PROMPT_STATUS: usize = 48;
+const ID_SAVE_PAGE: usize = 49;
 const ID_LABEL: usize = 90;
 
 #[derive(Default)]
@@ -403,11 +410,11 @@ fn build(hwnd: Handle) {
     check(hwnd, tr("GPU控えめ（50%）"), x0, 38, 150, ID_GENTLE);
     check(hwnd, tr("読書中も作る"), 176, 38, 150, ID_WHILE);
     check(hwnd, tr("2倍速で再生（アクション向け）"), x0, 62, full, ID_FAST);
-    label(hwnd, tr("生成の強さ"), x0, 90, 120);
-    trackbar(hwnd, 134, 87, 145, ID_BLEND);
+    label(hwnd, tr("AIアニメの重ね具合"), x0, 90, 138);
+    trackbar(hwnd, 153, 87, 126, ID_BLEND);
     create(hwnd, "STATIC", "", 0, 0, 284, 90, 44, 20, ID_BLEND_PC);
-    label(hwnd, tr("表情の指示"), x0, 116, 120);
-    trackbar(hwnd, 134, 113, 145, ID_EXPRESSION);
+    label(hwnd, tr("まばたき・口の動き"), x0, 116, 138);
+    trackbar(hwnd, 153, 113, 126, ID_EXPRESSION);
     create(hwnd, "STATIC", "", 0, 0, 284, 116, 44, 20, ID_EXPRESSION_PC);
     combo(hwnd, x0, 142, 104, ID_TUNING_SLOT, &[tr("自分の設定 1"), tr("自分の設定 2"), tr("自分の設定 3")]);
     button(hwnd, tr("保存"), 124, 140, 58, ID_TUNING_SAVE);
@@ -420,28 +427,26 @@ fn build(hwnd: Handle) {
     button(hwnd, tr("解除"), 224, 209, 104, ID_BIND_CLEAR);
     combo(hwnd, x0, 241, 130, ID_BIND_MODE, &[tr("既定の範囲"), tr("顔のみ"), tr("顔と体")]);
     create(hwnd, "STATIC", "", 0, 0, 149, 242, full - 137, 20, ID_BIND_LABEL);
-    button(hwnd, tr("この画面だけ再生成"), x0, 265, 152, ID_RERUN);
-    label(hwnd, tr("保存データは変更しません"), 174, 268, full - 162);
-    button(hwnd, tr("標準文を編集"), x0, 296, 101, ID_PROMPT_EDIT);
-    button(hwnd, tr("変換して適用"), 121, 296, 104, ID_PROMPT_APPLY);
-    button(hwnd, tr("標準文に戻す"), 231, 296, 97, ID_PROMPT_RESET);
-    create(hwnd, "STATIC", "", 0, 0, x0, 326, full, 28, ID_PROMPT_STATUS);
-    label(hwnd, tr("作り置き（フォルダの本を先に作っておく）"), x0, 364, full);
+    button(hwnd, tr("試しに再生成"), x0, 265, 152, ID_RERUN);
+    button(hwnd, tr("このページに保存"), 171, 265, 157, ID_SAVE_PAGE);
+    button(hwnd, tr("自由文（上級者向け）"), x0, 296, 152, ID_PROMPT_ADVANCED);
+    create(hwnd, "STATIC", "", 0, 0, 172, 297, full - 160, 30, ID_PROMPT_STATUS);
+    label(hwnd, tr("作り置き（フォルダの本を先に作っておく）"), x0, 338, full);
     // ES_AUTOHSCROLL | ES_READONLY, WS_EX_CLIENTEDGE
-    create(hwnd, "EDIT", "", 0x80 | 0x800, 0x200, x0, 388, full - 72, 22, ID_FOLDER);
-    button(hwnd, tr("選ぶ…"), CLIENT_W - x0 - 66, 386, 66, ID_PICK);
-    label(hwnd, tr("サブフォルダ"), x0, 418, 74);
-    combo(hwnd, x0 + 76, 418, 84, ID_DEPTH, &[tr("なし"), tr("1階層"), tr("すべて")]);
+    create(hwnd, "EDIT", "", 0x80 | 0x800, 0x200, x0, 362, full - 72, 22, ID_FOLDER);
+    button(hwnd, tr("選ぶ…"), CLIENT_W - x0 - 66, 360, 66, ID_PICK);
+    label(hwnd, tr("サブフォルダ"), x0, 392, 74);
+    combo(hwnd, x0 + 76, 392, 84, ID_DEPTH, &[tr("なし"), tr("1階層"), tr("すべて")]);
     let bw = (full - 16) / 3;
-    button(hwnd, tr("開始"), x0, 452, bw, ID_START);
-    button(hwnd, tr("一時停止"), x0 + bw + 8, 452, bw, ID_PAUSE);
-    button(hwnd, tr("停止"), x0 + 2 * (bw + 8), 452, bw, ID_STOP);
-    let bar = create(hwnd, "msctls_progress32", "", 0, 0, x0, 488, full, 10, ID_BAR);
+    button(hwnd, tr("開始"), x0, 426, bw, ID_START);
+    button(hwnd, tr("一時停止"), x0 + bw + 8, 426, bw, ID_PAUSE);
+    button(hwnd, tr("停止"), x0 + 2 * (bw + 8), 426, bw, ID_STOP);
+    let bar = create(hwnd, "msctls_progress32", "", 0, 0, x0, 462, full, 10, ID_BAR);
     unsafe {
         SendMessageW(bar, 0x0406, 0, 1000); // PBM_SETRANGE32
     }
-    create(hwnd, "STATIC", "", 0, 0, x0, 504, full, 36, ID_STATUS);
-    create(hwnd, "STATIC", "", 0, 0, x0, 542, full, 50, ID_GUIDE);
+    create(hwnd, "STATIC", "", 0, 0, x0, 478, full, 36, ID_STATUS);
+    create(hwnd, "STATIC", "", 0, 0, x0, 516, full, 50, ID_GUIDE);
 }
 
 fn trackbar(parent: Handle, x: i32, y: i32, w: i32, id: usize) {
@@ -535,7 +540,7 @@ pub fn refresh(view: &View) {
         set_text(ID_BIND_LABEL, &view.binding_label);
     }
     if first || old.as_ref().is_some_and(|o| o.prompt_label != view.prompt_label) {
-        set_text(ID_PROMPT_STATUS, &view.prompt_label);
+        set_text(ID_PROMPT_STATUS, if view.prompt_label == tr("標準プロンプトを使用") { "" } else { &view.prompt_label });
     }
     if changed(&|v| v.fast) {
         set_check(ID_FAST, view.fast);
@@ -571,6 +576,7 @@ pub fn refresh(view: &View) {
     enable(ID_GENTLE, on);
     enable(ID_FAST, on);
     enable(ID_RERUN, on && view.rerun_generation.is_some());
+    enable(ID_SAVE_PAGE, on && view.save_page_generation.is_some());
     for id in [ID_BLEND, ID_EXPRESSION, ID_TUNING_SLOT, ID_TUNING_SAVE, ID_TUNING_RESET] {
         enable(id, on);
     }
@@ -578,9 +584,6 @@ pub fn refresh(view: &View) {
     for id in [ID_TUNING_IMPORT, ID_TUNING_EXPORT, ID_BIND_SCOPE, ID_BIND_MODE] {
         enable(id, on);
     }
-    enable(ID_PROMPT_EDIT, on && !view.prompt_busy);
-    enable(ID_PROMPT_APPLY, on && !view.prompt_busy);
-    enable(ID_PROMPT_RESET, on && !view.prompt_busy);
     enable(ID_BIND_SAVE, on && view.binding_generation.is_some() && !view.prompt_busy);
     enable(ID_BIND_CLEAR, on && view.binding_generation.is_some());
     enable(ID_WHILE, on);
@@ -608,9 +611,40 @@ fn rerun_button_uses_only_the_generation_displayed_when_clicked() {
     UI.with(|ui| ui.borrow_mut().view = None);
 }
 
+fn prompt_menu() {
+    // No RefCell borrow may survive the native nested menu event loop.
+    let Some(view) = UI.with(|ui| ui.borrow().view.clone()) else { return; };
+    let owner = hwnd();
+    let button = ctl(ID_PROMPT_ADVANCED);
+    let mut rect = Rect::default();
+    if owner == 0 || button == 0 || unsafe { GetWindowRect(button, &mut rect) } == 0 { return; }
+    let can_edit = view.ai_ready && view.mode != 0 && !view.prompt_busy;
+    let options = [
+        ("自由文の準備ガイド", Change::OpenPromptSetup, true),
+        ("標準文を編集", Change::EditPrompt, can_edit),
+        ("変換して適用", Change::ApplyPrompt, can_edit),
+        ("標準文に戻す", Change::ResetPrompt, can_edit),
+        ("自由文付きで書き出す", Change::ExportPromptTuning, can_edit),
+    ];
+    let menu = unsafe { CreatePopupMenu() };
+    if menu == 0 { return; }
+    for (index, (label, _, enabled)) in options.iter().enumerate() {
+        unsafe { AppendMenuW(menu, if *enabled { 0 } else { 0x0001 }, index + 1, wide(tr(label)).as_ptr()); }
+    }
+    let chosen = unsafe {
+        let result = TrackPopupMenu(menu, 0x0100 | 0x0080, rect.left, rect.bottom, 0, owner, std::ptr::null());
+        DestroyMenu(menu);
+        result
+    };
+    if let Some((_, change, true)) = (chosen > 0).then(|| options.get(chosen as usize - 1)).flatten() {
+        push(change.clone());
+    }
+}
+
 fn command(id: usize, code: u32) {
     let (selected, clicked) = (code == 1, code == 0); // CBN_SELCHANGE, BN_CLICKED
     match id {
+        ID_PROMPT_ADVANCED if clicked => prompt_menu(),
         ID_MODE if selected => push(Change::Mode(combo_selection(ID_MODE).unwrap_or(0).min(2))),
         ID_GENTLE if clicked => push(Change::Gentle(get_check(ID_GENTLE))),
         ID_WHILE if clicked => push(Change::WhileReading(get_check(ID_WHILE))),
@@ -623,11 +657,13 @@ fn command(id: usize, code: u32) {
         ID_TUNING_RESET if clicked => push(Change::ResetTuning),
         ID_TUNING_IMPORT if clicked => push(Change::ImportTuning),
         ID_TUNING_EXPORT if clicked => push(Change::ExportTuning),
+        ID_SAVE_PAGE if clicked => {
+            if let Some(g) = UI.with(|ui| ui.borrow().view.as_ref().and_then(|v| v.save_page_generation)) {
+                push(Change::SavePagePreview(g));
+            }
+        }
         ID_BIND_SCOPE if selected => push(Change::BindingScope(combo_selection(ID_BIND_SCOPE).unwrap_or(0).min(1))),
         ID_BIND_MODE if selected => push(Change::BindingMode(combo_selection(ID_BIND_MODE).unwrap_or(0).min(2))),
-        ID_PROMPT_EDIT if clicked => push(Change::EditPrompt),
-        ID_PROMPT_APPLY if clicked => push(Change::ApplyPrompt),
-        ID_PROMPT_RESET if clicked => push(Change::ResetPrompt),
         ID_BIND_SAVE | ID_BIND_CLEAR if clicked => {
             if let Some(g) = UI.with(|ui| ui.borrow().view.as_ref().and_then(|v| v.binding_generation)) {
                 push(if id == ID_BIND_SAVE { Change::SaveBinding(g) } else { Change::ClearBinding(g) });
