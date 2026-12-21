@@ -2122,13 +2122,13 @@ impl Reader {
         // Hidden the moment every stage is done or off.
         if on_page && stages.iter().any(|s| matches!(s, Stage::Active | Stage::Waiting)) {
             let reached = stages.iter().rposition(|s| matches!(s, Stage::Active | Stage::Done)).map_or(0, |i| i + 1);
-            rows.push(Row { color: AI, fraction: Some(0.), number: reached as u32, stages: Some(stages), parts: None });
+            rows.push(Row { color: AI, fraction: Some(0.), number: reached as u32, stages: Some(stages), parts: None, generation: false });
         }
         if let Some(f) = color {
-            rows.push(Row { color: COLOR, fraction: Some(f), number: (f * 100.) as u32, stages: None, parts: None });
+            rows.push(Row { color: COLOR, fraction: Some(f), number: (f * 100.) as u32, stages: None, parts: None, generation: false });
         }
         if let Some(f) = motion {
-            rows.push(Row { color: MOTION, fraction: Some(f), number: (f * 100.) as u32, stages: None, parts: None });
+            rows.push(Row { color: MOTION, fraction: Some(f), number: (f * 100.) as u32, stages: None, parts: None, generation: false });
         }
         rows.extend(ai_row);
         let left = self.prefetch_queue.len() + usize::from(ahead);
@@ -2136,24 +2136,24 @@ impl Reader {
             && left > 0 && self.prefetch_total > 0
         {
             let total = self.prefetch_total.max(left);
-            rows.push(Row { color: AHEAD, fraction: Some((total - left) as f32 / total as f32), number: left as u32, stages: None, parts: None });
+            rows.push(Row { color: AHEAD, fraction: Some((total - left) as f32 / total as f32), number: left as u32, stages: None, parts: None, generation: false });
         }
         // Motion read ahead: busy with the screens left; "x" a few seconds after one was refused.
         const SKIP_SHOWN: Duration = Duration::from_secs(3);
         let recent = |t: Option<Instant>| t.is_some_and(|t| now.duration_since(t) < SKIP_SHOWN);
         if reading_ahead && !self.paused {
-            rows.push(Row { color: MOTION, fraction: None, number: (self.motion_queue.len() + 1) as u32, stages: None, parts: None });
+            rows.push(Row { color: MOTION, fraction: None, number: (self.motion_queue.len() + 1) as u32, stages: None, parts: None, generation: false });
         } else if recent(self.ahead_skipped) && self.motion_queue.is_empty() {
-            rows.push(Row { color: MOTION, fraction: Some(0.), number: crate::meter::SKIPPED, stages: None, parts: None });
+            rows.push(Row { color: MOTION, fraction: Some(0.), number: crate::meter::SKIPPED, stages: None, parts: None, generation: false });
         }
-        // The same worker reports progress for the current page and for prebuilds.
-        let waiting = self.prebuild_queue.len() as u32;
+        // A prebuild queue is not progress on the current view. Only
+        // show a prebuild's percentage while its worker reports work.
         if let Some(run) = &self.prebuild {
-            rows.push(Row::generation(run.job.progress()));
-        } else if waiting > 0 {
-            rows.push(Row { color: AI, fraction: Some(0.), number: waiting, stages: None, parts: None });
-        } else if recent(self.prebuild_skipped) {
-            rows.push(Row { color: AI, fraction: Some(0.), number: crate::meter::SKIPPED, stages: None, parts: None });
+            if let Some(progress) = run.job.progress().filter(|p| *p >= 0.01) {
+                rows.push(Row::generation(Some(progress)));
+            }
+        } else if self.prebuild_queue.is_empty() && recent(self.prebuild_skipped) {
+            rows.push(Row { color: AI, fraction: Some(0.), number: crate::meter::SKIPPED, stages: None, parts: None, generation: false });
         }
         // Nothing of ours but the colors may show in a GIF being recorded.
         let recording = self.gif.as_ref().is_some_and(|j| j.capturing);

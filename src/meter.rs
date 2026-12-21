@@ -13,6 +13,7 @@ pub struct Row {
     pub number: u32,
     pub stages: Option<[Stage; 3]>,
     pub parts: Option<usize>,
+    pub generation: bool,
 }
 
 /// One step of coloring -> motion -> AI loop, for the stage strip.
@@ -35,7 +36,7 @@ const BUSY: u32 = u32::MAX - 1;
 
 impl Row {
     pub fn generation(fraction: Option<f32>) -> Self {
-        Self { color: AI, fraction, number: fraction.map_or(BUSY, |f| (f * 100.) as u32), stages: None, parts: None }
+        Self { color: AI, fraction, number: BUSY, stages: None, parts: None, generation: true }
     }
     /// Show the total planned parts after the worker percentage.
     pub fn with_total_parts(mut self, total: Option<usize>) -> Self {
@@ -43,11 +44,11 @@ impl Row {
         self
     }
 
-    fn is_generation(&self) -> bool { self.color == AI && self.stages.is_none() }
+    fn is_generation(&self) -> bool { self.generation }
 
     fn label(&self) -> String {
         if self.is_generation() {
-            let pct = self.fraction.filter(|f| f.is_finite()).map(|f| (f.clamp(0., 1.) * 100.).floor().min(99.) as u32);
+            let pct = self.fraction.filter(|f| f.is_finite() && *f >= 0.01).map(|f| (f.clamp(0., 1.) * 100.).floor().min(99.) as u32);
             return match (pct, self.parts) {
                 (Some(pct), Some(total)) => format!("{pct}%/{total}"),
                 (Some(pct), None) => format!("{pct}%"),
@@ -430,7 +431,7 @@ mod tests {
 
     #[test]
     fn draws_gauges_and_digits() {
-        let rows = [Row { color: COLOR, fraction: Some(0.5), number: 42, stages: None, parts: None }, Row { color: AHEAD, fraction: None, number: 7, stages: None, parts: None }];
+        let rows = [Row { color: COLOR, fraction: Some(0.5), number: 42, stages: None, parts: None, generation: false }, Row { color: AHEAD, fraction: None, number: 7, stages: None, parts: None, generation: false }];
         let (w, h, px) = draw(&rows, 2, 0.3);
         assert_eq!((w, h), size(&rows, 2));
         assert_eq!(px.len(), w * h * 4);
@@ -444,7 +445,7 @@ mod tests {
 
     #[test]
     fn a_skipped_job_shows_an_x_in_the_last_digit() {
-        let (w, _, px) = draw(&[Row { color: MOTION, fraction: Some(0.), number: SKIPPED, stages: None, parts: None }], 1, 0.);
+        let (w, _, px) = draw(&[Row { color: MOTION, fraction: Some(0.), number: SKIPPED, stages: None, parts: None, generation: false }], 1, 0.);
         let lit = |x: usize, y: usize| px[(y * w + x) * 4 + 3] > 200;
         let (x0, y0) = (PAD + GAUGE_W + PAD + (DIGITS - 1) * (DIGIT_W + 1), PAD + (ROW_H - DIGIT_H) / 2);
         // Corners and the middle lit, the top middle dark.
@@ -454,7 +455,7 @@ mod tests {
 
     #[test]
     fn stage_strip_shows_done_active_and_off() {
-        let strip = Row { color: AI, fraction: None, number: 2, stages: Some([Stage::Done, Stage::Active, Stage::Off]), parts: None };
+        let strip = Row { color: AI, fraction: None, number: 2, stages: Some([Stage::Done, Stage::Active, Stage::Off]), parts: None, generation: false };
         let (w, _, px) = draw(&[strip], 2, 0.25);
         let at = |x: usize, y: usize| &px[(y * w + x) * 4..(y * w + x) * 4 + 4];
         let (bw, y) = ((GAUGE_W - 4) / 3, (PAD + 3) * 2);
@@ -500,4 +501,15 @@ fn worker_progress_is_visible_before_the_first_part_finishes() {
     assert_eq!(finishing.label(), "99%/4");
     assert_eq!(size(&[finishing], 2), (w, h));
     assert_eq!(size(&[Row::generation(None).with_total_parts(Some(4))], 2), (w, h));
+}
+
+#[cfg(test)]
+#[test]
+fn pending_or_skipped_ai_rows_are_not_generation_percentages() {
+    let waiting = Row { color: AI, fraction: Some(0.), number: 4, stages: None, parts: None, generation: false };
+    let skipped = Row { number: SKIPPED, ..waiting.clone() };
+    assert_eq!(waiting.label(), "4");
+    assert_eq!(skipped.label(), "x");
+    assert_eq!(columns(&[waiting, skipped]), DIGITS);
+    assert_eq!(Row::generation(Some(0.009)).with_total_parts(Some(4)).label(), "-/4");
 }
