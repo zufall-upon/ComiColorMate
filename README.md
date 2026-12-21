@@ -2,6 +2,8 @@
 
 [日本語](#日本語) | [English](#english) | [简体中文](#简体中文)
 
+[紹介・動作デモ / Overview & demo / 介绍与演示](https://zufall-upon.github.io/ComiColorMate/)
+
 ![オリジナル漫画『鉢植えの新入り』をNeeViewで開いたときのアニメーション / Animation of the original manga "The New Arrival in a Pot" in NeeView / 在 NeeView 中打开原创漫画《花盆里的新来客》时的动画](docs/animation-demo.gif)
 
 **ダウンロード / Download / 下载 · v0.5.0**
