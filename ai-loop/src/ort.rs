@@ -331,14 +331,21 @@ pub struct Hybrid {
     close: unsafe extern "C" fn(Handle),
 }
 impl Hybrid {
-    pub fn open(pack: &Path, l: usize) -> Result<Self, String> {
+    pub fn open(pack: &Path, l: usize, cache_weights: bool) -> Result<Self, String> {
         use std::os::windows::ffi::OsStrExt;
         let dir = std::env::current_exe().map_err(|e| e.to_string())?;
         let path = dir.parent().ok_or("worker directory")?.join("ccm-ffn.dll");
         let dll = load_dll(&path)?;
         let wide: Vec<u16> = pack.as_os_str().encode_wide().chain(Some(0)).collect();
         unsafe {
-            let op = GetProcAddress(dll, c"ccm_ffn_open".as_ptr());
+            let cached = GetProcAddress(dll, c"ccm_ffn_open_cached".as_ptr());
+            let clear = GetProcAddress(dll, c"ccm_ffn_clear_cache".as_ptr());
+            if !cache_weights && !clear.is_null() {
+                let clear: unsafe extern "C" fn() = mem::transmute(clear);
+                clear();
+            }
+            let op = if cache_weights && !cached.is_null() { cached }
+                else { GetProcAddress(dll, c"ccm_ffn_open".as_ptr()) };
             let run = GetProcAddress(dll, c"ccm_ffn_run".as_ptr());
             let end = GetProcAddress(dll, c"ccm_ffn_close".as_ptr());
             if op.is_null() || run.is_null() || end.is_null() { return Err("FFN bridge entry points missing".into()); }

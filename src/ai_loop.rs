@@ -1904,7 +1904,11 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
         // The tool stays up for the batch, holding the turn; it goes when the
         // app's own GPU work wants the GPU (the rest again from the checkpoints).
         // Dropped in order: the tool, the turn, then the GPU back to the app.
-        let mut server: Option<(Server, std::fs::File, crate::gpu::Lease)> = None;
+        let warm = (!fresh && model == Model::AniSora && faces && !fast17 && prompt.is_none())
+            .then(|| WarmKey { exe: exe.clone(), pack: pack.clone(), stop: stop_file.clone(),
+                util: util.to_bits(), expression });
+        let mut server: Option<WorkerTurn> = if todo.is_empty() { None }
+            else { take_warm_worker(warm.as_ref()) };
         while !todo.is_empty() {
             if stop.load(Ordering::Relaxed) {
                 return;
@@ -1922,7 +1926,7 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
                 }
                 let _ = std::fs::create_dir_all(&dir);
                 let _ = std::fs::remove_file(&stop_file);
-                match Server::spawn(&exe, model, &pack, &stop_file, faces, fast17, util, expression, prompt.as_ref()) {
+                match Server::spawn(&exe, model, &pack, &stop_file, faces, fast17, util, expression, prompt.as_ref(), warm.is_some()) {
                     Ok(s) => server = Some((s, turn, lease)),
                     Err(e) => {
                         say(format!("AIループ: ツールを起動できません {e}"));
@@ -1993,6 +1997,12 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
                     }
                     break;
                 }
+            }
+        }
+        if let (Some(key), Some(turn)) = (warm, server.take()) {
+            if todo.is_empty() && turn.0.weights_cached && !stop.load(Ordering::Relaxed)
+                && gpu.load(Ordering::Relaxed) {
+                park_warm_worker(key, turn, Duration::from_secs(6));
             }
         }
         drop(server);
@@ -2125,19 +2135,67 @@ fn worker_progress(line: &str) -> Option<f32> {
 /// The tool running resident (--serve) for a page's parts: one job line per
 /// part, "JOB ok" / "JOB error ..." back. Dropping it closes its input (it
 /// ends by itself), or kills it after 3 s.
+type WorkerTurn = (Server, std::fs::File, crate::gpu::Lease);
+#[derive(PartialEq)]
+struct WarmKey {
+    exe: PathBuf,
+    pack: PathBuf,
+    stop: PathBuf,
+    util: u32,
+    expression: u8,
+}
+struct WarmWorker {
+    key: WarmKey,
+    turn: WorkerTurn,
+    deadline: std::time::Instant,
+}
+static WARM_WORKER: std::sync::Mutex<Option<WarmWorker>> = std::sync::Mutex::new(None);
+
+fn take_warm_worker(key: Option<&WarmKey>) -> Option<WorkerTurn> {
+    let warm = WARM_WORKER.lock().ok()?.take()?;
+    (std::time::Instant::now() < warm.deadline && key == Some(&warm.key))
+        .then_some(warm.turn)
+}
+
+// Called before other ComiColorMate GPU work waits for the existing lease.
+// Drop the worker first, then the turn file, then the lease.
+pub(crate) fn clear_warm_worker() {
+    let warm = WARM_WORKER.lock().ok().and_then(|mut slot| slot.take());
+    drop(warm);
+}
+
+fn park_warm_worker(key: WarmKey, turn: WorkerTurn, ttl: Duration) {
+    let deadline = std::time::Instant::now() + ttl;
+    let old = WARM_WORKER.lock().unwrap().replace(WarmWorker { key, turn, deadline });
+    drop(old);
+    // Don't keep GPU allocations indefinitely while waiting for a page turn.
+    if std::thread::Builder::new().spawn(move || {
+        std::thread::sleep(ttl);
+        let expired = WARM_WORKER.lock().ok().and_then(|mut slot| {
+            if slot.as_ref().is_some_and(|entry| entry.deadline <= deadline) { slot.take() } else { None }
+        });
+        drop(expired);
+    }).is_err() {
+        clear_warm_worker();
+    }
+}
+
 struct Server {
+    weights_cached: bool,
     child: std::process::Child,
     stdin: Option<std::process::ChildStdin>,
     lines: mpsc::Receiver<String>,
 }
 
 impl Server {
-    fn spawn(exe: &Path, model: Model, pack: &Path, stop_file: &Path, faces: bool, fast17: bool, util: f32, expression: u8, prompt: Option<&crate::ai_prompt::Context>) -> Result<Self, String> {
+    fn spawn(exe: &Path, model: Model, pack: &Path, stop_file: &Path, faces: bool, fast17: bool, util: f32, expression: u8, prompt: Option<&crate::ai_prompt::Context>, warm: bool) -> Result<Self, String> {
         use std::io::BufRead;
         use std::os::windows::process::CommandExt;
         use std::process::Stdio;
         let mut command = std::process::Command::new(exe);
         if let Some(prompt) = prompt { command.arg("--ani-custom-text").arg(&prompt.path); }
+        if warm { command.env("CCM_FFN_REUSE", "1"); }
+        else { command.env_remove("CCM_FFN_REUSE"); }
         let mut child = command
             // AniSora at 75 % GPU duty (a PC reset at ~90 %, NOTES 2026-12-18);
             // it stops between GPU calls once the stop file is there.
@@ -2167,7 +2225,7 @@ impl Server {
                 }
             }
         });
-        Ok(Self { child, stdin, lines })
+        Ok(Self { child, stdin, lines, weights_cached: false })
     }
 }
 
@@ -2192,6 +2250,7 @@ impl Drop for Server {
 fn run_batch(server: &mut Server, dir: &Path, ckpt_dir: &Path, todo: &[(usize, Draft, String)], stop: &AtomicBool, gpu_free: &AtomicBool, stop_file: &Path, progress: &dyn Fn(f32), part: &mut dyn FnMut(usize, Result<Vec<u8>, String>) -> bool) -> Result<(), String> {
     use std::io::Write;
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    server.weights_cached = false;
     let mut batch = format!("BATCH\t{}\n", todo.len());
     let mut outs = Vec::new();
     for (n, d, key) in todo {
@@ -2236,6 +2295,7 @@ fn run_batch(server: &mut Server, dir: &Path, ckpt_dir: &Path, todo: &[(usize, D
             return Err(format!("{}秒たっても終わらないので中止", limit.as_secs()));
         }
         match server.lines.recv_timeout(Duration::from_millis(100)) {
+            Ok(line) if line == "FFN cached" => server.weights_cached = true,
             Ok(line) if line.starts_with("PROGRESS ") => {
                 if let Some(f) = worker_progress(&line) {
                     progress(f);
@@ -2250,6 +2310,7 @@ fn run_batch(server: &mut Server, dir: &Path, ckpt_dir: &Path, todo: &[(usize, D
                 } else {
                     Err(f.next().unwrap_or("").to_string())
                 };
+                if res.is_err() { server.weights_cached = false; }
                 if !part(j, res) {
                     return Err("中止".into());
                 }
@@ -2266,6 +2327,43 @@ fn run_batch(server: &mut Server, dir: &Path, ckpt_dir: &Path, todo: &[(usize, D
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warm_worker_reuses_matching_jobs_and_releases_gpu_on_expiry_or_demand() {
+        use std::os::windows::process::CommandExt;
+        let key = |expression| WarmKey { exe: "worker".into(), pack: "pack".into(),
+            stop: "stop".into(), util: 0.75f32.to_bits(), expression };
+        let start = || {
+            let child = std::process::Command::new("cmd.exe")
+                .args(["/d", "/c", "exit", "0"]).creation_flags(0x0800_0000).spawn().unwrap();
+            let (_tx, lines) = mpsc::channel();
+            let worker = Server { weights_cached: true, child, stdin: None, lines };
+            (worker, std::fs::File::open(std::env::current_exe().unwrap()).unwrap(), crate::gpu::lend())
+        };
+        let long = Duration::from_secs(1);
+        park_warm_worker(key(0), start(), long);
+        let got = take_warm_worker(Some(&key(0))).unwrap();
+        assert!(crate::gpu::lent());
+        drop(got);
+        assert!(!crate::gpu::lent());
+
+        park_warm_worker(key(0), start(), long);
+        assert!(take_warm_worker(Some(&key(1))).is_none());
+        assert!(!crate::gpu::lent());
+
+        park_warm_worker(key(0), start(), long);
+        crate::gpu::wait_returned();
+        assert!(!crate::gpu::lent());
+        assert!(take_warm_worker(Some(&key(0))).is_none());
+
+        park_warm_worker(key(0), start(), Duration::from_millis(25));
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while crate::gpu::lent() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!crate::gpu::lent());
+        assert!(take_warm_worker(Some(&key(0))).is_none());
+    }
 
     #[test]
     fn reader_selects_anisora_even_with_a_wan_pack_present() {

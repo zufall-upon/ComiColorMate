@@ -914,7 +914,10 @@ pub fn run_batch(a: &Args, jobs: &[Job], done: &mut dyn FnMut(usize, Result<(), 
                             if overlay.is_none() && model == Model::AniSora && gp.name.eq_ignore_ascii_case("AMD Radeon RX 6950 XT")
                                 && m.frames == 29 && m.calls_per_step == 40 && reuse.is_none() && duty.vram_limit >= 11.5
                                 && h.join("ffn-up.q4").is_file() && h.join("ffn-down.q4").is_file() {
-                                hybrid = Some(crate::ort::Hybrid::open(&h, l)?);
+                                let cache_weights = a.serve && tuned_face && duty.vram_limit >= 12.0
+                                    && a.stop_file.is_some() && l == 960
+                                    && std::env::var_os("CCM_FFN_REUSE").is_some();
+                                hybrid = Some(crate::ort::Hybrid::open(&h, l, cache_weights)?);
                                 put(&mut p.rec, "vulkan_ffn", "true".into());
                                 let (ded,shared)=gp.usage();
                                 if ded > duty.vram_limit || shared > crate::SHARED_LIMIT_GB {

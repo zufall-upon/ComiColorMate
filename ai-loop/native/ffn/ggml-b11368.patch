@@ -1,0 +1,189 @@
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 033c117..859d25d 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -1,4 +1,7 @@
+ #include "ggml-vulkan-common.h"
++#ifdef _WIN32
++#include <vulkan/vulkan_win32.h>
++#endif
+ 
+ namespace {
+ inline std::ostream & operator<<(std::ostream & os, vk::Buffer buffer) {
+@@ -4082,7 +4085,7 @@ vk_device ggml_vk_get_device(size_t idx) {
+                 coopmat2_decode_vector_support = true;
+ #if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
+             } else if (strcmp("VK_KHR_shader_integer_dot_product", properties.extensionName) == 0 &&
+-                       !getenv("GGML_VK_DISABLE_INTEGER_DOT_PRODUCT")) {
++                       false /* CCM RX 6950 XT: validated non-integer route */) {
+                 device->integer_dot_product = true;
+ #endif
+ #if defined(GGML_VULKAN_BFLOAT16_GLSLC_SUPPORT)
+@@ -4099,7 +4102,7 @@ vk_device ggml_vk_get_device(size_t idx) {
+                 shader_float8_extension = true;
+ #endif
+             } else if (strcmp("VK_VALVE_shader_mixed_float_dot_product", properties.extensionName) == 0 &&
+-                       !getenv("GGML_VK_DISABLE_DOT2")) {
++                       false /* CCM RX 6950 XT: validated non-integer route */) {
+                 dot2_f16_support = true;
+             } else if (strcmp("VK_KHR_pipeline_executable_properties", properties.extensionName) == 0) {
+                 pipeline_executable_properties_support = true;
+@@ -4304,6 +4307,11 @@ vk_device ggml_vk_get_device(size_t idx) {
+         std::vector<vk::DeviceQueueCreateInfo> device_queue_create_infos;
+         vk::DeviceCreateInfo device_create_info{};
+         std::vector<const char *> device_extensions;
++#ifdef _WIN32
++        if (std::any_of(ext_props.begin(), ext_props.end(), [](const auto & x) {
++                return std::strcmp(x.extensionName, VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME) == 0;
++            })) device_extensions.push_back(VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME);
++#endif
+         vk::PhysicalDeviceFeatures device_features = device->physical_device.getFeatures();
+ 
+         VkPhysicalDeviceFeatures2 device_features2;
+@@ -4981,7 +4989,7 @@ static void ggml_vk_print_gpu_info(size_t idx) {
+             coopmat2_decode_vector_support = true;
+ #if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
+         } else if (strcmp("VK_KHR_shader_integer_dot_product", properties.extensionName) == 0 &&
+-                    !getenv("GGML_VK_DISABLE_INTEGER_DOT_PRODUCT")) {
++                    false /* CCM RX 6950 XT: validated non-integer route */) {
+             integer_dot_product = true;
+ #endif
+ #if defined(GGML_VULKAN_BFLOAT16_GLSLC_SUPPORT)
+@@ -4998,7 +5006,7 @@ static void ggml_vk_print_gpu_info(size_t idx) {
+             shader_float8_extension = true;
+ #endif
+         } else if (strcmp("VK_VALVE_shader_mixed_float_dot_product", properties.extensionName) == 0 &&
+-                    !getenv("GGML_VK_DISABLE_DOT2")) {
++                    false /* CCM RX 6950 XT: validated non-integer route */) {
+             dot2_f16_support = true;
+         }
+     }
+@@ -16574,3 +16582,115 @@ void ggml_vk_debug_label::begin(vk_context & ctx, const std::string & name) {
+     ggml_vk_cmd_label_begin(subctx->s->buffer->buf, subctx->debug_labels.back().c_str());
+ }
+ 
++
++
++#ifdef _WIN32
++// Local experiment: import the exact device-local resource owned by DirectML.
++extern "C" __declspec(dllexport) ggml_backend_buffer_t ccm_vk_import_d3d12(
++        size_t index, HANDLE handle, size_t bytes, const uint8_t * luid) {
++    try {
++        if (!handle || !bytes || !luid) return nullptr;
++        auto buft = ggml_backend_vk_buffer_type(index);
++        auto * ctx = static_cast<ggml_backend_vk_buffer_type_context *>(buft->context);
++        auto dev = ctx->device;
++        std::lock_guard<std::recursive_mutex> lock(dev->mutex);
++        VkPhysicalDeviceIDProperties id{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
++        VkPhysicalDeviceProperties2 pp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
++        pp.pNext = &id;
++        vkGetPhysicalDeviceProperties2(dev->physical_device, &pp);
++        if (!id.deviceLUIDValid || std::memcmp(id.deviceLUID, luid, VK_LUID_SIZE) != 0) return nullptr;
++        VkDevice d = dev->device;
++        const auto prop = reinterpret_cast<PFN_vkGetMemoryWin32HandlePropertiesKHR>(vkGetDeviceProcAddr(d, "vkGetMemoryWin32HandlePropertiesKHR"));
++        if (!prop) return nullptr;
++        VkExternalMemoryBufferCreateInfo ext{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
++        ext.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT;
++        VkBufferCreateInfo b{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
++        b.pNext = &ext; b.size = bytes;
++        b.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
++        b.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
++        VkBuffer buf{};
++        if (vkCreateBuffer(d, &b, nullptr, &buf) != VK_SUCCESS) return nullptr;
++        VkMemoryRequirements req{};
++        vkGetBufferMemoryRequirements(d, buf, &req);
++        VkMemoryWin32HandlePropertiesKHR same{VK_STRUCTURE_TYPE_MEMORY_WIN32_HANDLE_PROPERTIES_KHR};
++        if (prop(d, VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT, handle, &same) != VK_SUCCESS) {
++            vkDestroyBuffer(d, buf, nullptr); return nullptr;
++        }
++        VkPhysicalDeviceMemoryProperties p{};
++        vkGetPhysicalDeviceMemoryProperties(dev->physical_device, &p);
++        uint32_t j = 0;
++        for (; j < p.memoryTypeCount; ++j) {
++            const auto f = p.memoryTypes[j].propertyFlags;
++            if ((req.memoryTypeBits & same.memoryTypeBits & (1u << j)) &&
++                (f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) && !(f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) break;
++        }
++        if (j == p.memoryTypeCount) { vkDestroyBuffer(d, buf, nullptr); return nullptr; }
++        VkMemoryDedicatedAllocateInfo dedic{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
++        dedic.buffer = buf;
++        VkImportMemoryWin32HandleInfoKHR imp{VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR};
++        imp.pNext = &dedic; imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT; imp.handle = handle;
++        VkMemoryAllocateInfo al{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
++        al.pNext = &imp; al.allocationSize = req.size; al.memoryTypeIndex = j;
++        VkDeviceMemory mem{};
++        if (vkAllocateMemory(d, &al, nullptr, &mem) != VK_SUCCESS) { vkDestroyBuffer(d, buf, nullptr); return nullptr; }
++        if (vkBindBufferMemory(d, buf, mem, 0) != VK_SUCCESS) {
++            vkDestroyBuffer(d, buf, nullptr); vkFreeMemory(d, mem, nullptr); return nullptr;
++        }
++        auto local = std::make_shared<vk_buffer_struct>();
++        local->device = dev; local->buffer = buf; local->device_memory = mem;
++        local->memory_property_flags = vk::MemoryPropertyFlags(p.memoryTypes[j].propertyFlags); local->ptr = nullptr; local->size = bytes;
++        auto * imported = new ggml_backend_vk_buffer_context(dev, std::move(local), ctx->name);
++        return ggml_backend_buffer_init(buft, ggml_backend_vk_buffer_interface, imported, bytes);
++    } catch (const std::exception & e) { fprintf(stderr, "Vulkan import: %s\n", e.what()); return nullptr; }
++}
++
++extern "C" __declspec(dllexport) int ccm_vk_share_barrier(ggml_backend_buffer_t in,
++        ggml_backend_buffer_t out, bool acquire) {
++    if (!in || !out || !ggml_backend_buffer_is_vk(in) || !ggml_backend_buffer_is_vk(out)) return -1;
++    auto * a = static_cast<ggml_backend_vk_buffer_context *>(in->context);
++    auto * b = static_cast<ggml_backend_vk_buffer_context *>(out->context);
++    if (a->dev_buffer->device != b->dev_buffer->device) return -2;
++    try {
++        auto device = a->dev_buffer->device;
++        std::lock_guard<std::recursive_mutex> lock(device->mutex);
++        auto * queue = device->compute_queue.get();
++        VkDevice d = device->device;
++        VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
++        pi.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT; pi.queueFamilyIndex = queue->queue_family_index;
++        VkCommandPool p{};
++        if (vkCreateCommandPool(d, &pi, nullptr, &p) != VK_SUCCESS) return -3;
++        VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
++        ai.commandPool = p; ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; ai.commandBufferCount = 1;
++        VkCommandBuffer cmd{};
++        if (vkAllocateCommandBuffers(d, &ai, &cmd) != VK_SUCCESS) { vkDestroyCommandPool(d, p, nullptr); return -4; }
++        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
++        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
++        if (vkBeginCommandBuffer(cmd, &bi) != VK_SUCCESS) { vkDestroyCommandPool(d, p, nullptr); return -5; }
++        VkBufferMemoryBarrier bars[2]{};
++        for (int i = 0; i < 2; ++i) {
++            auto & bar = bars[i];bar.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
++            VkAccessFlags flags = i ? VK_ACCESS_SHADER_WRITE_BIT : VK_ACCESS_SHADER_READ_BIT;
++            bar.srcAccessMask = acquire ? 0 : flags;bar.dstAccessMask = acquire ? flags : 0;
++            bar.srcQueueFamilyIndex = acquire ? VK_QUEUE_FAMILY_EXTERNAL : queue->queue_family_index;
++            bar.dstQueueFamilyIndex = acquire ? queue->queue_family_index : VK_QUEUE_FAMILY_EXTERNAL;
++            bar.buffer = i ? b->dev_buffer->buffer : a->dev_buffer->buffer;bar.size = VK_WHOLE_SIZE;
++        }
++        vkCmdPipelineBarrier(cmd, acquire ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++            acquire ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
++            0, 0, nullptr, 2, bars, 0, nullptr);
++        if (vkEndCommandBuffer(cmd) != VK_SUCCESS) { vkDestroyCommandPool(d, p, nullptr); return -6; }
++        VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
++        VkFence fence{};
++        if (vkCreateFence(d, &fi, nullptr, &fence) != VK_SUCCESS) { vkDestroyCommandPool(d, p, nullptr); return -7; }
++        // Use the backend's normal queue submission lock.
++        vk::CommandBuffer c = cmd;
++        vk::SubmitInfo si;si.setCommandBuffers(c);
++        queue->handle->submit({si}, vk::Fence(fence));
++        auto res = vkWaitForFences(d, 1, &fence, VK_TRUE, 5000000000ull);
++        if (res == VK_TIMEOUT) { fprintf(stderr, "shared barrier fence timed out\n"); std::_Exit(91); }
++        vkDestroyFence(d, fence, nullptr);vkDestroyCommandPool(d, p, nullptr);
++        return static_cast<int>(res);
++    } catch (const std::exception & e) { fprintf(stderr, "Vulkan ownership: %s\n", e.what()); return -8; }
++}
++#endif
++
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index e7e303e..172c011 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -340,7 +340,7 @@ using compile_count_guard = std::unique_ptr<uint32_t, decltype(&decrement_compil
+ compile_count_guard acquire_compile_slot() {
+     // wait until fewer than N compiles are in progress.
+     // 16 is an arbitrary limit, the goal is to avoid "failed to create pipe" errors.
+-    uint32_t N = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
++    uint32_t N = std::max(1u, std::min(4u, std::thread::hardware_concurrency()));
+     std::unique_lock<std::mutex> guard(compile_count_mutex);
+     compile_count_cond.wait(guard, [N] { return compile_count < N; });
+     compile_count++;

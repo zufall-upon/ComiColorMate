@@ -1,0 +1,362 @@
+
+#define VK_USE_PLATFORM_WIN32_KHR
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <wrl/client.h>
+#include <d3d12.h>
+#include <dxgi1_6.h>
+#include <DirectML.h>
+#include <vulkan/vulkan.h>
+#include <vector>
+#include <string>
+#include <cstdio>
+#include <cstring>
+#include <algorithm>
+#include <chrono>
+#include <stdexcept>
+#include <cmath>
+#include <cstdint>
+#include <fstream>
+#include <memory>
+#include "ggml.h"
+#include "ggml-backend.h"
+#include "ggml-vulkan.h"
+extern "C" __declspec(dllimport) ggml_backend_buffer_t ccm_vk_import_d3d12(size_t,HANDLE,size_t,const uint8_t*);
+extern "C" __declspec(dllimport) int ccm_vk_share_barrier(ggml_backend_buffer_t,ggml_backend_buffer_t,bool);
+using Microsoft::WRL::ComPtr;
+static void fail(const char* s,long n=0){throw std::runtime_error(std::string(s)+": "+std::to_string(n));}
+static void hr(HRESULT r,const char* s){if(FAILED(r))fail(s,r);}
+static void vk(VkResult r,const char* s){if(r!=VK_SUCCESS)fail(s,r);}
+using Clock=std::chrono::steady_clock;
+double since(Clock::time_point p){return std::chrono::duration<double,std::milli>(Clock::now()-p).count();}
+struct Handle{HANDLE h{}; ~Handle(){if(h) CloseHandle(h);} };
+struct Share {
+    ComPtr<ID3D12Resource> dx;
+    VkBuffer buf{};
+    VkDeviceMemory mem{};
+};
+
+using OH=void*;
+struct ORT {
+ const void* const* a=nullptr;
+ const void* const* dml=nullptr;
+ HMODULE dml_dll{};
+ HMODULE ort_dll{};
+ using DXCreate=HRESULT (WINAPI*)(ID3D12Device*,DML_CREATE_DEVICE_FLAGS,REFIID,void**);
+ template<class F> F fn(size_t i)const{return reinterpret_cast<F>(const_cast<void*>(a[i]));}
+ template<class F> F dm(size_t i)const{return reinterpret_cast<F>(const_cast<void*>(dml[i]));}
+ void ok(OH r) const {if(r){
+  auto msg=std::string(fn<const char*(WINAPI*)(OH)>(2)(r));
+  fn<void(WINAPI*)(OH)>(93)(r);throw std::runtime_error(msg);
+ }}
+ void rel(int i,OH p) const {if(p)fn<void(WINAPI*)(OH)>(i)(p);}
+ ORT(){
+  // Rust has already loaded this worker's pinned DirectML and ONNX Runtime.
+  // Reuse its single module instance: OrtValue objects cross this DLL boundary.
+  if(!GetModuleHandleExW(0,L"onnxruntime.dll",&ort_dll))fail("worker ORT was not loaded",GetLastError());
+  wchar_t loaded[MAX_PATH*4]{};
+  DWORD n=GetModuleFileNameW(ort_dll,loaded,(DWORD)(sizeof loaded/sizeof *loaded));
+  if(!n||n>=sizeof loaded/sizeof *loaded)fail("worker ORT location",GetLastError());
+  std::wstring path(loaded,n);
+  auto slash=path.find_last_of(L"\\/");
+  if(slash==std::wstring::npos)fail("worker ORT directory");
+  path.resize(slash+1);
+  dml_dll=LoadLibraryExW((path+L"DirectML.dll").c_str(),nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);
+  if(!dml_dll)fail("load worker DirectML",GetLastError());
+  struct Base{ const void* const* (WINAPI* get)(uint32_t); const char*(WINAPI* ver)(); };
+  auto base=reinterpret_cast<const Base*(WINAPI*)()>(GetProcAddress(ort_dll,"OrtGetApiBase"));
+  if(!base)fail("missing ORT API");
+  auto b=base();a=b->get(22);printf("Installed ORT %s\n",b->ver());
+  if(!a||std::strcmp(b->ver(),"1.22.1")!=0)fail("unexpected runtime");
+  const void* vv{};
+  ok(fn<OH(WINAPI*)(const char*,uint32_t,const void**)>(195)("DML",22,&vv));
+  dml=reinterpret_cast<const void* const*>(vv);if(!dml)fail("DML API absent");
+ }
+ void device(ID3D12Device* dx,IDMLDevice** ret){
+  auto fun=reinterpret_cast<DXCreate>(GetProcAddress(dml_dll,"DMLCreateDevice"));if(!fun)fail("pinned DMLCreateDevice absent");
+  hr(fun(dx,DML_CREATE_DEVICE_FLAG_NONE,__uuidof(IDMLDevice),reinterpret_cast<void**>(ret)),"pinned DML device");
+ }
+ struct Session {
+  ORT& o;OH env{},ss{},opts{},mi{},ai{},bo{},av{},bv{},bind{};
+  Session(ORT& o,IDMLDevice* ml,ID3D12CommandQueue* q,ID3D12Resource* a,ID3D12Resource* b,uint64_t bytes):o(o){
+   o.ok(o.fn<OH(WINAPI*)(int,const char*,OH*)>(3)(3,"interop",&env));
+   o.ok(o.fn<OH(WINAPI*)(OH*)>(10)(&opts));
+   o.ok(o.fn<OH(WINAPI*)(OH)>(17)(opts));
+   o.ok(o.fn<OH(WINAPI*)(OH,int)>(13)(opts,0));
+   o.ok(o.fn<OH(WINAPI*)(OH,int)>(24)(opts,2));
+   o.ok(o.fn<OH(WINAPI*)(OH,const char*,const char*)>(130)(opts,"session.disable_cpu_ep_fallback","1"));
+   o.ok(o.dm<OH(WINAPI*)(OH,IDMLDevice*,ID3D12CommandQueue*)>(1)(opts,ml,q));
+   auto name=L"ort-add-"+std::to_wstring(bytes)+L".onnx";
+   o.ok(o.fn<OH(WINAPI*)(OH,const wchar_t*,OH,OH*)>(7)(env,name.c_str(),opts,&ss));
+   o.ok(o.fn<OH(WINAPI*)(const char*,int,int,int,OH*)>(68)("DML",0,0,0,&mi));
+   o.ok(o.dm<OH(WINAPI*)(ID3D12Resource*,OH*)>(2)(a,&ai));
+   o.ok(o.dm<OH(WINAPI*)(ID3D12Resource*,OH*)>(2)(b,&bo));
+   int64_t dims[]={1,1,1,(int64_t)(bytes/4)};
+   auto tensor=o.fn<OH(WINAPI*)(OH,OH,size_t,const int64_t*,size_t,int,OH*)>(49);
+   o.ok(tensor(mi,ai,bytes,dims,4,1,&av));o.ok(tensor(mi,bo,bytes,dims,4,1,&bv));
+   o.ok(o.fn<OH(WINAPI*)(OH,OH*)>(134)(ss,&bind));
+   o.ok(o.fn<OH(WINAPI*)(OH,const char*,OH)>(136)(bind,"x",av));
+   o.ok(o.fn<OH(WINAPI*)(OH,const char*,OH)>(137)(bind,"y",bv));
+  }
+  void execute(){
+   o.ok(o.fn<OH(WINAPI*)(OH,OH,OH)>(133)(ss,nullptr,bind));
+   o.ok(o.fn<OH(WINAPI*)(OH)>(203)(bind));
+  }
+  ~Session(){
+   o.rel(135,bind);o.rel(96,av);o.rel(96,bv);
+   if(ai)o.dm<OH(WINAPI*)(OH)>(3)(ai);if(bo)o.dm<OH(WINAPI*)(OH)>(3)(bo);
+   o.rel(94,mi);o.rel(95,ss);o.rel(100,opts);o.rel(92,env);
+  }
+ };
+};
+
+struct Test {
+ ORT ort;
+ ComPtr<IDXGIAdapter1> adapter;
+ ComPtr<ID3D12Device> d;
+ ComPtr<ID3D12CommandQueue> dq;
+ ComPtr<ID3D12CommandAllocator> da;
+ ComPtr<ID3D12GraphicsCommandList> dc;
+ ComPtr<ID3D12Fence> df;
+ Handle fe;
+ uint64_t tag=0;
+ ComPtr<IDMLDevice> ml;
+ ComPtr<IDMLCommandRecorder> rec;
+ VkInstance vi{};VkPhysicalDevice phys{};VkDevice vd{};VkQueue vq{};VkCommandPool pool{};VkCommandBuffer vc{};VkFence vf{};
+ uint32_t fam=0;
+ PFN_vkGetMemoryWin32HandlePropertiesKHR memprop{};
+ VkPhysicalDeviceMemoryProperties mp{};
+ Test(){
+  ComPtr<IDXGIFactory6> f;
+  hr(CreateDXGIFactory2(0,IID_PPV_ARGS(&f)),"DXGI");
+  DXGI_ADAPTER_DESC1 chosen{};
+  for(UINT i=0;;i++){
+   ComPtr<IDXGIAdapter1> a; auto er=f->EnumAdapters1(i,&a); if(er==DXGI_ERROR_NOT_FOUND)break; hr(er,"adapter");
+   DXGI_ADAPTER_DESC1 des{}; hr(a->GetDesc1(&des),"adapter desc");
+   if(std::wstring(des.Description).find(L"6950 XT")!=std::wstring::npos){ adapter=a;chosen=des;break; }
+  }
+  if(!adapter)fail("RX 6950 XT not found");
+  printf("D3D12: %ls\n",chosen.Description);fflush(stdout);
+  hr(D3D12CreateDevice(adapter.Get(),D3D_FEATURE_LEVEL_12_0,IID_PPV_ARGS(&d)),"D3D12");
+  D3D12_COMMAND_QUEUE_DESC qd{};qd.Type=D3D12_COMMAND_LIST_TYPE_DIRECT;
+  hr(d->CreateCommandQueue(&qd,IID_PPV_ARGS(&dq)),"D3D queue");
+  hr(d->CreateCommandAllocator(qd.Type,IID_PPV_ARGS(&da)),"D3D allocator");
+  hr(d->CreateCommandList(0,qd.Type,da.Get(),nullptr,IID_PPV_ARGS(&dc)),"D3D command list");
+  hr(dc->Close(),"close initial list");
+  hr(d->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&df)),"D3D fence");
+  fe.h=CreateEventW(nullptr,FALSE,FALSE,nullptr);if(!fe.h)fail("event");
+  ort.device(d.Get(),ml.GetAddressOf());
+  hr(ml->CreateCommandRecorder(IID_PPV_ARGS(&rec)),"DML recorder");
+ }
+ ~Test()=default;
+ ComPtr<ID3D12Resource> resource(uint64_t bytes,D3D12_HEAP_TYPE type,D3D12_RESOURCE_STATES state,bool share,bool uav){
+  D3D12_HEAP_PROPERTIES hp{};hp.Type=type;hp.CreationNodeMask=1;hp.VisibleNodeMask=1;
+  D3D12_RESOURCE_DESC rd{};rd.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;rd.Width=bytes;rd.Height=1;rd.DepthOrArraySize=1;rd.MipLevels=1;rd.SampleDesc.Count=1;rd.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;rd.Flags=uav?D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS:D3D12_RESOURCE_FLAG_NONE;
+  ComPtr<ID3D12Resource> r;hr(d->CreateCommittedResource(&hp,share?D3D12_HEAP_FLAG_SHARED:D3D12_HEAP_FLAG_NONE,&rd,state,nullptr,IID_PPV_ARGS(&r)),"allocate D3D buffer");return r;
+ }
+ Share share(uint64_t sz){
+  Share s;s.dx=resource(sz,D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_COMMON,true,true);
+  Handle h;hr(d->CreateSharedHandle(s.dx.Get(),nullptr,GENERIC_ALL,nullptr,&h.h),"share handle");
+  VkExternalMemoryBufferCreateInfo ex{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};ex.handleTypes=VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT;
+  VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};bi.pNext=&ex;bi.size=sz;bi.usage=VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT|VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;bi.sharingMode=VK_SHARING_MODE_EXCLUSIVE;
+  vk(vkCreateBuffer(vd,&bi,nullptr,&s.buf),"shared buffer");
+  VkMemoryRequirements req{};vkGetBufferMemoryRequirements(vd,s.buf,&req);
+  VkMemoryWin32HandlePropertiesKHR pp{VK_STRUCTURE_TYPE_MEMORY_WIN32_HANDLE_PROPERTIES_KHR};
+  vk(memprop(vd,VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT,h.h,&pp),"handle property");
+  int mt=-1;for(uint32_t i=0;i<mp.memoryTypeCount;i++)if((req.memoryTypeBits&pp.memoryTypeBits&(1u<<i))&&(mp.memoryTypes[i].propertyFlags&VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)&&!(mp.memoryTypes[i].propertyFlags&VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)){mt=i;break;}
+  if(mt<0)fail("no device-only Vulkan memory type");
+  auto flags=mp.memoryTypes[mt].propertyFlags;
+  printf("memory type=%d DEVICE_LOCAL=1 HOST_VISIBLE=0 flags=%u, size=%llu\n",mt,flags,(unsigned long long)req.size);
+  VkMemoryDedicatedAllocateInfo mo{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};mo.buffer=s.buf;
+  VkImportMemoryWin32HandleInfoKHR im{VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR};im.pNext=&mo;im.handleType=VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT;im.handle=h.h;
+  VkMemoryAllocateInfo al{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};al.pNext=&im;al.allocationSize=req.size;al.memoryTypeIndex=(uint32_t)mt;
+  vk(vkAllocateMemory(vd,&al,nullptr,&s.mem),"import D3D12 resource");vk(vkBindBufferMemory(vd,s.buf,s.mem,0),"bind shared buffer");
+  return s;
+ }
+ void clear(Share& s){vkDestroyBuffer(vd,s.buf,nullptr);vkFreeMemory(vd,s.mem,nullptr);}
+ void openDX(){hr(da->Reset(),"allocator reset");hr(dc->Reset(da.Get(),nullptr),"list reset");}
+ void doneDX(){
+  hr(dc->Close(),"close command list");ID3D12CommandList* l[]={dc.Get()};dq->ExecuteCommandLists(1,l);
+  hr(dq->Signal(df.Get(),++tag),"signal DX fence");hr(df->SetEventOnCompletion(tag,fe.h),"DX wait event");
+  if(WaitForSingleObject(fe.h,5000)!=WAIT_OBJECT_0)fail("DX fence timeout");
+  hr(d->GetDeviceRemovedReason(),"D3D device status");
+ }
+ void dxbar(ID3D12Resource* r,D3D12_RESOURCE_STATES from,D3D12_RESOURCE_STATES to){
+  D3D12_RESOURCE_BARRIER b{};b.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;b.Transition={r,D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,from,to};dc->ResourceBarrier(1,&b);
+ }
+ void openVK(){
+  vk(vkResetFences(vd,1,&vf),"reset VK fence");vk(vkResetCommandBuffer(vc,0),"reset VK cmd");
+  VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};bi.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;vk(vkBeginCommandBuffer(vc,&bi),"begin VK cmd");
+ }
+ void doneVK(){
+  vk(vkEndCommandBuffer(vc),"end VK cmd");VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};si.commandBufferCount=1;si.pCommandBuffers=&vc;
+  vk(vkQueueSubmit(vq,1,&si,vf),"submit VK");vk(vkWaitForFences(vd,1,&vf,VK_TRUE,5000000000ull),"wait VK");
+ }
+ void vkbar(Share& s,bool acquire,VkAccessFlags access){
+  VkBufferMemoryBarrier b{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};b.srcAccessMask=acquire?0:access;b.dstAccessMask=acquire?access:0;
+  b.srcQueueFamilyIndex=acquire?VK_QUEUE_FAMILY_EXTERNAL:fam;b.dstQueueFamilyIndex=acquire?fam:VK_QUEUE_FAMILY_EXTERNAL;b.buffer=s.buf;b.offset=0;b.size=VK_WHOLE_SIZE;
+  vkCmdPipelineBarrier(vc,acquire?VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT:VK_PIPELINE_STAGE_TRANSFER_BIT,acquire?VK_PIPELINE_STAGE_TRANSFER_BIT:VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,0,0,nullptr,1,&b,0,nullptr);
+ }
+
+
+};
+struct Buf { ggml_backend_buffer_t b{}; ~Buf(){if(b)ggml_backend_buffer_free(b);} };
+struct BG { ggml_backend_t b{}; ~BG(){if(b)ggml_backend_free(b);} };
+struct CG { ggml_context* c{}; ~CG(){if(c)ggml_free(c);} };
+struct Runtime {
+ ORT& o; Test& t; OH env{},mi{};
+ Runtime(Test& t):o(t.ort),t(t){
+  o.ok(o.fn<OH(WINAPI*)(int,const char*,OH*)>(3)(3,"ccm-hybrid",&env));
+  o.ok(o.fn<OH(WINAPI*)(const char*,int,int,int,OH*)>(68)("DML",0,0,0,&mi));
+ }
+ ~Runtime(){o.rel(94,mi);o.rel(92,env);}
+};
+struct Value {
+ Runtime& r; ComPtr<ID3D12Resource> dx; Handle handle; OH token{},v{};uint64_t bytes{};
+ Value(Runtime& r,std::initializer_list<int64_t> shape,int dtype,bool exported):r(r) {
+  bytes=(dtype==1)?4:2;
+  for(auto x:shape)bytes*=x;
+  dx=r.t.resource(bytes,D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_COMMON,exported,true);
+  auto& o=r.o;
+  o.ok(o.dm<OH(WINAPI*)(ID3D12Resource*,OH*)>(2)(dx.Get(),&token));
+  o.ok(o.fn<OH(WINAPI*)(OH,OH,size_t,const int64_t*,size_t,int,OH*)>(49)(r.mi,token,bytes,shape.begin(),shape.size(),dtype,&v));
+  if(exported)hr(r.t.d->CreateSharedHandle(dx.Get(),nullptr,GENERIC_ALL,nullptr,&handle.h),"create shared tensor");
+ }
+ ~Value(){r.o.rel(96,v);if(token)r.o.dm<OH(WINAPI*)(OH)>(3)(token);}
+};
+struct Stage {
+ Runtime& r;OH s{},b{};
+ Stage(Runtime& rt,const std::wstring& path):r(rt){
+  auto& o=r.o;OH opts{};o.ok(o.fn<OH(WINAPI*)(OH*)>(10)(&opts));
+  try {
+   o.ok(o.fn<OH(WINAPI*)(OH)>(17)(opts));o.ok(o.fn<OH(WINAPI*)(OH,int)>(13)(opts,0));
+   o.ok(o.fn<OH(WINAPI*)(OH,int)>(23)(opts,99));o.ok(o.fn<OH(WINAPI*)(OH,int)>(24)(opts,4));
+   o.ok(o.fn<OH(WINAPI*)(OH,const char*,const char*)>(130)(opts,"ep.dml.disable_graph_fusion","1"));
+   o.ok(o.dm<OH(WINAPI*)(OH,IDMLDevice*,ID3D12CommandQueue*)>(1)(opts,r.t.ml.Get(),r.t.dq.Get()));
+   o.ok(o.fn<OH(WINAPI*)(OH,const wchar_t*,OH,OH*)>(7)(r.env,path.c_str(),opts,&s));
+   o.ok(o.fn<OH(WINAPI*)(OH,OH*)>(134)(s,&b));
+  }catch(...){o.rel(100,opts);o.rel(95,s);s=nullptr;throw;}
+  o.rel(100,opts);
+ }
+ void in(const char* n,OH x){r.o.ok(r.o.fn<OH(WINAPI*)(OH,const char*,OH)>(136)(b,n,x));}
+ void out(const char* n,OH x){r.o.ok(r.o.fn<OH(WINAPI*)(OH,const char*,OH)>(137)(b,n,x));}
+ void run(){r.o.ok(r.o.fn<OH(WINAPI*)(OH,OH,OH)>(133)(s,nullptr,b));r.o.ok(r.o.fn<OH(WINAPI*)(OH)>(203)(b));}
+ ~Stage(){r.o.rel(135,b);r.o.rel(95,s);}
+};
+// Experimental single-worker, one-shot cache: no sessions or work buffers.
+struct CachedWeights {
+ std::wstring dir;
+ int adapter=-1;
+ Buf up,down;
+ std::chrono::steady_clock::time_point released;
+};
+static std::unique_ptr<CachedWeights> pending_weights;
+struct Hybrid {
+ Test t;Runtime r;
+ Value px,res,gate,up,gelu,down,act0,act1;
+ Stage prefix,mid,tail;
+ BG gg;CG ctx;
+ Buf vg0,vg1,vg2,vg3;
+ std::unique_ptr<CachedWeights> weights;
+ bool cache_on=false, cache_hit=false;
+ ggml_cgraph* gup[40]{};ggml_cgraph* gdown[40]{};
+ int expecting=0;
+ static std::wstring file(const wchar_t* pack,int l,const wchar_t* phase){return std::wstring(pack)+L"\\stack_"+std::to_wstring(l)+L"_"+phase+L".onnx";}
+ static void bt(ggml_backend_buffer_t b,ggml_tensor* t,size_t offset=0){
+  if(!b||ggml_backend_tensor_alloc(b,t,reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(ggml_backend_buffer_get_base(b))+offset))!=GGML_STATUS_SUCCESS)fail("ggml tensor binding");
+ }
+ Hybrid(const wchar_t* pack,int L,bool allow_cache):
+  r(t),px(r,{1,L,5120},1,true),res(r,{1,L,5120},1,false),gate(r,{1,1,5120},1,false),
+  up(r,{1,L,13824},1,true),gelu(r,{1,L,13824},1,true),down(r,{1,L,5120},1,true),act0(r,{1,L,5120},10,false),act1(r,{1,L,5120},10,false),
+  prefix(r,file(pack,L,L"prefix")),mid(r,file(pack,L,L"middle")),tail(r,file(pack,L,L"suffix")){
+  _putenv_s("GGML_VK_DISABLE_INTEGER_DOT_PRODUCT","1");_putenv_s("GGML_VK_DISABLE_DOT2","1");
+  int bs=ggml_backend_vk_get_device_count(),idx=-1;
+  for(int i=0;i<bs;i++){char name[512]{};ggml_backend_vk_get_device_description(i,name,sizeof(name));if(std::string(name).find("6950 XT")!=std::string::npos)idx=i;}
+  if(idx<0)fail("Vulkan Radeon not found");
+  gg.b=ggml_backend_vk_init(idx);if(!gg.b)fail("ggml init");
+  ctx.c=ggml_init({32*1024*1024,nullptr,true});if(!ctx.c)fail("ggml metadata");
+  DXGI_ADAPTER_DESC1 d{};hr(t.adapter->GetDesc1(&d),"adapter LUID");
+  auto uid=reinterpret_cast<const uint8_t*>(&d.AdapterLuid);
+  auto imp=[&](Value& v){return ccm_vk_import_d3d12(idx,v.handle.h,v.bytes,uid);};
+  vg0.b=imp(px);vg1.b=imp(up);vg2.b=imp(gelu);vg3.b=imp(down);
+  if(!vg0.b||!vg1.b||!vg2.b||!vg3.b)fail("shared FFN buffers");
+  cache_on=allow_cache && L==960;
+  if(cache_on && pending_weights && pending_weights->dir==pack && pending_weights->adapter==idx
+     && std::chrono::steady_clock::now()-pending_weights->released < std::chrono::seconds(15)){
+   weights=std::move(pending_weights);
+   cache_hit=true;
+  } else {
+   pending_weights.reset();
+   weights=std::make_unique<CachedWeights>();
+   weights->dir=pack;weights->adapter=idx;
+  }
+  const auto weight_start=std::chrono::steady_clock::now();
+  auto make=[&](int k,int n,Buf& w,ggml_backend_buffer_t a0,ggml_backend_buffer_t y0,ggml_cgraph** gs,const wchar_t* f){
+   auto len=(size_t)n*k/32*18;
+   if(!cache_hit)w.b=ggml_backend_buft_alloc_buffer(ggml_backend_vk_buffer_type(idx),len*40);
+   if(!w.b)fail("FFN weight allocation");
+   std::ifstream data;
+   std::vector<char> block;
+   if(!cache_hit){
+    data.open((std::wstring(pack)+L"\\"+f).c_str(),std::ios::binary);
+    if(!data)fail("FFN weight file");
+    block.resize(len);
+   }
+   for(int i=0;i<40;i++){
+    if(!cache_hit && !data.read(block.data(),len))fail("FFN weights length");
+    auto wt=ggml_new_tensor_2d(ctx.c,GGML_TYPE_Q4_0,k,n);
+    auto a=ggml_new_tensor_2d(ctx.c,GGML_TYPE_F32,k,L);
+    auto y=ggml_mul_mat(ctx.c,wt,a);
+    bt(w.b,wt,i*len);bt(a0,a);bt(y0,y);
+    if(!ggml_backend_supports_op(gg.b,y))fail("unsupported FFN");
+    if(!cache_hit)ggml_backend_tensor_set(wt,block.data(),0,len);
+    gs[i]=ggml_new_graph(ctx.c);ggml_build_forward_expand(gs[i],y);
+   }
+  };
+  make(5120,13824,weights->up,vg0.b,vg1.b,gup,L"ffn-up.q4");
+  make(13824,5120,weights->down,vg2.b,vg3.b,gdown,L"ffn-down.q4");
+  fprintf(stderr,"FFN weights: %s %.3fs\n",cache_hit?"hit":"upload",
+          std::chrono::duration<double>(std::chrono::steady_clock::now()-weight_start).count());
+  prefix.out("wide_x",px.v);prefix.out("residual",res.v);prefix.out("gate",gate.v);
+  mid.in("wide_up",up.v);mid.out("wide_gelu",gelu.v);
+  tail.in("wide_down",down.v);tail.in("_to_copy_11",res.v);tail.in("split_split_5",gate.v);
+ }
+ ~Hybrid(){
+  if(cache_on && !cache_hit && expecting==40){
+   weights->released=std::chrono::steady_clock::now();
+   pending_weights=std::move(weights);
+   puts("FFN cached");fflush(stdout);
+  }
+ }
+ void calc(int i,OH x,OH ctx,OH tp,OH cos,OH sin,OH bi,OH out){
+  if(i<0||i>=40)fail("block index");
+  if(i==0)expecting=0;
+  if(i!=expecting)fail("block order");
+  prefix.in("x",i==0?x:(i%2?act1.v:act0.v));prefix.in("ctx",ctx);prefix.in("tproj",tp);
+  prefix.in("cos",cos);prefix.in("sin",sin);prefix.in("bi",bi);prefix.run();
+  auto dispatch=[&](Buf& a,Buf& b,ggml_cgraph* g){
+   if(ccm_vk_share_barrier(a.b,b.b,true)!=0)fail("acquire FFN");
+   if(ggml_backend_graph_compute(gg.b,g)!=GGML_STATUS_SUCCESS)fail("FFN dispatch");
+   ggml_backend_synchronize(gg.b);
+   if(ccm_vk_share_barrier(a.b,b.b,false)!=0)fail("release FFN");
+  };
+  dispatch(vg0,vg1,gup[i]);mid.in("bi",bi);mid.run();
+  dispatch(vg2,vg3,gdown[i]);tail.in("bi",bi);tail.out("out",i==39?out:(i%2?act0.v:act1.v));tail.run();
+  expecting=i+1;
+ }
+};
+extern "C" __declspec(dllexport) void* ccm_ffn_open(const wchar_t* pack,int L) {
+ try {if(L!=1568&&L!=2888&&L!=3168&&L!=1904&&L!=448&&L!=960)fail("unsupported grid");return new Hybrid(pack,L,false);}
+ catch(const std::exception& e){fprintf(stderr,"FFN open: %s\n",e.what());return nullptr;}
+}
+extern "C" __declspec(dllexport) void* ccm_ffn_open_cached(const wchar_t* pack,int L) {
+ try {if(L!=960)fail("unsupported cache grid");return new Hybrid(pack,L,true);}
+ catch(const std::exception& e){fprintf(stderr,"FFN open: %s\n",e.what());return nullptr;}
+}
+extern "C" __declspec(dllexport) void ccm_ffn_clear_cache(){pending_weights.reset();}
+extern "C" __declspec(dllexport) int ccm_ffn_run(void* h,int i,OH x,OH ctx,OH tp,OH cos,OH sin,OH bi,OH out){
+ try {static_cast<Hybrid*>(h)->calc(i,x,ctx,tp,cos,sin,bi,out);return 0;}
+ catch(const std::exception& e){fprintf(stderr,"FFN block %d: %s\n",i,e.what());return 1;}
+}
+extern "C" __declspec(dllexport) void ccm_ffn_close(void* h){delete static_cast<Hybrid*>(h);}

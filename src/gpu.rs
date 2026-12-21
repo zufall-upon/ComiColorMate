@@ -193,9 +193,12 @@ pub fn lent() -> bool {
 
 /// Blocks while the GPU is lent (call before the app's own GPU work).
 pub fn wait_returned() {
-    let mut lent = LENT.lock().unwrap();
-    while *lent {
-        lent = RETURNED.wait(lent).unwrap();
+    loop {
+        crate::ai_loop::clear_warm_worker();
+        let lent = LENT.lock().unwrap();
+        if !*lent { return; }
+        // An active batch may park just after we first checked the slot.
+        let _ = RETURNED.wait_timeout(lent, std::time::Duration::from_millis(100)).unwrap();
     }
 }
 
