@@ -12,6 +12,7 @@ pub struct Row {
     pub fraction: Option<f32>,
     pub number: u32,
     pub stages: Option<[Stage; 3]>,
+    pub parts: Option<(usize, usize)>,
 }
 
 /// One step of coloring -> motion -> AI loop, for the stage strip.
@@ -30,6 +31,31 @@ pub const AI: [u8; 3] = [240, 110, 220];
 pub const AHEAD: [u8; 3] = [190, 190, 190];
 /// `number` drawn as an "x": the job was skipped (read ahead refused for this book).
 pub const SKIPPED: u32 = u32::MAX;
+const BUSY: u32 = u32::MAX - 1;
+
+impl Row {
+    pub fn generation(fraction: Option<f32>) -> Self {
+        Self { color: AI, fraction, number: fraction.map_or(BUSY, |f| (f * 100.) as u32), stages: None, parts: None }
+    }
+    /// Keep the worker gauge, but label it with actually presented parts.
+    pub fn with_parts(mut self, done: usize, total: Option<usize>) -> Self {
+        self.parts = total.filter(|&n| (1..=9).contains(&n)).map(|n| (done.min(n), n));
+        self
+    }
+
+    fn label(&self) -> String {
+        if let Some((done, total)) = self.parts {
+            format!("{done}/{total}")
+        } else if self.number == BUSY {
+            String::new()
+        } else if self.number == SKIPPED {
+            "x".to_string()
+        } else {
+            self.number.min(999).to_string()
+        }
+    }
+}
+
 /// The strip's colors, in stage order.
 pub const STAGE_COLORS: [[u8; 3]; 3] = [COLOR, MOTION, AI];
 
@@ -135,11 +161,15 @@ pub fn draw(rows: &[Row], scale: usize, phase: f32) -> (usize, usize, Vec<u8>) {
                 }
             }
         }
-        let text = if row.number == SKIPPED { "x".to_owned() } else { row.number.min(999).to_string() };
+        let text = row.label();
         let dx0 = PAD + GAUGE_W + PAD + (DIGITS - text.len()) * (DIGIT_W + 1);
         let dy0 = top + (ROW_H - DIGIT_H) / 2;
         for (i, ch) in text.bytes().enumerate() {
-            let glyph = if ch == b'x' { [0b101, 0b101, 0b010, 0b101, 0b101] } else { FONT[(ch - b'0') as usize] };
+            let glyph = match ch {
+                b'x' => [0b101, 0b101, 0b010, 0b101, 0b101],
+                b'/' => [0b001, 0b001, 0b010, 0b100, 0b100],
+                _ => FONT[(ch - b'0') as usize],
+            };
             for (y, bits) in glyph.iter().enumerate() {
                 for x in 0..DIGIT_W {
                     if bits >> (DIGIT_W - 1 - x) & 1 == 1 {
@@ -173,7 +203,11 @@ impl Estimate {
             }
             (true, Some(at)) => {
                 let t = now.duration_since(at).as_secs_f32();
-                (t >= 0.4).then(|| (t / self.average.max(0.5)).min(0.95))
+                (t >= 0.4).then(|| {
+                    let relative = t / self.average.max(0.5);
+                    // Soften the tail for slow pages instead of parking at 95%.
+                    if relative <= 0.5 { relative } else { 1. - 0.25 / relative }
+                })
             }
             (false, Some(at)) => {
                 let t = now.duration_since(at).as_secs_f32();
@@ -379,7 +413,7 @@ mod tests {
 
     #[test]
     fn draws_gauges_and_digits() {
-        let rows = [Row { color: COLOR, fraction: Some(0.5), number: 42, stages: None }, Row { color: AHEAD, fraction: None, number: 7, stages: None }];
+        let rows = [Row { color: COLOR, fraction: Some(0.5), number: 42, stages: None, parts: None }, Row { color: AHEAD, fraction: None, number: 7, stages: None, parts: None }];
         let (w, h, px) = draw(&rows, 2, 0.3);
         assert_eq!((w, h), size(2, 2));
         assert_eq!(px.len(), w * h * 4);
@@ -393,7 +427,7 @@ mod tests {
 
     #[test]
     fn a_skipped_job_shows_an_x_in_the_last_digit() {
-        let (w, _, px) = draw(&[Row { color: MOTION, fraction: Some(0.), number: SKIPPED, stages: None }], 1, 0.);
+        let (w, _, px) = draw(&[Row { color: MOTION, fraction: Some(0.), number: SKIPPED, stages: None, parts: None }], 1, 0.);
         let lit = |x: usize, y: usize| px[(y * w + x) * 4 + 3] > 200;
         let (x0, y0) = (PAD + GAUGE_W + PAD + (DIGITS - 1) * (DIGIT_W + 1), PAD + (ROW_H - DIGIT_H) / 2);
         // Corners and the middle lit, the top middle dark.
@@ -403,7 +437,7 @@ mod tests {
 
     #[test]
     fn stage_strip_shows_done_active_and_off() {
-        let strip = Row { color: AI, fraction: None, number: 2, stages: Some([Stage::Done, Stage::Active, Stage::Off]) };
+        let strip = Row { color: AI, fraction: None, number: 2, stages: Some([Stage::Done, Stage::Active, Stage::Off]), parts: None };
         let (w, _, px) = draw(&[strip], 2, 0.25);
         let at = |x: usize, y: usize| &px[(y * w + x) * 4..(y * w + x) * 4 + 4];
         let (bw, y) = ((GAUGE_W - 4) / 3, (PAD + 3) * 2);
@@ -422,8 +456,18 @@ mod tests {
         assert_eq!(e.update(true, t0), None);
         assert_eq!(e.update(true, t0 + Duration::from_millis(200)), None);
         assert_eq!(e.update(true, t0 + Duration::from_secs(2)), Some(0.5));
-        assert_eq!(e.update(true, t0 + Duration::from_secs(9)), Some(0.95));
+        let late = e.update(true, t0 + Duration::from_secs(9)).unwrap();
+        assert!(late < e.update(true, t0 + Duration::from_secs(10)).unwrap());
         e.update(false, t0 + Duration::from_secs(10));
         assert!((e.average - 6.4).abs() < 1e-4);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn part_count_fits_meter_even_when_worker_has_no_estimate() {
+    let row = Row::generation(None).with_parts(1, Some(3));
+    assert_eq!(row.label(), "1/3");
+    assert!(!draw(&[row], 1, 0.).2.is_empty());
+    assert_eq!(Row::generation(Some(0.5)).with_parts(0, None).label(), "50");
 }

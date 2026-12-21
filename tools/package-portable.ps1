@@ -5,13 +5,18 @@ param(
     [string]$ReleaseVersion,
     # The light animation models (not in git): the folder shipped next to the EXE.
     [string]$MotionLiteDirectory,
+    [string]$AppExe,
+    [string]$WorkerExe,
+    [string]$AniSoraUpdateDirectory,
     [switch]$NeeViewSetupOnly
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-if (!$NeeViewSetupOnly -or !$ReleaseVersion) { $exe = Get-Item -LiteralPath (Join-Path $root 'dist\ComiColorMate.exe') }
+if (!$AppExe) { $AppExe = Join-Path $root 'dist\ComiColorMate.exe' }
+if (!$WorkerExe) { $WorkerExe = Join-Path $root 'ai-loop\target\release\ComiColorMate-AiLoop.exe' }
+if (!$NeeViewSetupOnly -or !$ReleaseVersion) { $exe = Get-Item -LiteralPath $AppExe }
 if (!$ReleaseVersion) { $ReleaseVersion = $exe.VersionInfo.FileVersion }
 $motionRelease = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'motion-release.json') -Raw | ConvertFrom-Json
 # The GPU motion pack is reused across app releases (install-motion.ps1 downloads it from its own tag).
@@ -36,9 +41,25 @@ if ($NeeViewSetupOnly) {
 } else {
     $files['ComiColorMate.exe'] = $exe.FullName
     # The AI generation tool (its models come separately as the AniSora pack).
-    $files['ComiColorMate-AiLoop.exe'] = (Get-Item -LiteralPath (Join-Path $root 'ai-loop\target\release\ComiColorMate-AiLoop.exe')).FullName
-    foreach ($relative in @('README.md', 'docs/details-ja.md', 'neeview-scripts/README.txt', 'Install-Motion.cmd', 'tools/install-motion.ps1', 'tools/motion-release.json', 'tools/install-sana.ps1', 'tools/sana-directml.json', 'tools/sana-NOTICE.txt', 'third-party/Rust-NOTICES.txt',
-                          'tools/install-anisora.ps1', 'tools/anisora-release.json', 'third-party/AniSora-NOTICE.txt')) {
+    $files['ComiColorMate-AiLoop.exe'] = (Get-Item -LiteralPath $WorkerExe).FullName
+    # Keep the original installed pack unchanged. The worker reads this update
+    # only for the matching base pack; fresh installs retain the old setup.
+    if ($ReleaseVersion -eq '0.5.1' -or $AniSoraUpdateDirectory) {
+        if (!$AniSoraUpdateDirectory) { $AniSoraUpdateDirectory = Join-Path $PSScriptRoot 'anisora-v051' }
+        foreach ($name in @('stock-manifest.txt','manifest.txt','tables.bin','stack_960.onnx','text-ctx-viscous-jet.f16','expression.f16','files.sha256','README.txt')) {
+            $path = Join-Path $AniSoraUpdateDirectory $name
+            $files["tools/anisora-v051/$name"] = (Get-Item -LiteralPath $path -ErrorAction Stop).FullName
+        }
+        foreach ($line in [IO.File]::ReadLines($files['tools/anisora-v051/files.sha256'])) {
+            if ($line -notmatch '^([0-9a-f]{64})  ([a-zA-Z0-9_.-]+)$') { throw 'Invalid AniSora update checksum list' }
+            $key = "tools/anisora-v051/$($Matches[2])"
+            if (!$files.Contains($key) -or (Get-FileHash -LiteralPath $files[$key] -Algorithm SHA256).Hash -ne $Matches[1]) {
+                throw "Invalid AniSora update file: $key"
+            }
+        }
+    }
+    foreach ($relative in @('README.md', 'docs/details-ja.md', 'docs/animation-tuning.md', 'neeview-scripts/README.txt', 'Install-Motion.cmd', 'tools/install-motion.ps1', 'tools/motion-release.json', 'tools/install-sana.ps1', 'tools/sana-directml.json', 'tools/sana-NOTICE.txt', 'third-party/Rust-NOTICES.txt',
+                          'tools/install-anisora.ps1', 'tools/anisora-release.json', 'tools/anisora-prompt-encode.py', 'third-party/AniSora-NOTICE.txt')) {
         $files[$relative] = Join-Path $root $relative
     }
     foreach ($guide in (Get-ChildItem -LiteralPath $root -File -Filter '*.html')) {

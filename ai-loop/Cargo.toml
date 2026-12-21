@@ -11,6 +11,10 @@ name = "ComiColorMate-AiLoop"
 path = "src/main.rs"
 
 # Same pinned versions as the app; no new crates.
+[features]
+# Local experiment only. Release builds retain the regular AniSora pacing.
+anisora-unpaced = []
+
 [dependencies]
 image = { version = "=0.24.9", default-features = false, features = ["png", "jpeg", "webp"] }
 

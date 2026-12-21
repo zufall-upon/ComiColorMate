@@ -102,17 +102,56 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tuning {
+    pub blend: u8,
+    pub expression: u8,
+}
+
+impl Default for Tuning {
+    fn default() -> Self { Self { blend: 100, expression: 0 } }
+}
+
+impl Tuning {
+    pub fn decode(s: &str) -> Option<Self> {
+        let (b, e) = s.split_once(',')?;
+        let (blend, expression) = (b.parse::<u8>().ok()?, e.parse::<u8>().ok()?);
+        (blend <= 100 && expression <= 100).then_some(Self { blend, expression })
+    }
+    pub fn encode(self) -> String { format!("{},{}", self.blend, self.expression) }
+}
+
+#[test]
+fn saved_tuning_is_round_trippable_and_rejects_invalid_values() {
+    let t = Tuning { blend: 42, expression: 27 };
+    assert_eq!(Tuning::decode(&t.encode()), Some(t));
+    assert_eq!(Tuning::decode("101,25"), None);
+    assert_eq!(Tuning::decode("52,maybe"), None);
+    assert_eq!(Tuning::default().encode(), "100,0");
+}
+
 /// What the window shows; the app rebuilds it on every refresh.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct View {
     /// The AniSora pack is in place.
     pub ai_ready: bool,
+    /// Generation of the ready screen on which this one-shot action is allowed.
+    pub rerun_generation: Option<u64>,
     /// 0 off, 1 whole figures, 2 faces only.
     pub mode: usize,
     /// GPU 50 % instead of 75 %.
     pub gentle: bool,
     /// The AI parts play at double speed.
     pub fast: bool,
+    pub tuning: Tuning,
+    pub tuning_slot: usize,
+    pub tuning_saved: bool,
+    pub binding_scope: usize,
+    pub binding_mode: usize,
+    pub binding_generation: Option<u64>,
+    pub binding_label: String,
+    pub prompt_busy: bool,
+    pub prompt_label: String,
     /// The folder prebuild also runs while the reader is in front.
     pub while_reading: bool,
     pub folder: String,
@@ -133,10 +172,26 @@ pub enum Change {
     Mode(usize),
     Gentle(bool),
     Fast(bool),
+    Blend(u8),
+    Expression(u8),
+    TuningSlot(usize),
+    SaveTuning,
+    LoadTuning,
+    ResetTuning,
+    ImportTuning,
+    ExportTuning,
+    BindingScope(usize),
+    BindingMode(usize),
+    SaveBinding(u64),
+    ClearBinding(u64),
+    EditPrompt,
+    ApplyPrompt,
+    ResetPrompt,
     WhileReading(bool),
     Folder(String),
     Depth(usize),
     Start,
+    Rerun(u64),
     PauseResume,
     Stop,
     /// The window was moved or closed here (screen pixels, top left).
@@ -152,7 +207,7 @@ static PICKING: AtomicBool = AtomicBool::new(false);
 
 const CLASS: &str = "ComiColorMate.AiWindow";
 const CLIENT_W: i32 = 340;
-const CLIENT_H: i32 = 324;
+const CLIENT_H: i32 = 615;
 const ID_MODE: usize = 10;
 const ID_GENTLE: usize = 11;
 const ID_WHILE: usize = 12;
@@ -166,6 +221,26 @@ const ID_BAR: usize = 20;
 const ID_STATUS: usize = 21;
 const ID_GUIDE: usize = 22;
 const ID_FAST: usize = 23;
+const ID_RERUN: usize = 24;
+const ID_BLEND: usize = 30;
+const ID_EXPRESSION: usize = 31;
+const ID_BLEND_PC: usize = 32;
+const ID_EXPRESSION_PC: usize = 33;
+const ID_TUNING_SLOT: usize = 34;
+const ID_TUNING_SAVE: usize = 35;
+const ID_TUNING_LOAD: usize = 36;
+const ID_TUNING_RESET: usize = 37;
+const ID_TUNING_IMPORT: usize = 38;
+const ID_TUNING_EXPORT: usize = 39;
+const ID_BIND_SCOPE: usize = 40;
+const ID_BIND_SAVE: usize = 41;
+const ID_BIND_CLEAR: usize = 42;
+const ID_BIND_LABEL: usize = 43;
+const ID_BIND_MODE: usize = 44;
+const ID_PROMPT_EDIT: usize = 45;
+const ID_PROMPT_APPLY: usize = 46;
+const ID_PROMPT_RESET: usize = 47;
+const ID_PROMPT_STATUS: usize = 48;
 const ID_LABEL: usize = 90;
 
 #[derive(Default)]
@@ -328,22 +403,71 @@ fn build(hwnd: Handle) {
     check(hwnd, tr("GPU控えめ（50%）"), x0, 38, 150, ID_GENTLE);
     check(hwnd, tr("読書中も作る"), 176, 38, 150, ID_WHILE);
     check(hwnd, tr("2倍速で再生（アクション向け）"), x0, 62, full, ID_FAST);
-    label(hwnd, tr("作り置き（フォルダの本を先に作っておく）"), x0, 92, full);
+    label(hwnd, tr("生成の強さ"), x0, 90, 120);
+    trackbar(hwnd, 134, 87, 145, ID_BLEND);
+    create(hwnd, "STATIC", "", 0, 0, 284, 90, 44, 20, ID_BLEND_PC);
+    label(hwnd, tr("表情の指示"), x0, 116, 120);
+    trackbar(hwnd, 134, 113, 145, ID_EXPRESSION);
+    create(hwnd, "STATIC", "", 0, 0, 284, 116, 44, 20, ID_EXPRESSION_PC);
+    combo(hwnd, x0, 142, 104, ID_TUNING_SLOT, &[tr("自分の設定 1"), tr("自分の設定 2"), tr("自分の設定 3")]);
+    button(hwnd, tr("保存"), 124, 140, 58, ID_TUNING_SAVE);
+    button(hwnd, tr("読み込み"), 188, 140, 67, ID_TUNING_LOAD);
+    button(hwnd, tr("初期値"), 263, 140, 65, ID_TUNING_RESET);
+    button(hwnd, tr("ファイルを読み込む"), x0, 174, 150, ID_TUNING_IMPORT);
+    button(hwnd, tr("ファイルに書き出す"), 171, 174, 157, ID_TUNING_EXPORT);
+    combo(hwnd, x0, 211, 104, ID_BIND_SCOPE, &[tr("このページ"), tr("この本")]);
+    button(hwnd, tr("割り当て"), 124, 209, 92, ID_BIND_SAVE);
+    button(hwnd, tr("解除"), 224, 209, 104, ID_BIND_CLEAR);
+    combo(hwnd, x0, 241, 130, ID_BIND_MODE, &[tr("既定の範囲"), tr("顔のみ"), tr("顔と体")]);
+    create(hwnd, "STATIC", "", 0, 0, 149, 242, full - 137, 20, ID_BIND_LABEL);
+    button(hwnd, tr("この画面だけ再生成"), x0, 265, 152, ID_RERUN);
+    label(hwnd, tr("保存データは変更しません"), 174, 268, full - 162);
+    button(hwnd, tr("標準文を編集"), x0, 296, 101, ID_PROMPT_EDIT);
+    button(hwnd, tr("変換して適用"), 121, 296, 104, ID_PROMPT_APPLY);
+    button(hwnd, tr("標準文に戻す"), 231, 296, 97, ID_PROMPT_RESET);
+    create(hwnd, "STATIC", "", 0, 0, x0, 326, full, 28, ID_PROMPT_STATUS);
+    label(hwnd, tr("作り置き（フォルダの本を先に作っておく）"), x0, 364, full);
     // ES_AUTOHSCROLL | ES_READONLY, WS_EX_CLIENTEDGE
-    create(hwnd, "EDIT", "", 0x80 | 0x800, 0x200, x0, 116, full - 72, 22, ID_FOLDER);
-    button(hwnd, tr("選ぶ…"), CLIENT_W - x0 - 66, 114, 66, ID_PICK);
-    label(hwnd, tr("サブフォルダ"), x0, 146, 74);
-    combo(hwnd, x0 + 76, 146, 84, ID_DEPTH, &[tr("なし"), tr("1階層"), tr("すべて")]);
+    create(hwnd, "EDIT", "", 0x80 | 0x800, 0x200, x0, 388, full - 72, 22, ID_FOLDER);
+    button(hwnd, tr("選ぶ…"), CLIENT_W - x0 - 66, 386, 66, ID_PICK);
+    label(hwnd, tr("サブフォルダ"), x0, 418, 74);
+    combo(hwnd, x0 + 76, 418, 84, ID_DEPTH, &[tr("なし"), tr("1階層"), tr("すべて")]);
     let bw = (full - 16) / 3;
-    button(hwnd, tr("開始"), x0, 180, bw, ID_START);
-    button(hwnd, tr("一時停止"), x0 + bw + 8, 180, bw, ID_PAUSE);
-    button(hwnd, tr("停止"), x0 + 2 * (bw + 8), 180, bw, ID_STOP);
-    let bar = create(hwnd, "msctls_progress32", "", 0, 0, x0, 216, full, 10, ID_BAR);
+    button(hwnd, tr("開始"), x0, 452, bw, ID_START);
+    button(hwnd, tr("一時停止"), x0 + bw + 8, 452, bw, ID_PAUSE);
+    button(hwnd, tr("停止"), x0 + 2 * (bw + 8), 452, bw, ID_STOP);
+    let bar = create(hwnd, "msctls_progress32", "", 0, 0, x0, 488, full, 10, ID_BAR);
     unsafe {
         SendMessageW(bar, 0x0406, 0, 1000); // PBM_SETRANGE32
     }
-    create(hwnd, "STATIC", "", 0, 0, x0, 232, full, 36, ID_STATUS);
-    create(hwnd, "STATIC", "", 0, 0, x0, 270, full, 50, ID_GUIDE);
+    create(hwnd, "STATIC", "", 0, 0, x0, 504, full, 36, ID_STATUS);
+    create(hwnd, "STATIC", "", 0, 0, x0, 542, full, 50, ID_GUIDE);
+}
+
+fn trackbar(parent: Handle, x: i32, y: i32, w: i32, id: usize) {
+    let h = create(parent, "msctls_trackbar32", "", 0x00010000 | 0x0010, 0, x, y, w, 23, id);
+    unsafe {
+        SendMessageW(h, 0x0406, 1, 100 << 16); // TBM_SETRANGE: 0–100
+        SendMessageW(h, 0x0415, 0, 10);
+    }
+}
+
+fn set_slider(id: usize, value: u8) {
+    unsafe { SendMessageW(ctl(id), 0x0405, 1, isize::from(value)); }
+}
+
+fn slider_move(from: Handle) {
+    let updating = UI.with(|ui| ui.try_borrow().map_or(true, |u| u.updating));
+    if updating || from == 0 { return; }
+    let value = unsafe { SendMessageW(from, 0x0400, 0, 0) }.clamp(0, 100) as u8;
+    if from == ctl(ID_BLEND) {
+        set_text(ID_BLEND_PC, &format!("{value}%"));
+        push(Change::Blend(value));
+    }
+    if from == ctl(ID_EXPRESSION) {
+        set_text(ID_EXPRESSION_PC, &format!("{value}%"));
+        push(Change::Expression(value));
+    }
 }
 
 fn ctl(id: usize) -> Handle {
@@ -392,6 +516,27 @@ pub fn refresh(view: &View) {
     if first || old.as_ref().is_some_and(|o| o.mode != view.mode) {
         set_combo(ID_MODE, view.mode);
     }
+    if first || old.as_ref().is_some_and(|o| o.tuning != view.tuning) {
+        set_slider(ID_BLEND, view.tuning.blend);
+        set_slider(ID_EXPRESSION, view.tuning.expression);
+        set_text(ID_BLEND_PC, &format!("{}%", view.tuning.blend));
+        set_text(ID_EXPRESSION_PC, &format!("{}%", view.tuning.expression));
+    }
+    if first || old.as_ref().is_some_and(|o| o.tuning_slot != view.tuning_slot) {
+        set_combo(ID_TUNING_SLOT, view.tuning_slot);
+    }
+    if first || old.as_ref().is_some_and(|o| o.binding_scope != view.binding_scope) {
+        set_combo(ID_BIND_SCOPE, view.binding_scope);
+    }
+    if first || old.as_ref().is_some_and(|o| o.binding_mode != view.binding_mode) {
+        set_combo(ID_BIND_MODE, view.binding_mode);
+    }
+    if first || old.as_ref().is_some_and(|o| o.binding_label != view.binding_label) {
+        set_text(ID_BIND_LABEL, &view.binding_label);
+    }
+    if first || old.as_ref().is_some_and(|o| o.prompt_label != view.prompt_label) {
+        set_text(ID_PROMPT_STATUS, &view.prompt_label);
+    }
     if changed(&|v| v.fast) {
         set_check(ID_FAST, view.fast);
     }
@@ -425,6 +570,19 @@ pub fn refresh(view: &View) {
     enable(ID_MODE, view.ai_ready);
     enable(ID_GENTLE, on);
     enable(ID_FAST, on);
+    enable(ID_RERUN, on && view.rerun_generation.is_some());
+    for id in [ID_BLEND, ID_EXPRESSION, ID_TUNING_SLOT, ID_TUNING_SAVE, ID_TUNING_RESET] {
+        enable(id, on);
+    }
+    enable(ID_TUNING_LOAD, on && view.tuning_saved);
+    for id in [ID_TUNING_IMPORT, ID_TUNING_EXPORT, ID_BIND_SCOPE, ID_BIND_MODE] {
+        enable(id, on);
+    }
+    enable(ID_PROMPT_EDIT, on && !view.prompt_busy);
+    enable(ID_PROMPT_APPLY, on && !view.prompt_busy);
+    enable(ID_PROMPT_RESET, on && !view.prompt_busy);
+    enable(ID_BIND_SAVE, on && view.binding_generation.is_some() && !view.prompt_busy);
+    enable(ID_BIND_CLEAR, on && view.binding_generation.is_some());
     enable(ID_WHILE, on);
     for id in [ID_FOLDER, ID_PICK, ID_DEPTH] {
         enable(id, !view.running);
@@ -439,6 +597,17 @@ pub fn refresh(view: &View) {
     });
 }
 
+#[test]
+fn rerun_button_uses_only_the_generation_displayed_when_clicked() {
+    UI.with(|ui| ui.borrow_mut().view = Some(View { rerun_generation: Some(42), ..View::default() }));
+    command(ID_RERUN, 0);
+    assert!(matches!(&take_changes()[..], [Change::Rerun(42)]));
+    UI.with(|ui| ui.borrow_mut().view = Some(View::default()));
+    command(ID_RERUN, 0);
+    assert!(take_changes().is_empty());
+    UI.with(|ui| ui.borrow_mut().view = None);
+}
+
 fn command(id: usize, code: u32) {
     let (selected, clicked) = (code == 1, code == 0); // CBN_SELCHANGE, BN_CLICKED
     match id {
@@ -448,6 +617,27 @@ fn command(id: usize, code: u32) {
         ID_FAST if clicked => push(Change::Fast(get_check(ID_FAST))),
         ID_DEPTH if selected => push(Change::Depth(combo_selection(ID_DEPTH).unwrap_or(0).min(2))),
         ID_START if clicked => push(Change::Start),
+        ID_TUNING_SLOT if selected => push(Change::TuningSlot(combo_selection(ID_TUNING_SLOT).unwrap_or(0).min(2))),
+        ID_TUNING_SAVE if clicked => push(Change::SaveTuning),
+        ID_TUNING_LOAD if clicked => push(Change::LoadTuning),
+        ID_TUNING_RESET if clicked => push(Change::ResetTuning),
+        ID_TUNING_IMPORT if clicked => push(Change::ImportTuning),
+        ID_TUNING_EXPORT if clicked => push(Change::ExportTuning),
+        ID_BIND_SCOPE if selected => push(Change::BindingScope(combo_selection(ID_BIND_SCOPE).unwrap_or(0).min(1))),
+        ID_BIND_MODE if selected => push(Change::BindingMode(combo_selection(ID_BIND_MODE).unwrap_or(0).min(2))),
+        ID_PROMPT_EDIT if clicked => push(Change::EditPrompt),
+        ID_PROMPT_APPLY if clicked => push(Change::ApplyPrompt),
+        ID_PROMPT_RESET if clicked => push(Change::ResetPrompt),
+        ID_BIND_SAVE | ID_BIND_CLEAR if clicked => {
+            if let Some(g) = UI.with(|ui| ui.borrow().view.as_ref().and_then(|v| v.binding_generation)) {
+                push(if id == ID_BIND_SAVE { Change::SaveBinding(g) } else { Change::ClearBinding(g) });
+            }
+        }
+        ID_RERUN if clicked => {
+            if let Some(g) = UI.with(|ui| ui.borrow().view.as_ref().and_then(|v| v.rerun_generation)) {
+                push(Change::Rerun(g));
+            }
+        }
         ID_PAUSE if clicked => push(Change::PauseResume),
         ID_STOP if clicked => push(Change::Stop),
         ID_PICK if clicked => {
@@ -531,6 +721,7 @@ unsafe extern "system" fn proc_(hwnd: Handle, msg: u32, wp: usize, lp: isize) ->
                 }
                 0
             }
+            0x0114 => { slider_move(lp); 0 }
             0x0138 | 0x0135 => {
                 // WM_CTLCOLORSTATIC / BTN: the window's own background.
                 SetBkMode(wp as Handle, 1);

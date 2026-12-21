@@ -262,17 +262,109 @@ struct Playback {
     pending: Vec<(usize, crate::panel_motion::Cue)>,
 }
 
+/// Ready-to-paint animations for a few recently viewed screens, shared with
+/// the live overlay. They are not new files and never change the disk cache.
+type AiPart = crate::ai_loop::Part;
+#[derive(PartialEq)]
+struct ReplayKey {
+    book: String,
+    exact: String,
+    area: Area,
+    profile: crate::settings::MotionProfile,
+    expression: u8,
+    prompt: Option<u64>,
+}
+
+struct ReplayScreen {
+    key: ReplayKey,
+    base: u64,
+    cues: Vec<crate::panel_motion::Cue>,
+    parts: Vec<AiPart>,
+    bytes: usize,
+}
+
+fn decode_tuning_binding(value: &str) -> Option<(crate::ai_window::Tuning, usize, Option<u64>)> {
+    let mut values = value.split(';');
+    let tuning = crate::ai_window::Tuning::decode(values.next()?)?;
+    let mode = values.next().unwrap_or("0").parse::<usize>().ok().filter(|&i| i < 3)?;
+    let prompt = match values.next() {
+        None | Some("-") => None,
+        Some(text) if text.len() == 16 => Some(u64::from_str_radix(text, 16).ok()?),
+        _ => return None,
+    };
+    if values.next().is_some() { return None; }
+    Some((tuning, mode, prompt))
+}
+
+#[test]
+fn tuning_binding_modes_round_trip_with_legacy_default() {
+    assert_eq!(decode_tuning_binding("100,0").unwrap().1, 0);
+    assert_eq!(decode_tuning_binding("90,15;1").unwrap().1, 1);
+    assert_eq!(decode_tuning_binding("90,15;2").unwrap().1, 2);
+    assert!(decode_tuning_binding("90,15;3").is_none());
+    assert_eq!(decode_tuning_binding("90,15;2;000000000000000a").unwrap().2, Some(10));
+    assert!(decode_tuning_binding("90,15;2;private.cbz").is_none());
+}
+
+fn tuning_key(salt: u64, book: &str, screen: Option<&str>) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (salt, book.replace('/', "\\").to_lowercase(), screen).hash(&mut h);
+    format!("ai_tuning_binding_v1_{}_{:016x}", if screen.is_some() { "page" } else { "book" }, h.finish())
+}
+
+fn use_ai_replay(profile: &crate::settings::MotionProfile, motion_enabled: bool, paused: bool) -> bool {
+    motion_enabled && profile.ai_loop && !profile.ai_draft_only && !paused
+}
+
+#[derive(Default)]
+struct ReplayCache(std::collections::VecDeque<ReplayScreen>);
+
+impl ReplayCache {
+    const LIMIT: usize = 448 * 1024 * 1024;
+    const SCREENS: usize = 4;
+
+    fn remember(&mut self, mut replay: ReplayScreen) {
+        replay.bytes = replay.parts.iter().map(AiPart::resident_bytes).sum();
+        if replay.parts.is_empty() || replay.bytes > Self::LIMIT {
+            return;
+        }
+        self.0.retain(|old| old.key != replay.key || old.base != replay.base);
+        self.0.push_front(replay);
+        while self.0.len() > Self::SCREENS || self.0.iter().map(|r| r.bytes).sum::<usize>() > Self::LIMIT {
+            self.0.pop_back();
+        }
+    }
+
+    fn get(&mut self, enabled: bool, key: &ReplayKey, base: impl FnOnce() -> u64) -> Option<&ReplayScreen> {
+        if !enabled || !self.0.iter().any(|r| &r.key == key) {
+            return None;
+        }
+        let base = base();
+        let i = self.0.iter().position(|r| &r.key == key && r.base == base)?;
+        let replay = self.0.remove(i)?;
+        self.0.push_front(replay);
+        self.0.front()
+    }
+}
+
 /// The experimental AI loop of one page: its generation, the playlist length
 /// it was drafted from, and the running tool (None: the pack is missing).
 struct AiLoopRun {
     generation: u64,
     cues: usize,
     job: Option<crate::ai_loop::Job>,
-    /// Parts drafted, parts playing, when the current part started, all done.
+    /// Parts drafted, parts playing, all done.
     planned: Option<usize>,
     done: usize,
-    part_started: Instant,
     finished: bool,
+    fresh: bool,
+    /// A manual rerun is presented only after every part succeeded.
+    replacements: Vec<AiPart>,
+    /// Same immutable drawing for the whole run or it cannot be memoized.
+    replay_base: Option<u64>,
+    replay_parts: Vec<AiPart>,
+    replayed: bool,
     /// Drafts only (no AI): the setting it was started with.
     draft_only: bool,
     /// Faces only (the AI makes the face crops): the setting it was started with.
@@ -285,7 +377,7 @@ struct AiLoopRun {
 impl AiLoopRun {
     /// A page the AI loop does not run on (or has not started on yet).
     fn idle(generation: u64, cues: usize) -> Self {
-        Self { generation, cues, job: None, planned: None, done: 0, part_started: Instant::now(), finished: false, draft_only: false, faces: false, lending: None }
+        Self { generation, cues, job: None, planned: None, done: 0, finished: false, fresh: false, replacements: Vec::new(), replay_base: None, replay_parts: Vec::new(), replayed: false, draft_only: false, faces: false, lending: None }
     }
 }
 
@@ -340,8 +432,6 @@ struct PrebuildRun {
     job: crate::ai_loop::Job,
     screen: crate::qwen::AheadScreen,
     lending: Option<(crate::gpu::Lease, std::sync::mpsc::Receiver<()>, std::sync::mpsc::Receiver<()>)>,
-    /// Parts to make (None until the drafts are counted) and when that was known.
-    planned: Option<(usize, Instant)>,
 }
 
 /// Whether a cue is at rest at `elapsed`: not started, finished, or between loops.
@@ -393,6 +483,23 @@ struct Reader {
     reference_fade: Option<Instant>,
     playback: Option<Playback>,
     ai_loop: Option<AiLoopRun>,
+    replay_cache: ReplayCache,
+    ai_rerun: Option<u64>,
+    ai_rerun_expression: u8,
+    ai_tuning: crate::ai_window::Tuning,
+    ai_tuning_slot: usize,
+    ai_tuning_saved: [Option<crate::ai_window::Tuning>; 3],
+    ai_binding_salt: u64,
+    ai_binding_scope: usize,
+    ai_binding_source: Option<usize>,
+    ai_bound_expression: u8,
+    ai_bound_mode: usize,
+    ai_binding_mode: usize,
+    ai_prompt_active: Option<u64>,
+    ai_prompt_bound: Option<u64>,
+    ai_prompt_draft: Option<u64>,
+    ai_prompt_task: Option<std::sync::mpsc::Receiver<Result<u64, ()>>>,
+    ai_prompt_status: Option<&'static str>,
     /// Screens read ahead waiting for their AI parts, and the one being made (off screen).
     prebuild_queue: std::collections::VecDeque<crate::qwen::AheadScreen>,
     prebuild: Option<PrebuildRun>,
@@ -421,8 +528,8 @@ struct Reader {
     qwen_held: std::collections::VecDeque<crate::qwen::Event>,
     /// Set to end the folder scan of batch_pick early (the AI window's stop).
     batch_scan_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    /// The largest GPU has the VRAM AniSora needs (checked once).
-    ai_card: Option<bool>,
+    /// Dedicated VRAM in GB on the largest GPU. The required amount depends on the pack.
+    ai_card: Option<f64>,
     last_motion_scene: Option<(String, scene::Scene)>,
     /// The motion settings in use, and whether they are the open book's own.
     motion_profile: crate::settings::MotionProfile,
@@ -459,6 +566,7 @@ struct Reader {
     prefetch_queue: std::collections::VecDeque<String>,
     /// Screens (page files, left to right) whose motion to read ahead, nearest first.
     motion_queue: std::collections::VecDeque<Vec<String>>,
+    motion_span: usize,
     /// The capture the last page's motion was read in: size, background and
     /// whether it was an illustration. The next screens share it.
     motion_screen: Option<(u32, u32, [u8; 3], bool)>,
@@ -517,15 +625,97 @@ impl Reader {
     /// Experimental AI loop: once an illustration's motion is complete, its
     /// moving parts are drafted off screen and finished by the AI loop pack;
     /// each finished part plays over the live motion as it arrives.
+    fn page_motion_profile(&self) -> crate::settings::MotionProfile {
+        let mut profile = self.motion_profile;
+        if self.ai_bound_mode != 0 {
+            profile.ai_faces = self.ai_bound_mode == 1;
+        }
+        profile
+    }
+
+    fn effective_prompt(&self) -> Option<crate::ai_prompt::Context> {
+        let id = if self.ai_binding_source.is_some() { self.ai_prompt_bound } else { self.ai_prompt_active }?;
+        crate::ai_prompt::context(self.log.parent()?, id)
+    }
+
+    fn replay_key(&self) -> Option<ReplayKey> {
+        let c = self.candidate.as_ref()?;
+        Some(ReplayKey { book: self.book.clone(), exact: c.exact.clone(),
+            area: c.area, profile: self.page_motion_profile(), expression: self.ai_bound_expression, prompt: self.effective_prompt().map(|p| p.id) })
+    }
+
+    fn remember_ai_replay(&mut self) {
+        let (Some(key), Some(play), Some(run)) = (self.replay_key(), self.playback.as_ref(), self.ai_loop.as_mut()) else { return };
+        if !run.finished || run.fresh || run.replayed || run.replay_parts.is_empty() {
+            return;
+        }
+        // The final cue may be waiting for the current panel's rest. Cache
+        // its settled playlist, not a partial layout.
+        if !play.pending.is_empty() {
+            return;
+        }
+        let parts = std::mem::take(&mut run.replay_parts);
+        if run.planned != Some(parts.len()) || play.cues.len() != run.cues {
+            return;
+        }
+        let Some(base) = run.replay_base.filter(|&b| b == self.platform.animation_base()) else { return };
+        self.replay_cache.remember(ReplayScreen { key, base, cues: play.cues.clone(), parts, bytes: 0 });
+    }
+
+    /// Warm exact views start with the finished animation, before accepting
+    /// any normal-motion preview for this generation.
+    fn replay_ai_if_ready(&mut self) {
+        let enabled = use_ai_replay(&self.motion_profile, self.platform.motion_enabled(), self.paused);
+        if !enabled || self.playback.is_some() || crate::gpu::lent()
+            || self.candidate.as_ref().is_none_or(|c| c.motion_after.is_none() || c.preview.is_some())
+        {
+            return;
+        }
+        let Some(key) = self.replay_key() else { return };
+        let Some(screen) = self.replay_cache.get(enabled, &key, || self.platform.animation_base()) else { return };
+        let mut cues = screen.cues.clone();
+        let parts = screen.parts.clone();
+        let planned = parts.len();
+        let continuous = self.platform.motion_repeat() && self.platform.motion_pace() == crate::panel_motion::CONTINUOUS_PACE;
+        if continuous {
+            for cue in &mut cues {
+                cue.delay = Duration::ZERO;
+                cue.repeat = Some(cue.loop_period());
+            }
+        } else {
+            for cue in &mut cues { cue.repeat = None; }
+            crate::panel_motion::schedule(&mut cues, crate::panel_motion::pace(self.platform.motion_pace()).0);
+        }
+        if !self.platform.prepare_motion(&cues, &[]) || !self.platform.replay_ai_parts(parts) {
+            self.platform.finish_motion();
+            return;
+        }
+        if let Some(c) = &mut self.candidate {
+            c.waiting_cues.clear();
+            c.scan_complete = true;
+            c.gauge_until = None;
+        }
+        self.platform.set_motion_progress(None);
+        let start = Instant::now();
+        let duration = cues.iter().map(|c| c.end()).max().unwrap_or_default();
+        self.platform.draw_motion(&cues, Duration::ZERO, 1.);
+        self.ai_loop = Some(AiLoopRun { planned: Some(planned), done: planned, finished: true, replayed: true,
+            faces: self.page_motion_profile().ai_faces, ..AiLoopRun::idle(self.generation, cues.len()) });
+        self.playback = Some(Playback { cues, duration, start, has_played: false, pending: Vec::new() });
+        crate::record(&self.log, &format!("AI instant replay gen={} parts={} elapsed={}ms",
+            self.generation, planned, self.page_changed.elapsed().as_millis()));
+    }
+
     fn poll_ai_loop(&mut self) {
         let cues = self.playback.as_ref().map(|p| p.cues.len());
+        let faces = self.page_motion_profile().ai_faces;
         if self.ai_loop.as_ref().is_some_and(|run| {
             run.generation != self.generation
                 || cues != Some(run.cues)
                 || !self.motion_profile.ai_loop
                 || self.motion_profile.ai_draft_only
                 || (run.job.is_some() && run.draft_only != self.motion_profile.ai_draft_only)
-                || (run.job.is_some() && run.faces != self.motion_profile.ai_faces)
+                || (run.job.is_some() && run.faces != faces)
         }) {
             self.ai_loop = None;
         }
@@ -536,7 +726,7 @@ impl Reader {
                 // AniSora needs about 11 GB: with the app's models resident the
                 // 16 GB card ran over and the driver reset (NOTES 2026-12-18 15:23).
                 if run.lending.is_none() && job.wants_gpu() && gpu_free && !crate::gpu::lent() {
-                    crate::record(&self.log, "AIループ: 着色と動き解析のモデルをGPUから外してAniSoraに渡します");
+                    crate::record(&self.log, &format!("AIループ: 着色と動き解析のモデルをGPUから外して{}に渡します", job.model.name()));
                     run.lending = Some((crate::gpu::lend(), self.worker.release_gpu(), self.qwen.release_gpu()));
                 }
                 let done = |r: &std::sync::mpsc::Receiver<()>| !matches!(r.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
@@ -548,27 +738,50 @@ impl Reader {
             while let Some(event) = run.job.as_ref().and_then(|j| j.events.try_recv().ok()) {
                 match event {
                     crate::ai_loop::Event::Preview(part) => {
-                        self.platform.add_ai_part(part);
+                        self.platform.add_ai_part(part, false);
                     }
                     crate::ai_loop::Event::Planned(n) => {
                         run.planned = Some(n);
-                        run.part_started = Instant::now();
                     }
-                    crate::ai_loop::Event::Part(part) => {
+                    crate::ai_loop::Event::Part(part) if run.fresh => {
+                        run.replacements.push(part);
+                        run.done = run.replacements.len();
+                    }
+                    event @ (crate::ai_loop::Event::Part(_) | crate::ai_loop::Event::CachedPart(_)) => {
+                        let (part, instant) = match event {
+                            crate::ai_loop::Event::Part(p) => (p, false),
+                            crate::ai_loop::Event::CachedPart(p) => (p, true),
+                            _ => unreachable!(),
+                        };
                         let rect = part.rect;
-                        run.part_started = Instant::now();
-                        if self.platform.add_ai_part(part) {
+                        let ready = part.clone();
+                        if self.platform.add_ai_part(part, instant) {
+                            run.replay_parts.push(ready);
                             run.done += 1;
+                            if instant {
+                                crate::record(&self.log, &format!("AI cache visible gen={} part={}/{} elapsed={}ms",
+                                    run.generation, run.done, run.planned.unwrap_or(0), self.page_changed.elapsed().as_millis()));
+                            }
                         } else {
                             crate::record(&self.log, &format!("AIループ: パーツ {rect:?} は表示が変わったので使いません"));
                         }
                     }
                     crate::ai_loop::Event::Finished => {
+                        if run.fresh {
+                            let parts = std::mem::take(&mut run.replacements);
+                            if !self.platform.replace_ai_parts(parts, run.planned) {
+                                run.done = 0;
+                                crate::record(&self.log, "AI rerun incomplete; kept previous animation");
+                            }
+                        }
                         run.finished = true;
                         crate::record(&self.log, &format!("AIループ: 完了 {}/{} パーツ gen={}", run.done, run.planned.unwrap_or(0), run.generation));
                     }
                     crate::ai_loop::Event::Log(line) => crate::record(&self.log, &line),
                 }
+            }
+            if run.finished && !run.replay_parts.is_empty() {
+                self.remember_ai_replay();
             }
             return;
         }
@@ -597,7 +810,6 @@ impl Reader {
         // take them now, and the parts move over to them (update_patches).
         if !self.motion_profile.ai_loop
             || self.motion_profile.ai_draft_only
-            || !self.qwen.idle()
             || !c.scan_complete
             || !c.waiting_cues.is_empty()
         {
@@ -606,21 +818,16 @@ impl Reader {
         // Color pictures first (CG); the parts themselves would also suit manga panels.
         // Color pictures and manga pages alike (black and white stays so, see ai_loop::finish).
         let data = self.log.parent().unwrap().to_path_buf();
-        let skip = if crate::ai_loop::anisora_pack(&data).is_none() {
-            // Its settings are hidden then too; a choice saved before stays unused.
-            Some("AniSoraパックなし（ComiColorMate-data\\ai-pack-anisora）")
-        } else if crate::gpu::largest_vram_gb() < crate::ai_loop::ANISORA_CARD_GB {
-            Some("VRAM不足（AniSoraは専用VRAM約13GB以上のGPUが必要）")
-        } else if !play.cues.iter().any(|c| c.effect.scene.is_some()) {
-            Some("動きパーツなし")
-        } else {
-            None
+        let model = match crate::ai_loop::Model::available(&data, &mut self.ai_card)
+            .and_then(|m| play.cues.iter().any(|c| c.effect.scene.is_some()).then_some(m).ok_or("動きパーツなし"))
+        {
+            Ok(m) => m,
+            Err(why) => {
+                crate::record(&self.log, &format!("AIループ: 対象外（{why}） gen={}", self.generation));
+                self.ai_loop = Some(AiLoopRun::idle(self.generation, play.cues.len()));
+                return;
+            }
         };
-        if let Some(why) = skip {
-            crate::record(&self.log, &format!("AIループ: 対象外（{why}） gen={}", self.generation));
-            self.ai_loop = Some(AiLoopRun::idle(self.generation, play.cues.len()));
-            return;
-        }
         // A colour picture moving as one panel (a CG): the whole picture goes
         // to the AI at once instead of its moving parts. The panel finder may
         // split a wide CG into two panels that overlap or touch.
@@ -629,18 +836,22 @@ impl Reader {
             (c.illustration || c.scene.is_color) && one_picture(&panels, c.area.w, c.area.h)
         };
         let draft_only = self.motion_profile.ai_draft_only;
-        let faces = self.motion_profile.ai_faces;
+        let faces = self.page_motion_profile().ai_faces;
         crate::record(&self.log, &format!("AIループ: 開始 gen={} cues={} ページ表示から{:.1}秒{}{}{}", self.generation, play.cues.len(), self.page_changed.elapsed().as_secs_f32(), if whole { " 1枚絵まるごと" } else { "" }, if draft_only { " 下絵のみ" } else { "" }, if faces { " 顔のみ" } else { "" }));
         let exe = if draft_only { None } else { crate::ai_loop::exe(&data) };
         if !draft_only && exe.is_none() {
             crate::record(&self.log, "AIループ: ComiColorMate-AiLoop.exe がありません（ComiColorMate-data\\ai-pack）。下絵のみで動かします");
         }
+        let fresh = self.ai_rerun.take() == Some(self.generation);
+        let expression = if fresh { self.ai_rerun_expression } else { self.ai_bound_expression };
+        let prompt = if fresh { self.ai_prompt_draft.and_then(|id| crate::ai_prompt::context(&data, id)) } else { self.effective_prompt() };
+        let fast17 = self.motion_profile.ai_fast17 && model.supports_fast17(&data);
         // NeeView's page files on screen: parts are filed by page too (prebuild).
         let screen = match (&self.pages, &self.view, self.motion_screen) {
             (Some(p), Some(v), Some((width, height, background, _))) if reader_pages(p, v, &self.book) && !p.view.is_empty() => {
                 let capture = self.motion_capture.as_ref().filter(|(g, _)| *g == self.generation).map(|(_, f)| Arc::clone(f));
                 let view = self.reader_view.unwrap_or((width, 0));
-                Some(crate::ai_loop::ScreenFiles { files: p.view.clone(), width, height, view, background, check: None, capture })
+                Some(crate::ai_loop::ScreenFiles { fast17, files: p.view.clone(), width, height, view, background, check: None, capture })
             }
             _ => None,
         };
@@ -650,9 +861,9 @@ impl Reader {
                 *c = cue.clone();
             }
         }
-        let neeview = self.view.as_ref().is_some_and(|v| v.kind == crate::browser::ReaderKind::NeeView);
-        let job = Some(crate::ai_loop::start(data.clone(), exe, self.platform.ai_drafts(&cues, whole, faces, data, screen.clone()), if self.motion_profile.ai_gentle { 0.5 } else { 0.75 }, screen, neeview));
-        self.ai_loop = Some(AiLoopRun { job, draft_only, faces, ..AiLoopRun::idle(self.generation, play.cues.len()) });
+        let replay_base = (!fresh && exe.is_some()).then(|| self.platform.animation_base());
+        let job = Some(crate::ai_loop::start(data.clone(), model, exe, self.platform.ai_drafts(&cues, whole, faces, data, screen.clone()), model.gpu_duty(self.motion_profile.ai_gentle), screen, fast17, fresh, expression, prompt));
+        self.ai_loop = Some(AiLoopRun { job, draft_only, faces, fresh, replay_base, ..AiLoopRun::idle(self.generation, play.cues.len()) });
     }
 
     /// The AI may run off screen: the reader is behind other windows, or nobody has
@@ -686,6 +897,30 @@ impl Reader {
         }
     }
 
+    fn current_tuning_key(&self, scope: usize) -> Option<String> {
+        let c = self.candidate.as_ref().filter(|c| c.motion_after.is_some() && !c.scene.blank)?;
+        if scope == 1 && !self.book.starts_with("book:") {
+            return None; // Only a verified book, not a mutable browser/window title.
+        }
+        Some(tuning_key(self.ai_binding_salt, &self.book, (scope == 0).then_some(c.exact.as_str())))
+    }
+
+    fn restore_tuning_binding(&mut self) {
+        let found = [0, 1].into_iter().find_map(|scope| {
+            let key = self.current_tuning_key(scope)?;
+            let value = self.settings.setting(&key).ok().flatten()?;
+            decode_tuning_binding(&value).map(|(tuning, mode, prompt)| (scope, tuning, mode, prompt))
+        });
+        self.ai_binding_source = found.map(|(scope, _, _, _)| scope);
+        self.ai_tuning = found.map_or_else(crate::ai_window::Tuning::default, |(_, values, _, _)| values);
+        self.ai_bound_mode = found.map_or(0, |(_, _, mode, _)| mode);
+        self.ai_prompt_bound = found.and_then(|(_, _, _, prompt)| prompt);
+        self.ai_prompt_draft = self.effective_prompt().map(|p| p.id);
+        self.ai_binding_mode = self.ai_bound_mode;
+        self.ai_bound_expression = self.ai_tuning.expression;
+        crate::window::set_ai_blend(self.ai_tuning.blend);
+    }
+
     /// The tray's "AI生成補完・作り置き…".
     fn open_ai_window(&mut self) {
         let mut view = self.ai_view();
@@ -699,6 +934,17 @@ impl Reader {
 
     /// The AI window's changes, and its view refreshed twice a second.
     fn poll_ai_window(&mut self) {
+        if let Some(result) = self.ai_prompt_task.as_ref().and_then(|task| match task.try_recv() {
+            Ok(result) => Some(result),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err(())),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+        }) {
+            self.ai_prompt_task = None;
+            match result {
+                Ok(id) => self.set_custom_prompt(Some(id)),
+                Err(()) => self.ai_prompt_status = Some("変換できませんでした。準備と文章を確認してください。"),
+            }
+        }
         let changes = crate::ai_window::take_changes();
         let any = !changes.is_empty();
         for c in changes {
@@ -711,12 +957,40 @@ impl Reader {
         }
     }
 
+    fn rerun_generation(&self) -> Option<u64> {
+        let ready = self.view.is_some() && !self.paused
+            && self.motion_profile.ai_loop && !self.motion_profile.ai_draft_only
+            && self.ai_rerun.is_none()
+            && self.ai_loop.as_ref().is_none_or(|r| r.finished || r.job.is_none())
+            && self.playback.as_ref().is_some_and(|p| p.cues.iter().any(|c| c.effect.scene.is_some()))
+            && self.candidate.as_ref().is_some_and(|c| c.scan_complete && c.waiting_cues.is_empty());
+        ready.then_some(self.generation)
+    }
+
+    fn set_custom_prompt(&mut self, prompt: Option<u64>) {
+        let value = prompt.map_or_else(|| "-".to_owned(), |id| format!("{id:016x}"));
+        if let Err(e) = self.settings.save_setting("ai_prompt_default_v1", &value) {
+            self.error(e, Instant::now());
+            return;
+        }
+        let previous = self.ai_prompt_active;
+        self.ai_prompt_active = prompt;
+        self.ai_prompt_draft = prompt;
+        self.ai_prompt_status = None;
+        if self.ai_binding_source.is_none() && previous != prompt && self.candidate.is_some() {
+            self.last_motion_scene = None;
+            self.invalidate("AI prompt settings");
+            self.next_capture = Instant::now();
+        }
+    }
+
     fn handle_ai_change(&mut self, change: crate::ai_window::Change) {
         use crate::ai_window::Change;
         let mut prefs = self.prefs();
         let mut profile = self.motion_profile.clone();
         match change {
             Change::Mode(i) => {
+                if i == 0 { self.ai_rerun = None; }
                 profile.ai_loop = i != 0;
                 profile.ai_faces = i == 2;
                 profile.ai_draft_only = false;
@@ -725,6 +999,83 @@ impl Reader {
             Change::Gentle(on) => {
                 profile.ai_gentle = on;
                 self.handle_profile_change(crate::settings_window::Change::Profile(profile));
+            }
+            Change::Blend(percent) => {
+                self.ai_tuning.blend = percent;
+                crate::window::set_ai_blend(percent);
+            }
+            Change::Expression(percent) => self.ai_tuning.expression = percent,
+            Change::TuningSlot(slot) => self.ai_tuning_slot = slot.min(2),
+            Change::SaveTuning => {
+                let slot = self.ai_tuning_slot;
+                let current = self.ai_tuning;
+                self.save_pref(&format!("ai_tuning_preset_{}", slot + 1), &current.encode());
+                self.ai_tuning_saved[slot] = Some(current);
+            }
+            Change::LoadTuning => {
+                if let Some(saved) = self.ai_tuning_saved[self.ai_tuning_slot] {
+                    self.ai_tuning = saved;
+                    crate::window::set_ai_blend(saved.blend);
+                }
+            }
+            Change::ResetTuning => {
+                self.ai_tuning = crate::ai_window::Tuning::default();
+                crate::window::set_ai_blend(self.ai_tuning.blend);
+            }
+            Change::ImportTuning => {
+                match crate::ai_preset_file::import(crate::ai_window::hwnd()) {
+                    Some(Ok(value)) => {
+                        self.ai_tuning = value;
+                        crate::window::set_ai_blend(value.blend);
+                    }
+                    Some(Err(())) => self.platform.notify(crate::i18n::tr("設定ファイルを読み込めませんでした。")),
+                    None => {}
+                }
+            }
+            Change::ExportTuning => {
+                if matches!(crate::ai_preset_file::export(crate::ai_window::hwnd(), self.ai_tuning), Some(Err(()))) {
+                    self.platform.notify(crate::i18n::tr("設定ファイルを書き出せませんでした。"));
+                }
+            }
+            Change::BindingScope(scope) => self.ai_binding_scope = scope.min(1),
+            Change::BindingMode(mode) => self.ai_binding_mode = mode.min(2),
+            Change::EditPrompt => {
+                if self.log.parent().is_none_or(|p| crate::ai_prompt::edit(p).is_err()) {
+                    self.ai_prompt_status = Some("プロンプトを開けませんでした。");
+                }
+            }
+            Change::ApplyPrompt => {
+                if self.ai_prompt_task.is_none() {
+                    match crate::ai_prompt::start(self.log.parent().unwrap()) {
+                        Ok(task) => { self.ai_prompt_task = Some(task); self.ai_prompt_status = None; }
+                        Err(message) => self.ai_prompt_status = Some(message),
+                    }
+                }
+            }
+            Change::ResetPrompt => self.set_custom_prompt(None),
+            Change::SaveBinding(generation) | Change::ClearBinding(generation) => {
+                if generation == self.generation && self.view.is_some() {
+                    if let Some(key) = self.current_tuning_key(self.ai_binding_scope) {
+                        let old = (self.ai_bound_expression, self.page_motion_profile().ai_faces, self.effective_prompt().map(|p| p.id));
+                        let result = if matches!(change, Change::SaveBinding(_)) {
+                            let prompt = self.ai_prompt_draft.map_or_else(|| "-".to_owned(), |id| format!("{id:016x}"));
+                            self.settings.save_setting(&key, &format!("{};{};{prompt}", self.ai_tuning.encode(), self.ai_binding_mode))
+                        } else {
+                            self.settings.delete_setting(&key)
+                        };
+                        match result {
+                            Ok(()) => {
+                                self.restore_tuning_binding();
+                                if old != (self.ai_bound_expression, self.page_motion_profile().ai_faces, self.effective_prompt().map(|p| p.id)) {
+                                    self.last_motion_scene = None;
+                                    self.invalidate("AI page assignment");
+                                    self.next_capture = Instant::now();
+                                }
+                            }
+                            Err(error) => self.error(error, Instant::now()),
+                        }
+                    }
+                }
             }
             Change::Fast(on) => {
                 profile.ai_fast = on;
@@ -744,7 +1095,7 @@ impl Reader {
             }
             Change::Start => {
                 let folder = self.batch_folder();
-                if self.batch.is_some() || self.batch_pick.is_some() || folder.is_empty() || self.ai_unavailable().is_some() {
+                if self.batch.is_some() || self.batch_pick.is_some() || folder.is_empty() || self.ai_model().is_err() {
                     return;
                 }
                 // The suggested folder is remembered once it is used.
@@ -761,6 +1112,14 @@ impl Reader {
                 self.batch_pick = Some(rx);
                 self.batch_scan_stop = Some(stop);
                 self.batch_message = crate::i18n::tr("フォルダの本を探しています…").to_owned();
+            }
+            Change::Rerun(generation) => {
+                // Do not let a click queued by the old window state rerun a new page.
+                if self.rerun_generation() == Some(generation) && self.ai_model().is_ok() {
+                    self.ai_loop = None;
+                    self.ai_rerun = Some(generation);
+                    self.ai_rerun_expression = self.ai_tuning.expression;
+                }
             }
             Change::PauseResume => {
                 if let Some(b) = self.batch.as_mut() {
@@ -791,21 +1150,15 @@ impl Reader {
         self.batch_prefs = Some(prefs);
     }
 
-    /// Why the AI cannot run on this PC (None: it can); shown in the AI window. The
-    /// VRAM is looked at once.
-    fn ai_unavailable(&mut self) -> Option<&'static str> {
+    /// Active model or the reason it is unavailable, shown in the AI window.
+    fn ai_model(&mut self) -> Result<crate::ai_loop::Model, &'static str> {
         use crate::i18n::tr;
-        let data = self.log.parent().unwrap().to_path_buf();
-        if crate::ai_loop::anisora_pack(&data).is_none() {
-            return Some(tr("AI生成補完のパック（AniSora）が入っていません。"));
+        let data = self.log.parent().unwrap();
+        let model = crate::ai_loop::Model::available(data, &mut self.ai_card)?;
+        if crate::ai_loop::exe(data).is_none() {
+            return Err(tr("AI生成補完のプログラム（ComiColorMate-AiLoop.exe）が見つかりません。"));
         }
-        if crate::ai_loop::exe(&data).is_none() {
-            return Some(tr("AI生成補完のプログラム（ComiColorMate-AiLoop.exe）が見つかりません。"));
-        }
-        if !*self.ai_card.get_or_insert_with(|| crate::gpu::largest_vram_gb() >= crate::ai_loop::ANISORA_CARD_GB) {
-            return Some(tr("このPCのGPUは専用VRAMが足りません（AI生成補完には約13GB以上が必要です）。"));
-        }
-        None
+        Ok(model)
     }
 
     /// The chosen folder, else the one holding the book open in the reader.
@@ -824,8 +1177,7 @@ impl Reader {
         use crate::i18n::{tr, trf};
         let prefs = self.prefs();
         let folder = self.batch_folder();
-        let unavailable = self.ai_unavailable();
-        let ai_ready = unavailable.is_none();
+        let model = self.ai_model();
         let p = &self.motion_profile;
         let mode = if !p.ai_loop || p.ai_draft_only { 0 } else if p.ai_faces { 2 } else { 1 };
         let (mut progress, mut status) = (0, self.batch_message.clone());
@@ -836,8 +1188,9 @@ impl Reader {
             let current = if b.plan.is_some() { screens.saturating_sub(b.screen) } else { b.books.get(b.book).map_or(0, unread) };
             let left = current + later;
             progress = (b.done * 1000 / (b.done + left).max(1)) as u16;
-            // Measured time per screen once some are made, else about 3 faces x 60 s (guess).
-            let per = if b.made > 0 { b.busy.as_secs_f32() / b.made as f32 } else { 180. };
+            // Estimate three parts until the first actual screen time is available.
+            let per = if b.made > 0 { b.busy.as_secs_f32() / b.made as f32 }
+                else { model.map_or(180., |m| 3. * m.part_seconds(p.ai_faces, p.ai_gentle, false) + 11.) };
             let minutes = (left as f32 * per / 60.).ceil() as u32;
             status = if b.plan.is_some() {
                 trf("本 {}/{} ・ 画面 {}/{} ・ 残り約{}分（目安）", &[&(b.book + 1), &b.books.len(), &(b.screen + 1).min(screens), &screens, &minutes])
@@ -847,7 +1200,16 @@ impl Reader {
         }
         let paused = self.batch.as_ref().is_some_and(|b| b.paused);
         let page_ai = self.ai_loop.as_ref().and_then(|r| r.job.as_ref()).is_some_and(|j| j.wants_gpu());
-        let guide = if let Some(why) = unavailable {
+        let fresh_run = self.ai_loop.as_ref().filter(|r| r.generation == self.generation && r.fresh);
+        let guide = if self.ai_rerun == Some(self.generation) || fresh_run.is_some_and(|r| !r.finished) {
+            tr("この画面を再生成中です。ページをめくると中止します。")
+        } else if let Some(r) = fresh_run {
+            if r.planned.is_some_and(|p| p != 0 && p == r.done) {
+                tr("この画面の再生成が完了しました。保存データは変更していません。")
+            } else {
+                tr("この画面の再生成は一部または全部が完了しませんでした。")
+            }
+        } else if let Err(why) = model {
             why
         } else if mode == 0 {
             tr("AI生成補完はオフです。上でオンにすると、表示中のページの動きをAIが作ります。")
@@ -875,10 +1237,33 @@ impl Reader {
             tr("次の画面を準備しています（着色と動きの解析）。")
         };
         crate::ai_window::View {
-            ai_ready,
+            ai_ready: model.is_ok(),
+            rerun_generation: self.rerun_generation(),
             mode,
             gentle: p.ai_gentle,
             fast: p.ai_fast,
+            tuning: self.ai_tuning,
+            tuning_slot: self.ai_tuning_slot,
+            tuning_saved: self.ai_tuning_saved[self.ai_tuning_slot].is_some(),
+            binding_scope: self.ai_binding_scope,
+            binding_mode: self.ai_binding_mode,
+            binding_generation: (self.view.is_some() && self.current_tuning_key(self.ai_binding_scope).is_some())
+                .then_some(self.generation),
+            binding_label: tr(match self.ai_binding_source {
+                Some(0) => "ページの設定を適用中",
+                Some(1) => "本の設定を適用中",
+                _ => "割り当てなし",
+            }).to_owned(),
+            prompt_busy: self.ai_prompt_task.is_some(),
+            prompt_label: tr(self.ai_prompt_status.unwrap_or(if self.ai_prompt_task.is_some() {
+                "自由文を変換中…"
+            } else if self.ai_binding_source.is_some() && self.effective_prompt().map(|p| p.id) != self.ai_prompt_draft {
+                "この画面に使うには再生成または割り当て"
+            } else if self.ai_prompt_draft.is_some() {
+                "自由文を使用（表情の指示は無効）"
+            } else {
+                "標準プロンプトを使用"
+            })).to_owned(),
             while_reading: prefs.while_reading,
             folder,
             depth: prefs.depth,
@@ -1084,6 +1469,18 @@ impl Reader {
         crate::record(&self.log, &format!("AI一括: 画面 {}/{}（本 {}/{}） 経過{:.0}分", b.screen, total, b.book + 1, b.books.len(), b.started.elapsed().as_secs_f32() / 60.));
     }
 
+    /// The closest complete screen is worth generating before analyzing more distant
+    /// pages. Only trust the queue when it belongs to the reader's current view.
+    fn closest_ai_ahead(&self) -> Option<usize> {
+        let pages = self.pages.as_ref()?;
+        let view = self.view.as_ref()?;
+        if !reader_pages(pages, view, &self.book) {
+            return None;
+        }
+        self.prebuild_queue.iter().position(|entry|
+            !entry.batch && is_immediate_ahead(&pages.next, self.motion_span, &entry.pages))
+    }
+
     /// AI parts for screens read ahead, made off screen while nothing else needs the
     /// GPU: the page on screen and its own AI first, then the read-ahead (colors,
     /// motion), then these, one screen at a time. They are saved by page file and
@@ -1124,7 +1521,7 @@ impl Reader {
         if let Some(run) = &mut self.prebuild {
             run.job.set_gpu_free(gpu_free);
             if run.lending.is_none() && run.job.wants_gpu() && gpu_free && !crate::gpu::lent() {
-                crate::record(&self.log, "AI作り置き: 着色と動き解析のモデルをGPUから外してAniSoraに渡します");
+                crate::record(&self.log, &format!("AI作り置き: 着色と動き解析のモデルをGPUから外して{}に渡します", run.job.model.name()));
                 run.lending = Some((crate::gpu::lend(), self.worker.release_gpu(), self.qwen.release_gpu()));
             }
             let done = |r: &std::sync::mpsc::Receiver<()>| !matches!(r.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
@@ -1137,7 +1534,6 @@ impl Reader {
                 match event {
                     crate::ai_loop::Event::Log(line) => crate::record(&self.log, &line.replacen("AIループ:", "AI作り置き:", 1)),
                     crate::ai_loop::Event::Finished => finished = true,
-                    crate::ai_loop::Event::Planned(n) => run.planned = Some((n, Instant::now())),
                     _ => {}
                 }
             }
@@ -1167,31 +1563,42 @@ impl Reader {
         }
         const QUIET: Duration = Duration::from_secs(2);
         let reader_ok = !self.prebuild_queue.is_empty() && self.prebuild_allowed(false);
+        let first_screen = reader_ok.then(|| self.closest_ai_ahead()).flatten();
         let batch_ok = self.batch_ready.is_some() && !batch_held && self.prebuild_allowed(true);
         if page_ai
             || !(reader_ok || batch_ok)
             || self.paused
             // The reader's read-ahead drains only while a reader is followed (feed_prefetch):
             // with NeeView closed or minimized it waited there for ever (Second 2026-12-19 13:25).
-            || (self.view.is_some() && (!self.prefetch_queue.is_empty() || !self.motion_queue.is_empty()))
+            || (first_screen.is_none() && self.view.is_some()
+                && (!self.prefetch_queue.is_empty() || !self.motion_queue.is_empty()))
             || !gpu_free
             || self.page_changed.elapsed() < QUIET
         {
             return;
         }
-        if let Some(why) = self.ai_unavailable() {
-            self.prebuild_queue.clear();
-            // The folder prebuild would wait on its screen for ever: it ends, saying why.
-            if let Some(b) = self.batch.take() {
-                crate::record(&self.log, &format!("AI一括: 停止（{why}） 画面{}個作成", b.made));
-                self.batch_message = why.to_owned();
-                self.batch_ready = None;
+        let model = match self.ai_model() {
+            Ok(model) => model,
+            Err(why) => {
+                self.prebuild_queue.clear();
+                // The folder prebuild would wait on its screen for ever: it ends, saying why.
+                if let Some(b) = self.batch.take() {
+                    crate::record(&self.log, &format!("AI一括: 停止（{why}） 画面{}個作成", b.made));
+                    self.batch_message = why.to_owned();
+                    self.batch_ready = None;
+                }
+                return;
             }
-            return;
-        }
+        };
         let data = self.log.parent().unwrap().to_path_buf();
         let Some(exe) = crate::ai_loop::exe(&data) else { return };
-        let Some(screen) = (if reader_ok { self.prebuild_queue.pop_front() } else { self.batch_ready.take() }) else { return };
+        let Some(screen) = (if let Some(slot) = first_screen {
+            self.prebuild_queue.remove(slot)
+        } else if reader_ok {
+            self.prebuild_queue.pop_front()
+        } else {
+            self.batch_ready.take()
+        }) else { return };
         let names: Vec<_> = screen.pages.iter().map(|p| p.rsplit(['\\', '/']).next().unwrap_or_default().to_owned()).collect();
         // Colored on screen: the pages colored ahead; uncolored: drawn gray like the capture.
         let color_ok = self.color_enabled && self.platform.model() != crate::engine::Model::Sana;
@@ -1220,20 +1627,25 @@ impl Reader {
         }
         let whole = screen.illustration && one_picture(&panels, screen.width, screen.height);
         let faces = self.motion_profile.ai_faces;
+        if first_screen.is_some() {
+            crate::record(&self.log, &format!("AI先読み: 次の1画面を優先 {names:?}（遠方の着色{}・解析{}を保留）", self.prefetch_queue.len(), self.motion_queue.len()));
+        }
         crate::record(&self.log, &format!("AI作り置き: 開始 {names:?}{}{} 残り{}画面", if whole { " 1枚絵まるごと" } else { "" }, if faces { " 顔のみ" } else { "" }, self.prebuild_queue.len()));
+        let fast17 = self.motion_profile.ai_fast17 && model.supports_fast17(&data);
         let job = crate::ai_loop::prebuild(
             data,
+            model,
             exe,
-            if self.motion_profile.ai_gentle { 0.5 } else { 0.75 },
+            model.gpu_duty(self.motion_profile.ai_gentle),
             crate::ai_loop::Prebuild {
-                screen: crate::ai_loop::ScreenFiles { files: screen.pages.clone(), width: screen.width, height: screen.height, view: (screen.width, 0), background: screen.background, check: None, capture: None },
+                screen: crate::ai_loop::ScreenFiles { fast17, files: screen.pages.clone(), width: screen.width, height: screen.height, view: (screen.width, 0), background: screen.background, check: None, capture: None },
                 cues: screen.cues.clone(),
                 whole,
                 faces,
                 colored,
             },
         );
-        self.prebuild = Some(PrebuildRun { job, screen, lending: None, planned: None });
+        self.prebuild = Some(PrebuildRun { job, screen, lending: None });
     }
 
     fn load_motion_profile(&mut self, force: bool) {
@@ -1264,6 +1676,9 @@ impl Reader {
             || previous.lite_options() != profile.lite_options();
         crate::record(&self.log, &format!("動きの設定 {}", profile.encode()));
         if analysis || was_on != self.platform.motion_enabled() || previous.speed != profile.speed
+            || previous.ai_fast17 != profile.ai_fast17
+            || previous.ai_loop != profile.ai_loop || previous.ai_draft_only != profile.ai_draft_only
+            || previous.ai_faces != profile.ai_faces
             || previous.mode_sizes != profile.mode_sizes || previous.size != profile.size
         {
             self.last_motion_scene = None;
@@ -1323,6 +1738,12 @@ impl Reader {
                 self.save_motion_profile(GLOBAL_KEY, &current);
             }
             Change::RecordGif => self.start_gif(),
+            Change::RevealWanPack => {
+                let dir = self.log.parent().unwrap().join(crate::ai_loop::Model::Wan13B.directory());
+                if dir.is_dir() {
+                    let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+                }
+            }
             Change::RevealGif => match &self.gif_path {
                 Some(path) if path.exists() => crate::gif_record::reveal(path),
                 _ => {
@@ -1419,7 +1840,7 @@ impl Reader {
             profile: self.motion_profile,
             lite_ready: crate::lite::installed(&data),
             gpu_ready: self.platform.has_motion_pack(),
-            ai_ready: crate::ai_loop::anisora_pack(&data).is_some(),
+            ai_model: crate::ai_loop::Model::installed(&data),
             models: Model::ALL
                 .iter()
                 .map(|m| (m.name().to_owned(), self.platform.model_available(*m)))
@@ -1534,7 +1955,8 @@ impl Reader {
         let color = self.color_estimate.update(current && self.color_enabled && !self.paused, now);
         // Reading a screen ahead is shown on its own row, not as the page's motion.
         let reading_ahead = self.qwen.reading_ahead();
-        let motion_busy = self.platform.motion_enabled() && !self.paused && !self.qwen.idle() && !reading_ahead;
+        let motion_replayed = self.ai_loop.as_ref().is_some_and(|run| run.generation == self.generation && run.replayed);
+        let motion_busy = self.platform.motion_enabled() && !self.paused && !self.qwen.idle() && !reading_ahead && !motion_replayed;
         let motion = self.motion_estimate.update(motion_busy, now);
         if ahead {
             self.prefetch_seen = Some(now);
@@ -1556,7 +1978,7 @@ impl Reader {
             Stage::Off
         } else if motion_busy {
             Stage::Active
-        } else if self.playback.is_some() {
+        } else if self.playback.is_some() || self.candidate.as_ref().is_some_and(|c| c.scan_complete) {
             Stage::Done
         } else {
             Stage::Waiting
@@ -1566,17 +1988,13 @@ impl Reader {
             Stage::Off
         } else {
             match self.ai_loop.as_ref().filter(|r| r.generation == self.generation) {
+                None if self.candidate.as_ref().is_some_and(|c| c.scan_complete && c.waiting_cues.is_empty())
+                    && self.playback.is_none() => Stage::Off,
                 None => Stage::Waiting,
-                Some(run) if run.job.is_none() => Stage::Off,
                 Some(run) if run.finished => if run.done > 0 { Stage::Done } else { Stage::Off },
+                Some(run) if run.job.is_none() => Stage::Off,
                 Some(run) => {
-                    // About 80 s a part (52 s a face crop) with AniSora at 3 steps / 29 frames
-                    // (240 s at 8 steps / 45); a batch hands its parts over together at the end.
-                    let per = if run.faces { 50. } else { 75. };
-                    let left = run.planned.map_or(1, |n| n.saturating_sub(run.done)).max(1) as f32;
-                    let part = (run.part_started.elapsed().as_secs_f32() / per).min(left - 0.05);
-                    let f = run.planned.filter(|n| *n > 0).map_or(0., |n| ((run.done as f32 + part) / n as f32).min(0.99));
-                    ai_row = Some(Row { color: AI, fraction: Some(f), number: (f * 100.) as u32, stages: None });
+                    ai_row = Some(Row::generation(run.job.as_ref().unwrap().progress()).with_parts(run.done, run.planned));
                     Stage::Active
                 }
             }
@@ -1585,13 +2003,13 @@ impl Reader {
         // Hidden the moment every stage is done or off.
         if on_page && stages.iter().any(|s| matches!(s, Stage::Active | Stage::Waiting)) {
             let reached = stages.iter().rposition(|s| matches!(s, Stage::Active | Stage::Done)).map_or(0, |i| i + 1);
-            rows.push(Row { color: AI, fraction: Some(0.), number: reached as u32, stages: Some(stages) });
+            rows.push(Row { color: AI, fraction: Some(0.), number: reached as u32, stages: Some(stages), parts: None });
         }
         if let Some(f) = color {
-            rows.push(Row { color: COLOR, fraction: Some(f), number: (f * 100.) as u32, stages: None });
+            rows.push(Row { color: COLOR, fraction: Some(f), number: (f * 100.) as u32, stages: None, parts: None });
         }
         if let Some(f) = motion {
-            rows.push(Row { color: MOTION, fraction: Some(f), number: (f * 100.) as u32, stages: None });
+            rows.push(Row { color: MOTION, fraction: Some(f), number: (f * 100.) as u32, stages: None, parts: None });
         }
         rows.extend(ai_row);
         let left = self.prefetch_queue.len() + usize::from(ahead);
@@ -1599,28 +2017,24 @@ impl Reader {
             && left > 0 && self.prefetch_total > 0
         {
             let total = self.prefetch_total.max(left);
-            rows.push(Row { color: AHEAD, fraction: Some((total - left) as f32 / total as f32), number: left as u32, stages: None });
+            rows.push(Row { color: AHEAD, fraction: Some((total - left) as f32 / total as f32), number: left as u32, stages: None, parts: None });
         }
         // Motion read ahead: busy with the screens left; "x" a few seconds after one was refused.
         const SKIP_SHOWN: Duration = Duration::from_secs(3);
         let recent = |t: Option<Instant>| t.is_some_and(|t| now.duration_since(t) < SKIP_SHOWN);
         if reading_ahead && !self.paused {
-            rows.push(Row { color: MOTION, fraction: None, number: (self.motion_queue.len() + 1) as u32, stages: None });
+            rows.push(Row { color: MOTION, fraction: None, number: (self.motion_queue.len() + 1) as u32, stages: None, parts: None });
         } else if recent(self.ahead_skipped) && self.motion_queue.is_empty() {
-            rows.push(Row { color: MOTION, fraction: Some(0.), number: crate::meter::SKIPPED, stages: None });
+            rows.push(Row { color: MOTION, fraction: Some(0.), number: crate::meter::SKIPPED, stages: None, parts: None });
         }
-        // AI parts made ahead: the screen in hand in percent (time estimate: a batch hands
-        // its parts over together at the end); an empty gauge with the screens waiting.
+        // The same worker reports progress for the current page and for prebuilds.
         let waiting = self.prebuild_queue.len() as u32;
         if let Some(run) = &self.prebuild {
-            // Measured: a face crop about 48 s at 75 %, 4 crops 218 s at 50 % (NOTES); about 11 s to load.
-            let per = if self.motion_profile.ai_faces { 48. } else { 75. } * if self.motion_profile.ai_gentle { 1.15 } else { 1. };
-            let f = run.planned.map_or(0., |(n, t)| (t.elapsed().as_secs_f32() / (11. + per * n.max(1) as f32)).min(0.99));
-            rows.push(Row { color: AI, fraction: Some(f), number: (f * 100.) as u32, stages: None });
+            rows.push(Row::generation(run.job.progress()));
         } else if waiting > 0 {
-            rows.push(Row { color: AI, fraction: Some(0.), number: waiting, stages: None });
+            rows.push(Row { color: AI, fraction: Some(0.), number: waiting, stages: None, parts: None });
         } else if recent(self.prebuild_skipped) {
-            rows.push(Row { color: AI, fraction: Some(0.), number: crate::meter::SKIPPED, stages: None });
+            rows.push(Row { color: AI, fraction: Some(0.), number: crate::meter::SKIPPED, stages: None, parts: None });
         }
         // Nothing of ours but the colors may show in a GIF being recorded.
         let recording = self.gif.as_ref().is_some_and(|j| j.capturing);
@@ -1686,6 +2100,7 @@ impl Reader {
             std::thread::sleep(Duration::from_millis(500));
         }
         if pack == Pack::AiLoop {
+            self.replay_cache.0.clear();
             // Stop every AI run before its files go away: the page's, the read-ahead
             // and the folder prebuild (installer::Pack::remove waits for the tool).
             self.ai_loop = None;
@@ -1725,6 +2140,9 @@ impl Reader {
         }
     }
     fn invalidate(&mut self, reason: &str) {
+        if matches!(reason, "clear cache" | "motion pack installed" | "model" | "device") {
+            self.replay_cache.0.clear();
+        }
         if self.candidate.is_some() {
             crate::record(
                 &self.log,
@@ -1732,6 +2150,13 @@ impl Reader {
             );
         }
         self.generation = self.generation.wrapping_add(1);
+        self.ai_rerun = None;
+        self.ai_binding_source = None;
+        self.ai_bound_expression = 0;
+        self.ai_bound_mode = 0;
+        self.ai_binding_mode = 0;
+        self.ai_prompt_bound = None;
+        self.ai_prompt_draft = self.ai_prompt_active;
         self.page_changed = Instant::now();
         self.platform.hide();
         self.fade_started = None;
@@ -2237,6 +2662,7 @@ impl Reader {
             }
         }
         self.poll_ai_loop();
+        let mut motion_surface_ready = false;
         while let Ok(event) = self.worker.completed.try_recv() {
             let done = match event {
                 WorkerEvent::Reference { generation, active } => {
@@ -2278,6 +2704,11 @@ impl Reader {
                                 self.fade_started = Some(presented);
                                 // Motion runs while the color fades in.
                                 c.motion_after = Some(presented);
+                                motion_surface_ready = true;
+                                // A new base must never keep a replay composed for the old one.
+                                if self.ai_loop.as_ref().is_some_and(|run| run.replayed) {
+                                    self.ai_loop = None;
+                                }
                                 self.platform.status(&done.status);
                                 crate::record(
                                     &self.log,
@@ -2333,6 +2764,7 @@ impl Reader {
                     match self.platform.present_original_region(&v, c.area.x, c.area.y, &frame) {
                         Ok(()) => {
                             c.motion_after = Some(Instant::now());
+                            motion_surface_ready = true;
                             self.platform.status(tr("原稿の色でアニメーション"));
                             crate::record(&self.log, &format!("present original gen={} motion", self.generation));
                         }
@@ -2347,6 +2779,12 @@ impl Reader {
                 self.platform.set_motion_progress(None);
             }
         }
+        if motion_surface_ready {
+            // Resume a saved tuning before presenting even the first AI frame.
+            if self.playback.is_none() { self.restore_tuning_binding(); }
+            self.replay_ai_if_ready();
+        }
+        let replayed = self.ai_loop.as_ref().is_some_and(|run| run.generation == self.generation && run.replayed);
         while let Some(event) = self.qwen_held.pop_front().or_else(|| self.qwen.events.try_recv().ok()) {
             match event {
                 crate::qwen::Event::Preview(gen, cue) if gen == self.generation && self.playback.is_none() => {
@@ -2360,7 +2798,7 @@ impl Reader {
                         }
                     }
                 }
-                crate::qwen::Event::Panel(gen, cue) if gen == self.generation => {
+                crate::qwen::Event::Panel(gen, cue) if gen == self.generation && !replayed => {
                     if let Some(c) = &mut self.candidate {
                         c.waiting_cues.push(cue);
                     }
@@ -2389,11 +2827,11 @@ impl Reader {
                         self.next_capture = Instant::now();
                     }
                 }
-                crate::qwen::Event::Progress(gen, done, total) if gen == self.generation => {
+                crate::qwen::Event::Progress(gen, done, total) if gen == self.generation && !replayed => {
                     self.platform
                         .set_motion_progress(Some(done as f32 / total.max(1) as f32));
                 }
-                crate::qwen::Event::Complete(gen) if gen == self.generation => {
+                crate::qwen::Event::Complete(gen) if gen == self.generation && !replayed => {
                     if let Some(c) = &mut self.candidate {
                         c.scan_complete = true;
                         if self.platform.complete_motion_progress() {
@@ -2408,7 +2846,7 @@ impl Reader {
                     self.judged = Some(judged);
                 }
                 crate::qwen::Event::Failed(adapter, generation, error)
-                    if self.qwen.adapter() == Some(adapter) =>
+                    if !replayed && self.qwen.adapter() == Some(adapter) =>
                 {
                     if generation.is_some_and(|gen| gen != self.generation) {
                         continue;
@@ -2587,6 +3025,7 @@ impl Reader {
                 Pack::AiLoop => Pack::AiLoop.ready(data),
             };
             if ended && ready && pack == Pack::AiLoop {
+                self.replay_cache.0.clear();
                 // The page on screen gets its AI loop now.
                 self.ai_loop = None;
             }
@@ -2662,7 +3101,11 @@ impl Reader {
         self.prefetch_total = self.prefetch_queue.len();
         // The next screens pair pages like the one on screen. Which side the
         // first page sits on is checked against the screen by the motion worker.
-        let per_screen = pages.view.len().clamp(1, 2);
+        // The cover can be single even in spread mode. During a back-turn,
+        // the exact next two pages were just announced together by this reader.
+        // Do not assume a spread solely because the current page is a cover.
+        let per_screen = reader_ahead_span(&pages, self.pages.as_ref(), &wanted);
+        self.motion_span = per_screen;
         self.motion_queue = wanted.chunks(per_screen).map(<[String]>::to_vec).collect();
         if let Some(data) = self.log.parent() {
             if let Err(e) = crate::prefetch::remember(&data.join("neeview-pages.txt"), &pages) {
@@ -2684,6 +3127,10 @@ impl Reader {
         if (self.prefetch_queue.is_empty() || !color_ok) && (self.motion_queue.is_empty() || !motion_ok)
             || self.paused
             || self.capture_resume.is_some()
+            || self.ai_rerun == Some(self.generation)
+            // A reader prebuild is given an exclusive chance to obtain its GPU
+            // lease before additional distant color or motion jobs are submitted.
+            || self.prebuild.as_ref().is_some_and(|r| !r.screen.batch)
             || now.duration_since(self.page_changed) < PREFETCH_QUIET
             || self.view.as_ref().is_none_or(|v| self.pages.as_ref().is_none_or(|p| !reader_pages(p, v, &self.book)))
             || self.candidate.as_ref().is_none_or(|c| c.frame.is_some() || c.pending_motion.is_some() || c.scene.blank)
@@ -3292,6 +3739,19 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
     let worker = Worker::start(runtime, data.join("ComiColorMate.sqlite3"), log.clone())?;
     let qwen = crate::qwen::Worker::new(data)?;
     let motion_profile = load_global_profile(&settings, data, &platform)?;
+    let ai_binding_salt = match settings.setting("ai_tuning_salt_v1")?.and_then(|s| s.parse::<u64>().ok()) {
+        Some(n) => n,
+        None => {
+            use std::hash::{BuildHasher, Hasher};
+            let n = std::collections::hash_map::RandomState::new().build_hasher().finish();
+            settings.save_setting("ai_tuning_salt_v1", &n.to_string())?;
+            n
+        }
+    };
+    let ai_prompt_active = settings.setting("ai_prompt_default_v1")?.as_deref()
+        .and_then(|id| u64::from_str_radix(id, 16).ok());
+    let ai_tuning_saved = std::array::from_fn(|i| settings.setting(&format!("ai_tuning_preset_{}", i + 1))
+        .ok().flatten().as_deref().and_then(crate::ai_window::Tuning::decode));
     apply_profile_to(&mut platform, &qwen, &motion_profile, crate::lite::installed(data));
     let now = Instant::now();
     let session_tag = format!(
@@ -3331,6 +3791,7 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         pages_tried: None,
         prefetch_queue: Default::default(),
         motion_queue: Default::default(),
+        motion_span: 1,
         motion_screen: None,
         motion_capture: None,
         ai_wait_logged: 0,
@@ -3344,6 +3805,23 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         reference_fade: None,
         playback: None,
         ai_loop: None,
+        replay_cache: ReplayCache::default(),
+        ai_rerun: None,
+        ai_rerun_expression: 0,
+        ai_tuning: crate::ai_window::Tuning::default(),
+        ai_tuning_slot: 0,
+        ai_tuning_saved,
+        ai_binding_salt,
+        ai_binding_scope: 0,
+        ai_binding_source: None,
+        ai_bound_expression: 0,
+        ai_bound_mode: 0,
+        ai_binding_mode: 0,
+        ai_prompt_active,
+        ai_prompt_bound: None,
+        ai_prompt_draft: ai_prompt_active,
+        ai_prompt_task: None,
+        ai_prompt_status: None,
         prebuild_queue: Default::default(),
         prebuild: None,
         ahead_skipped: None,
@@ -3390,8 +3868,89 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
     Ok(())
 }
 
+fn reader_ahead_span(now: &crate::prefetch::Pages, previous: Option<&crate::prefetch::Pages>, next: &[String]) -> usize {
+    if now.view.len() == 1 && previous.is_some_and(|p| {
+        now.pid != 0 && now.pid == p.pid && now.book == p.book
+            && p.view.len() == 2 && next.starts_with(&p.view)
+    }) { 2 } else { now.view.len().clamp(1, 2) }
+}
+
+fn is_immediate_ahead(next: &[String], view_count: usize, candidate: &[String]) -> bool {
+    let n = view_count.clamp(1, 2).min(next.len());
+    n != 0 && (candidate == &next[..n]
+        || (n == 2 && candidate.len() == 2 && candidate[0] == next[1] && candidate[1] == next[0]))
+}
+
 #[cfg(test)]
 mod scheduling_tests {
+    #[test]
+    fn local_bindings_have_no_title_and_separate_books_and_pages() {
+        let b = super::tuning_key(123, r"book:M:\private\volume.cbz", None);
+        let p = super::tuning_key(123, r"book:M:\private\volume.cbz", Some("p1"));
+        assert!(!b.contains("private") && !p.contains("volume"));
+        assert_ne!(b, p);
+        assert_ne!(p, super::tuning_key(123, r"book:M:\private\volume.cbz", Some("p2")));
+        assert_ne!(p, super::tuning_key(456, r"book:M:\private\volume.cbz", Some("p1")));
+    }
+    #[test]
+    fn returning_to_exact_view_reuses_shared_frames_but_off_never_reads_them() {
+        use super::{use_ai_replay, ReplayCache, ReplayKey, ReplayScreen, Area};
+        use crate::settings::MotionProfile;
+        let on = MotionProfile { ai_loop: true, ai_draft_only: false, ..Default::default() };
+        let off = MotionProfile { ai_loop: false, ..on };
+        let area = Area { x: 5, y: 2, w: 8, h: 8 };
+        let key = || ReplayKey { book: "sample".into(), exact: "page pixels".into(), area, profile: on, expression: 0, prompt: None };
+        let part = crate::ai_loop::Part {
+            cue: 0, area, rect: (0, 0, 8, 8), frame_ms: 80,
+            frames: vec![vec![33; 8 * 8 * 4]].into(), shown: std::time::Instant::now(),
+            eyes: Vec::new(), flows: Vec::new().into(),
+        };
+        let mut cache = ReplayCache::default();
+        cache.remember(ReplayScreen { key: key(), base: 12, cues: Vec::new(), parts: vec![part.clone()], bytes: 0 });
+        let on_enabled = use_ai_replay(&on, true, false);
+        assert!(on_enabled);
+        let hit = cache.get(on_enabled, &key(), || 12).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&hit.parts[0].frames, &part.frames));
+        assert!(cache.get(use_ai_replay(&off, true, false), &key(), || panic!("OFF must not hash a frame")).is_none());
+        assert!(cache.get(on_enabled, &key(), || 13).is_none()); // Same page, different base colors/pixels.
+        let other_size = ReplayKey { area: Area { w: 7, ..area }, ..key() };
+        assert!(cache.get(on_enabled, &other_size, || panic!("wrong size must not hash a frame")).is_none());
+        let other_book = ReplayKey { book: "other".into(), ..key() };
+        assert!(cache.get(on_enabled, &other_book, || panic!("wrong book must not hash a frame")).is_none());
+        let other_mode = ReplayKey { profile: MotionProfile { ai_faces: !on.ai_faces, ..on }, ..key() };
+        assert!(cache.get(on_enabled, &other_mode, || panic!("wrong mode must not hash a frame")).is_none());
+        for i in 0..8 {
+            cache.remember(ReplayScreen { key: ReplayKey { exact: format!("page {i}"), ..key() },
+                base: 12, cues: Vec::new(), parts: vec![part.clone()], bytes: 0 });
+        }
+        assert_eq!(cache.0.len(), ReplayCache::SCREENS);
+        assert!(cache.get(on_enabled, &key(), || panic!("old entry must be dropped")).is_none());
+    }
+    #[test]
+    fn one_page_cover_only_inherits_a_spread_observed_as_exactly_next() {
+        use crate::prefetch::Pages;
+        let now = Pages { pid: 10, book: "b.zip".into(), version: 2, view: vec!["cover".into()], next: vec!["p2".into(), "p3".into(), "p4".into()] };
+        let pair = |pid, book: &str, view: &[&str]| Pages { pid, book: book.into(), version: 2, view: view.iter().map(|p| (*p).to_owned()).collect(), next: vec![] };
+        assert_eq!(super::reader_ahead_span(&now, Some(&pair(10, "b.zip", &["p2", "p3"])), &now.next), 2);
+        assert_eq!(super::reader_ahead_span(&now, Some(&pair(11, "b.zip", &["p2", "p3"])), &now.next), 1);
+        assert_eq!(super::reader_ahead_span(&now, Some(&pair(10, "c.zip", &["p2", "p3"])), &now.next), 1);
+        assert_eq!(super::reader_ahead_span(&now, Some(&pair(10, "b.zip", &["p3", "p4"])), &now.next), 1);
+        assert_eq!(super::reader_ahead_span(&now, None, &now.next), 1);
+    }
+    #[test]
+    fn foreground_identity_uses_only_the_complete_immediate_next_screen() {
+        let names = ["book/p2", "book/p3", "book/p4", "book/p5"].map(str::to_owned);
+        assert!(super::is_immediate_ahead(&names, 1, &names[..1]));
+        assert!(super::is_immediate_ahead(&names, 2, &names[..2]));
+        assert!(super::is_immediate_ahead(&names, 2, &[names[1].clone(), names[0].clone()]));
+        assert!(!super::is_immediate_ahead(&names, 2, &[names[1].clone(), names[1].clone()]));
+        assert!(!super::is_immediate_ahead(&names, 2, &names[..1]));
+        assert!(!super::is_immediate_ahead(&names, 2, &names[2..]));
+        assert!(!super::is_immediate_ahead(&names, 1, &["other/p2".into()]));
+        assert!(!super::is_immediate_ahead(&[], 1, &[]));
+        assert!(super::is_immediate_ahead(&names[..1], 2, &names[..1]));
+    }
+
     use super::*;
     #[test]
     fn temporary_motion_releases_once_without_extending_the_handoff() {

@@ -989,6 +989,37 @@ pub fn locate(frame: &Frame, pages: &[&Frame]) -> Result<(Vec<usize>, Vec<(f64, 
     Ok((orders[o].clone(), at.3.iter().map(|r| (r.x + at.1 as f64, r.y + at.2 as f64, r.w, r.h)).collect()))
 }
 
+/// A single-page notification can refer to a cover whose edge is cut by the
+/// viewer. Only for read-ahead (not cache keys or current-page overlays), try a
+/// narrowly clipped template. A real match must meet the corresponding edge.
+pub fn locate_for_read_ahead(frame: &Frame, pages: &[&Frame]) -> Result<Vec<usize>, f64> {
+    match locate(frame, pages) {
+        Ok((order, _)) => Ok(order),
+        Err(d) if pages.len() == 1 && d <= LOCATE_LIMIT * 2. && clipped_ahead_page(frame, pages[0]) => Ok(vec![0]),
+        Err(d) => Err(d),
+    }
+}
+
+fn clipped_ahead_page(frame: &Frame, page: &Frame) -> bool {
+    // Try a 2–4% horizontal clip; keep the usual image acceptance threshold
+    // and require the same edge of the capture. Reject interior partial matches.
+    for pct in [3, 2, 4] {
+        let cut = page.width * pct / 100;
+        if cut == 0 { continue; }
+        for left in [false, true] {
+            let template = crop(page, (if left { cut } else { 0 }, 0, page.width - cut, page.height));
+            if let Ok((_, rects)) = locate(frame, &[&template]) {
+                let (x, _, w, _) = rects[0];
+                let gap = if left { x } else { f64::from(frame.width) - (x + w) };
+                if (0.0..=4.0).contains(&gap) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1183,6 +1214,30 @@ mod tests {
         let strip = render_at(800, 450, [0; 3], &[&wide], &[(0., 0., 800., 450.)]);
         capture.rgb[100 * 800 * 3..550 * 800 * 3].copy_from_slice(&strip.rgb);
         assert_eq!(locate(&capture, &[&wide]).unwrap().1, vec![(0., 100., 800., 450.)]);
+    }
+
+    #[test]
+    fn read_ahead_accepts_slightly_clipped_cover_at_reader_edge() {
+        let cover = Frame { width: 500, height: 700, rgb: (0..500 * 700).flat_map(|i| {
+            let (x, y) = (i % 500, i / 500);
+            let v = if ((x / 19) + (y / 33) + (x / 127) * (y / 83)) % 2 == 0 { 48 } else { 208 };
+            [v; 3]
+        }).collect() };
+        let mut seed = 7u32;
+        let unrelated = Frame { width: 500, height: 700, rgb: (0..500 * 700).flat_map(|i| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            [((seed >> 16) as u8 / 2).wrapping_add((i % 500 / 3) as u8); 3]
+        }).collect() };
+        let mut capture = page(600, 710, 2);
+        let clipped = crop(&cover, (0, 0, 485, 700));
+        for y in 0..700usize {
+            let d = ((y + 5) * 600 + 115) * 3;
+            capture.rgb[d..d + 485 * 3].copy_from_slice(&clipped.rgb[y * 485 * 3..(y + 1) * 485 * 3]);
+        }
+        assert!(clipped_ahead_page(&capture, &cover));
+        assert!(!clipped_ahead_page(&capture, &unrelated));
+        assert_eq!(locate_for_read_ahead(&capture, &[&cover]), Ok(vec![0]));
+        assert!(locate_for_read_ahead(&capture, &[&unrelated]).is_err());
     }
 
     /// Timing on a reader-sized capture (2707x1715, one page 1684 tall at y 31).

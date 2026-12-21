@@ -1,6 +1,6 @@
-//! AniSora V3.1 (Index-AniSora, Apache-2.0; Wan2.1-I2V-14B) "any frame" image-to-video on ONNX Runtime DirectML.
-//! The CG at frames 0 and 44, the draft at 11 / 22 / 33; 8 UniPC steps (a fixed linear map from the pack), no CFG.
-//! Pack: temp/wan22-dml/scripts/ani_pack.py (manifest.txt + tables.bin + ONNX graphs). Mirrors anisora_gen.py.
+//! Wan2.1-Fun 1.3B and AniSora V3.1 on DirectML. Both packs describe the key frames,
+//! schedule, embedding tables and grids in manifest.txt. The VAE graphs own their
+//! cache types (FP16 for Wan 1.3B), with FP32 pixels and latents at the CPU boundary.
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
@@ -10,9 +10,11 @@ use image::imageops::{self, FilterType};
 use image::RgbImage;
 
 use crate::ort::{Owned, F16, F32, I64};
+use crate::model::Model;
 use crate::pack::gauss;
 use crate::{clip, dump_bytes, f32_bytes, find_up, gif, gpu, json_str, Args, Duty};
 
+#[derive(Clone)]
 struct Blob {
     off: u64,
     len: usize,
@@ -29,12 +31,13 @@ struct Grid {
 }
 
 struct Man {
-    root: PathBuf,
+    model: Model,
+    tables: PathBuf,
     frames: usize,
     lat_f: usize,
     steps: usize,
     dim: usize,
-    blocks: usize,
+    calls_per_step: usize,
     img_tokens: usize,
     txt_tokens: usize,
     venc_caches: usize,
@@ -48,19 +51,19 @@ struct Man {
 }
 
 impl Man {
-    fn open(root: &Path) -> Result<Self, String> {
-        let p = root.join("manifest.txt");
+    fn open(data: &Path, model: Model) -> Result<Self, String> {
+        let p = data.join("manifest.txt");
         let text = std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
         let mut kv: HashMap<String, String> = HashMap::new();
         let mut coef = Vec::new();
         let mut blobs = HashMap::new();
         let mut grids = Vec::new();
-        let bad = |l: &str| format!("anisora manifest: bad line '{l}'");
+        let bad = |l: &str| format!("{} manifest: bad line '{l}'", model.name());
         for line in text.lines().filter(|l| !l.trim().is_empty()) {
             let (key, rest) = line.split_once(' ').unwrap_or((line, ""));
             let v: Vec<&str> = rest.split_whitespace().collect();
             match key {
-                "coef" => coef.push(v[1..].iter().map(|x| x.parse::<f64>()).collect::<Result<Vec<_>, _>>().map_err(|_| bad(line))?),
+                "coef" => coef.push(v.get(1..).ok_or_else(|| bad(line))?.iter().map(|x| x.parse::<f64>()).collect::<Result<Vec<_>, _>>().map_err(|_| bad(line))?),
                 "blob" => {
                     if v.len() < 4 {
                         return Err(bad(line));
@@ -68,6 +71,9 @@ impl Man {
                     blobs.insert(v[0].to_string(), Blob { off: v[2].parse().map_err(|_| bad(line))?, len: v[3].parse().map_err(|_| bad(line))? });
                 }
                 "grid" => {
+                    if v.len() < 7 {
+                        return Err(bad(line));
+                    }
                     let n = |i: usize| v.get(i).and_then(|x| x.parse::<usize>().ok()).ok_or_else(|| bad(line));
                     grids.push(Grid { name: v[0].into(), h: n(1)?, w: n(2)?, lh: n(3)?, lw: n(4)?, l: n(5)?, stack: v.get(6).ok_or_else(|| bad(line))?.to_string() });
                 }
@@ -76,18 +82,28 @@ impl Man {
                 }
             }
         }
-        let num = |k: &str| kv.get(k).and_then(|v| v.trim().parse::<usize>().ok()).ok_or(format!("anisora manifest: missing {k}"));
+        let num = |k: &str| kv.get(k).and_then(|v| v.trim().parse::<usize>().ok()).ok_or(format!("{} manifest: missing {k}", model.name()));
+        let blocks = num("blocks")?;
+        // The original AniSora graphs evaluate one block for each index.
+        let calls_per_step = if kv.contains_key("calls_per_step") { num("calls_per_step")? } else { blocks };
+        if num(model.id())? != 1 || calls_per_step == 0 || blocks == 0 || blocks % calls_per_step != 0 {
+            return Err(format!("{}: incompatible pack or block layout", model.name()));
+        }
+        if model == Model::Wan13B && (blocks, calls_per_step, num("dim")?, num("frames")?, num("steps")?) != (30, 5, 1536, 29, 3) {
+            return Err("Wan 1.3B: expected 30 blocks in five calls, 29 frames and three steps".into());
+        }
         let floats = |k: &str| -> Result<Vec<f32>, String> {
-            kv.get(k).ok_or(format!("anisora manifest: missing {k}"))?.split_whitespace().map(|x| x.parse::<f32>().map_err(|_| format!("anisora manifest: {k}"))).collect()
+            kv.get(k).ok_or(format!("manifest: missing {k}"))?.split_whitespace().map(|x| x.parse::<f32>().map_err(|_| format!("manifest: {k}"))).collect()
         };
-        let keys = kv.get("key_frames").ok_or("anisora manifest: missing key_frames")?.split_whitespace().map(|x| x.parse::<usize>().map_err(|_| "key_frames".to_string())).collect::<Result<Vec<_>, _>>()?;
+        let keys = kv.get("key_frames").ok_or("manifest: missing key_frames")?.split_whitespace().map(|x| x.parse::<usize>().map_err(|_| "key_frames".to_string())).collect::<Result<Vec<_>, _>>()?;
         let m = Man {
-            root: root.to_path_buf(),
+            model,
+            tables: data.join("tables.bin"),
             frames: num("frames")?,
             lat_f: num("latent_frames")?,
             steps: num("steps")?,
             dim: num("dim")?,
-            blocks: num("blocks")?,
+            calls_per_step,
             img_tokens: num("img_tokens")?,
             txt_tokens: num("txt_tokens")?,
             venc_caches: num("venc_caches")?,
@@ -100,15 +116,24 @@ impl Man {
             grids,
         };
         if m.coef.len() != m.steps + 1 || m.coef.iter().any(|r| r.len() != m.steps + 1) || m.mean.len() != 16 || m.std.len() != 16 {
-            return Err("anisora manifest: bad coef / latents_mean / latents_std".into());
+            return Err("manifest: bad coef / latents_mean / latents_std".into());
+        }
+        if m.frames < 5 || (m.frames - 1) % 4 != 0 || m.lat_f != (m.frames - 1) / 4 + 1 || m.keys.iter().any(|&k| k >= m.frames)
+            || m.grids.iter().any(|g| g.h % 16 != 0 || g.w % 16 != 0 || g.h / 8 != g.lh || g.w / 8 != g.lw
+                || g.l == 0 || g.l != m.lat_f * (g.lh / 2) * (g.lw / 2))
+        {
+            return Err("manifest: invalid frame or grid dimensions".into());
+        }
+        if m.blobs.get("text_ctx").map(|b| b.len) != Some(m.txt_tokens * m.dim * 2) {
+            return Err("manifest: incorrect text context length".into());
         }
         Ok(m)
     }
 
     fn blob(&self, name: &str) -> Result<Vec<u8>, String> {
         use std::io::{Read, Seek, SeekFrom};
-        let b = self.blobs.get(name).ok_or(format!("anisora pack: no blob {name}"))?;
-        let p = self.root.join("tables.bin");
+        let b = self.blobs.get(name).ok_or(format!("{} pack: no blob {name}", self.model.name()))?;
+        let p = &self.tables;
         let mut f = std::fs::File::open(&p).map_err(|e| format!("{}: {e}", p.display()))?;
         f.seek(SeekFrom::Start(b.off)).map_err(|e| e.to_string())?;
         let mut v = vec![0u8; b.len];
@@ -125,17 +150,22 @@ impl Man {
     }
 }
 
-const CKPT_MAGIC: &[u8; 8] = b"CCMAK001";
-/// The run's dedicated VRAM peak (288x352, 4752 tokens: 11.00 GB measured) and the margin kept free
-/// beside the other processes; the run needs peak + 2 x margin free (12.0 GB), on any card size.
-const VRAM_PEAK_GB: f64 = 11.0;
+impl Model {
+    // The latent sizes and schedules coincide, but the two models' predictions do not.
+    fn checkpoint_magic(self) -> &'static [u8; 8] {
+        match self {
+            Self::AniSora => b"CCMAK001",
+            Self::Wan13B => b"CCMWK001",
+        }
+    }
+}
+
 const VRAM_MARGIN_GB: f64 = 0.5;
-const VRAM_NEED_GB: f64 = VRAM_PEAK_GB + 2.0 * VRAM_MARGIN_GB;
 
 /// The saved denoise state: (L, latent size, steps, seed) then x_T and the model outputs so far.
-fn load_ckpt(p: &Path, l: usize, nlat: usize, steps: usize, seed: u64) -> Option<Vec<Vec<f32>>> {
+fn load_ckpt(model: Model, p: &Path, l: usize, nlat: usize, steps: usize, seed: u64) -> Option<Vec<Vec<f32>>> {
     let b = std::fs::read(p).ok()?;
-    let rest = b.strip_prefix(CKPT_MAGIC)?;
+    let rest = b.strip_prefix(model.checkpoint_magic())?;
     let u = |i: usize| rest.get(i * 4..i * 4 + 4).map(|x| u32::from_le_bytes(x.try_into().unwrap()) as usize);
     let (cl, cn, cs, k) = (u(0)?, u(1)?, u(2)?, u(3)?);
     let cseed = u64::from_le_bytes(rest.get(16..24)?.try_into().ok()?);
@@ -146,8 +176,8 @@ fn load_ckpt(p: &Path, l: usize, nlat: usize, steps: usize, seed: u64) -> Option
     Some(body.chunks_exact(nlat * 4).map(|v| v.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()).collect())
 }
 
-fn save_ckpt(p: &Path, l: usize, nlat: usize, steps: usize, seed: u64, basis: &[Vec<f32>]) -> Result<(), String> {
-    let mut b = CKPT_MAGIC.to_vec();
+fn save_ckpt(model: Model, p: &Path, l: usize, nlat: usize, steps: usize, seed: u64, basis: &[Vec<f32>]) -> Result<(), String> {
+    let mut b = model.checkpoint_magic().to_vec();
     for v in [l, nlat, steps, basis.len() - 1] {
         b.extend_from_slice(&(v as u32).to_le_bytes());
     }
@@ -160,6 +190,55 @@ fn save_ckpt(p: &Path, l: usize, nlat: usize, steps: usize, seed: u64, basis: &[
     }
     let tmp = p.with_extension("tmp");
     std::fs::write(&tmp, &b).and_then(|_| std::fs::rename(&tmp, p)).map_err(|e| format!("{}: {e}", p.display()))
+}
+
+fn reader_device_acts(gpu: &str, duty: f64, limit_gb: f64) -> bool {
+    gpu.eq_ignore_ascii_case("AMD Radeon RX 6950 XT") && duty <= 0.75 && limit_gb >= 11.5
+}
+
+#[test]
+fn resident_device_acts_only_use_the_measured_card_pace_and_headroom() {
+    assert!(reader_device_acts("AMD Radeon RX 6950 XT", 0.5, 12.5));
+    assert!(reader_device_acts("AMD Radeon RX 6950 XT", 0.75, 12.5));
+    assert!(!reader_device_acts("AMD Radeon RX 6950 XT", 0.76, 12.5));
+    assert!(!reader_device_acts("AMD Radeon RX 6950 XT", 0.5, 11.49));
+    assert!(!reader_device_acts("AMD Radeon RX 7900 XTX", 0.5, 12.5));
+}
+
+fn step_rest(cpu_elapsed: std::time::Duration) -> std::time::Duration {
+    std::time::Duration::from_secs(1).saturating_sub(cpu_elapsed)
+}
+
+#[test]
+fn step_rest_preserves_a_full_second_before_resuming_gpu_work() {
+    use std::time::Duration;
+    for cpu_ms in [0, 1, 80, 400, 999, 1000, 1500] {
+        let cpu = Duration::from_millis(cpu_ms);
+        let sleep = step_rest(cpu);
+        assert_eq!(cpu + sleep, cpu.max(Duration::from_secs(1)));
+    }
+}
+
+fn reuse_window(range: Option<(usize, usize)>, calls: usize, steps: usize) -> Result<Option<(usize, usize)>, String> {
+    if let Some((start, end)) = range {
+        // An even span leaves ping-pong parity unchanged. Keep the first/last
+        // graph calls and cap skipped calls for this quality experiment.
+        if start == 0 || end < start || end >= calls.saturating_sub(1) || steps < 2
+            || (end - start + 1) % 2 != 0 || end - start + 1 > 16 {
+            return Err("AniSora reuse requires an even interior span of at most 16 calls".into());
+        }
+    }
+    Ok(range)
+}
+
+#[test]
+fn anisora_reuse_window_is_bounded_and_preserves_buffer_parity() {
+    assert_eq!(reuse_window(None, 40, 3).unwrap(), None);
+    assert_eq!(reuse_window(Some((12, 27)), 40, 3).unwrap(), Some((12, 27)));
+    for range in [(0, 15), (12, 26), (12, 29), (24, 39), (30, 12)] {
+        assert!(reuse_window(Some(range), 40, 3).is_err());
+    }
+    assert!(reuse_window(Some((12, 27)), 40, 1).is_err());
 }
 
 fn cnames(prefix: &str, n: usize) -> Vec<CString> {
@@ -199,6 +278,8 @@ struct Part {
     gi: usize,
     gif_s: f64,
     clip_src: RgbImage,
+    face_guide: Vec<RgbImage>,
+    liquid_receiver: Option<crate::liquid_receiver::Receiver>,
     vid: Vec<f32>,
     cond: Vec<f32>,
     ctx: Vec<u16>,
@@ -229,9 +310,9 @@ fn log_line(line: &str) {
 /// One part from the command line (the files, --out, --ckpt).
 pub fn run(a: &Args) -> Result<(), String> {
     let is_gif = |p: &&PathBuf| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("gif"));
-    let gif = a.files.iter().find(is_gif).ok_or("anisora: a draft GIF is required")?.clone();
+    let gif = a.files.iter().find(is_gif).ok_or("a draft GIF is required")?.clone();
     let png = a.files.iter().find(|p| !is_gif(p)).cloned();
-    let mut res = Err("anisora: no result".to_string());
+    let mut res = Err("AI loop: no result".to_string());
     run_batch(a, &[Job { gif, png, out: a.out.clone(), ckpt: a.ckpt.clone() }], &mut |_, r| res = r)?;
     res
 }
@@ -249,14 +330,14 @@ fn prep(a: &Args, m: &Man, i: usize, job: &Job) -> Result<Part, String> {
     };
     // face crops (--face) use the pack's own small square grid
     let gname = if a.face { "face" } else if aspect < 0.9 { "portrait" } else if aspect > 1.11 { "landscape" } else { "square" };
-    let gi = m.grids.iter().position(|g| g.name == gname).ok_or(format!("anisora pack: no grid {gname}"))?;
+    let gi = m.grids.iter().position(|g| g.name == gname).ok_or(format!("{} pack: no grid {gname}", m.model.name()))?;
     let g = &m.grids[gi];
     let (h, w) = (g.h, g.w);
     let nf = m.frames;
     let plane = h * w;
     let gif_s: f64 = anim.delays.iter().sum();
     let mut rec = Vec::new();
-    put(&mut rec, "stage", json_str("ccm_ai_loop_anisora"));
+    put(&mut rec, "stage", json_str(&format!("ccm_ai_loop_{}", m.model.id())));
     put(&mut rec, "part", i.to_string());
     put(&mut rec, "grid", json_str(gname));
     put(&mut rec, "seed", a.seed.to_string());
@@ -297,30 +378,190 @@ fn prep(a: &Args, m: &Man, i: usize, job: &Job) -> Result<Part, String> {
         job.gif.with_file_name(format!("{stem}-ai-loop"))
     });
     let clip_src = refimg.unwrap_or(cg);
-    Ok(Part { i, gi, gif_s, clip_src, vid, cond: Vec::new(), ctx: Vec::new(), fin: Vec::new(), rec, base, ckpt: job.ckpt.clone() })
+    let face_guide = if a.face && m.blobs.contains_key("face_e_1") { c.frames } else { Vec::new() };
+    Ok(Part { i, gi, gif_s, clip_src, face_guide, liquid_receiver: None, vid, cond: Vec::new(), ctx: Vec::new(), fin: Vec::new(), rec, base, ckpt: job.ckpt.clone() })
+}
+
+fn vram_budget(gp: &gpu::Gpu, model: Model) -> Result<(f64, f64), String> {
+    let (total, others) = gp.vram().ok_or("VRAM不足を確かめられません（GPUのパフォーマンスカウンタが読めない）")?;
+    let free = total - others;
+    if free < model.free_gb() {
+        return Err(format!("VRAM不足: 他のプロセスが {others:.1} GB 使用中、空き {free:.1} GB（{}は{} GB必要）", model.name(), model.free_gb()));
+    }
+    Ok((total, others))
+}
+
+/// App instances also take tool.lock, but a standalone job only takes this
+/// worker lock. Wait for it in server mode and honor a page turn while waiting.
+fn acquire_worker_lock(path: &Path, wait: bool, stop: Option<&Path>) -> Result<std::fs::File, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::time::Duration;
+    let start = Instant::now();
+    loop {
+        if stop.is_some_and(Path::exists) {
+            return Err("stopped (GPU wanted)".into());
+        }
+        match std::fs::OpenOptions::new().write(true).create(true).truncate(true)
+            .share_mode(0).custom_flags(0x0400_0000).open(path)
+        {
+            Ok(file) => return Ok(file),
+            Err(e) if e.raw_os_error() == Some(32) => {
+                if !wait || start.elapsed() >= Duration::from_secs(120) {
+                    return Err("another AI loop is running".into());
+                }
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            Err(e) => return Err(format!("AI loop lock: {e}")),
+        }
+    }
+}
+
+// Only an explicit --util 1 on Wan opts out of pacing. Keep the CLI
+// default and the larger AniSora model capped even if a higher duty is requested.
+fn gpu_policy(model: Model, requested: f64) -> (f64, bool) {
+    if model == Model::Wan13B && requested == 1.0 {
+        (1., true)
+    } else {
+        (requested.min(0.75), false)
+    }
+}
+
+fn reader_unpaced(model: Model, util: f64, serve: bool, stop_file: Option<&Path>,
+    gpu: &str, frames: usize, limit_gb: f64) -> bool {
+    model == Model::AniSora && matches!(util, 0.50 | 0.75) && serve && stop_file.is_some()
+        && frames == 29 && reader_device_acts(gpu, util, limit_gb)
+}
+
+fn can_overlap(model: Model, fast17: bool, limit: f64, ram: f64, uniform_fresh_batch: bool) -> bool {
+    model == Model::Wan13B && fast17 && limit >= 12. && ram >= 14. && uniform_fresh_batch
+}
+
+/// The portable update keeps the installed anisora-pack-1 intact. Its new
+/// face graph resolves ONNX external tensors relative to the graph, so
+/// publish only that new, uniquely named file beside the existing weights.
+fn assets_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    Some(exe.parent()?.join("tools").join("anisora-v051"))
+}
+
+fn packaged_overlay(pack: &Path, faces: bool) -> Result<Option<PathBuf>, String> {
+    let Some(overlay) = assets_dir() else { return Ok(None) };
+    let Ok(base_manifest) = std::fs::read(overlay.join("stock-manifest.txt")) else {
+        return Ok(None);
+    };
+    let input = std::fs::read(pack.join("manifest.txt")).map_err(|e| e.to_string())?;
+    if base_manifest != input {
+        return Ok(None);
+    }
+    let checked_len = |path: &Path, size| path.metadata().is_ok_and(|m| m.is_file() && m.len() == size);
+    if !checked_len(&pack.join("stack_w_bs32_lx.bin"), 9_095_102_464)
+        || !checked_len(&overlay.join("tables.bin"), 17_604_608)
+    {
+        return Err("AniSora v0.5.1: update assets or original model pack are incomplete".into());
+    }
+    if faces {
+        let file = "stack_960_v051.onnx";
+        let src = std::fs::read(overlay.join("stack_960.onnx")).map_err(|e| format!("AniSora v0.5.1 face graph: {e}"))?;
+        if src.len() != 47_446 {
+            return Err("AniSora v0.5.1: invalid face graph".into());
+        }
+        let dst = pack.join(file);
+        if !dst.exists() {
+            let tmp = pack.join(format!("{file}.{}.tmp", std::process::id()));
+            std::fs::write(&tmp, &src).map_err(|e| format!("AniSora v0.5.1: cannot stage face graph: {e}"))?;
+            if let Err(e) = std::fs::rename(&tmp, &dst) {
+                let _ = std::fs::remove_file(&tmp);
+                if !dst.exists() { return Err(format!("AniSora v0.5.1: cannot install face graph: {e}")); }
+            }
+        }
+        if std::fs::read(&dst).ok().as_deref() != Some(src.as_slice()) {
+            return Err("AniSora v0.5.1: conflicting face graph in the model directory".into());
+        }
+    }
+    Ok(Some(overlay))
+}
+
+fn mix_expression(base: &mut [u16], cue: &[u16], strength: u8) {
+    if strength == 0 { return; }
+    let amount = f32::from(strength.min(100)) / 100.;
+    if strength >= 100 { base.copy_from_slice(cue); return; }
+    for (b, e) in base.iter_mut().zip(cue) {
+        let b0 = crate::pack::f16_to_f32(*b);
+        let e0 = crate::pack::f16_to_f32(*e);
+        *b = crate::pack::f32_to_f16(b0 + (e0 - b0) * amount);
+    }
+}
+
+#[test]
+fn expression_knob_has_exact_endpoints_and_a_midpoint() {
+    use crate::pack::{f16_to_f32, f32_to_f16};
+    let mut base = [f32_to_f16(0.25), f32_to_f16(-2.)];
+    let cue = [f32_to_f16(0.75), f32_to_f16(4.)];
+    let initial = base;
+    mix_expression(&mut base, &cue, 0);
+    assert_eq!(base, initial);
+    mix_expression(&mut base, &cue, 50);
+    assert_eq!(base.map(f16_to_f32), [0.5, 1.]);
+    mix_expression(&mut base, &cue, 100);
+    assert_eq!(base, cue);
 }
 
 /// Several parts in phases, each model loaded once for all of them: CLIP, the VAE encoder
-/// (per grid), the transformer stack (per stack graph) and the VAE decoder (per grid). Only one of them is on
-/// the GPU at a time (as for one part), so the VRAM peak stays that of one part.
+/// (per grid), the transformer stack (per stack graph) and the VAE decoder (per grid).
+/// Inference is sequential. With headroom, prepare the next session during this phase.
 /// `done(i, result)` as each part is written, or fails on its own.
 pub fn run_batch(a: &Args, jobs: &[Job], done: &mut dyn FnMut(usize, Result<(), String>)) -> Result<(), String> {
     let t_all = Instant::now();
+    let model = a.engine.ok_or("missing AI loop model")?;
     let pack_dir = a.pack.clone()
-        .or_else(|| find_up("ComiColorMate-data/ai-pack-anisora"))
-        .or_else(|| find_up("temp/wan22-dml/pack-anisora"))
-        .ok_or("ai-pack-anisora not found (use --pack DIR)")?;
+        .or_else(|| find_up(&format!("ComiColorMate-data/{}", model.directory())))
+        .or_else(|| find_up(&format!("temp/wan22-dml/pack-{}", model.id())))
+        .ok_or_else(|| format!("{} not found (use --pack DIR)", model.directory()))?;
     let runtime = a.runtime.clone().or_else(|| find_up("ComiColorMate-data/runtime-0.1")).ok_or("ONNX Runtime directory not found (use --runtime DIR)")?;
-    let m = Man::open(&pack_dir)?;
+    let overlay = if model == Model::AniSora { packaged_overlay(&pack_dir, a.face)? } else { None };
+    let data = overlay.as_deref().unwrap_or(&pack_dir);
+    if overlay.is_some() { println!("AniSora v0.5.1: using update tables with the installed base weights"); }
+    let mut m = Man::open(data, model)?;
+    let tuned_face = a.face && model == Model::AniSora && m.blobs.contains_key("face_e_1");
+    if tuned_face {
+        m.steps = 2;
+        m.coef = vec![vec![1.,0.,0.], vec![1.,-1./6.,0.], vec![1.,-1./6.,-5./6.]];
+        for name in ["e_1", "e0_1"] {
+            let b = m.blobs.get(&format!("face_{name}")).ok_or("face: missing timestep")?.clone();
+            m.blobs.insert(name.into(),b);
+        }
+    }
+    if a.fast17 {
+        if model != Model::Wan13B || m.lat_f != 8 {
+            return Err("--fast17 requires the 29-frame Wan 1.3B pack".into());
+        }
+        m.frames = 17;
+        m.lat_f = 5;
+        m.keys = vec![0, 4, 8, 12, 16];
+        for grid in &mut m.grids {
+            grid.l = grid.l / 8 * m.lat_f;
+            grid.stack = format!("stack_{}.onnx", grid.l);
+        }
+    }
 
+    // Only an explicit standalone run may use this experiment. Never mix
+    // its outputs, residuals, or checkpoints into the ordinary reader.
+    let reuse = if a.reuse.is_some() {
+        if model != Model::AniSora || a.serve || a.util > 0.50 || a.stop_file.is_none()
+            || jobs.len() != 1 || jobs.iter().any(|j| j.ckpt.is_some()) {
+            return Err("AniSora reuse is a 50%-duty single-part benchmark with a stop file and no checkpoints".into());
+        }
+        reuse_window(a.reuse, m.calls_per_step, m.steps)?
+    } else { None };
+
+    if a.ani_device_acts && (model != Model::AniSora || a.serve || a.util > 0.50 || a.stop_file.is_none()
+        || jobs.len() != 1 || reuse.is_some() || jobs.iter().any(|j| j.ckpt.is_some())) {
+        return Err("GPU activation chaining is restricted to one standalone AniSora benchmark, 50% duty, with a stop file and without reuse/checkpoints".into());
+    }
     // one GPU job at a time
     let lock_path = std::env::temp_dir().join("comicolormate-ai-loop.lock");
-    let _lock = {
-        use std::os::windows::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new().write(true).create(true).truncate(true).share_mode(0).custom_flags(0x0400_0000)
-            .open(&lock_path)
-            .map_err(|_| "another AI loop is running".to_string())?
-    };
+    let _lock = acquire_worker_lock(&lock_path, a.serve, a.stop_file.as_deref())?;
+    let lock_wait = t_all.elapsed().as_secs_f64();
     let free = crate::free_ram_gb();
     if free < 6.0 {
         eprintln!("SAFETY: free RAM {free:.1} GB < 6 GB");
@@ -331,21 +572,38 @@ pub fn run_batch(a: &Args, jobs: &[Job], done: &mut dyn FnMut(usize, Result<(), 
     let cpu = api.cpu_memory()?;
     let mut gp = gpu::pick(a.adapter)?;
     let dml = api.dml_memory(gp.index)?;
-    // AniSora is far heavier than the Kandinsky loop: never above 75 % GPU duty (a PC reset at ~90 %).
-    let mut duty = Duty { util: a.util.min(0.75), vram_limit: crate::VRAM_LIMIT_GB, calls: Vec::new(), pause: 0.0 };
+    let (util, unpaced) = gpu_policy(model, a.util);
+    let mut duty = Duty { util, unpaced, vram_limit: crate::VRAM_LIMIT_GB, calls: Vec::new(), pause: 0.0 };
     // the app wants the GPU: stop before the next call (the checkpoint keeps the steps done)
     let stop = || -> Result<(), String> {
         if a.stop_file.as_ref().is_some_and(|p| p.exists()) { Err("stopped (GPU wanted)".into()) } else { Ok(()) }
     };
     let mut brec: Vec<(String, String)> = Vec::new();
-    put(&mut brec, "stage", json_str("ccm_ai_loop_anisora_batch"));
+    put(&mut brec, "stage", json_str(&format!("ccm_ai_loop_{}_batch", model.id())));
+    put(&mut brec, "calls_per_step", m.calls_per_step.to_string());
+    if a.ani_device_acts { put(&mut brec, "device_acts", "true".into()); }
+    if let Some((start, end)) = reuse {
+        put(&mut brec, "final_step_reuse", format!("[{start}, {end}]"));
+    }
     put(&mut brec, "parts", jobs.len().to_string());
+    put(&mut brec, "frames", m.frames.to_string());
     put(&mut brec, "gpu", json_str(&gp.name));
     put(&mut brec, "ort", json_str(&api.version));
-    put(&mut brec, "util", format!("{:.2}", duty.util));
-    if let Some((total, others)) = gp.vram() {
+
+    {
+        let (total, others) = vram_budget(&gp, model)?;
         // The guard follows the card: never past what the other processes leave (less a margin).
         duty.vram_limit = duty.vram_limit.min(total - others - VRAM_MARGIN_GB);
+        if cfg!(feature = "anisora-unpaced")
+            && reader_unpaced(model, a.util, a.serve, a.stop_file.as_deref(),
+                &gp.name, m.frames, duty.vram_limit) {
+            // Retain the selected duty for the existing GPU activation path.
+            // Duty::call checks memory before skipping the per-call delay.
+            duty.unpaced = true;
+            put(&mut brec, "reader_unpaced", "true".into());
+        }
+        put(&mut brec, "util", format!("{:.2}", duty.util));
+        put(&mut brec, "unpaced", duty.unpaced.to_string());
         println!("VRAM {total:.2} GB, used by other processes {others:.2} GB, limit {:.2} GB", duty.vram_limit);
         put(&mut brec, "vram_others_start_gb", format!("{others:.2}"));
         put(&mut brec, "vram_limit_gb", format!("{:.2}", duty.vram_limit));
@@ -359,106 +617,572 @@ pub fn run_batch(a: &Args, jobs: &[Job], done: &mut dyn FnMut(usize, Result<(), 
         }
     }
     let (it, tt, dim) = (m.img_tokens, m.txt_tokens, m.dim);
+    let custom_text = if let Some(path) = &a.ani_custom_text {
+        use std::io::Read;
+        let size = tt * dim * 2;
+        let mut bytes = Vec::with_capacity(size);
+        std::fs::File::open(path).map_err(|_| "Custom prompt context is missing")?
+            .take(size as u64 + 1).read_to_end(&mut bytes).map_err(|_| "Cannot read custom prompt context")?;
+        if bytes.len() != size { return Err("Invalid custom prompt context size".into()); }
+        Some(bytes.chunks_exact(2).map(|x| u16::from_le_bytes([x[0], x[1]])).collect::<Vec<_>>())
+    } else { None };
+    let expression_text = if a.ani_expression > 0 && custom_text.is_none() {
+        let root = assets_dir().ok_or("AniSora expression controls: asset directory missing")?;
+        let bytes = std::fs::read(root.join("expression.f16")).map_err(|e| format!("AniSora expression controls: {e}"))?;
+        if bytes.len() != tt * dim * 2 { return Err("AniSora expression controls: invalid embedding".into()); }
+        Some(bytes.chunks_exact(2).map(|x| u16::from_le_bytes([x[0], x[1]])).collect::<Vec<_>>())
+    } else { None };
+    // Use the existing sampler and profile slot. Never apply this preset outside face-only.
+    let liquid_text = if custom_text.is_none() && tuned_face && parts.iter_mut().fold(false, |selected,p|{
+        p.liquid_receiver=crate::liquid_receiver::detect(&p.clip_src);
+        selected || p.liquid_receiver.is_some()
+    }) {
+        std::fs::read(data.join("text-ctx-viscous-jet.f16")).ok()
+          .filter(|b| b.len()==tt*dim*2)
+          .map(|b| b.chunks_exact(2).map(|x| u16::from_le_bytes([x[0],x[1]])).collect::<Vec<_>>())
+    } else {None};
+    for p in &mut parts {
+        if liquid_text.is_none(){p.liquid_receiver=None;}
+        if p.liquid_receiver.is_some() || expression_text.is_some() || custom_text.is_some() {p.ckpt=None;}
+    }
     let (nf, ff) = (m.frames, m.lat_f);
+    // Report completed GPU calls, including their safety pauses. Resumed
+    // denoising steps are already complete when their checkpoint is loaded.
+    let skip = reuse.map_or(0, |(start, end)| end - start + 1);
+    let total = parts.len() * (1 + 2 * ff + m.steps * m.calls_per_step - skip);
+    let mut completed = 0;
+    let mut advance = |n: usize| {
+        completed += n;
+        if a.serve {
+            println!("PROGRESS {completed} {total}");
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+        }
+    };
+    advance(0);
     // seconds spent creating the sessions: CLIP, VAE encoder, stack, VAE decoder
     let mut load = [0f64; 4];
 
-    if !parts.is_empty() {
-        println!("CLIP ({} parts)", parts.len());
-        let tl = Instant::now();
-        let s = api.session(&env, &pack_dir.join("clip.onnx"), Some(gp.index), true, 4)?;
-        load[0] += tl.elapsed().as_secs_f64();
-        let text = m.u16s("text_ctx")?;
-        for p in &mut parts {
-            let t0 = Instant::now();
-            let mut ctx = vec![0u16; (it + tt) * dim];
-            stop()?;
-            let pix = clip_pixels(&p.clip_src);
-            {
-                let pt = api.tensor(&cpu, pix.as_ptr().cast(), pix.len() * 4, &[1, 3, 224, 224], F32)?;
-                let ot = api.tensor(&cpu, ctx.as_mut_ptr().cast(), it * dim * 2, &[1, it as i64, dim as i64], F16)?;
-                duty.call(&mut gp, || api.run(&s, &[(c"pix", &pt)], &[(c"ctx", &ot)]))?;
-            }
-            ctx[it * dim..].copy_from_slice(&text);
-            dump_bytes(&a.dump, "ani_ctx_f16.bin", &ctx.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
-            p.ctx = ctx;
-            put(&mut p.rec, "clip_s", format!("{:.1}", t0.elapsed().as_secs_f64()));
-        }
-    }
-
-    // grids in order of their first part
-    let mut grids: Vec<usize> = Vec::new();
-    for p in &parts {
-        if !grids.contains(&p.gi) {
-            grids.push(p.gi);
-        }
-    }
-    let mut pre_post: Option<(Owned, Owned)> = None;
-    for &gi in &grids {
-        let g = &m.grids[gi];
-        let gname = g.name.as_str();
-        let (h, w, lh, lw) = (g.h, g.w, g.lh, g.lw);
-        let (plane, lplane) = (h * w, lh * lw);
-        let group: Vec<usize> = (0..parts.len()).filter(|&k| parts[k].gi == gi).collect();
-
-        println!("VAE encode ({gname}, {} parts)", group.len());
-        {
-            let cin = cnames("c", m.venc_caches);
-            let cout = cnames("o", m.venc_caches);
+    // Only overlap session creation on roomy cards. A single grid bounds
+    // the live set to two stages, even for a batch of several parts.
+    let uniform = parts.first().is_some_and(|first|
+        parts.iter().all(|p| p.gi == first.gi && !p.ckpt.as_ref().is_some_and(|f| f.exists())));
+    let overlap = can_overlap(model, a.fast17, duty.vram_limit, crate::free_ram_gb(), uniform)
+        && std::env::var_os("CCM_WAN_SERIAL").is_none();
+    put(&mut brec, "lock_wait_s", format!("{lock_wait:.2}"));
+    put(&mut brec, "overlap", overlap.to_string());
+    let device = Some(gp.index);
+    let load_pair = |first: &str, next: &str| -> Result<_, String> {
+        let s0 = api.session(&env, &pack_dir.join(first), device, true, 4)?;
+        stop()?;
+        let s2 = api.session(&env, &pack_dir.join(next), device, true, 4)?;
+        Ok((s0, s2))
+    };
+    let encoder = || load_pair("venc_e0a.onnx", "venc_e2.onnx");
+    let decoder = || load_pair("vdec_g0a.onnx", "vdec_g2.onnx");
+    let transformer = |name: &str| api.session(&env, &pack_dir.join(name), device, false, 4);
+    std::thread::scope(|scope| -> Result<(), String> {
+        let mut loading_enc = overlap.then(|| scope.spawn(encoder));
+        let mut loading_stack = None;
+        let mut loading_dec = None;
+        if !parts.is_empty() {
+            println!("CLIP ({} parts)", parts.len());
             let tl = Instant::now();
-            let s0 = api.session(&env, &pack_dir.join("venc_e0a.onnx"), Some(gp.index), true, 4)?;
-            let s2 = api.session(&env, &pack_dir.join("venc_e2.onnx"), Some(gp.index), true, 4)?;
-            load[1] += tl.elapsed().as_secs_f64();
-            for &k in &group {
-                let p = &mut parts[k];
+            let s = api.session(&env, &pack_dir.join("clip.onnx"), Some(gp.index), true, 4)?;
+            load[0] += tl.elapsed().as_secs_f64();
+            let text = m.u16s("text_ctx")?;
+            for p in &mut parts {
                 let t0 = Instant::now();
-                let vid = std::mem::take(&mut p.vid);
-                let mut cond = vec![0f32; 16 * ff * lplane]; // (16, F, lh, lw) normalized latents
+                let mut ctx = vec![0u16; (it + tt) * dim];
+                stop()?;
+                let pix = clip_pixels(&p.clip_src);
                 {
-                    let chunk = |f0: usize, n: usize| -> Vec<f32> {
-                        let mut x = vec![0f32; 3 * n * plane];
-                        for ch in 0..3 {
-                            for j in 0..n {
-                                x[(ch * n + j) * plane..(ch * n + j + 1) * plane].copy_from_slice(&vid[(ch * nf + f0 + j) * plane..(ch * nf + f0 + j + 1) * plane]);
+                    let pt = api.tensor(&cpu, pix.as_ptr().cast(), pix.len() * 4, &[1, 3, 224, 224], F32)?;
+                    let ot = api.tensor(&cpu, ctx.as_mut_ptr().cast(), it * dim * 2, &[1, it as i64, dim as i64], F16)?;
+                    duty.call(&mut gp, || api.run(&s, &[(c"pix", &pt)], &[(c"ctx", &ot)]))?;
+                    advance(1);
+                }
+                let selected = if p.liquid_receiver.is_some() {liquid_text.as_deref()} else {None};
+                ctx[it * dim..].copy_from_slice(custom_text.as_deref().or(selected).unwrap_or(&text));
+                if custom_text.is_some() { put(&mut p.rec, "text_profile", json_str("custom")); }
+                if let Some(cue) = &expression_text {
+                    mix_expression(&mut ctx[it * dim..], cue, a.ani_expression);
+                    put(&mut p.rec, "expression_strength", a.ani_expression.to_string());
+                }
+                if selected.is_some(){put(&mut p.rec,"text_profile",json_str("viscous-face"));}
+
+                if a.dump.is_some() {
+                    dump_bytes(&a.dump, "ani_ctx_f16.bin", &ctx.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
+                }
+                p.ctx = ctx;
+                put(&mut p.rec, "clip_s", format!("{:.1}", t0.elapsed().as_secs_f64()));
+            }
+        }
+
+        // grids in order of their first part
+        let mut grids: Vec<usize> = Vec::new();
+        for p in &parts {
+            if !grids.contains(&p.gi) {
+                grids.push(p.gi);
+            }
+        }
+        let mut pre_post: Option<(Owned, Owned)> = None;
+        for &gi in &grids {
+            let g = &m.grids[gi];
+            let gname = g.name.as_str();
+            let (h, w, lh, lw) = (g.h, g.w, g.lh, g.lw);
+            let (plane, lplane) = (h * w, lh * lw);
+            let group: Vec<usize> = (0..parts.len()).filter(|&k| parts[k].gi == gi).collect();
+
+            println!("VAE encode ({gname}, {} parts)", group.len());
+            {
+                let cin = cnames("c", m.venc_caches);
+                let cout = cnames("o", m.venc_caches);
+                let tl = Instant::now();
+                let (s0, s2) = match loading_enc.take() {
+                    Some(h) => h.join().map_err(|_| "encoder loader failed")??,
+                    None => encoder()?,
+                };
+                load[1] += tl.elapsed().as_secs_f64();
+                if overlap {
+                    stop()?;
+                    let (total, others) = vram_budget(&gp, model)?;
+                    duty.vram_limit = duty.vram_limit.min(total - others - VRAM_MARGIN_GB);
+                    if duty.vram_limit >= 12. && crate::free_ram_gb() >= 12. {
+                        put(&mut brec, "prefetch_stack", "true".into());
+                        loading_stack = Some(scope.spawn(|| transformer(&g.stack)));
+                    }
+                }
+                for &k in &group {
+                    let p = &mut parts[k];
+                    let t0 = Instant::now();
+                    let vid = std::mem::take(&mut p.vid);
+                    let mut cond = vec![0f32; 16 * ff * lplane]; // (16, F, lh, lw) normalized latents
+                    {
+                        let chunk = |f0: usize, n: usize| -> Vec<f32> {
+                            let mut x = vec![0f32; 3 * n * plane];
+                            for ch in 0..3 {
+                                for j in 0..n {
+                                    x[(ch * n + j) * plane..(ch * n + j + 1) * plane].copy_from_slice(&vid[(ch * nf + f0 + j) * plane..(ch * nf + f0 + j + 1) * plane]);
+                                }
+                            }
+                            x
+                        };
+                        let mut z = vec![0f32; 16 * lplane];
+                        let mut put_z = |z: &[f32], fi: usize| {
+                            for ch in 0..16 {
+                                cond[(ch * ff + fi) * lplane..(ch * ff + fi + 1) * lplane].copy_from_slice(&z[ch * lplane..(ch + 1) * lplane]);
+                            }
+                        };
+                        let mut bufs: [Vec<Owned>; 2] = [Vec::new(), Vec::new()];
+                        {
+                            let x = chunk(0, 1);
+                            let xt = api.tensor(&cpu, x.as_ptr().cast(), x.len() * 4, &[1, 3, 1, h as i64, w as i64], F32)?;
+                            let zt = api.tensor(&cpu, z.as_mut_ptr().cast(), z.len() * 4, &[1, 16, 1, lh as i64, lw as i64], F32)?;
+                            stop()?;
+                            let b = api.binding(&s0)?;
+                            api.bind_input(&b, c"x", &xt)?;
+                            api.bind_output(&b, c"z", &zt)?;
+                            for n in &cout {
+                                api.bind_output_device(&b, n, &dml)?;
+                            }
+                            duty.call(&mut gp, || api.run_binding(&s0, &b))?;
+                            api.sync_outputs(&b)?;
+                            advance(1);
+                            bufs[0] = api.bound_outputs(&b)?.into_iter().skip(1).collect();
+                        }
+                        put_z(&z, 0);
+                        for i in 1..ff {
+                            let (src, dst) = if i % 2 == 1 { (0, 1) } else { (1, 0) };
+                            stop()?;
+                            let x = chunk(1 + 4 * (i - 1), 4);
+                            let xt = api.tensor(&cpu, x.as_ptr().cast(), x.len() * 4, &[1, 3, 4, h as i64, w as i64], F32)?;
+                            let zt = api.tensor(&cpu, z.as_mut_ptr().cast(), z.len() * 4, &[1, 16, 1, lh as i64, lw as i64], F32)?;
+                            let b = api.binding(&s2)?;
+                            api.bind_input(&b, c"x", &xt)?;
+                            for (n, v) in cin.iter().zip(&bufs[src]) {
+                                api.bind_input(&b, n, v)?;
+                            }
+                            api.bind_output(&b, c"z", &zt)?;
+                            let fresh = bufs[dst].is_empty();
+                            for (k, n) in cout.iter().enumerate() {
+                                if fresh {
+                                    api.bind_output_device(&b, n, &dml)?;
+                                } else {
+                                    api.bind_output(&b, n, &bufs[dst][k])?;
+                                }
+                            }
+                            duty.call(&mut gp, || api.run_binding(&s2, &b))?;
+                            api.sync_outputs(&b)?;
+                            advance(1);
+                            if fresh {
+                                bufs[dst] = api.bound_outputs(&b)?.into_iter().skip(1).collect();
+                            }
+                            drop(b);
+                            put_z(&z, i);
+                        }
+                    }
+                    put(&mut p.rec, "encode_s", format!("{:.1}", t0.elapsed().as_secs_f64()));
+                    if a.dump.is_some() {
+                        dump_bytes(&a.dump, "ani_vid.bin", &f32_bytes(&vid));
+                        dump_bytes(&a.dump, "ani_cond.bin", &f32_bytes(&cond));
+                    }
+                    p.cond = cond;
+                }
+            }
+        }
+
+        // Portrait and landscape share a stack graph (the same token count): it loads once for both.
+        let mut stacks: Vec<&str> = Vec::new();
+        for &gi in &grids {
+            let s = m.grids[gi].stack.as_str();
+            if !stacks.contains(&s) {
+                stacks.push(s);
+            }
+        }
+        for sname in stacks {
+            // loaded for the first part with steps left, dropped before the next stack and the decoder
+            let mut stack: Option<Owned> = None;
+            let mut hybrid: Option<crate::ort::Hybrid> = None;
+            for &gi in grids.iter().filter(|&&gi| m.grids[gi].stack == sname) {
+                let g = &m.grids[gi];
+                let gname = g.name.as_str();
+                let (lh, lw, l) = (g.lh, g.lw, g.l);
+                let lplane = lh * lw;
+                let group: Vec<usize> = (0..parts.len()).filter(|&k| parts[k].gi == gi).collect();
+
+                // frame mask (4, F, lh, lw): 1 on the key frames (first latent frame = pixel frame 0 four times)
+                let mut msk_pix = vec![0f32; nf];
+                for &k in &m.keys {
+                    msk_pix[k] = 1.0;
+                }
+                let mut mask = vec![0f32; 4 * ff * lplane];
+                for c4 in 0..4 {
+                    for fi in 0..ff {
+                        let v = if fi == 0 { msk_pix[0] } else { msk_pix[1 + 4 * (fi - 1) + c4] };
+                        mask[(c4 * ff + fi) * lplane..(c4 * ff + fi + 1) * lplane].fill(v);
+                    }
+                }
+                let nlat = 16 * ff * lplane;
+                let mut cos = m.f32s(&format!("rope_cos_{gname}"))?;
+                let mut sin = m.f32s(&format!("rope_sin_{gname}"))?;
+                // RoPE is time-major. Keep the first five planes of the original eight.
+                if a.fast17 {
+                    cos.truncate(l * 128);
+                    sin.truncate(l * 128);
+                }
+                if cos.len() != l * 128 || sin.len() != l * 128 {
+                    return Err("AI pack: rope size mismatch".into());
+                }
+                let (th, tw) = (lh / 2, lw / 2);
+                for &k in &group {
+                    let p = &mut parts[k];
+                    println!("part {}: {} ({} steps x {} calls)", p.i, model.name(), m.steps, m.calls_per_step);
+                    let t0 = Instant::now();
+                    // CCM_ANI_NOISE: raw f32 initial noise (to compare with the Python reference); else the seeded gauss
+                    let noise = match std::env::var_os("CCM_ANI_NOISE") {
+                        Some(np) => {
+                            let b = std::fs::read(&np).map_err(|e| format!("CCM_ANI_NOISE: {e}"))?;
+                            if b.len() != nlat * 4 {
+                                return Err("CCM_ANI_NOISE: size mismatch".into());
+                            }
+                            b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+                        }
+                        None => gauss(a.seed, nlat),
+                    };
+                    let mut basis: Vec<Vec<f32>> = vec![noise];
+                    if let Some(saved) = p.ckpt.as_deref().and_then(|c| load_ckpt(model, c, l, nlat, m.steps, a.seed)) {
+                        basis = saved;
+                        println!("   resumed after step {}", basis.len() - 1);
+                    }
+                    let k0 = basis.len() - 1;
+                    put(&mut p.rec, "resumed_steps", k0.to_string());
+                    if k0 != 0 { advance(k0 * m.calls_per_step); }
+                    let mut block_calls = Vec::new();
+                    let mut bad = None;
+                    if k0 < m.steps {
+                        if pre_post.is_none() {
+                            pre_post = Some((api.session(&env, &pack_dir.join(if a.fast17 { "pre17.onnx" } else { "pre.onnx" }), None, true, 6)?, api.session(&env, &pack_dir.join("post.onnx"), None, true, 6)?));
+                        }
+                        let (pre, post) = pre_post.as_ref().unwrap();
+                        if stack.is_none() && hybrid.is_none() {
+                            stop()?;
+                            let (total, others) = vram_budget(&gp, model)?;
+                            duty.vram_limit = duty.vram_limit.min(total - others - VRAM_MARGIN_GB);
+                            put(&mut p.rec, "vram_others_before_stack_gb", format!("{others:.2}"));
+                            let tl = Instant::now();
+                            let h = pack_dir.join("hybrid");
+                            if overlay.is_none() && model == Model::AniSora && gp.name.eq_ignore_ascii_case("AMD Radeon RX 6950 XT")
+                                && m.frames == 29 && m.calls_per_step == 40 && reuse.is_none() && duty.vram_limit >= 11.5
+                                && h.join("ffn-up.q4").is_file() && h.join("ffn-down.q4").is_file() {
+                                hybrid = Some(crate::ort::Hybrid::open(&h, l)?);
+                                put(&mut p.rec, "vulkan_ffn", "true".into());
+                                let (ded,shared)=gp.usage();
+                                if ded > duty.vram_limit || shared > crate::SHARED_LIMIT_GB {
+                                    return Err(format!("FFN pack exceeded GPU budget on load: {ded:.2}/{shared:.2} GB"));
+                                }
+                            } else {
+                            stack = Some(match loading_stack.take() {
+                                Some(h) => h.join().map_err(|_| "transformer loader failed")??,
+                                None => transformer(&g.stack)?,
+                            });
+                            }
+                            let s = tl.elapsed().as_secs_f64();
+                            load[2] += s;
+                            put(&mut p.rec, "stack_load_s", format!("{s:.1}"));
+                            gp.usage();
+                            if overlap && duty.vram_limit >= 12. && crate::free_ram_gb() >= 10. {
+                                put(&mut brec, "prefetch_dec", "true".into());
+                                loading_dec = Some(scope.spawn(decoder));
                             }
                         }
-                        x
+                        let stack = stack.as_ref();
+                        let ctx_t = api.tensor(&cpu, p.ctx.as_ptr().cast(), p.ctx.len() * 2, &[1, (it + tt) as i64, dim as i64], F16)?;
+                        let cos_t = api.tensor(&cpu, cos.as_ptr().cast(), cos.len() * 4, &[1, l as i64, 1, 128], F32)?;
+                        let sin_t = api.tensor(&cpu, sin.as_ptr().cast(), sin.len() * 4, &[1, l as i64, 1, 128], F32)?;
+                        let mut xa = vec![0u16; l * dim];
+                        let mut xb = vec![0u16; l * dim];
+                        let mut lat_in = vec![0f32; 36 * ff * lplane];
+                        let mut y = vec![0f32; l * 64];
+                        let mut step_rest_s = 0.0;
+                        let mut step_rest_cpu_s = 0.0;
+                        let mut reuse_in = Vec::<u16>::new();
+                        let mut reuse_delta = Vec::<f32>::new();
+                        // Only the layout, adapter, rate and 29-frame AniSora
+                        // path covered by the release smoke test. Use the old
+                        // host path on other cards/layouts or when VRAM is tight.
+                        let device_acts = a.ani_device_acts || (a.serve && model == Model::AniSora
+                            && m.frames == 29 && ((gname == "portrait" && g.h == 352 && g.w == 288) || (tuned_face && l == 960))
+                            && a.stop_file.is_some() && reuse.is_none()
+                            && reader_device_acts(&gp.name, duty.util, duty.vram_limit));
+                        if device_acts {
+                            put(&mut p.rec, "device_acts", "true".into());
+                        }
+                        let mut gpu_acts: [Option<Owned>; 2] = [None, None];
+                        for k in k0..m.steps {
+                            // the sample the model sees at step k = C[k] . (x_T, v_0 .. v_{k-1})
+                            let mut sample = vec![0f32; nlat];
+                            for (j, bv) in basis.iter().enumerate() {
+                                let cf = m.coef[k][j] as f32;
+                                if cf != 0.0 {
+                                    sample.iter_mut().zip(bv).for_each(|(s, v)| *s += cf * v);
+                                }
+                            }
+                            lat_in[..nlat].copy_from_slice(&sample);
+                            lat_in[nlat..nlat + 4 * ff * lplane].copy_from_slice(&mask);
+                            lat_in[nlat + 4 * ff * lplane..].copy_from_slice(&p.cond);
+                            {
+                                let li = api.tensor(&cpu, lat_in.as_ptr().cast(), lat_in.len() * 4, &[1, 36, ff as i64, lh as i64, lw as i64], F32)?;
+                                let xo = api.tensor(&cpu, xa.as_mut_ptr().cast(), xa.len() * 2, &[1, l as i64, dim as i64], F16)?;
+                                api.run(pre, &[(c"lat", &li)], &[(c"x", &xo)])?;
+                            }
+                            let e0 = m.u16s(&format!("e0_{k}"))?;
+                            let e = m.f32s(&format!("e_{k}"))?;
+                            let tp = api.tensor(&cpu, e0.as_ptr().cast(), e0.len() * 2, &[1, 6, dim as i64], F16)?;
+                            for bi in 0..m.calls_per_step {
+                                if let Some((start, end)) = reuse {
+                                    if k + 1 == m.steps && (start..=end).contains(&bi) {
+                                        if bi == start {
+                                            let here = if bi % 2 == 0 { &mut xa } else { &mut xb };
+                                            if reuse_delta.len() != here.len() {
+                                                return Err("AniSora: missing benchmark residual".into());
+                                            }
+                                            for (v, &dv) in here.iter_mut().zip(&reuse_delta) {
+                                                *v = crate::pack::f32_to_f16(crate::pack::f16_to_f32(*v) + dv);
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                    if k + 2 == m.steps && bi == start {
+                                        reuse_in = if bi % 2 == 0 { xa.clone() } else { xb.clone() };
+                                    }
+                                }
+                                let biv = [bi as i64];
+                                let bt = api.tensor(&cpu, biv.as_ptr().cast(), 8, &[], I64)?;
+                                let (src, dst) = if bi % 2 == 0 { (&xa, &mut xb) } else { (&xb, &mut xa) };
+                                let xi = api.tensor(&cpu, src.as_ptr().cast(), src.len() * 2, &[1, l as i64, dim as i64], F16)?;
+                                let xo = api.tensor(&cpu, dst.as_mut_ptr().cast(), dst.len() * 2, &[1, l as i64, dim as i64], F16)?;
+                                stop()?;
+                                let tc = Instant::now();
+                                let aux = [(c"ctx", &ctx_t), (c"tproj", &tp), (c"cos", &cos_t), (c"sin", &sin_t), (c"bi", &bt)];
+                                if let Some(h) = hybrid.as_ref() {
+                                    duty.call(&mut gp, || h.run(bi, &xi, aux, &xo))?;
+                                } else if device_acts {
+                                    let stack = stack.ok_or("missing transformer")?;
+                                    let b = api.binding(stack)?;
+                                    let (from, to) = (bi % 2, (bi + 1) % 2);
+                                    let xi = if bi == 0 { &xi } else { gpu_acts[from].as_ref().ok_or("missing GPU activation")? };
+                                    api.bind_input(&b, c"x", xi)?;
+                                    for (name, arg) in aux {
+                                        api.bind_input(&b, name, arg)?;
+                                    }
+                                    let last = bi + 1 == m.calls_per_step;
+                                    let fresh = !last && gpu_acts[to].is_none();
+                                    if last {
+                                        api.bind_output(&b, c"out", &xo)?;
+                                    } else if let Some(v) = &gpu_acts[to] {
+                                        api.bind_output(&b, c"out", v)?;
+                                    } else {
+                                        api.bind_output_device(&b, c"out", &dml)?;
+                                    }
+                                    duty.call(&mut gp, || {
+                                        api.run_binding(stack, &b)?;
+                                        api.sync_outputs(&b)
+                                    })?;
+                                    if fresh {
+                                        gpu_acts[to] = Some(api.bound_outputs(&b)?.pop().ok_or("missing bound GPU output")?);
+                                    }
+                                } else {
+                                    duty.call(&mut gp, || api.run(stack.ok_or("missing transformer")?, &[(c"x", &xi), aux[0], aux[1], aux[2], aux[3], aux[4]], &[(c"out", &xo)]))?;
+                                }
+                                block_calls.push(tc.elapsed().as_secs_f64());
+                                if reuse.is_some_and(|(_, end)| k + 2 == m.steps && bi == end) {
+                                    reuse_delta = dst.iter().zip(&reuse_in).map(|(&out, &inp)| {
+                                        crate::pack::f16_to_f32(out) - crate::pack::f16_to_f32(inp)
+                                    }).collect();
+                                }
+                                advance(1);
+                            }
+                            // Duty already waited after the final GPU call. All work before
+                            // the next step is CPU-only (post.onnx has no DirectML provider).
+                            let step_cpu = (model == Model::AniSora).then(Instant::now);
+                            let xf = if m.calls_per_step % 2 == 0 { &xa } else { &xb };
+                            if xf.iter().any(|&v| (v & 0x7c00) == 0x7c00) {
+                                bad = Some(format!("{}: non-finite values at step {k}", model.name()));
+                                break;
+                            }
+                            {
+                                let xi = api.tensor(&cpu, xf.as_ptr().cast(), xf.len() * 2, &[1, l as i64, dim as i64], F16)?;
+                                let et = api.tensor(&cpu, e.as_ptr().cast(), e.len() * 4, &[1, dim as i64], F32)?;
+                                let yo = api.tensor(&cpu, y.as_mut_ptr().cast(), y.len() * 4, &[1, l as i64, 64], F32)?;
+                                api.run(post, &[(c"x", &xi), (c"e", &et)], &[(c"y", &yo)])?;
+                            }
+                            // unpatchify (1, L, 64) -> (16, F, lh, lw); 64 = (ph, pw, c)
+                            let mut v = vec![0f32; nlat];
+                            for f in 0..ff {
+                                for i in 0..th {
+                                    for j in 0..tw {
+                                        let q = (f * th + i) * tw + j;
+                                        for ph in 0..2 {
+                                            for pw in 0..2 {
+                                                for ch in 0..16 {
+                                                    v[((ch * ff + f) * lh + 2 * i + ph) * lw + 2 * j + pw] = y[q * 64 + (ph * 2 + pw) * 16 + ch];
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            basis.push(v);
+                            if let Some(c) = &p.ckpt {
+                                save_ckpt(model, c, l, nlat, m.steps, a.seed, &basis)?;
+                            }
+                            println!("   step {}/{} ({:.1} s)", k + 1, m.steps, t0.elapsed().as_secs_f64());
+                            if let Some(step_cpu) = step_cpu {
+                                let remaining = step_rest(step_cpu.elapsed());
+                                step_rest_cpu_s += 1.0 - remaining.as_secs_f64();
+                                step_rest_s += remaining.as_secs_f64();
+                                if !remaining.is_zero() { std::thread::sleep(remaining); }
+                            }
+                        }
+                        if model == Model::AniSora {
+                            put(&mut p.rec, "step_rest_s", format!("{step_rest_s:.3}"));
+                            put(&mut p.rec, "step_rest_cpu_s", format!("{step_rest_cpu_s:.3}"));
+                        }
+                    }
+                    if let Some(e) = bad {
+                        done(p.i, Err(e));
+                        continue;
+                    }
+                    put(&mut p.rec, "denoise_s", format!("{:.1}", t0.elapsed().as_secs_f64()));
+                    let bc = &block_calls;
+                    put(&mut p.rec, "block_call_s", format!("[{:.3}, {:.3}]", bc.iter().sum::<f64>() / bc.len().max(1) as f64, bc.iter().cloned().fold(0.0, f64::max)));
+                    let mut fin = vec![0f32; nlat];
+                    for (j, bv) in basis.iter().enumerate() {
+                        let cf = m.coef[m.steps][j] as f32;
+                        fin.iter_mut().zip(bv).for_each(|(s, v)| *s += cf * v);
+                    }
+                    if a.dump.is_some() {
+                        dump_bytes(&a.dump, "ani_fin_norm.bin", &f32_bytes(&fin));
+                    }
+                    for ch in 0..16 {
+                        for v in &mut fin[ch * ff * lplane..(ch + 1) * ff * lplane] {
+                            *v = *v * m.std[ch] + m.mean[ch];
+                        }
+                    }
+                    p.fin = fin;
+                }
+            }
+            drop(stack);
+        }
+
+        for &gi in &grids {
+            let g = &m.grids[gi];
+            let gname = g.name.as_str();
+            let (h, w, lh, lw) = (g.h, g.w, g.lh, g.lw);
+            let (plane, lplane) = (h * w, lh * lw);
+            let group: Vec<usize> = (0..parts.len()).filter(|&k| parts[k].gi == gi).collect();
+            let todo: Vec<usize> = group.iter().copied().filter(|&k| !parts[k].fin.is_empty()).collect();
+            if todo.is_empty() {
+                continue;
+            }
+            println!("VAE decode ({gname}, {} parts)", todo.len());
+            let cin = cnames("c", m.vdec_caches);
+            let cout = cnames("o", m.vdec_caches);
+            let tl = Instant::now();
+            let (s0, s2) = match loading_dec.take() {
+                Some(h) => h.join().map_err(|_| "decoder loader failed")??,
+                None => decoder()?,
+            };
+            load[3] += tl.elapsed().as_secs_f64();
+            for &k in &todo {
+                let p = &mut parts[k];
+                let t0 = Instant::now();
+                let fin = std::mem::take(&mut p.fin);
+                let mut video = vec![0f32; 3 * nf * plane]; // (3, N, H, W) in [-1,1]
+                {
+                    let zf = |fi: usize| -> Vec<f32> {
+                        (0..16).flat_map(|ch| fin[(ch * ff + fi) * lplane..(ch * ff + fi + 1) * lplane].iter().copied()).collect()
                     };
-                    let mut z = vec![0f32; 16 * lplane];
-                    let mut put_z = |z: &[f32], fi: usize| {
-                        for ch in 0..16 {
-                            cond[(ch * ff + fi) * lplane..(ch * ff + fi + 1) * lplane].copy_from_slice(&z[ch * lplane..(ch + 1) * lplane]);
+                    let mut put_v = |v: &[f32], f0: usize, n: usize| {
+                        for ch in 0..3 {
+                            for j in 0..n {
+                                video[(ch * nf + f0 + j) * plane..(ch * nf + f0 + j + 1) * plane].copy_from_slice(&v[(ch * n + j) * plane..(ch * n + j + 1) * plane]);
+                            }
                         }
                     };
                     let mut bufs: [Vec<Owned>; 2] = [Vec::new(), Vec::new()];
                     {
-                        let x = chunk(0, 1);
-                        let xt = api.tensor(&cpu, x.as_ptr().cast(), x.len() * 4, &[1, 3, 1, h as i64, w as i64], F32)?;
-                        let zt = api.tensor(&cpu, z.as_mut_ptr().cast(), z.len() * 4, &[1, 16, 1, lh as i64, lw as i64], F32)?;
                         stop()?;
+                        let z = zf(0);
+                        let mut v = vec![0f32; 3 * plane];
+                        let zt = api.tensor(&cpu, z.as_ptr().cast(), z.len() * 4, &[1, 16, 1, lh as i64, lw as i64], F32)?;
+                        let vt = api.tensor(&cpu, v.as_mut_ptr().cast(), v.len() * 4, &[1, 3, 1, h as i64, w as i64], F32)?;
                         let b = api.binding(&s0)?;
-                        api.bind_input(&b, c"x", &xt)?;
-                        api.bind_output(&b, c"z", &zt)?;
+                        api.bind_input(&b, c"z", &zt)?;
+                        api.bind_output(&b, c"video", &vt)?;
                         for n in &cout {
                             api.bind_output_device(&b, n, &dml)?;
                         }
                         duty.call(&mut gp, || api.run_binding(&s0, &b))?;
                         api.sync_outputs(&b)?;
+                        advance(1);
                         bufs[0] = api.bound_outputs(&b)?.into_iter().skip(1).collect();
+                        drop(b);
+                        put_v(&v, 0, 1);
                     }
-                    put_z(&z, 0);
+                    let mut v = vec![0f32; 3 * 4 * plane];
                     for i in 1..ff {
-                        let (src, dst) = if i % 2 == 1 { (0, 1) } else { (1, 0) };
                         stop()?;
-                        let x = chunk(1 + 4 * (i - 1), 4);
-                        let xt = api.tensor(&cpu, x.as_ptr().cast(), x.len() * 4, &[1, 3, 4, h as i64, w as i64], F32)?;
-                        let zt = api.tensor(&cpu, z.as_mut_ptr().cast(), z.len() * 4, &[1, 16, 1, lh as i64, lw as i64], F32)?;
+                        let (src, dst) = if i % 2 == 1 { (0, 1) } else { (1, 0) };
+                        let z = zf(i);
+                        let zt = api.tensor(&cpu, z.as_ptr().cast(), z.len() * 4, &[1, 16, 1, lh as i64, lw as i64], F32)?;
+                        let vt = api.tensor(&cpu, v.as_mut_ptr().cast(), v.len() * 4, &[1, 3, 4, h as i64, w as i64], F32)?;
                         let b = api.binding(&s2)?;
-                        api.bind_input(&b, c"x", &xt)?;
-                        for (n, v) in cin.iter().zip(&bufs[src]) {
-                            api.bind_input(&b, n, v)?;
+                        api.bind_input(&b, c"z", &zt)?;
+                        for (n, val) in cin.iter().zip(&bufs[src]) {
+                            api.bind_input(&b, n, val)?;
                         }
-                        api.bind_output(&b, c"z", &zt)?;
+                        api.bind_output(&b, c"video", &vt)?;
                         let fresh = bufs[dst].is_empty();
                         for (k, n) in cout.iter().enumerate() {
                             if fresh {
@@ -469,327 +1193,74 @@ pub fn run_batch(a: &Args, jobs: &[Job], done: &mut dyn FnMut(usize, Result<(), 
                         }
                         duty.call(&mut gp, || api.run_binding(&s2, &b))?;
                         api.sync_outputs(&b)?;
+                        advance(1);
                         if fresh {
                             bufs[dst] = api.bound_outputs(&b)?.into_iter().skip(1).collect();
                         }
                         drop(b);
-                        put_z(&z, i);
+                        put_v(&v, 1 + 4 * (i - 1), 4);
                     }
                 }
-                put(&mut p.rec, "encode_s", format!("{:.1}", t0.elapsed().as_secs_f64()));
-                dump_bytes(&a.dump, "ani_vid.bin", &f32_bytes(&vid));
-                dump_bytes(&a.dump, "ani_cond.bin", &f32_bytes(&cond));
-                p.cond = cond;
-            }
-        }
-    }
+                put(&mut p.rec, "decode_s", format!("{:.1}", t0.elapsed().as_secs_f64()));
 
-    // Portrait and landscape share a stack graph (the same token count): it loads once for both.
-    let mut stacks: Vec<&str> = Vec::new();
-    for &gi in &grids {
-        let s = m.grids[gi].stack.as_str();
-        if !stacks.contains(&s) {
-            stacks.push(s);
-        }
-    }
-    for sname in stacks {
-        // loaded for the first part with steps left, dropped before the next stack and the decoder
-        let mut stack: Option<Owned> = None;
-        for &gi in grids.iter().filter(|&&gi| m.grids[gi].stack == sname) {
-            let g = &m.grids[gi];
-            let gname = g.name.as_str();
-            let (lh, lw, l) = (g.lh, g.lw, g.l);
-            let lplane = lh * lw;
-            let group: Vec<usize> = (0..parts.len()).filter(|&k| parts[k].gi == gi).collect();
-
-            // frame mask (4, F, lh, lw): 1 on the key frames (first latent frame = pixel frame 0 four times)
-            let mut msk_pix = vec![0f32; nf];
-            for &k in &m.keys {
-                msk_pix[k] = 1.0;
-            }
-            let mut mask = vec![0f32; 4 * ff * lplane];
-            for c4 in 0..4 {
-                for fi in 0..ff {
-                    let v = if fi == 0 { msk_pix[0] } else { msk_pix[1 + 4 * (fi - 1) + c4] };
-                    mask[(c4 * ff + fi) * lplane..(c4 * ff + fi + 1) * lplane].fill(v);
-                }
-            }
-            let nlat = 16 * ff * lplane;
-            let cos = m.f32s(&format!("rope_cos_{gname}"))?;
-            let sin = m.f32s(&format!("rope_sin_{gname}"))?;
-            if cos.len() != l * 128 {
-                return Err("anisora pack: rope size mismatch".into());
-            }
-            let (th, tw) = (lh / 2, lw / 2);
-            for &k in &group {
-                let p = &mut parts[k];
-                println!("part {}: AI animation ({} steps x {} blocks)", p.i, m.steps, m.blocks);
-                let t0 = Instant::now();
-                // CCM_ANI_NOISE: raw f32 initial noise (to compare with the Python reference); else the seeded gauss
-                let noise = match std::env::var_os("CCM_ANI_NOISE") {
-                    Some(np) => {
-                        let b = std::fs::read(&np).map_err(|e| format!("CCM_ANI_NOISE: {e}"))?;
-                        if b.len() != nlat * 4 {
-                            return Err("CCM_ANI_NOISE: size mismatch".into());
-                        }
-                        b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
-                    }
-                    None => gauss(a.seed, nlat),
-                };
-                let mut basis: Vec<Vec<f32>> = vec![noise];
-                if let Some(saved) = p.ckpt.as_deref().and_then(|c| load_ckpt(c, l, nlat, m.steps, a.seed)) {
-                    basis = saved;
-                    println!("   resumed after step {}", basis.len() - 1);
-                }
-                let k0 = basis.len() - 1;
-                put(&mut p.rec, "resumed_steps", k0.to_string());
-                let mut block_calls = Vec::new();
-                let mut bad = None;
-                if k0 < m.steps {
-                    if pre_post.is_none() {
-                        pre_post = Some((api.session(&env, &pack_dir.join("pre.onnx"), None, true, 6)?, api.session(&env, &pack_dir.join("post.onnx"), None, true, 6)?));
-                    }
-                    let (pre, post) = pre_post.as_ref().unwrap();
-                    if stack.is_none() {
-                        // The stack needs about 10.3 GB more: never into a GPU that is already full
-                        // (with the app's models resident the driver reset, NOTES 2026-12-18 15:23).
-                        let (total, others) = gp.vram().ok_or("VRAM不足を確かめられません（GPUのパフォーマンスカウンタが読めない）")?;
-                        put(&mut p.rec, "vram_others_before_stack_gb", format!("{others:.2}"));
-                        if total - others < VRAM_NEED_GB {
-                            return Err(format!("VRAM不足: 他のプロセスが {others:.1} GB 使用中、空き {:.1} GB（AniSoraは{VRAM_NEED_GB} GB必要）", total - others));
-                        }
-                        let tl = Instant::now();
-                        stack = Some(api.session(&env, &pack_dir.join(&g.stack), Some(gp.index), false, 4)?);
-                        let s = tl.elapsed().as_secs_f64();
-                        load[2] += s;
-                        put(&mut p.rec, "stack_load_s", format!("{s:.1}"));
-                        gp.usage();
-                    }
-                    let stack = stack.as_ref().unwrap();
-                    let ctx_t = api.tensor(&cpu, p.ctx.as_ptr().cast(), p.ctx.len() * 2, &[1, (it + tt) as i64, dim as i64], F16)?;
-                    let cos_t = api.tensor(&cpu, cos.as_ptr().cast(), cos.len() * 4, &[1, l as i64, 1, 128], F32)?;
-                    let sin_t = api.tensor(&cpu, sin.as_ptr().cast(), sin.len() * 4, &[1, l as i64, 1, 128], F32)?;
-                    let mut xa = vec![0u16; l * dim];
-                    let mut xb = vec![0u16; l * dim];
-                    let mut lat_in = vec![0f32; 36 * ff * lplane];
-                    let mut y = vec![0f32; l * 64];
-                    for k in k0..m.steps {
-                        // the sample the model sees at step k = C[k] . (x_T, v_0 .. v_{k-1})
-                        let mut sample = vec![0f32; nlat];
-                        for (j, bv) in basis.iter().enumerate() {
-                            let cf = m.coef[k][j] as f32;
-                            if cf != 0.0 {
-                                sample.iter_mut().zip(bv).for_each(|(s, v)| *s += cf * v);
+                // frames 0 .. N-2: the last frame is the CG again (= frame 0), so the loop wraps there
+                let out_n = nf - 1;
+                let mut out_frames: Vec<Vec<u8>> = (0..out_n)
+                    .map(|f| {
+                        let mut fr = vec![0u8; plane * 3];
+                        for i in 0..plane {
+                            for ch in 0..3 {
+                                fr[i * 3 + ch] = ((video[(ch * nf + f) * plane + i].clamp(-1.0, 1.0) + 1.0) * 127.5).round() as u8;
                             }
                         }
-                        lat_in[..nlat].copy_from_slice(&sample);
-                        lat_in[nlat..nlat + 4 * ff * lplane].copy_from_slice(&mask);
-                        lat_in[nlat + 4 * ff * lplane..].copy_from_slice(&p.cond);
-                        {
-                            let li = api.tensor(&cpu, lat_in.as_ptr().cast(), lat_in.len() * 4, &[1, 36, ff as i64, lh as i64, lw as i64], F32)?;
-                            let xo = api.tensor(&cpu, xa.as_mut_ptr().cast(), xa.len() * 2, &[1, l as i64, dim as i64], F16)?;
-                            api.run(pre, &[(c"lat", &li)], &[(c"x", &xo)])?;
+                        fr
+                    })
+                    .collect();
+                if tuned_face {
+                    if let Some(path) = find_up("motion-lite/animeface-2009.bin") {
+                        if let Some((n, moving)) = crate::face_finish::finish(&mut out_frames,&p.clip_src,&p.face_guide,w,h,&path) {
+                            put(&mut p.rec,"face_833_aligned_frames",n.to_string());
+                            put(&mut p.rec,"face_833_guide_motion_frames",moving.to_string());
                         }
-                        let e0 = m.u16s(&format!("e0_{k}"))?;
-                        let e = m.f32s(&format!("e_{k}"))?;
-                        let tp = api.tensor(&cpu, e0.as_ptr().cast(), e0.len() * 2, &[1, 6, dim as i64], F16)?;
-                        for bi in 0..m.blocks {
-                            let biv = [bi as i64];
-                            let bt = api.tensor(&cpu, biv.as_ptr().cast(), 8, &[], I64)?;
-                            let (src, dst) = if bi % 2 == 0 { (&xa, &mut xb) } else { (&xb, &mut xa) };
-                            let xi = api.tensor(&cpu, src.as_ptr().cast(), src.len() * 2, &[1, l as i64, dim as i64], F16)?;
-                            let xo = api.tensor(&cpu, dst.as_mut_ptr().cast(), dst.len() * 2, &[1, l as i64, dim as i64], F16)?;
-                            stop()?;
-                            let tc = Instant::now();
-                            duty.call(&mut gp, || api.run(stack, &[(c"x", &xi), (c"ctx", &ctx_t), (c"tproj", &tp), (c"cos", &cos_t), (c"sin", &sin_t), (c"bi", &bt)], &[(c"out", &xo)]))?;
-                            block_calls.push(tc.elapsed().as_secs_f64());
-                        }
-                        let xf = if m.blocks % 2 == 0 { &xa } else { &xb };
-                        if xf.iter().any(|&v| (v & 0x7c00) == 0x7c00) {
-                            bad = Some(format!("anisora: non-finite values at step {k}"));
-                            break;
-                        }
-                        {
-                            let xi = api.tensor(&cpu, xf.as_ptr().cast(), xf.len() * 2, &[1, l as i64, dim as i64], F16)?;
-                            let et = api.tensor(&cpu, e.as_ptr().cast(), e.len() * 4, &[1, dim as i64], F32)?;
-                            let yo = api.tensor(&cpu, y.as_mut_ptr().cast(), y.len() * 4, &[1, l as i64, 64], F32)?;
-                            api.run(post, &[(c"x", &xi), (c"e", &et)], &[(c"y", &yo)])?;
-                        }
-                        // unpatchify (1, L, 64) -> (16, F, lh, lw); 64 = (ph, pw, c)
-                        let mut v = vec![0f32; nlat];
-                        for f in 0..ff {
-                            for i in 0..th {
-                                for j in 0..tw {
-                                    let q = (f * th + i) * tw + j;
-                                    for ph in 0..2 {
-                                        for pw in 0..2 {
-                                            for ch in 0..16 {
-                                                v[((ch * ff + f) * lh + 2 * i + ph) * lw + 2 * j + pw] = y[q * 64 + (ph * 2 + pw) * 16 + ch];
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        basis.push(v);
-                        if let Some(c) = &p.ckpt {
-                            save_ckpt(c, l, nlat, m.steps, a.seed, &basis)?;
-                        }
-                        println!("   step {}/{} ({:.1} s)", k + 1, m.steps, t0.elapsed().as_secs_f64());
-                        std::thread::sleep(std::time::Duration::from_secs(1));
                     }
                 }
-                if let Some(e) = bad {
-                    done(p.i, Err(e));
-                    continue;
+                if let Some(receiver)=&p.liquid_receiver {
+                    let n=receiver.apply(&mut out_frames,&p.face_guide,&p.clip_src,w,h);
+                    put(&mut p.rec,"liquid_receiver_restored_pixels",n.to_string());
                 }
-                put(&mut p.rec, "denoise_s", format!("{:.1}", t0.elapsed().as_secs_f64()));
-                let bc = &block_calls;
-                put(&mut p.rec, "block_call_s", format!("[{:.3}, {:.3}]", bc.iter().sum::<f64>() / bc.len().max(1) as f64, bc.iter().cloned().fold(0.0, f64::max)));
-                let mut fin = vec![0f32; nlat];
-                for (j, bv) in basis.iter().enumerate() {
-                    let cf = m.coef[m.steps][j] as f32;
-                    fin.iter_mut().zip(bv).for_each(|(s, v)| *s += cf * v);
-                }
-                dump_bytes(&a.dump, "ani_fin_norm.bin", &f32_bytes(&fin));
-                for ch in 0..16 {
-                    for v in &mut fin[ch * ff * lplane..(ch + 1) * ff * lplane] {
-                        *v = *v * m.std[ch] + m.mean[ch];
+                let frame_ms = (p.gif_s * 1000.0 / (nf - 1) as f64).round().max(10.0) as u32;
+                let out = if a.raw {
+                    let raw_out = p.base.with_extension("rgb");
+                    let mut bytes = b"CCMAL001".to_vec();
+                    for v in [w as u32, h as u32, out_frames.len() as u32, frame_ms] {
+                        bytes.extend_from_slice(&v.to_le_bytes());
                     }
-                }
-                p.fin = fin;
-            }
-        }
-        drop(stack);
-    }
-
-    for &gi in &grids {
-        let g = &m.grids[gi];
-        let gname = g.name.as_str();
-        let (h, w, lh, lw) = (g.h, g.w, g.lh, g.lw);
-        let (plane, lplane) = (h * w, lh * lw);
-        let group: Vec<usize> = (0..parts.len()).filter(|&k| parts[k].gi == gi).collect();
-        let todo: Vec<usize> = group.iter().copied().filter(|&k| !parts[k].fin.is_empty()).collect();
-        if todo.is_empty() {
-            continue;
-        }
-        println!("VAE decode ({gname}, {} parts)", todo.len());
-        let cin = cnames("c", m.vdec_caches);
-        let cout = cnames("o", m.vdec_caches);
-        let tl = Instant::now();
-        let s0 = api.session(&env, &pack_dir.join("vdec_g0a.onnx"), Some(gp.index), true, 4)?;
-        let s2 = api.session(&env, &pack_dir.join("vdec_g2.onnx"), Some(gp.index), true, 4)?;
-        load[3] += tl.elapsed().as_secs_f64();
-        for &k in &todo {
-            let p = &mut parts[k];
-            let t0 = Instant::now();
-            let fin = std::mem::take(&mut p.fin);
-            let mut video = vec![0f32; 3 * nf * plane]; // (3, N, H, W) in [-1,1]
-            {
-                let zf = |fi: usize| -> Vec<f32> {
-                    (0..16).flat_map(|ch| fin[(ch * ff + fi) * lplane..(ch * ff + fi + 1) * lplane].iter().copied()).collect()
+                    for f in &out_frames {
+                        bytes.extend_from_slice(f);
+                    }
+                    std::fs::write(&raw_out, bytes).map_err(|e| format!("{}: {e}", raw_out.display()))?;
+                    raw_out
+                } else {
+                    let gif_out = p.base.with_extension("gif");
+                    gif::write(&gif_out, w, h, &out_frames, (frame_ms as f64 / 10.0).round() as u16)?;
+                    gif_out
                 };
-                let mut put_v = |v: &[f32], f0: usize, n: usize| {
-                    for ch in 0..3 {
-                        for j in 0..n {
-                            video[(ch * nf + f0 + j) * plane..(ch * nf + f0 + j + 1) * plane].copy_from_slice(&v[(ch * n + j) * plane..(ch * n + j + 1) * plane]);
-                        }
-                    }
-                };
-                let mut bufs: [Vec<Owned>; 2] = [Vec::new(), Vec::new()];
-                {
-                    stop()?;
-                    let z = zf(0);
-                    let mut v = vec![0f32; 3 * plane];
-                    let zt = api.tensor(&cpu, z.as_ptr().cast(), z.len() * 4, &[1, 16, 1, lh as i64, lw as i64], F32)?;
-                    let vt = api.tensor(&cpu, v.as_mut_ptr().cast(), v.len() * 4, &[1, 3, 1, h as i64, w as i64], F32)?;
-                    let b = api.binding(&s0)?;
-                    api.bind_input(&b, c"z", &zt)?;
-                    api.bind_output(&b, c"video", &vt)?;
-                    for n in &cout {
-                        api.bind_output_device(&b, n, &dml)?;
-                    }
-                    duty.call(&mut gp, || api.run_binding(&s0, &b))?;
-                    api.sync_outputs(&b)?;
-                    bufs[0] = api.bound_outputs(&b)?.into_iter().skip(1).collect();
-                    drop(b);
-                    put_v(&v, 0, 1);
+                if let Some(c) = &p.ckpt {
+                    let _ = std::fs::remove_file(c);
                 }
-                let mut v = vec![0f32; 3 * 4 * plane];
-                for i in 1..ff {
-                    stop()?;
-                    let (src, dst) = if i % 2 == 1 { (0, 1) } else { (1, 0) };
-                    let z = zf(i);
-                    let zt = api.tensor(&cpu, z.as_ptr().cast(), z.len() * 4, &[1, 16, 1, lh as i64, lw as i64], F32)?;
-                    let vt = api.tensor(&cpu, v.as_mut_ptr().cast(), v.len() * 4, &[1, 3, 4, h as i64, w as i64], F32)?;
-                    let b = api.binding(&s2)?;
-                    api.bind_input(&b, c"z", &zt)?;
-                    for (n, val) in cin.iter().zip(&bufs[src]) {
-                        api.bind_input(&b, n, val)?;
-                    }
-                    api.bind_output(&b, c"video", &vt)?;
-                    let fresh = bufs[dst].is_empty();
-                    for (k, n) in cout.iter().enumerate() {
-                        if fresh {
-                            api.bind_output_device(&b, n, &dml)?;
-                        } else {
-                            api.bind_output(&b, n, &bufs[dst][k])?;
-                        }
-                    }
-                    duty.call(&mut gp, || api.run_binding(&s2, &b))?;
-                    api.sync_outputs(&b)?;
-                    if fresh {
-                        bufs[dst] = api.bound_outputs(&b)?.into_iter().skip(1).collect();
-                    }
-                    drop(b);
-                    put_v(&v, 1 + 4 * (i - 1), 4);
-                }
+                let loop_s = out_frames.len() as f64 * frame_ms as f64 / 1000.0;
+                put(&mut p.rec, "loop_frames", out_frames.len().to_string());
+                put(&mut p.rec, "loop_s", format!("{loop_s:.2}"));
+                put(&mut p.rec, "ready_s", format!("{:.1}", t_all.elapsed().as_secs_f64()));
+                put(&mut p.rec, "out", json_str(&out.to_string_lossy()));
+                log_line(&json_line(&p.rec));
+                println!("done: part {}: {} ({loop_s:.2} s loop) at {:.1} s", p.i, out.display(), t_all.elapsed().as_secs_f64());
+                done(p.i, Ok(()));
             }
-            put(&mut p.rec, "decode_s", format!("{:.1}", t0.elapsed().as_secs_f64()));
-
-            // frames 0 .. N-2: the last frame is the CG again (= frame 0), so the loop wraps there
-            let out_n = nf - 1;
-            let out_frames: Vec<Vec<u8>> = (0..out_n)
-                .map(|f| {
-                    let mut fr = vec![0u8; plane * 3];
-                    for i in 0..plane {
-                        for ch in 0..3 {
-                            fr[i * 3 + ch] = ((video[(ch * nf + f) * plane + i].clamp(-1.0, 1.0) + 1.0) * 127.5).round() as u8;
-                        }
-                    }
-                    fr
-                })
-                .collect();
-            let frame_ms = (p.gif_s * 1000.0 / (nf - 1) as f64).round().max(10.0) as u32;
-            let out = if a.raw {
-                let raw_out = p.base.with_extension("rgb");
-                let mut bytes = b"CCMAL001".to_vec();
-                for v in [w as u32, h as u32, out_frames.len() as u32, frame_ms] {
-                    bytes.extend_from_slice(&v.to_le_bytes());
-                }
-                for f in &out_frames {
-                    bytes.extend_from_slice(f);
-                }
-                std::fs::write(&raw_out, bytes).map_err(|e| format!("{}: {e}", raw_out.display()))?;
-                raw_out
-            } else {
-                let gif_out = p.base.with_extension("gif");
-                gif::write(&gif_out, w, h, &out_frames, (frame_ms as f64 / 10.0).round() as u16)?;
-                gif_out
-            };
-            if let Some(c) = &p.ckpt {
-                let _ = std::fs::remove_file(c);
-            }
-            let loop_s = out_frames.len() as f64 * frame_ms as f64 / 1000.0;
-            put(&mut p.rec, "loop_frames", out_frames.len().to_string());
-            put(&mut p.rec, "loop_s", format!("{loop_s:.2}"));
-            put(&mut p.rec, "ready_s", format!("{:.1}", t_all.elapsed().as_secs_f64()));
-            put(&mut p.rec, "out", json_str(&out.to_string_lossy()));
-            log_line(&json_line(&p.rec));
-            println!("done: part {}: {} ({loop_s:.2} s loop) at {:.1} s", p.i, out.display(), t_all.elapsed().as_secs_f64());
-            done(p.i, Ok(()));
         }
-    }
+        Ok(())
+    })?;
+    // Load timings are exposed wait times, excluding work hidden by inference.
     put(&mut brec, "clip_load_s", format!("{:.1}", load[0]));
     put(&mut brec, "enc_load_s", format!("{:.1}", load[1]));
     put(&mut brec, "stack_load_s", format!("{:.1}", load[2]));
@@ -802,4 +1273,65 @@ pub fn run_batch(a: &Args, jobs: &[Job], done: &mut dyn FnMut(usize, Result<(), 
     put(&mut brec, "shared_gb", format!("{:.3}", gp.peak_shared));
     log_line(&json_line(&brec));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_explicit_full_duty_wan_skips_sleep() {
+        assert_eq!(gpu_policy(Model::Wan13B, 1.), (1., true));
+        assert_eq!(gpu_policy(Model::Wan13B, 0.5), (0.5, false));
+        assert_eq!(gpu_policy(Model::Wan13B, 0.95), (0.75, false));
+        assert_eq!(gpu_policy(Model::AniSora, 1.), (0.75, false));
+        assert_eq!(gpu_policy(Model::AniSora, 0.5), (0.5, false));
+    }
+
+    #[test]
+    fn reader_unpaced_is_shared_by_normal_and_manual_jobs() {
+        let check = |model, util, serve, path: Option<&str>, gpu, frames, limit| {
+            reader_unpaced(model, util, serve, path.map(Path::new), gpu, frames, limit)
+        };
+        let card = "AMD Radeon RX 6950 XT";
+        let normal = Some("123/stop");
+        let rerun = Some("123/rerun-456-0/stop");
+        for p in [normal, rerun] {
+            assert!(check(Model::AniSora, 0.75, true, p, card, 29, 12.5));
+            assert!(check(Model::AniSora, 0.50, true, p, card, 29, 12.5));
+        }
+        assert!(!check(Model::AniSora, 0.75, true, None, card, 29, 12.5));
+        assert!(!check(Model::AniSora, 0.75, false, normal, card, 29, 12.5));
+        assert!(!check(Model::AniSora, 0.75, true, normal, card, 29, 11.4));
+        assert!(!check(Model::AniSora, 0.75, true, normal, "other", 29, 12.5));
+        assert!(!check(Model::AniSora, 0.75, true, normal, card, 25, 12.5));
+        assert!(!check(Model::Wan13B, 0.75, true, normal, card, 29, 12.5));
+    }
+
+    #[test]
+    fn overlap_needs_headroom_and_one_fresh_wan_grid() {
+        assert!(can_overlap(Model::Wan13B, true, 12.5, 16., true));
+        assert!(!can_overlap(Model::Wan13B, true, 11., 16., true));
+        assert!(!can_overlap(Model::Wan13B, true, 12.5, 10., true));
+        assert!(!can_overlap(Model::Wan13B, true, 12.5, 16., false));
+        assert!(!can_overlap(Model::Wan13B, false, 12.5, 16., true));
+        assert!(!can_overlap(Model::AniSora, true, 12.5, 16., true));
+    }
+
+    #[test]
+    fn worker_contention_retries_and_page_turn_cancels() {
+        let path = std::env::temp_dir().join(format!("ccm-worker-test-{}.lock", std::process::id()));
+        let lock = acquire_worker_lock(&path, false, None).unwrap();
+        assert_eq!(acquire_worker_lock(&path, false, None).unwrap_err(), "another AI loop is running");
+        let cancel = path.with_extension("cancel");
+        std::fs::write(&cancel, b"").unwrap();
+        assert!(acquire_worker_lock(&path, true, Some(&cancel)).unwrap_err().contains("stopped"));
+        std::fs::remove_file(cancel).unwrap();
+        std::thread::scope(|scope| {
+            let second = scope.spawn(|| acquire_worker_lock(&path, true, None));
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            drop(lock);
+            drop(second.join().unwrap().unwrap());
+        });
+    }
 }

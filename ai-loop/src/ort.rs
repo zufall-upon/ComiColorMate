@@ -323,3 +323,37 @@ impl Api {
         }
     }
 }
+
+
+pub struct Hybrid {
+    handle: Handle,
+    call: unsafe extern "C" fn(Handle, i32, Handle, Handle, Handle, Handle, Handle, Handle, Handle) -> i32,
+    close: unsafe extern "C" fn(Handle),
+}
+impl Hybrid {
+    pub fn open(pack: &Path, l: usize) -> Result<Self, String> {
+        use std::os::windows::ffi::OsStrExt;
+        let dir = std::env::current_exe().map_err(|e| e.to_string())?;
+        let path = dir.parent().ok_or("worker directory")?.join("ccm-ffn.dll");
+        let dll = load_dll(&path)?;
+        let wide: Vec<u16> = pack.as_os_str().encode_wide().chain(Some(0)).collect();
+        unsafe {
+            let op = GetProcAddress(dll, c"ccm_ffn_open".as_ptr());
+            let run = GetProcAddress(dll, c"ccm_ffn_run".as_ptr());
+            let end = GetProcAddress(dll, c"ccm_ffn_close".as_ptr());
+            if op.is_null() || run.is_null() || end.is_null() { return Err("FFN bridge entry points missing".into()); }
+            let open: unsafe extern "C" fn(*const u16, i32) -> Handle = mem::transmute(op);
+            let handle = open(wide.as_ptr(), l as i32);
+            if handle.is_null() { return Err("FFN bridge initialization failed".into()); }
+            Ok(Self { handle, call: mem::transmute(run), close: mem::transmute(end) })
+        }
+    }
+    pub fn run(&self, i: usize, x: &Owned, aux: [(&CStr, &Owned);5], y: &Owned) -> Result<(), String> {
+        let code = unsafe { (self.call)(self.handle, i as i32, x.h, aux[0].1.h,
+            aux[1].1.h, aux[2].1.h, aux[3].1.h, aux[4].1.h, y.h) };
+        if code != 0 { Err(format!("FFN block {i} failed")) } else { Ok(()) }
+    }
+}
+impl Drop for Hybrid {
+    fn drop(&mut self) { unsafe { (self.close)(self.handle) } }
+}

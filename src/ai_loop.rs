@@ -1,15 +1,73 @@
 //! Experimental "AI loop" (the Motion tab's "AIループ（実験的）"): every moving
 //! part of a page's motion is drawn off screen, finished by the AI loop pack's
-//! ComiColorMate-AiLoop.exe (Kandinsky 6.0 Lite distill video-to-video with the
-//! TAEHV decoder) and played back over the live motion. Results are cached in
-//! the motion table, keyed by the content of the draft.
+//! ComiColorMate-AiLoop.exe and played back over the live motion. Each model
+//! has its own cache variants and denoising checkpoints.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 use crate::layout::Area;
+
+#[path = "../ai-loop/src/model.rs"]
+mod model;
+pub use model::Model;
+
+impl Model {
+    /// The reader uses AniSora; Wan remains available in the standalone worker for tests.
+    pub fn installed(data: &Path) -> Option<Self> {
+        data.join(Self::AniSora.directory()).join("manifest.txt").is_file().then_some(Self::AniSora)
+    }
+
+    /// Allow about 1 GB for the desktop. The worker also checks actual free VRAM.
+    pub fn available(data: &Path, card_gb: &mut Option<f64>) -> Result<Self, &'static str> {
+        use crate::i18n::tr;
+        let model = Self::installed(data).ok_or_else(|| tr("AI生成補完のパックが入っていません。"))?;
+        if *card_gb.get_or_insert_with(crate::gpu::largest_vram_gb) < model.free_gb() + 1. {
+            return Err(tr(match model {
+                Self::AniSora => "このPCのGPUは専用VRAMが足りません（AI生成補完には約13GB以上が必要です）。",
+                Self::Wan13B => "このPCのGPUは専用VRAMが足りません（Wan 1.3Bには約8GB以上が必要です）。",
+            }));
+        }
+        Ok(model)
+    }
+
+    pub fn supports_fast17(self, data: &Path) -> bool {
+        let pack = data.join(self.directory());
+        self == Self::Wan13B && ["pre17.onnx", "stack_1980.onnx", "stack_1805.onnx", "stack_980.onnx"]
+            .iter().all(|file| pack.join(file).is_file())
+    }
+
+    fn variant(self, faces: bool, fast17: bool) -> &'static str {
+        if self == Self::Wan13B && fast17 {
+            return if faces { "ai-loop-wan13b-face-17f-1" } else { "ai-loop-wan13b-17f-1" };
+        }
+        match (self, faces) {
+            (Self::AniSora, false) => "ai-loop-anisora-2",
+            (Self::AniSora, true) => "ai-loop-anisora-face-2",
+            (Self::Wan13B, false) => "ai-loop-wan13b-1",
+            (Self::Wan13B, true) => "ai-loop-wan13b-face-1",
+        }
+    }
+
+    pub fn gpu_duty(self, gentle: bool) -> f32 {
+        if gentle { 0.5 } else if self == Self::Wan13B { 1. } else { 0.75 }
+    }
+
+    /// Approximate seconds per part, excluding session creation.
+    pub fn part_seconds(self, faces: bool, gentle: bool, fast17: bool) -> f32 {
+        let seconds = match (self, faces) {
+            (Self::AniSora, false) => 75.,
+            (Self::AniSora, true) => 50.,
+            (Self::Wan13B, false) if fast17 => 10.,
+            (Self::Wan13B, true) if fast17 => 6.,
+            (Self::Wan13B, false) => 14.,
+            (Self::Wan13B, true) => 9.,
+        };
+        seconds * if gentle && self == Self::Wan13B { 1.9 } else if gentle { 1.15 } else { 1. }
+    }
+}
 
 /// Draft length and frame spacing: 80 ms frames as the GIFs the tool was
 /// measured with, and only as many as its 41-frame 12 fps clip reads (3.42 s).
@@ -27,22 +85,8 @@ pub const MAX_PARTS: usize = 4;
 /// Drawn blinks in the drafts: off, the eye finding mistook brows, hair and
 /// shut eyes for eyes (NOTES step12); blinking is left to the AI.
 pub const BLINK: bool = true;
-// ai-loop-5: one step, small shapes, whole drafts stretched (not cropped:
-// cropped results showed zoomed in, NOTES step34). ai-loop-anisora-1: AniSora
-// V3.1 (Wan2.1-I2V-14B, 4-bit) "any frame", the draft's frames 11/22/33 as keys.
-// ai-loop-anisora-2: + lightx2v step-distill LoRA, 3 Euler steps, 29 frames
-// (28 AI frames over the draft's loop; pack T4b, NOTES 2026-12-18).
-const VARIANT: &str = "ai-loop-anisora-2";
-/// The same with the faces only ("AI生成補完（顔のみ）"): square face crops on
-/// the pack's "face" grid (the tool's --face).
-const VARIANT_FACES: &str = "ai-loop-anisora-face-2";
-/// AniSora needs 12.0 GB free on the card beside the other processes (the
-/// tool checks it before loading); with about 1 GB for the desktop the card
-/// needs this much dedicated VRAM, so smaller cards are not tried at all.
-pub const ANISORA_CARD_GB: f64 = 13.0;
-/// AniSora: a part takes about 80 s (3 steps, 29 frames, NOTES 2026-12-18);
-/// the timeout leaves room for slower cards.
-const ANISORA_TIMEOUT: Duration = Duration::from_secs(400);
+/// Leave room for slower cards and the quieter GPU setting.
+const PART_TIMEOUT: Duration = Duration::from_secs(400);
 /// run_tool's error when the tool stopped because the app wanted the GPU:
 /// the same part is made again from its checkpoint once the GPU is free.
 const YIELDED: &str = "GPUを譲って中断";
@@ -668,12 +712,13 @@ pub fn open_mouth(clean: &[u8], pw: usize, mouths: &[Mouth], f: f32) -> Vec<u8> 
     out
 }
 /// A finished part: rect-sized BGRA frames, `frame_ms` apart, looping.
+#[derive(Clone)]
 pub struct Part {
     pub cue: usize,
     pub area: Area,
     pub rect: (usize, usize, usize, usize),
     pub frame_ms: u32,
-    pub frames: Vec<Vec<u8>>,
+    pub frames: Arc<[Vec<u8>]>,
     /// When it went on screen (it fades in once from there).
     pub shown: std::time::Instant,
     /// The eyes found in its patch (patch-local x, y, w, h), for the tears and sweat.
@@ -681,7 +726,14 @@ pub struct Part {
     /// The motion between neighbouring frames (interp::flows), for in-between frames
     /// of a face crop (faces only: the AI moves the head far between its frames);
     /// empty: a plain cross-fade.
-    pub flows: Vec<crate::interp::Flow>,
+    pub flows: Arc<[crate::interp::Flow]>,
+}
+
+impl Part {
+    pub fn resident_bytes(&self) -> usize {
+        self.frames.iter().map(|frame| frame.capacity() + std::mem::size_of::<Vec<u8>>()).sum::<usize>()
+            + self.flows.iter().map(crate::interp::Flow::resident_bytes).sum::<usize>()
+    }
 }
 
 pub enum Event {
@@ -690,6 +742,8 @@ pub enum Event {
     /// A part's draft, to play until the AI's part replaces it.
     Preview(Part),
     Part(Part),
+    /// A display-ready cache hit; skip the provisional animation/fade.
+    CachedPart(Part),
     /// Every part is done or failed.
     Finished,
     /// A line for the log (Japanese, like the rest of it).
@@ -706,6 +760,8 @@ pub enum Drafting {
 
 /// A running page; dropping it stops the tool.
 pub struct Job {
+    pub model: Model,
+    progress: Arc<AtomicU32>,
     cancel: Arc<AtomicBool>,
     gpu_free: Arc<AtomicBool>,
     /// The tool waits for the GPU: the app's models must leave it first.
@@ -716,6 +772,12 @@ pub struct Job {
     gpu_error: Arc<AtomicBool>,
 }
 impl Job {
+    /// No percentage while waiting for the GPU or a worker without progress reports.
+    pub fn progress(&self) -> Option<f32> {
+        let n = self.progress.load(Ordering::Relaxed);
+        (n > 0).then_some(n as f32 / 1000.)
+    }
+
     /// A GPU error ended the run (hung, removed or reset device, too little VRAM):
     /// the folder prebuild pauses instead of starting the tool again on the next
     /// screen (each start could reset the driver again, NOTES 2026-12-18 15:23).
@@ -756,12 +818,6 @@ pub fn exe(data: &Path) -> Option<PathBuf> {
     }
     let dev = data.parent()?.join("ai-loop").join("target").join("release").join("ComiColorMate-AiLoop.exe");
     dev.is_file().then_some(dev)
-}
-
-/// The AniSora pack (ComiColorMate-data/ai-pack-anisora, from temp/wan22-dml/scripts/ani_pack.py).
-pub fn anisora_pack(data: &Path) -> Option<PathBuf> {
-    let p = data.join("ai-pack-anisora");
-    p.join("manifest.txt").is_file().then_some(p)
 }
 
 /// The store key of a draft's AI part, "ai-loop/WxH-hash": the size lets a
@@ -1018,8 +1074,14 @@ fn finish_with(ai: &[Vec<u8>], w: usize, h: usize, d: &Draft, detail: bool, dire
             };
             let frame = |i: usize| -> &[u8] { d.frames.get(i).or(d.frames.last()).unwrap_or(&d.clean) };
             let (da, db) = (frame(ia), frame(ib));
-            let (la, lb) = (shrink(da, rw, rh, w, h), shrink(db, rw, rh, w, h));
-            let low: Vec<u8> = la.iter().zip(&lb).map(|(&p, &q)| (f32::from(p) + mix * (f32::from(q) - f32::from(p))).round() as u8).collect();
+            // Direct timing uses a single source frame. Avoid downsampling the
+            // same page-sized buffer twice and blending it with itself.
+            let mut low = shrink(da, rw, rh, w, h);
+            if mix != 0. && ia != ib {
+                for (p, q) in low.iter_mut().zip(shrink(db, rw, rh, w, h)) {
+                    *p = (f32::from(*p) + mix * (f32::from(q) - f32::from(*p))).round() as u8;
+                }
+            }
             // The AI frame in the draft frame's tone (per channel mean and spread):
             // AniSora's frames drifted lighter and paler towards the loop's end, and
             // the jump back at the seam flickered (user GIF 21:09, luma 141 -> 181).
@@ -1110,7 +1172,7 @@ pub fn encode_raw(w: usize, h: usize, frame_ms: u32, frames: &[Vec<u8>]) -> Vec<
     b
 }
 
-pub fn decode(bytes: &[u8]) -> Option<(usize, usize, u32, Vec<Vec<u8>>)> {
+fn raw_layout(bytes: &[u8]) -> Option<(usize, usize, u32, usize, &[u8])> {
     let rest = bytes.strip_prefix(MAGIC)?;
     let num = |i: usize| rest.get(i * 4..i * 4 + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
     let (w, h, n, ms) = (num(0)? as usize, num(1)? as usize, num(2)? as usize, num(3)?);
@@ -1119,6 +1181,11 @@ pub fn decode(bytes: &[u8]) -> Option<(usize, usize, u32, Vec<Vec<u8>>)> {
     if w == 0 || h == 0 || n == 0 || ms == 0 || body.len() != size.checked_mul(n)? {
         return None;
     }
+    Some((w, h, ms, size, body))
+}
+
+pub fn decode(bytes: &[u8]) -> Option<(usize, usize, u32, Vec<Vec<u8>>)> {
+    let (w, h, ms, size, body) = raw_layout(bytes)?;
     Some((w, h, ms, body.chunks_exact(size).map(<[u8]>::to_vec).collect()))
 }
 
@@ -1164,6 +1231,7 @@ fn gpu_fatal(e: &str) -> bool {
 /// is found on screen (prebuild, NOTES 2026-12-18 P0/P2).
 #[derive(Clone)]
 pub struct ScreenFiles {
+    pub fast17: bool,
     pub files: Vec<String>,
     pub width: u32,
     pub height: u32,
@@ -1458,7 +1526,8 @@ pub fn saved_rects(sf: &ScreenFiles, data: &Path) -> (Vec<[f64; 4]>, Vec<[f64; 4
         }
         out
     };
-    (on(VARIANT), on(VARIANT_FACES))
+    let Some(model) = Model::installed(data) else { return none };
+    (on(model.variant(false, sf.fast17)), on(model.variant(true, sf.fast17)))
 }
 
 /// The saved part's rect (screen pixels) a draft's rect `r` (in its area at
@@ -1555,26 +1624,24 @@ pub fn fit_raw(raw: &[u8], from: [f64; 4], to: [f64; 4]) -> Option<Vec<u8>> {
 /// thread. Every draft goes on screen first as a preview; without `exe`
 /// (draft loop only) the drafts are the parts.
 /// `faces`: the drafts are face crops, made on the pack's face grid.
-/// `util`: the tool's GPU duty (0.75, or 0.5 for the quieter setting).
+/// `util`: model-specific GPU duty, with 1.0 denoting unpaced Wan inference.
 /// `screen`: the page files on screen, to file and find parts by page.
-/// `page_needed` (NeeView): no part is made for a draft not found on a page (it could
-/// not be filed by page, and the page found later would not find it; NeeView sends
-/// the pages only on a page turn): saved parts are still used.
-pub fn start(data: PathBuf, exe: Option<PathBuf>, drafts: mpsc::Receiver<Drafting>, util: f32, screen: Option<ScreenFiles>, page_needed: bool) -> Job {
-    launch(data, exe, util, screen, false, page_needed, Box::new(move |_| Ok((drafts, None))))
+/// Without a reliable page match the draft's own key still identifies the part.
+pub fn start(data: PathBuf, model: Model, exe: Option<PathBuf>, drafts: mpsc::Receiver<Drafting>, util: f32, screen: Option<ScreenFiles>, fast17: bool, fresh: bool, expression: u8, prompt: Option<crate::ai_prompt::Context>) -> Job {
+    launch(data, model, exe, util, screen, false, fast17, fresh, expression.min(100), prompt, Box::new(move |_| Ok((drafts, None))))
 }
 
 /// Makes the AI parts of a screen not shown yet and saves them (filed by page):
 /// nothing goes on screen; the log and Finished come back.
-pub fn prebuild(data: PathBuf, exe: PathBuf, util: f32, job: Prebuild) -> Job {
+pub fn prebuild(data: PathBuf, model: Model, exe: PathBuf, util: f32, job: Prebuild) -> Job {
     let screen = ScreenFiles { check: None, capture: None, ..job.screen.clone() };
-    launch(data, Some(exe), util, Some(screen), true, false, Box::new(move |data| prebuild_drafts(job, data).map(|(rx, p)| (rx, Some(p)))))
+    launch(data, model, Some(exe), util, Some(screen), true, job.screen.fast17, false, 0, None, Box::new(move |data| prebuild_drafts(job, data).map(|(rx, p)| (rx, Some(p)))))
 }
 
 type Drafts = Box<dyn FnOnce(PathBuf) -> Result<(mpsc::Receiver<Drafting>, Option<Placed>), String> + Send>;
 
 /// `hidden`: a prebuild (no previews or parts sent).
-fn launch(data: PathBuf, exe: Option<PathBuf>, util: f32, screen: Option<ScreenFiles>, hidden: bool, page_needed: bool, drafts: Drafts) -> Job {
+fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: Option<ScreenFiles>, hidden: bool, fast17: bool, fresh: bool, expression: u8, prompt: Option<crate::ai_prompt::Context>, drafts: Drafts) -> Job {
     let cancel = Arc::new(AtomicBool::new(false));
     let gpu_free = Arc::new(AtomicBool::new(false));
     let (tx, events) = mpsc::channel();
@@ -1584,6 +1651,8 @@ fn launch(data: PathBuf, exe: Option<PathBuf>, util: f32, screen: Option<ScreenF
     let (leases, lease_rx) = mpsc::channel::<crate::gpu::Lease>();
     let gpu_error = Arc::new(AtomicBool::new(false));
     let failed = gpu_error.clone();
+    let progress = Arc::new(AtomicU32::new(0));
+    let meter = progress.clone();
     std::thread::spawn(move || {
         let drafting = std::time::Instant::now();
         let (drafts, given) = match drafts(data.clone()) {
@@ -1598,7 +1667,13 @@ fn launch(data: PathBuf, exe: Option<PathBuf>, util: f32, screen: Option<ScreenF
             let _ = tx.send(Event::Finished);
             return;
         };
-        let variant = if faces { VARIANT_FACES } else { VARIANT };
+        let base_variant = model.variant(faces, fast17);
+        let tuning_variant = if let Some(prompt) = &prompt {
+            Some(format!("{base_variant}-text{:016x}", prompt.id))
+        } else {
+            (expression > 0).then(|| format!("{base_variant}-expr{expression}"))
+        };
+        let variant = tuning_variant.as_deref().unwrap_or(base_variant);
         let say = |s: String| {
             let _ = tx.send(Event::Log(s));
         };
@@ -1609,14 +1684,17 @@ fn launch(data: PathBuf, exe: Option<PathBuf>, util: f32, screen: Option<ScreenF
         let _ = tx.send(Event::Planned(total));
         // Parts go to the AI cache (files + index); the main database is only
         // read for parts saved there before it.
-        let store = crate::store::Store::open(&data.join("ComiColorMate.sqlite3")).ok();
-        let cache = match crate::ai_cache::Cache::open(&data) {
+        if fresh {
+            say("AIループ: この画面だけ再生成（DB・AVI・途中保存は参照しません）".to_string());
+        }
+        let store = (!fresh).then(|| crate::store::Store::open(&data.join("ComiColorMate.sqlite3")).ok()).flatten();
+        let cache = if fresh { None } else { match crate::ai_cache::Cache::open(&data) {
             Ok(c) => Some(c),
             Err(e) => {
                 say(format!("AIループ: 保存場所を開けません {e}"));
                 None
             }
-        };
+        }};
         let save = |key: &str, raw: &[u8], d: &Draft, spot: Option<&Spot>| {
             if let Some(c) = &cache {
                 let filed = c.put(key, variant, raw, &look(d)).and_then(|()| match spot {
@@ -1630,11 +1708,25 @@ fn launch(data: PathBuf, exe: Option<PathBuf>, util: f32, screen: Option<ScreenF
         };
         // Shared by every copy of the app for the lock; the files per process.
         let root = std::env::temp_dir().join("comicolormate-ai-loop");
-        let dir = root.join(std::process::id().to_string());
+        let normal_dir = root.join(std::process::id().to_string());
+        let scratch = if fresh {
+            match RerunScratch::create(&normal_dir) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    say(format!("AIループ: 再生成用フォルダを作れません {e}"));
+                    let _ = tx.send(Event::Finished);
+                    return;
+                }
+            }
+        } else { None };
+        let dir = scratch.as_ref().map_or(normal_dir, |s| s.0.clone());
         let stop_file = dir.join("stop");
-        let pack = anisora_pack(&data);
+        let pack = data.join(model.directory());
+        let ckpt_dir = if fresh { dir.join("ckpt") } else {
+            root.join(format!("{}-ckpt", if fast17 { variant } else { model.id() }))
+        };
         // Checkpoints of parts left unfinished, by draft key; old ones go.
-        if let Ok(rd) = std::fs::read_dir(root.join("anisora-ckpt")) {
+        if let Ok(rd) = std::fs::read_dir(&ckpt_dir) {
             for e in rd.flatten() {
                 if e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a > Duration::from_secs(3 * 86400)) {
                     let _ = std::fs::remove_file(e.path());
@@ -1645,8 +1737,8 @@ fn launch(data: PathBuf, exe: Option<PathBuf>, util: f32, screen: Option<ScreenF
             Drafting::Part(d) => Some(d),
             Drafting::Count(..) => None,
         });
-        // All drafts at once (about a second) so that every part moves with
-        // its blink and mouth before the AI gets to it.
+        // Collect the guides, but do not show a provisional animation until a
+        // lookup confirms the part has to be generated.
         let mut waiting = Vec::new();
         for (n, d) in parts.enumerate() {
             if stop.load(Ordering::Relaxed) {
@@ -1655,9 +1747,9 @@ fn launch(data: PathBuf, exe: Option<PathBuf>, util: f32, screen: Option<ScreenF
             if d.eyes > 0 || d.mouths > 0 {
                 say(format!("AIループ: パーツ{n} まばたき（目{}個） 口{}個", d.eyes, d.mouths));
             }
-            if !hidden {
-                let part = Part { cue: d.cue, area: d.area, rect: d.rect, frame_ms: FRAME_MS, frames: preview(&d, true), shown: std::time::Instant::now(), eyes: d.eye_rects.clone(), flows: Vec::new() };
-                if tx.send(if exe.is_some() { Event::Preview(part) } else { Event::Part(part) }).is_err() {
+            if !hidden && !fresh && exe.is_none() {
+                let part = Part { cue: d.cue, area: d.area, rect: d.rect, frame_ms: FRAME_MS, frames: preview(&d, true).into(), shown: std::time::Instant::now(), eyes: d.eye_rects.clone(), flows: Vec::new().into() };
+                if tx.send(Event::Part(part)).is_err() {
                     return;
                 }
             }
@@ -1666,14 +1758,14 @@ fn launch(data: PathBuf, exe: Option<PathBuf>, util: f32, screen: Option<ScreenF
             }
         }
         say(format!("AIループ: 下絵 {}個 {:.2}秒", waiting.len(), drafting.elapsed().as_secs_f32()));
-        let (Some(exe), Some(pack)) = (exe, pack) else {
+        let Some(exe) = exe else {
             say("AIループ: 下絵のみ（AIなし）".to_string());
             let _ = tx.send(Event::Finished);
             return;
         };
         // Saved parts go on screen at once; the others go to the tool as one
         // batch (CLIP, the encoder, the stack and the decoder load once for all).
-        let show = |n: usize, d: &Draft, raw: &[u8]| -> bool {
+        let show = |n: usize, d: &Draft, raw: &[u8], cached: bool| -> bool {
             if hidden {
                 return true;
             }
@@ -1683,13 +1775,25 @@ fn launch(data: PathBuf, exe: Option<PathBuf>, util: f32, screen: Option<ScreenF
             };
             let t = std::time::Instant::now();
             let frames = finish(&frames, w, h, d, true);
-            let flows = if faces { crate::interp::flows(&frames, d.rect.2, d.rect.3) } else { Vec::new() };
+            let flows = if faces || fast17 { crate::interp::flows(&frames, d.rect.2, d.rect.3) } else { Vec::new() };
             say(format!("AIループ: パーツ{n} 仕上げ {:.2}秒 {}x{}→{}x{}", t.elapsed().as_secs_f32(), w, h, d.rect.2, d.rect.3));
-            tx.send(Event::Part(Part { cue: d.cue, area: d.area, rect: d.rect, frame_ms, frames, shown: std::time::Instant::now(), eyes: d.eye_rects.clone(), flows })).is_ok()
+            if stop.load(Ordering::Relaxed) {
+                return false;
+            }
+            let part = Part { cue: d.cue, area: d.area, rect: d.rect, frame_ms, frames: frames.into(), shown: std::time::Instant::now(), eyes: d.eye_rects.clone(), flows: flows.into() };
+            tx.send(if cached { Event::CachedPart(part) } else { Event::Part(part) }).is_ok()
         };
         // Where the screen's pages are (NeeView's page files drawn again): parts
         // are filed by page and found by page, whatever the capture's pixels.
-        let placed = if given.is_some() { given } else { match (&screen, waiting.first()) {
+        // A full exact hit already proves the current draft and motion match.
+        // Don't reopen/decode the source pages merely to confirm its position.
+        let exact_hits: Vec<_> = waiting.iter().map(|d| {
+            let key = key(d);
+            let raw = cache.as_ref().and_then(|c| c.read(&key, variant)).filter(|raw| raw_layout(raw).is_some());
+            (key, raw)
+        }).collect();
+        let all_exact = !hidden && !exact_hits.is_empty() && exact_hits.iter().all(|(_, raw)| raw.is_some());
+        let placed = if all_exact { None } else if given.is_some() { given } else { match (&screen, waiting.first()) {
             (Some(sf), Some(first)) => match place(sf, first) {
                 Ok(p) => {
                     say(format!("AIループ: ページ位置 {}ページ ずれ({},{}) 差{:.1} 画面{}x{} ページ{:?}", p.pages.len(), p.fit.0, p.fit.1, p.fit.2, sf.width, sf.height,
@@ -1711,14 +1815,13 @@ fn launch(data: PathBuf, exe: Option<PathBuf>, util: f32, screen: Option<ScreenF
         let spots: Vec<Option<Spot>> = waiting.iter().map(|d| placed.as_ref().and_then(|p| page_spot(p, d))).collect();
         let mut todo: Vec<(usize, Draft, String)> = Vec::new();
         let mut hits: Vec<(usize, Draft, Vec<u8>)> = Vec::new();
-        for (n, d) in waiting.into_iter().enumerate() {
+        for (n, (d, (key, raw))) in waiting.into_iter().zip(exact_hits).enumerate() {
             if stop.load(Ordering::Relaxed) {
                 return;
             }
-            let key = key(&d);
             let spot = spots[n].as_ref();
             // (key found, frames, near look, in the AI cache, moved and scaled from -> to)
-            let exact = cache.as_ref().and_then(|c| c.read(&key, variant)).map(|raw| (key.clone(), raw, false, true, None));
+            let exact = raw.map(|raw| (key.clone(), raw, false, true, None));
             // Filed under its page at its place (made off screen, or the capture changed).
             let by_page = || {
                 let (c, p, s) = (cache.as_ref()?, placed.as_ref()?, spot?);
@@ -1728,8 +1831,8 @@ fn launch(data: PathBuf, exe: Option<PathBuf>, util: f32, screen: Option<ScreenF
                 say(format!("AIループ: パーツ{n} 同じページの保存 ずれ({:.0},{:.0}) 大きさ{:.3}倍", at[0] - to[0], at[1] - to[1], to[2] / at[2]));
                 Some((from, raw, false, true, Some((at, to))))
             };
-            let in_cache = || cache.as_ref().and_then(|c| cached(&c.index, &d, &key, variant).and_then(|(from, _, near)| c.read(&from, variant).map(|raw| (from, raw, near, true, None))));
-            let found = exact.or_else(by_page).or_else(in_cache).or_else(|| store.as_ref().and_then(|s| cached(s, &d, &key, variant)).map(|(from, raw, near)| (from, raw, near, false, None)));
+            let in_cache = || cache.as_ref().and_then(|c| cached(&c.index, &d, &key, variant).and_then(|(from, _, near)| c.read(&from, variant).filter(|raw| raw_layout(raw).is_some()).map(|raw| (from, raw, near, true, None))));
+            let found = exact.or_else(by_page).or_else(in_cache).or_else(|| store.as_ref().and_then(|s| cached(s, &d, &key, variant)).filter(|(_, raw, _)| raw_layout(raw).is_some()).map(|(from, raw, near)| (from, raw, near, false, None)));
             match found {
                 Some((from, raw, near, moved, fit)) => {
                     say(format!("AIループ: パーツ{n} 保存データから{} {from}", if near { "（ほぼ同じ下絵）" } else { "" }));
@@ -1759,36 +1862,36 @@ fn launch(data: PathBuf, exe: Option<PathBuf>, util: f32, screen: Option<ScreenF
                     }
                     hits.push((n, d, raw));
                 }
-                None if page_needed && spot.is_none() => {
-                    say(format!("AIループ: パーツ{n} 保存なし・ページが分からないので作りません（ページをめくると作ります） {key}"));
-                }
                 None => {
-                    say(format!("AIループ: パーツ{n} 保存なし {key} rect={:?}{}", d.rect, if spot.is_some() { " ページ位置あり" } else { "" }));
+                    say(format!("AIループ: パーツ{n} 保存なし {key} rect={:?}{}", d.rect, if spot.is_some() { " ページ位置あり" } else { " 下絵で保存" }));
                     todo.push((n, d, key));
                 }
             }
         }
-        // Saved parts: read and finished side by side, then shown.
+        // Cache hits are finalized in parallel and each is sent immediately,
+        // rather than waiting for the slowest part or showing its draft first.
         if !hidden && !hits.is_empty() {
             let t = std::time::Instant::now();
-            let ready: Vec<_> = std::thread::scope(|sc| {
-                let jobs: Vec<_> = hits
-                    .iter()
-                    .map(|(_, d, raw)| sc.spawn(move || decode(raw).map(|(w, h, frame_ms, frames)| {
-                        let frames = finish(&frames, w, h, d, true);
-                        let flows = if faces { crate::interp::flows(&frames, d.rect.2, d.rect.3) } else { Vec::new() };
-                        (frame_ms, frames, flows)
-                    })))
-                    .collect();
-                jobs.into_iter().map(|j| j.join().ok().flatten()).collect()
+            let shown = std::thread::scope(|sc| {
+                let jobs: Vec<_> = hits.iter().map(|(n, d, raw)| {
+                    let show = &show;
+                    sc.spawn(move || show(*n, d, raw, true))
+                }).collect();
+                jobs.into_iter().fold(true, |ok, job| job.join().unwrap_or(false) && ok)
             });
-            say(format!("AIループ: 保存パーツ{}個 仕上げ {:.2}秒（並列）", hits.len(), t.elapsed().as_secs_f32()));
-            for ((n, d, _), r) in hits.iter().zip(ready) {
-                let Some((frame_ms, frames, flows)) = r else {
-                    say(format!("AIループ: パーツ{n} の結果を読めません"));
-                    continue;
-                };
-                if tx.send(Event::Part(Part { cue: d.cue, area: d.area, rect: d.rect, frame_ms, frames, shown: std::time::Instant::now(), eyes: d.eye_rects.clone(), flows })).is_err() {
+            say(format!("AI cache: {} parts prepared in {:.2}s", hits.len(), t.elapsed().as_secs_f32()));
+            if !shown || stop.load(Ordering::Relaxed) {
+                return;
+            }
+        }
+        drop(hits);
+        if !hidden && !fresh {
+            for (_, d, _) in &todo {
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                let part = Part { cue: d.cue, area: d.area, rect: d.rect, frame_ms: FRAME_MS, frames: preview(d, true).into(), shown: std::time::Instant::now(), eyes: d.eye_rects.clone(), flows: Vec::new().into() };
+                if tx.send(Event::Preview(part)).is_err() {
                     return;
                 }
             }
@@ -1805,6 +1908,7 @@ fn launch(data: PathBuf, exe: Option<PathBuf>, util: f32, screen: Option<ScreenF
                 server = None;
             }
             if server.is_none() {
+                meter.store(0, Ordering::Relaxed);
                 let Some((turn, lease, waited)) = wait_turn(&root, &gpu, &stop, &wanting, &lease_rx) else {
                     return;
                 };
@@ -1813,7 +1917,7 @@ fn launch(data: PathBuf, exe: Option<PathBuf>, util: f32, screen: Option<ScreenF
                 }
                 let _ = std::fs::create_dir_all(&dir);
                 let _ = std::fs::remove_file(&stop_file);
-                match Server::spawn(&exe, &pack, &stop_file, faces, util) {
+                match Server::spawn(&exe, model, &pack, &stop_file, faces, fast17, util, expression, prompt.as_ref()) {
                     Ok(s) => server = Some((s, turn, lease)),
                     Err(e) => {
                         say(format!("AIループ: ツールを起動できません {e}"));
@@ -1825,14 +1929,22 @@ fn launch(data: PathBuf, exe: Option<PathBuf>, util: f32, screen: Option<ScreenF
             let count = todo.len();
             let mut handled = Vec::new();
             let mut gone = false;
-            let r = run_batch(&mut server.as_mut().unwrap().0, &dir, &todo, &stop, &gpu, &stop_file, &mut |j, res| {
+            let r = run_batch(&mut server.as_mut().unwrap().0, &dir, &ckpt_dir, &todo, &stop, &gpu, &stop_file, &|fraction| {
+                // Retries have fewer parts and can start from a checkpoint.
+                let p = (total.saturating_sub(count) as f32 + count as f32 * fraction) / total.max(1) as f32;
+                meter.fetch_max((p * 1000.) as u32, Ordering::Relaxed);
+            }, &mut |j, res| {
                 let (n, d, key) = &todo[j];
                 handled.push(j);
+                if handled.len() == count {
+                    // Saving and CPU finishing have no fixed duration.
+                    meter.store(0, Ordering::Relaxed);
+                }
                 match res {
                     Ok(raw) => {
                         say(format!("AIループ: パーツ{n} 作成 {:.1}秒（{count}個まとめて） rect={:?}", started.elapsed().as_secs_f32(), d.rect));
                         save(key, &raw, d, spots[*n].as_ref());
-                        gone = !show(*n, d, &raw);
+                        gone = !show(*n, d, &raw, false);
                         !gone
                     }
                     Err(e) => {
@@ -1877,7 +1989,62 @@ fn launch(data: PathBuf, exe: Option<PathBuf>, util: f32, screen: Option<ScreenF
         drop(server);
         let _ = tx.send(Event::Finished);
     });
-    Job { cancel, gpu_free, want, leases, events, gpu_error }
+    Job { model, progress, cancel, gpu_free, want, leases, events, gpu_error }
+}
+
+/// Private scratch, isolated from both regular checkpoint memory and AVI data.
+struct RerunScratch(PathBuf);
+
+impl RerunScratch {
+    fn create(parent: &std::path::Path) -> std::io::Result<Self> {
+        static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let p = parent.join(format!("rerun-{stamp}-{}", SERIAL.fetch_add(1, Ordering::Relaxed)));
+        std::fs::create_dir_all(parent)?;
+        std::fs::create_dir(&p)?;
+        Ok(Self(p))
+    }
+}
+
+impl Drop for RerunScratch {
+    fn drop(&mut self) {
+        // After the worker and GPU lease drop, remove only files in this run's
+        // private directory and its own checkpoint folder. No recursive sweep.
+        for dir in [self.0.join("ckpt"), self.0.clone()] {
+            for f in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                if f.file_type().is_ok_and(|t| t.is_file()) {
+                    let _ = std::fs::remove_file(f.path());
+                }
+            }
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
+}
+
+#[test]
+fn rerun_scratch_is_private_and_never_removes_neighbor_cache() {
+    let parent = std::env::temp_dir().join(format!("ccm-rerun-test-{}", std::process::id()));
+    let guard = RerunScratch::create(&parent).unwrap();
+    let path = guard.0.clone();
+    let other = RerunScratch::create(&parent).unwrap();
+    assert_ne!(path, other.0);
+    let neighbor = other.0.join("keep.avi");
+    std::fs::write(&neighbor, b"keep").unwrap();
+    std::fs::create_dir(path.join("ckpt")).unwrap();
+    std::fs::write(path.join("ckpt/part.ckpt"), b"temp").unwrap();
+    std::fs::write(path.join("part0-ai.rgb"), b"temp").unwrap();
+    drop(guard);
+    assert!(!path.exists());
+    assert_eq!(std::fs::read(&neighbor).unwrap(), b"keep");
+    drop(other);
+    let _ = std::fs::remove_dir(parent);
+}
+
+/// Reserve one unit for startup and one for saving and finishing the raw frames.
+fn worker_progress(line: &str) -> Option<f32> {
+    let (done, total) = line.strip_prefix("PROGRESS ")?.split_once(' ')?;
+    let (done, total) = (done.parse::<u32>().ok()?, total.parse::<u32>().ok()?);
+    (total > 0 && done <= total).then(|| (1. + done as f32) / (2. + total as f32))
 }
 
 /// The tool running resident (--serve) for a page's parts: one job line per
@@ -1890,20 +2057,24 @@ struct Server {
 }
 
 impl Server {
-    fn spawn(exe: &Path, pack: &Path, stop_file: &Path, faces: bool, util: f32) -> Result<Self, String> {
+    fn spawn(exe: &Path, model: Model, pack: &Path, stop_file: &Path, faces: bool, fast17: bool, util: f32, expression: u8, prompt: Option<&crate::ai_prompt::Context>) -> Result<Self, String> {
         use std::io::BufRead;
         use std::os::windows::process::CommandExt;
         use std::process::Stdio;
-        let mut child = std::process::Command::new(exe)
+        let mut command = std::process::Command::new(exe);
+        if let Some(prompt) = prompt { command.arg("--ani-custom-text").arg(&prompt.path); }
+        let mut child = command
             // AniSora at 75 % GPU duty (a PC reset at ~90 %, NOTES 2026-12-18);
             // it stops between GPU calls once the stop file is there.
-            .args(["--serve", "--no-wait", "--raw", "--whole", "--engine", "anisora", "--util"])
-            .arg(format!("{:.2}", util.clamp(0.2, 0.75)))
+            .args(["--serve", "--no-wait", "--raw", "--whole", "--engine", model.id(), "--util"])
+            .arg(format!("{:.2}", util.clamp(0.3, model.gpu_duty(false))))
             .arg("--pack")
             .arg(pack)
             .arg("--stop-file")
             .arg(stop_file)
             .args(if faces { &["--face"][..] } else { &[] })
+            .args(if fast17 { &["--fast17"][..] } else { &[] })
+            .args(if expression > 0 { vec!["--ani-expression".to_string(), expression.to_string()] } else { Vec::new() })
             .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1943,7 +2114,7 @@ impl Drop for Server {
 /// Sends the parts to the tool as one batch and hands each over as the tool
 /// reports it: `part(index in todo, raw frames or its error)`; false stops.
 #[allow(clippy::too_many_arguments)]
-fn run_batch(server: &mut Server, dir: &Path, todo: &[(usize, Draft, String)], stop: &AtomicBool, gpu_free: &AtomicBool, stop_file: &Path, part: &mut dyn FnMut(usize, Result<Vec<u8>, String>) -> bool) -> Result<(), String> {
+fn run_batch(server: &mut Server, dir: &Path, ckpt_dir: &Path, todo: &[(usize, Draft, String)], stop: &AtomicBool, gpu_free: &AtomicBool, stop_file: &Path, progress: &dyn Fn(f32), part: &mut dyn FnMut(usize, Result<Vec<u8>, String>) -> bool) -> Result<(), String> {
     use std::io::Write;
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let mut batch = format!("BATCH\t{}\n", todo.len());
@@ -1966,7 +2137,7 @@ fn run_batch(server: &mut Server, dir: &Path, todo: &[(usize, Draft, String)], s
         let out = base.with_extension("rgb");
         let _ = std::fs::remove_file(&out);
         // The denoise state after each step, by draft: a part stopped for the GPU goes on from there.
-        let ckpt = dir.parent().unwrap_or(dir).join("anisora-ckpt").join(format!("{}.ckpt", key.rsplit('/').next().unwrap_or(key)));
+        let ckpt = ckpt_dir.join(format!("{}.ckpt", key.rsplit('/').next().unwrap_or(key)));
         batch += &format!("{}\t{}\t{}\t{}\n", gif.display(), png.display(), base.display(), ckpt.display());
         outs.push(out);
     }
@@ -1974,7 +2145,7 @@ fn run_batch(server: &mut Server, dir: &Path, todo: &[(usize, Draft, String)], s
     stdin.write_all(batch.as_bytes()).and_then(|_| stdin.flush()).map_err(|e| format!("ツールに渡せません: {e}"))?;
     // A part takes over a minute; a stuck tool must not hold the GPU (and the prefetch) for good.
     let started = std::time::Instant::now();
-    let limit = ANISORA_TIMEOUT * todo.len().max(1) as u32;
+    let limit = PART_TIMEOUT * todo.len().max(1) as u32;
     // When the page changed or the app wants the GPU: the stop file, then up to 10 s for the tool to stop.
     let mut asked: Option<std::time::Instant> = None;
     let why = || if stop.load(Ordering::Relaxed) { "ページが変わったので中止".to_string() } else { YIELDED.to_string() };
@@ -1990,6 +2161,11 @@ fn run_batch(server: &mut Server, dir: &Path, todo: &[(usize, Draft, String)], s
             return Err(format!("{}秒たっても終わらないので中止", limit.as_secs()));
         }
         match server.lines.recv_timeout(Duration::from_millis(100)) {
+            Ok(line) if line.starts_with("PROGRESS ") => {
+                if let Some(f) = worker_progress(&line) {
+                    progress(f);
+                }
+            }
             // "PART i ok" / "PART i error ..."
             Ok(line) if line.starts_with("PART ") => {
                 let mut f = line[5..].splitn(3, ' ');
@@ -2015,6 +2191,76 @@ fn run_batch(server: &mut Server, dir: &Path, todo: &[(usize, Draft, String)], s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reader_selects_anisora_even_with_a_wan_pack_present() {
+        let root = std::env::temp_dir().join(format!("ccm-ani-selection-{}", std::process::id()));
+        let wan = root.join(Model::Wan13B.directory());
+        let ani = root.join(Model::AniSora.directory());
+        std::fs::create_dir_all(&wan).unwrap();
+        std::fs::write(wan.join("manifest.txt"), b"test").unwrap();
+        assert_eq!(Model::installed(&root), None);
+        std::fs::create_dir_all(&ani).unwrap();
+        std::fs::write(ani.join("manifest.txt"), b"test").unwrap();
+        assert_eq!(Model::installed(&root), Some(Model::AniSora));
+        let _ = std::fs::remove_file(wan.join("manifest.txt"));
+        let _ = std::fs::remove_file(ani.join("manifest.txt"));
+        for dir in [&wan, &ani, &root] { let _ = std::fs::remove_dir(dir); }
+    }
+
+    #[test]
+    fn gentle_mode_paces_both_models() {
+        assert_eq!(Model::Wan13B.gpu_duty(false), 1.);
+        assert_eq!(Model::Wan13B.gpu_duty(true), 0.5);
+        assert_eq!(Model::AniSora.gpu_duty(false), 0.75);
+        assert_eq!(Model::AniSora.gpu_duty(true), 0.5);
+    }
+
+    #[test]
+    fn saved_animation_is_first_without_draft_or_worker() {
+        let dir = std::env::temp_dir().join(format!("ccm-ai-cache-first-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let model = Model::AniSora;
+        let frame = vec![90; 32 * 32 * 3];
+        let d = Draft { cue: 0, area: Area { x: 0, y: 0, w: 32, h: 32 }, rect: (0, 0, 32, 32),
+            clean: frame.clone(), frames: vec![frame.clone(); 2], eyes: 0, mouths: 0,
+            eye_rects: Vec::new(), whole: false };
+        let cache = crate::ai_cache::Cache::open(&dir).unwrap();
+        cache.put(&key(&d), model.variant(false, false), &encode_raw(32, 32, 80, &[frame.clone(), frame]), &look(&d)).unwrap();
+        drop(cache);
+        let (tx, rx) = mpsc::channel();
+        tx.send(Drafting::Count(1, false, String::new())).unwrap();
+        tx.send(Drafting::Part(d)).unwrap();
+        drop(tx);
+        let job = start(dir.clone(), model, Some(dir.join("worker-does-not-exist.exe")), rx, 0.75, None, false, false, 0, None);
+        let mut cache_parts = 0;
+        loop {
+            match job.events.recv_timeout(std::time::Duration::from_secs(5)).unwrap() {
+                Event::Planned(n) => assert_eq!(n, 1),
+                Event::CachedPart(p) => {
+                    assert_eq!(p.frames.len(), 2);
+                    cache_parts += 1;
+                }
+                Event::Finished => break,
+                Event::Log(_) => {}
+                _ => panic!("cache hit must not present a draft or run the worker"),
+            }
+        }
+        assert_eq!(cache_parts, 1);
+        assert!(!job.wants_gpu());
+    }
+
+    #[test]
+    fn progress_follows_calls_and_separates_frame_counts() {
+        assert!(worker_progress("PROGRESS 0 26").unwrap() > 0.);
+        assert_eq!(worker_progress("PROGRESS 13 26"), Some(0.5));
+        assert!(worker_progress("PROGRESS 26 26").unwrap() < 1.);
+        assert_eq!(worker_progress("PROGRESS 27 26"), None);
+        assert_eq!(worker_progress("PROGRESS 0 0"), None);
+        for face in [true, false] {
+            assert_ne!(Model::Wan13B.variant(face, true), Model::Wan13B.variant(face, false));
+        }
+    }
 
     #[test]
     fn a_face_square_drawn_another_size_takes_the_saved_one() {
@@ -2352,6 +2598,9 @@ mod tests {
     #[test]
     fn draft_only_setting_round_trips() {
         let p = crate::settings::MotionProfile { ai_loop: true, ai_draft_only: true, ..Default::default() };
+        let quality = crate::settings::MotionProfile { ai_fast17: false, ..p };
+        assert!(!crate::settings::MotionProfile::decode(&quality.encode()).unwrap().ai_fast17);
+        assert!(crate::settings::MotionProfile::decode(&p.encode().replace(";w17=1", "")).unwrap().ai_fast17);
         let back = crate::settings::MotionProfile::decode(&p.encode()).unwrap();
         assert!(back.ai_loop && back.ai_draft_only);
         // Settings saved before the choice existed: the AI loop as it was.

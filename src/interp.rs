@@ -15,6 +15,10 @@ pub struct Flow {
 }
 
 impl Flow {
+    pub fn resident_bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + self.v.capacity() * std::mem::size_of::<[f32; 2]>()
+    }
+
     /// The motion at (x, y) in the part's pixels (bilinear between cell centres).
     pub fn at(&self, x: f32, y: f32) -> [f32; 2] {
         let gx = (x / self.cell - 0.5).clamp(0., (self.gw - 1) as f32);

@@ -1,10 +1,16 @@
 //! ComiColorMate-AiLoop: a ComiColorMate GIF (+ its original image) -> AI-finished seamless loop GIF.
-//! Kandinsky 6.0 Lite distill (MIT) v2v from PiFlow step 8 (2 steps) + TAEHV (MIT) on ONNX Runtime DirectML.
+//! Wan 1.3B and AniSora use the same batched ONNX Runtime DirectML pipeline.
+//! The standalone default is Kandinsky 6.0 Lite distill + TAEHV.
 //! No Python: every model piece comes from an ai-pack directory (see temp/wan22-dml/scripts/k6_pack.py).
 //! Usage: drop a GIF (and optionally its original image), or one image alone, onto the exe.
 mod anisora;
+#[path = "../../src/animeface.rs"]
+mod animeface;
+mod face_finish;
+mod liquid_receiver;
 mod clip;
 mod gif;
+mod model;
 mod ort;
 mod pack;
 
@@ -12,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use ort::{Owned, F16, F32, I64};
+use model::Model;
 use pack::{f16_to_f32, f32_to_f16, Pack};
 
 #[derive(Clone)]
@@ -40,20 +47,24 @@ struct Args {
     raw: bool,
     /// The GIF is the artwork edge to edge (the app's drafts): no search for it.
     whole: bool,
-    /// "kandinsky" (default) or "anisora" (AniSora V3.1, ai-pack-anisora).
-    engine: String,
+    /// None keeps the standalone Kandinsky default.
+    engine: Option<Model>,
     /// AniSora: the denoise state saved after each step, resumed from when it matches.
     ckpt: Option<PathBuf>,
     /// AniSora: stop before the next GPU call once this file exists (the app wants the GPU).
     stop_file: Option<PathBuf>,
     /// AniSora: the inputs are face crops, made on the pack's "face" grid.
     face: bool,
+    fast17: bool,
+    ani_device_acts: bool,
+    ani_expression: u8,
+    ani_custom_text: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<Args, String> {
     let mut a = Args {
         files: Vec::new(), serve: false, start: None, seed: 0, preset: "motion".into(), small: false, util: 0.95, fps: 12.0, xfade: 4,
-        out: None, pack: None, runtime: None, adapter: None, ffmpeg: None, dump: None, clip_raw: None, wait: None, core_fusion: false, reuse: None, reuse_set: false, raw: false, whole: false, engine: "kandinsky".into(), ckpt: None, stop_file: None, face: false,
+        out: None, pack: None, runtime: None, adapter: None, ffmpeg: None, dump: None, clip_raw: None, wait: None, core_fusion: false, reuse: None, reuse_set: false, raw: false, whole: false, engine: None, ckpt: None, stop_file: None, face: false, fast17: false, ani_device_acts: false, ani_expression: 0, ani_custom_text: None,
     };
     let mut it = std::env::args_os().skip(1);
     while let Some(x) = it.next() {
@@ -78,10 +89,25 @@ fn parse_args() -> Result<Args, String> {
             "--core-fusion" => a.core_fusion = true,
             "--raw" => a.raw = true,
             "--whole" => a.whole = true,
-            "--engine" => a.engine = val()?,
+            "--engine" => {
+                let name = val()?;
+                a.engine = if name == "kandinsky" {
+                    None
+                } else {
+                    Some([Model::AniSora, Model::Wan13B].into_iter().find(|m| m.id() == name)
+                        .ok_or_else(|| format!("unknown engine: {name}"))?)
+                };
+            }
             "--ckpt" => a.ckpt = Some(val()?.into()),
             "--stop-file" => a.stop_file = Some(val()?.into()),
             "--face" => a.face = true,
+            "--fast17" => a.fast17 = true,
+            "--ani-device-acts" => a.ani_device_acts = true,
+            "--ani-custom-text" => a.ani_custom_text = Some(PathBuf::from(val()?)),
+            "--ani-expression" => {
+                a.ani_expression = val()?.parse::<u8>().ok().filter(|n| *n <= 100)
+                    .ok_or("--ani-expression expects 0..100")?;
+            }
             "--reuse-parts" => {
                 // after the first step, skip core parts A..=B and add their first-step residual ("none" = off)
                 let v = val()?;
@@ -245,6 +271,7 @@ const SHARED_LIMIT_GB: f64 = 1.5;
 
 struct Duty {
     util: f64,
+    unpaced: bool,
     /// This process's dedicated VRAM limit (GB): VRAM_LIMIT_GB, or less on a smaller / busier card (AniSora).
     vram_limit: f64,
     calls: Vec<f64>,
@@ -261,6 +288,10 @@ impl Duty {
         if l > self.vram_limit || s > SHARED_LIMIT_GB {
             eprintln!("SAFETY: GPU memory {l:.2} GB dedicated / {s:.2} GB shared over the limit ({:.2} / {SHARED_LIMIT_GB})", self.vram_limit);
             std::process::exit(91);
+        }
+        // Unpaced jobs still pass through all GPU memory checks above.
+        if self.unpaced {
+            return Ok(r);
         }
         let p = (d * (1.0 / self.util - 1.0)).max(0.05);
         self.pause += p;
@@ -389,7 +420,7 @@ fn main() {
         std::process::exit(serve(&args));
     }
     let wait = args.wait.unwrap_or_else(own_console);
-    let r = if args.engine == "anisora" { anisora::run(&args) } else { run(&args, &mut None) };
+    let r = if args.engine.is_some() { anisora::run(&args) } else { run(&args, &mut None) };
     let code = match r {
         Ok(()) => 0,
         Err(e) => {
@@ -431,7 +462,7 @@ fn serve(a: &Args) -> i32 {
         // "GIF<TAB>PNG<TAB>OUT", AniSora also "<TAB>CKPT".
         // AniSora "BATCH<TAB>n" and n such lines with CKPT: the models load once for
         // all of them; "PART i ok" / "PART i error ..." as each is done, then the JOB line.
-        let r = if a.engine == "anisora" && f[0] == "BATCH" {
+        let r = if a.engine.is_some() && f[0] == "BATCH" {
             let n: usize = f.get(1).and_then(|v| v.parse().ok()).unwrap_or(0);
             let mut jobs = Vec::new();
             let mut bad = None;
@@ -457,11 +488,11 @@ fn serve(a: &Args) -> i32 {
                     let _ = std::io::stdout().flush();
                 }),
             }
-        } else if f.len() == 3 || (f.len() == 4 && a.engine == "anisora") {
+        } else if f.len() == 3 || (f.len() == 4 && a.engine.is_some()) {
             let mut job = a.clone();
             job.files = vec![f[0].into(), f[1].into()];
             job.out = Some(f[2].into());
-            if a.engine == "anisora" {
+            if a.engine.is_some() {
                 job.ckpt = f.get(3).map(|c| c.into());
                 anisora::run(&job)
             } else {
@@ -585,7 +616,7 @@ fn run(a: &Args, ctx: &mut Option<Ctx>) -> Result<(), String> {
     put("gpu", json_str(&gp.name));
     put("ort", json_str(&api.version));
     put("core_fusion", a.core_fusion.to_string());
-    let mut duty = Duty { util: a.util, vram_limit: VRAM_LIMIT_GB, calls: Vec::new(), pause: 0.0 };
+    let mut duty = Duty { util: a.util, unpaced: false, vram_limit: VRAM_LIMIT_GB, calls: Vec::new(), pause: 0.0 };
     let tpad = (t - 1) * 4;
     let plane = ih * iw;
     let lat_plane = lh * lw;

@@ -39,7 +39,7 @@ impl Pack {
             }
             Self::Sana => crate::engine::sana::installed(&data.join("runtime-0.1")),
             // The AniSora pack (install-anisora.ps1 moves it in only once every file checked out).
-            Self::AiLoop => crate::ai_loop::anisora_pack(data).is_some(),
+            Self::AiLoop => data.join(crate::ai_loop::Model::AniSora.directory()).join("manifest.txt").is_file(),
         }
     }
     /// Deletes the downloaded pack. The app must not be using it.

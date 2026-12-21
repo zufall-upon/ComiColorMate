@@ -6,15 +6,24 @@
 
 ![オリジナル漫画『鉢植えの新入り』をNeeViewで開いたときのアニメーション / Animation of the original manga "The New Arrival in a Pot" in NeeView / 在 NeeView 中打开原创漫画《花盆里的新来客》时的动画](docs/animation-demo.gif)
 
-**ダウンロード / Download / 下载 · v0.5.0**
+**ダウンロード / Download / 下载 · v0.5.1**
 
-- [ComiColorMate v0.5.0 Windows x64 ポータブル版（着色＋軽量アニメ / Portable: coloring + light animation / 便携版：上色＋轻量动画）](https://github.com/zufall-upon/ComiColorMate/releases/download/v0.5.0/ComiColorMate-v0.5.0-windows-x64.zip)
-- [前の版 / Previous version / 上一版本 v0.4.1](https://github.com/zufall-upon/ComiColorMate/releases/tag/v0.4.1)
+- [ComiColorMate v0.5.1 Windows x64 ポータブル版（着色＋軽量アニメ / Portable: coloring + light animation / 便携版：上色＋轻量动画）](https://github.com/zufall-upon/ComiColorMate/releases/download/v0.5.1/ComiColorMate-v0.5.1-windows-x64.zip)
+- [前の版 / Previous version / 上一版本 v0.5.0](https://github.com/zufall-upon/ComiColorMate/releases/tag/v0.5.0)
 - [Android版（ComittoNxX-CCMver） / Android version / Android 版](https://github.com/zufall-upon/ComittoNxX-CCMver-oss)
 
 ## 日本語
 
 NeeView・Chrome・Edge・Firefoxで開いた白黒漫画に、元の線と明るさを生かした淡い色をつけ、コマの人物や擬音を動かすWindows x64用のポータブルアプリです。処理はすべて手元のPCで行い、原本は書き換えません。
+
+### v0.5.1 の変更点
+
+- **自分でアニメを調整**：生成の重ね具合と表情の指示を0〜100%で調整し、プリセットを保存・共有できます。ページや本ごとに「顔のみ」「顔と体」を指定でき、任意の追加セットアップで標準プロンプトの文章も編集できます。[調整ガイド・PR歓迎の項目](docs/animation-tuning.md)
+
+- AI生成補完を2ステップに短縮し、元の動きを残しながら、まばたきや口の動きを調整しました。
+- 生成中は完了パーツを「1/3」のように表示します。手動での再生成では、すべてのパーツがそろってから差し替えます。
+- 同じ起動中に、同じ表示サイズで合成済みのページに戻ると、その結果を再利用できます。
+- **更新方法:** アプリを終了し、このZIPを使用中のフォルダーに上書きしてください。導入済みのAniSoraモデルの再ダウンロードは不要です。既存の作り置きは引き続き使えます。手動の再生成は表示中のページで比較するための一時プレビューです。
 
 ### v0.5.0 の変更点
 
@@ -85,6 +94,15 @@ NeeViewへの登録（ページ送り・メニュー・先読み・GIF録画）�
 
 ComiColorMate adds soft colors to black-and-white manga in NeeView, Chrome, Edge and Firefox while keeping the original lines and shading, and animates characters and sound effects in the panels. It is a portable app for Windows x64. Everything runs on your PC, and your files are never changed.
 
+### What's new in v0.5.1
+
+- **Tune your animation:** adjust AI blend and expression cues from 0 to 100%, then save or share your own presets. Set faces only or face and body per page or book. Editable prompts are optional and require extra setup. [Tuning guide and PRs](docs/animation-tuning.md)
+
+- AI animation refinement now uses two generation steps. Blink and mouth motion were refined while keeping the underlying motion.
+- Generation displays completed parts, such as 1/3. Manual regeneration replaces the visible result only when all parts are ready.
+- Returning to a recently viewed page at the same size can reuse its prepared animation while the app is open.
+- **Updating:** Exit the app and extract this ZIP over your existing installation. The installed AniSora model and saved animations can be reused. Manual regeneration is a temporary preview for the current page.
+
 ### What's new in v0.5.0
 
 - **v0.5.0fix1 (2026-12-20):** Fixed the "hip_bob_aggressive" and "Language" lists in Settings showing empty (they shared internal ids with other items).
@@ -153,6 +171,15 @@ To add page turning, the menu, prefetch and GIF recording to NeeView, use Regist
 ## 简体中文
 
 ComiColorMate 为在 NeeView、Chrome、Edge、Firefox 中打开的黑白漫画加上保留原有线条和明暗的淡色，并让分格中的人物和拟声词动起来。这是 Windows x64 便携版应用。所有处理都在本机完成，不会修改原文件。
+
+### v0.5.1 更新内容
+
+- 可在0–100%之间调整生成强度和表情指示，并保存、共享自己的预设。可以按页或按书指定仅脸部或脸部和身体；可选的自定义提示词需要额外配置。[调整说明](docs/animation-tuning.md)
+
+- AI 动画补全改为两步生成，保留原有动作，并改善眨眼和嘴部动作。
+- 生成时显示已完成部分（如 1/3）。手动重新生成时，全部部分就绪后才替换当前动画。
+- 在同一次运行中以相同尺寸返回近期页面时，可以复用已合成的动画。
+- **更新：** 退出程序后，将此 ZIP 解压覆盖到原文件夹即可，不需要重新下载已安装的 AniSora 模型。原有缓存仍可使用；手动重新生成仅预览当前页面。
 
 ### v0.5.0 更新内容
 

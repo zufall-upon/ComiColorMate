@@ -833,6 +833,10 @@ static AI_FAST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 pub fn set_ai_fast(on: bool) {
     AI_FAST.store(on, std::sync::atomic::Ordering::Relaxed);
 }
+static AI_BLEND: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(100);
+pub fn set_ai_blend(percent: u8) {
+    AI_BLEND.store(percent.min(100), std::sync::atomic::Ordering::Relaxed);
+}
 fn smooth(s: f32) -> f32 {
     let s = s.clamp(0., 1.);
     s * s * (3. - 2. * s)
@@ -1173,6 +1177,7 @@ impl Patch {
             .collect();
         let mut gone = gone.into_iter();
         self.ai.retain(|_| !gone.next().unwrap_or(false));
+        let blend = f32::from(AI_BLEND.load(std::sync::atomic::Ordering::Relaxed)) * 0.01;
         let width = self.area.w as usize;
         let mut union: Option<(usize, usize, usize, usize)> = None;
         for part in &self.ai {
@@ -1181,7 +1186,7 @@ impl Patch {
                 None => (x, y, x + w, y + h),
                 Some((a, b, c, e)) => (a.min(x), b.min(y), c.max(x + w), e.max(y + h)),
             });
-            let env = smooth(part.shown.elapsed().as_secs_f32() / 0.3);
+            let env = blend * smooth(part.shown.elapsed().as_secs_f32() / 0.3);
             let n = part.frames.len();
             if n == 0 || env <= 0. {
                 continue;
@@ -1313,6 +1318,35 @@ fn gauge_width(width: i32, height: i32) -> i32 {
 impl Surface {
     /// Final lettering and expression passes replace individual scenes. Keep
     /// prepared rigs and their live pixels for every other panel.
+    /// Plays a finished AI part over its cue; false when that patch has changed since.
+    fn add_ai_part(&mut self, part: crate::ai_loop::Part, instant: bool) -> bool {
+        match self.motion.regions.get_mut(part.cue) {
+            Some(p) if p.area == part.area && p.scene.is_some() => {
+                // An earlier part on the same rect (the draft's preview) stays
+                // until this one has faded in over it (blend_ai).
+                crate::effects::set_eyes(&mut p.fx, &part.eyes);
+                let now = std::time::Instant::now();
+                let shown = if instant { now.checked_sub(Duration::from_millis(300)).unwrap_or(now) } else { now };
+                p.ai.push(crate::ai_loop::Part { shown, ..part });
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Validate every destination before changing any of the live parts.
+    fn replace_ai_parts(&mut self, parts: Vec<crate::ai_loop::Part>, planned: Option<usize>, instant: bool) -> bool {
+        if !planned.is_some_and(|n| n > 0 && parts.len() == n) || !parts.iter().all(|part| self.motion.regions.get(part.cue)
+            .is_some_and(|patch| patch.area == part.area && patch.scene.is_some()))
+        {
+            return false;
+        }
+        for part in parts {
+            self.add_ai_part(part, instant);
+        }
+        true
+    }
+
     fn update_patches(&mut self, cues: &[Cue], replaced: &[usize]) -> Option<Vec<Rect>> {
         let mut updates = Vec::new();
         for (i, cue) in cues.iter().enumerate() {
@@ -1484,11 +1518,11 @@ fn one_square_per_face(faces: &[(usize, [f64; 4], (usize, usize, usize, usize))]
 /// looping from its start. The largest `MAX_PARTS` parts are drafted;
 /// `whole` (a CG moving as one panel): its whole picture as one part;
 /// `faces`: a square around each face instead (the bodies keep the app's motion),
-/// overlapping squares as one; not when that makes more parts than the other mode.
+/// overlapping squares as one. Saved parts never change the requested mode.
 /// Drawn from `bgra` (`width` x `height`): the screen, or one drawn off screen from page files.
 ///
 /// `snap`: the screen's page files; parts made for those pages before (off screen) give
-/// the drafts their rects (ai_loop::snap_rect), and their mode when faces only fell back.
+/// the drafts their rects (ai_loop::snap_rect) in the requested mode only.
 pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole: bool, faces: bool, data: std::path::PathBuf,
                       snap: Option<crate::ai_loop::ScreenFiles>) -> std::sync::mpsc::Receiver<crate::ai_loop::Drafting> {
     use crate::ai_loop::{Draft, Drafting, FRAMES, MAX_PARTS};
@@ -1551,12 +1585,12 @@ pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole:
                     }
                 }
             }
-            // The other mode's parts too: faces only falls back to them when it has more.
-            if whole {
+            // Only collect full panels when they were requested.
+            if whole && !faces {
                 // A CG: the whole picture as one part.
                 ranked.push((rigged.len(), (0, 0, pw, ph)));
             }
-            for b in patch.scene.as_ref().map(|s| s.warp.clone()).unwrap_or_default().into_iter().filter(|_| !whole) {
+            for b in patch.scene.as_ref().map(|s| s.warp.clone()).unwrap_or_default().into_iter().filter(|_| !whole && !faces) {
                 if let Some(r) = crate::ai_loop::fit_rect(b, pw, ph) {
                     ranked.push((rigged.len(), r));
                 }
@@ -1599,31 +1633,20 @@ pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole:
             });
             n
         };
-        let hit = snapped(&mut ranked, &saved, false);
-        let hit_faces = snapped(&mut ranked_faces, &saved_faces, true);
-        // A face crop is faster than a part (about 35 s against 75 s a part with
-        // the batch), but more face crops than parts take longer in all. Parts made
-        // before decide the mode: theirs is the one found.
-        let by_count = ranked.is_empty() || ranked_faces.len() <= ranked.len();
-        let use_faces = if faces && hit + hit_faces > 0 { hit_faces >= hit } else { faces && by_count };
-        let snapped_note = if hit + hit_faces > 0 { format!("作り置きの枠に合わせました（{}個）", if use_faces { hit_faces } else { hit }) } else { String::new() };
-        let note = if !snapped_note.is_empty() && (!faces || use_faces == by_count) {
-            snapped_note
-        } else if !snapped_note.is_empty() {
-            format!("顔のみ: 作り置きに合わせて{}で作ります・{snapped_note}", if use_faces { "顔のみ" } else { "ふつう" })
-        } else if faces && !use_faces {
-            format!("顔のみ: 顔のパーツ{}個がふつうのパーツ{}個より多いので、ふつうに作ります", ranked_faces.len(), ranked.len())
+        if faces { ranked = ranked_faces; }
+        let hit = snapped(&mut ranked, if faces { &saved_faces } else { &saved }, faces);
+        let note = if faces && ranked.is_empty() {
+            "顔のみ: 顔を検出できなかったのでAI生成しません".into()
+        } else if hit > 0 {
+            format!("作り置きの枠に合わせました（{hit}個）")
         } else if faces && twice > 0 {
-            format!("顔のみ: 顔{face_count}個 → パーツ{}個（重なった範囲の同じ顔{twice}個は1回だけ作ります）", ranked_faces.len())
-        } else if faces && face_count != ranked_faces.len() {
-            format!("顔のみ: 顔{face_count}個 → パーツ{}個（重なりをまとめました）", ranked_faces.len())
+            format!("顔のみ: 顔{face_count}個 → パーツ{}個（重なった範囲の同じ顔{twice}個は1回だけ作ります）", ranked.len())
+        } else if faces && face_count != ranked.len() {
+            format!("顔のみ: 顔{face_count}個 → パーツ{}個（重なりをまとめました）", ranked.len())
         } else {
             String::new()
         };
-        if use_faces {
-            ranked = ranked_faces;
-        }
-        if tx.send(Drafting::Count(ranked.len(), use_faces, note)).is_err() {
+        if tx.send(Drafting::Count(ranked.len(), faces, note)).is_err() {
             return;
         }
         // The drafted cues side by side; their parts go out in the cues' order.
@@ -1646,7 +1669,7 @@ pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole:
             };
             let mut parts: Vec<Draft> = rects
                 .iter()
-                .map(|&r| Draft { cue: *i, area: patch.area, rect: r, clean: rgb(&patch.clean, r), frames: Vec::with_capacity(FRAMES), eyes: eyes.len(), mouths: mouths.len(), eye_rects: eyes.iter().map(|e| (e.x, e.y, e.w, e.h)).collect(), whole: whole && !use_faces })
+                .map(|&r| Draft { cue: *i, area: patch.area, rect: r, clean: rgb(&patch.clean, r), frames: Vec::with_capacity(FRAMES), eyes: eyes.len(), mouths: mouths.len(), eye_rects: eyes.iter().map(|e| (e.x, e.y, e.w, e.h)).collect(), whole: whole && !faces })
                 .collect();
             for k in 0..FRAMES {
                 // A blink or an open mouth: the warp reads from a page with the
@@ -1821,25 +1844,36 @@ impl Platform {
     /// looping from its start. The largest `MAX_PARTS` parts are drafted;
     /// `whole` (a CG moving as one panel): its whole picture as one part;
     /// `faces`: a square around each face instead (the bodies keep the app's motion),
-    /// overlapping squares as one; not when that makes more parts than the other mode.
+    /// overlapping squares as one. Saved parts never change the requested mode.
     pub fn ai_drafts(&self, cues: &[Cue], whole: bool, faces: bool, data: std::path::PathBuf, snap: Option<crate::ai_loop::ScreenFiles>) -> std::sync::mpsc::Receiver<crate::ai_loop::Drafting> {
         let width = u32::try_from(self.surface.info.width).unwrap_or(0);
         ai_drafts_from(&self.surface.bgra, width, self.surface.info.height.unsigned_abs(), cues, whole, faces, data, snap)
     }
 
-    /// Plays a finished AI part over its cue; false when that patch has changed since.
-    pub fn add_ai_part(&mut self, part: crate::ai_loop::Part) -> bool {
-        match self.surface.motion.regions.get_mut(part.cue) {
-            Some(p) if p.area == part.area && p.scene.is_some() => {
-                // An earlier part on the same rect (the draft's preview) stays
-                // until this one has faded in over it (blend_ai).
-                crate::effects::set_eyes(&mut p.fx, &part.eyes);
-                p.ai.push(crate::ai_loop::Part { shown: std::time::Instant::now(), ..part });
-                true
-            }
-            _ => false,
-        }
+    pub fn add_ai_part(&mut self, part: crate::ai_loop::Part, instant: bool) -> bool {
+        self.surface.add_ai_part(part, instant)
     }
+
+    pub fn replace_ai_parts(&mut self, parts: Vec<crate::ai_loop::Part>, planned: Option<usize>) -> bool {
+        self.surface.replace_ai_parts(parts, planned, false)
+    }
+
+    pub fn replay_ai_parts(&mut self, parts: Vec<crate::ai_loop::Part>) -> bool {
+        let planned = Some(parts.len());
+        self.surface.replace_ai_parts(parts, planned, true)
+    }
+
+    /// Fingerprint the immutable pixels, not the overlay's currently animated pixels.
+    pub fn animation_base(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.surface.info.width.hash(&mut h);
+        self.surface.info.height.hash(&mut h);
+        self.surface.original_only.hash(&mut h);
+        self.surface.bgra.hash(&mut h);
+        h.finish()
+    }
+
     fn repaint_patches(&self, dirty: Vec<Rect>) {
         // v0.4.0fix1: paint each changed area on its own. Invalidating them all
         // before one UpdateWindow merged them into one bounding box, which
@@ -1856,6 +1890,87 @@ impl Platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_frame_is_already_generated_when_replayed_and_plain_when_off() {
+        let area = Area { x: 0, y: 0, w: 48, h: 32 };
+        let scene = Scene::parse("P calm 0 0 48 32 1 1 ff ff 24 16 100 0", 48, 32).unwrap();
+        let cue = Cue::grounded(area, area, "sway").unwrap().with_scene(Some(std::sync::Arc::new(scene)));
+        let pixel = (15 * 48 + 20) * 4;
+        let mut normal = striped_surface();
+        normal.update_patches(std::slice::from_ref(&cue), &[]).unwrap();
+        normal.motion.regions[0].draw(&cue, Duration::ZERO);
+        let plain = normal.motion.regions[0].pixels[pixel];
+
+        let mut warm = striped_surface();
+        warm.update_patches(std::slice::from_ref(&cue), &[]).unwrap();
+        let rect = (8, 5, 32, 24);
+        let part = crate::ai_loop::Part {
+            cue: 0, area, rect, frame_ms: 80,
+            frames: vec![vec![230; 32 * 24 * 4]].into(), shown: std::time::Instant::now(),
+            eyes: Vec::new(), flows: Vec::new().into(),
+        };
+        assert!(warm.replace_ai_parts(vec![part], Some(1), true));
+        assert!(warm.motion.regions[0].draw(&cue, Duration::ZERO).is_some());
+        assert_ne!(plain, 230);
+        assert_eq!(warm.motion.regions[0].pixels[pixel], 230);
+        assert!(normal.motion.regions[0].ai.is_empty());
+    }
+
+    #[test]
+    fn rerun_replaces_only_after_every_part_matches_the_live_view() {
+        let mut surface = striped_surface();
+        let area = Area { x: 0, y: 0, w: 48, h: 32 };
+        let scene = Scene::parse("P calm 0 0 48 32 1 1 ff ff 24 16 100 0", 48, 32).unwrap();
+        let cue = Cue::grounded(area, area, "sway").unwrap().with_scene(Some(std::sync::Arc::new(scene)));
+        surface.update_patches(&[cue], &[]).unwrap();
+        let part = |x, v| crate::ai_loop::Part {
+            cue: 0, area, rect: (x, 0, 8, 8), frame_ms: 80,
+            frames: vec![vec![v; 8 * 8 * 4]].into(), shown: std::time::Instant::now(),
+            eyes: Vec::new(), flows: Vec::new().into(),
+        };
+        assert!(surface.add_ai_part(part(0, 90), true));
+        assert!(surface.add_ai_part(part(8, 91), true));
+        assert!(surface.motion.regions[0].ai[0].shown.elapsed() >= Duration::from_millis(300));
+        assert!(!surface.replace_ai_parts(vec![part(0, 110)], Some(2), false));
+        let mut invalid = part(8, 111);
+        invalid.area.x = 1;
+        assert!(!surface.replace_ai_parts(vec![part(0, 110), invalid], Some(2), false));
+        assert_eq!(surface.motion.regions[0].ai.iter().map(|p| p.frames[0][0]).collect::<Vec<_>>(), vec![90, 91]);
+        assert!(surface.replace_ai_parts(vec![part(0, 110), part(8, 111)], Some(2), false));
+        assert_eq!(surface.motion.regions[0].ai.iter().map(|p| p.frames[0][0]).collect::<Vec<_>>(), vec![90, 91, 110, 111]);
+    }
+
+    #[test]
+    fn drafts_respect_face_mode_when_it_takes_more_parts() {
+        use crate::ai_loop::{Drafting, face_rect};
+        let (w,h)=(192,128);
+        let bgra=[74,137,184,255].repeat(w*h);
+        let area=Area { x:0,y:0,w:w as u32,h:h as u32 };
+        let run=|faces, boxes: &str| {
+            let spec=format!("P calm 0 0 192 128 1 1 ff ff 96 64 100 0{boxes}");
+            let motion=Scene::parse(&spec, area.w,area.h).unwrap();
+            let cue=Cue::grounded(area,area,"calm").unwrap().with_scene(Some(std::sync::Arc::new(motion)));
+            let rx=ai_drafts_from(&bgra,area.w,area.h,&[cue],true,faces,std::path::PathBuf::new(),None);
+            let Drafting::Count(n,chosen,note)=rx.recv().unwrap() else { panic!("missing count") };
+            assert_eq!(chosen,faces);
+            let rects=rx.iter().map(|m| match m {
+                Drafting::Part(d) => { assert_eq!(d.whole,!faces);d.rect },
+                _ => panic!("unexpected message"),
+            }).collect::<Vec<_>>();
+            assert_eq!(n,rects.len());
+            (rects,note)
+        };
+        let boxes=" | F 24 24 24 24 | F 136 24 24 24";
+        assert_eq!(run(false,boxes).0,vec![(0,0,w,h)]);
+        assert_eq!(run(true,boxes).0,vec![
+            face_rect((24,24,24,24),w,h).unwrap(),
+            face_rect((136,24,24,24),w,h).unwrap(),
+        ]);
+        let (empty,note)=run(true,"");
+        assert!(empty.is_empty());
+        assert!(note.contains("検出できなかった"));
+    }
 
     #[test]
     fn a_face_found_by_two_overlapping_areas_is_made_once() {

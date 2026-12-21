@@ -4,6 +4,10 @@
 mod ai_cache;
 mod ai_loop;
 mod ai_window;
+#[cfg(windows)]
+mod ai_preset_file;
+#[cfg(windows)]
+mod ai_prompt;
 mod animeface;
 #[cfg(windows)]
 mod app;

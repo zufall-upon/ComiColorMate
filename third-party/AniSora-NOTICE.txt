@@ -13,6 +13,9 @@ transformer blocks were converted to ONNX and their linear weights quantized
 to 4 bits (block size 32), the other weights stored as float16; the image
 encoder was converted to ONNX in float16; the VAE was converted to ONNX
 (step graphs); the timestep and text embeddings were precomputed into tables.
+The v0.5.1 overlay changes the inference schedule, face-grid graph, positional
+and timestep tables and adds a precomputed conditional text embedding. It
+reuses the distributed quantized base weights without altering them.
 
 1. Index-AniSora V3.1 (image-to-video model, converted weights)
    Files:   stack_*.onnx, stack_w_bs32_lx.bin, block.onnx.data, pre.onnx,
@@ -36,7 +39,7 @@ encoder was converted to ONNX in float16; the VAE was converted to ONNX
    License: Apache License 2.0 (full text below)
 
 4. Precomputed prompt embedding
-   File:    tables.bin (text_ctx)
+   Files:   tables.bin (text_ctx), text-ctx-viscous-jet.f16, expression.f16
    Computed once with the UMT5-XXL text encoder (the encoder weights are not
    included):
    - https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B-Diffusers (text_encoder),

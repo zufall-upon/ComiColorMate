@@ -164,7 +164,7 @@ pub struct View {
     pub profile: MotionProfile,
     pub lite_ready: bool,
     pub gpu_ready: bool,
-    pub ai_ready: bool,
+    pub ai_model: Option<crate::ai_loop::Model>,
     pub models: Vec<(String, bool)>,
     pub model: usize,
     pub strengths: Vec<u8>,
@@ -225,6 +225,7 @@ pub enum Change {
     RecordGif,
     /// Show the saved GIF (or its folder) in Explorer.
     RevealGif,
+    RevealWanPack,
     /// Open ComiColorMate.log (cache hits and misses, with reasons).
     OpenLog,
     /// Index in app::PREFETCH_PAGES.
@@ -1125,7 +1126,13 @@ pub fn refresh(view: &View) {
     set_text(ID_SANA_STATE, &text);
     set_text(ID_SANA_BTN, btn);
     enable(ID_SANA_BTN, view.installing.is_none());
-    let (text, btn) = state(view.ai_ready, Pack::AiLoop, "AI生成補完パック・VRAM13GB要", "11.4 GB");
+    let (text, btn) = if view.ai_model == Some(crate::ai_loop::Model::Wan13B) {
+        // This local pack has no public download to restore it from.
+        let (text, _) = state(true, Pack::AiLoop, "AI生成補完 Wan 1.3B・VRAM8GB要", "4.83 GB");
+        (text, tr("場所を開く"))
+    } else {
+        state(view.ai_model.is_some(), Pack::AiLoop, "AI生成補完パック・VRAM13GB要", "11.4 GB")
+    };
     set_text(ID_AI_STATE, &text);
     set_text(ID_AI_BTN, btn);
     enable(ID_AI_BTN, view.installing.is_none());
@@ -1310,7 +1317,9 @@ fn command(id: usize, code: u32) {
             }
         }
         ID_AI_BTN if clicked => {
-            if view.ai_ready {
+            if view.ai_model == Some(crate::ai_loop::Model::Wan13B) {
+                push(Change::RevealWanPack);
+            } else if view.ai_model.is_some() {
                 if confirm(tr("AI生成補完パック（約11.4 GB）を削除しますか？")) {
                     push(Change::Uninstall(Pack::AiLoop));
                 }
