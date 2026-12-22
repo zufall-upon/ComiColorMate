@@ -1,8 +1,7 @@
-//! The small AI window: the AI loop's mode and the folder prebuild (P3b): its
-//! folder and subfolders, start / pause-resume / stop, progress, and one
-//! line on what it is waiting for. Modeless and topmost, so it can stay open while
-//! reading; it has a taskbar button and can be minimized. Like the settings window it shows a `View` the
-//! app hands it and queues `Change`s that the app takes on its next poll.
+//! The settings window's "AI生成" and "作り置き" tabs: the AI loop's mode and values, and
+//! the folder prebuild (P3b): its folder and subfolders, start / pause-resume / stop,
+//! progress, and one line on what it is waiting for. Like the settings window it shows a
+//! `View` the app hands it and queues `Change`s that the app takes on its next poll.
 use crate::i18n::tr;
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -58,15 +57,12 @@ unsafe extern "system" {
     fn RegisterClassW(class: *const WinClass) -> u16;
     fn CreateWindowExW(ex: u32, class: *const u16, name: *const u16, style: u32, x: i32, y: i32, w: i32, h: i32, parent: Handle, menu: Handle, instance: Handle, param: *mut std::ffi::c_void) -> Handle;
     fn DefWindowProcW(hwnd: Handle, msg: u32, wp: usize, lp: isize) -> Lresult;
-    fn DestroyWindow(hwnd: Handle) -> Bool;
     fn SendMessageW(hwnd: Handle, msg: u32, wp: usize, lp: isize) -> Lresult;
     fn ShowWindow(hwnd: Handle, how: i32) -> Bool;
     fn EnableWindow(hwnd: Handle, enable: Bool) -> Bool;
     fn SetWindowTextW(hwnd: Handle, text: *const u16) -> Bool;
-    fn SetWindowPos(hwnd: Handle, after: Handle, x: i32, y: i32, w: i32, h: i32, flags: u32) -> Bool;
     fn GetSysColorBrush(index: i32) -> Handle;
     fn LoadCursorW(instance: Handle, name: *const u16) -> Handle;
-    fn IsWindowVisible(hwnd: Handle) -> Bool;
     fn GetWindowRect(hwnd: Handle, rect: *mut Rect) -> Bool;
     fn GetParent(hwnd: Handle) -> Handle;
     fn CreatePopupMenu() -> Handle;
@@ -82,6 +78,7 @@ unsafe extern "system" {
 unsafe extern "system" {
     fn CreateFontW(height: i32, width: i32, escapement: i32, orientation: i32, weight: i32, italic: u32, underline: u32, strike: u32, charset: u32, precision: u32, clip: u32, quality: u32, pitch: u32, face: *const u16) -> Handle;
     fn SetBkMode(dc: Handle, mode: i32) -> i32;
+    fn DeleteObject(object: Handle) -> Bool;
 }
 #[link(name = "comctl32")]
 unsafe extern "system" {
@@ -160,9 +157,12 @@ pub struct View {
     /// Per mille.
     pub progress: u16,
     pub status: String,
+    /// What the make-ahead is waiting for or what to press, and the same for the page on
+    /// screen (each on its own tab).
     pub guide: String,
-    /// Where the window was left last time (screen pixels, top left), used on opening.
-    pub position: Option<(i32, i32)>,
+    pub page_guide: String,
+    /// No pack on this PC: the way to the 導入 tab shows.
+    pub no_pack: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -191,20 +191,15 @@ pub enum Change {
     SavePagePreview(u64),
     PauseResume,
     Stop,
-    /// The window was moved or closed here (screen pixels, top left).
-    Position(i32, i32),
 }
 
 static HWND: AtomicIsize = AtomicIsize::new(0);
 static CHANGES: Mutex<Vec<Change>> = Mutex::new(Vec::new());
-/// Where the window was left this session (screen pixels, top left); the saved
-/// place (View::position) is used before that.
-static POSITION: Mutex<Option<(i32, i32)>> = Mutex::new(None);
 static PICKING: AtomicBool = AtomicBool::new(false);
 
 const CLASS: &str = "ComiColorMate.AiWindow";
-const CLIENT_W: i32 = 340;
-const CLIENT_H: i32 = 384;
+/// The pages are laid out for this width, in the settings window's units.
+pub const CLIENT_W: i32 = 376;
 const ID_MODE: usize = 10;
 const ID_GENTLE: usize = 11;
 const ID_WHILE: usize = 12;
@@ -234,35 +229,16 @@ const ID_BIND_MODE: usize = 44;
 const ID_PROMPT_ADVANCED: usize = 45;
 const ID_PROMPT_STATUS: usize = 48;
 const ID_SAVE_PAGE: usize = 49;
-const ID_TAB: usize = 50;
+const ID_SETUP: usize = 51;
+const ID_PAGE_GUIDE: usize = 52;
 const ID_LABEL: usize = 90;
-/// Made inside the settings window (embed): no caption, no tab strip of its own.
-static EMBEDDED: AtomicBool = AtomicBool::new(false);
-/// The tab shown last (0 generate, 1 make ahead), kept while the app runs.
-static TAB: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-#[repr(C)]
-struct TcItem {
-    mask: u32,
-    state: u32,
-    state_mask: u32,
-    text: *const u16,
-    text_max: i32,
-    image: i32,
-    param: isize,
-}
-#[repr(C)]
-struct NmHdr {
-    from: Handle,
-    id: usize,
-    code: u32,
-}
-
 #[derive(Default)]
 struct Ui {
     controls: Vec<(usize, Handle)>,
     view: Option<View>,
     font: Handle,
+    /// For the headings.
+    bold: Handle,
     scale: f32,
     updating: bool,
     /// The tab page of each control made on one (see `building`).
@@ -272,6 +248,8 @@ struct Ui {
 
 thread_local! {
     static UI: RefCell<Ui> = RefCell::new(Ui::default());
+    /// The closing pages' fonts, deleted after their controls.
+    static DROPPED: RefCell<Vec<Handle>> = const { RefCell::new(Vec::new()) };
 }
 
 pub fn hwnd() -> Handle {
@@ -294,27 +272,12 @@ fn push(change: Change) {
     }
 }
 
-/// Keeps the window above the color overlay when the overlay is raised.
-pub fn keep_on_top() {
-    if EMBEDDED.load(Ordering::Relaxed) {
-        return;
-    }
-    let h = hwnd();
-    if h != 0 && unsafe { IsWindowVisible(h) } != 0 {
-        unsafe {
-            SetWindowPos(h, -1, 0, 0, 0, 0, 0x0010 | 0x0002 | 0x0001);
-        }
-    }
-}
-
-/// Opens the window, or brings it forward when it is already open.
 /// The AI pages made inside the settings window (its "AI生成" and "作り置き" tabs), at
 /// (x, y), w x h in its window units; hidden until `show_embedded`.
 pub fn embed(parent: Handle, x: i32, y: i32, w: i32, h: i32, scale: f32) {
     if hwnd() != 0 {
         return;
     }
-    EMBEDDED.store(true, Ordering::Relaxed);
     unsafe {
         let init = InitControls { size: 8, classes: 0x4 | 0x8 | 0x20 | 0x4000 };
         InitCommonControlsEx(&init);
@@ -361,10 +324,10 @@ pub fn show_embedded(page: Option<usize>) {
     unsafe { ShowWindow(h, if page.is_some() { 5 } else { 0 }); }
 }
 
-/// The window dialogs and file pickers belong to: the settings window when embedded.
+/// The window dialogs and file pickers belong to: the settings window.
 pub fn owner() -> Handle {
     let h = hwnd();
-    if EMBEDDED.load(Ordering::Relaxed) && h != 0 { unsafe { GetParent(h) } } else { h }
+    if h != 0 { unsafe { GetParent(h) } } else { 0 }
 }
 
 fn create(parent: Handle, class: &str, text: &str, style: u32, ex: u32, x: i32, y: i32, w: i32, h: i32, id: usize) -> Handle {
@@ -372,7 +335,10 @@ fn create(parent: Handle, class: &str, text: &str, style: u32, ex: u32, x: i32, 
         let mut ui = ui.borrow_mut();
         let s = ui.scale;
         let px = |v: i32| (v as f32 * s) as i32;
-        let (class, text) = (wide(class), wide(text));
+        // "&" is a character here, not an underline mark.
+        let style = if class == "STATIC" { style | 0x80 } else { style }; // SS_NOPREFIX
+        let text = if class == "BUTTON" { text.replace('&', "&&") } else { text.to_owned() };
+        let (class, text) = (wide(class), wide(&text));
         let hwnd = unsafe {
             CreateWindowExW(ex, class.as_ptr(), text.as_ptr(), 0x40000000 | 0x10000000 | style, px(x), px(y), px(w), px(h), parent, id as Handle, GetModuleHandleW(std::ptr::null()), std::ptr::null_mut())
         };
@@ -391,6 +357,14 @@ fn create(parent: Handle, class: &str, text: &str, style: u32, ex: u32, x: i32, 
 
 fn label(parent: Handle, text: &str, x: i32, y: i32, w: i32) {
     create(parent, "STATIC", text, 0, 0, x, y + 3, w, 18, ID_LABEL);
+}
+/// A group's title, with a line under it.
+fn heading(parent: Handle, text: &str, y: i32) {
+    let h = create(parent, "STATIC", text, 0, 0, 12, y, CLIENT_W - 24, 17, ID_LABEL);
+    unsafe {
+        SendMessageW(h, 0x0030, UI.with(|ui| ui.borrow().bold) as usize, 1); // WM_SETFONT
+    }
+    create(parent, "STATIC", "", 0x10, 0, 12, y + 19, CLIENT_W - 24, 2, ID_LABEL); // SS_ETCHEDHORZ
 }
 fn check(parent: Handle, text: &str, x: i32, y: i32, w: i32, id: usize) {
     create(parent, "BUTTON", text, 0x00010000 | 3, 0, x, y, w, 22, id); // BS_AUTOCHECKBOX
@@ -415,70 +389,79 @@ fn build(hwnd: Handle) {
         let face = wide("Yu Gothic UI");
         unsafe { CreateFontW(-(12. * s) as i32, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr()) }
     });
-    UI.with(|ui| ui.borrow_mut().font = font);
+    let bold = UI.with(|ui| {
+        let s = ui.borrow().scale;
+        let face = wide("Yu Gothic UI");
+        unsafe { CreateFontW(-(12. * s) as i32, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr()) }
+    });
+    UI.with(|ui| {
+        let mut ui = ui.borrow_mut();
+        ui.font = font;
+        ui.bold = bold;
+    });
     let x0 = 12;
     let full = CLIENT_W - 2 * x0;
-    label(hwnd, tr("AI生成補完"), x0, 10, 90);
-    combo(hwnd, 104, 10, full - 92, ID_MODE, &[tr("オフ"), tr("体と顔（VRAM13GB要）"), tr("顔のみ（VRAM13GB要）")]);
+    let tip = |id: usize, text: &str| crate::settings_window::tooltip(hwnd, ctl(id), text);
+    label(hwnd, tr("AI生成補完"), x0, 4, 96);
+    combo(hwnd, x0 + 98, 4, full - 98, ID_MODE, &[tr("オフ"), tr("体と顔（VRAM13GB要）"), tr("顔のみ（VRAM13GB要）")]);
+    tip(ID_MODE, tr("「顔のみ」は顔だけをAIで作り、体はアプリの動きのままにします。体と顔より早くできます"));
     // Paces generation on both tabs (reading and make ahead).
-    check(hwnd, tr("GPU控えめ（50%）"), x0, 38, full, ID_GENTLE);
-    // Embedded, the settings window's own tabs choose the page.
-    let embedded = EMBEDDED.load(Ordering::Relaxed);
-    // Only the tab strip; the pages' controls are the window's own children below it.
-    let tabs = if embedded { 0 } else { create(hwnd, "SysTabControl32", "", 0x04000000, 0, x0 - 4, 64, full + 8, 26, ID_TAB) };
-    for (i, name) in (if embedded { vec![] } else { vec![tr("生成"), tr("作り置き")] }).into_iter().enumerate() {
-        let text = wide(name);
-        let item = TcItem { mask: 1, state: 0, state_mask: 0, text: text.as_ptr(), text_max: 0, image: 0, param: 0 };
-        unsafe { SendMessageW(tabs, 0x133E, i, (&item as *const TcItem) as isize); } // TCM_INSERTITEMW
-    }
+    check(hwnd, tr("GPU控えめ（50%）"), x0, 32, 190, ID_GENTLE);
+    tip(ID_GENTLE, tr("GPUを休ませながら作ります。発熱や音は減り、時間は長くなります（ふだんは75%）"));
+    // Only while there is no pack (refresh).
+    button(hwnd, tr("パックを入れる…"), x0 + full - 150, 31, 150, ID_SETUP);
 
     building(Some(0));
-    let y = if embedded { 68 } else { 98 };
-    check(hwnd, tr("2倍速で再生（アクション向け）"), x0, y, full, ID_FAST);
-    label(hwnd, tr("AIアニメの重ね具合"), x0, y + 28, 138);
-    trackbar(hwnd, 153, y + 25, 126, ID_BLEND);
-    create(hwnd, "STATIC", "", 0, 0, 284, y + 28, 44, 20, ID_BLEND_PC);
-    label(hwnd, tr("まばたき・口の動き"), x0, y + 54, 138);
-    trackbar(hwnd, 153, y + 51, 126, ID_EXPRESSION);
-    create(hwnd, "STATIC", "", 0, 0, 284, y + 54, 44, 20, ID_EXPRESSION_PC);
-    // Saved sets of values are presets now (the settings window's この作品 tab).
-    button(hwnd, tr("初期値"), x0, y + 80, 65, ID_TUNING_RESET);
+    heading(hwnd, tr("動きの見え方"), 62);
+    check(hwnd, tr("2倍速で再生（アクション向け）"), x0, 86, full - 92, ID_FAST);
+    button(hwnd, tr("初期値"), x0 + full - 86, 85, 86, ID_TUNING_RESET);
+    tip(ID_TUNING_RESET, tr("重ね具合を100%、まばたき・口の動きを0%に戻します"));
+    label(hwnd, tr("AIアニメの重ね具合"), x0, 114, 150);
+    trackbar(hwnd, x0 + 152, 111, full - 152 - 48, ID_BLEND);
+    tip(ID_BLEND, tr("100%でAIの動きだけ、下げるほど元の動きが混ざります。すぐ反映されます"));
+    create(hwnd, "STATIC", "", 0, 0, x0 + full - 42, 114, 42, 20, ID_BLEND_PC);
+    label(hwnd, tr("まばたき・口の動き"), x0, 140, 150);
+    trackbar(hwnd, x0 + 152, 137, full - 152 - 48, ID_EXPRESSION);
+    tip(ID_EXPRESSION, tr("上げるほど、まばたきや口の動きを意識して作ります。次に作る動きから効きます"));
+    create(hwnd, "STATIC", "", 0, 0, x0 + full - 42, 140, 42, 20, ID_EXPRESSION_PC);
     // A whole book uses a preset (the settings window's この作品 tab).
-    create(hwnd, "STATIC", tr("このページ"), 0, 0, x0, y + 119, 84, 20, ID_BIND_SCOPE);
-    combo(hwnd, 100, y + 116, 100, ID_BIND_MODE, &[tr("既定の範囲"), tr("顔のみ"), tr("顔と体")]);
-    button(hwnd, tr("割り当て"), 206, y + 114, 62, ID_BIND_SAVE);
-    button(hwnd, tr("解除"), 272, y + 114, 56, ID_BIND_CLEAR);
-    create(hwnd, "STATIC", "", 0, 0, x0, y + 144, full, 18, ID_BIND_LABEL);
-    button(hwnd, tr("試しに再生成"), x0, y + 166, 152, ID_RERUN);
-    button(hwnd, tr("このページに保存"), 171, y + 166, 157, ID_SAVE_PAGE);
-    button(hwnd, tr("ファイル・自由文…"), x0, y + 198, 152, ID_PROMPT_ADVANCED);
-    create(hwnd, "STATIC", "", 0, 0, 172, y + 199, full - 160, 30, ID_PROMPT_STATUS);
+    heading(hwnd, tr("このページだけ変える"), 168);
+    create(hwnd, "STATIC", tr("AIで作る範囲"), 0, 0, x0, 195, 100, 20, ID_BIND_SCOPE);
+    combo(hwnd, x0 + 102, 192, 116, ID_BIND_MODE, &[tr("既定の範囲"), tr("顔のみ"), tr("顔と体")]);
+    button(hwnd, tr("割り当て"), x0 + full - 128, 191, 62, ID_BIND_SAVE);
+    tip(ID_BIND_SAVE, tr("この範囲と上の2つの値を、このページ専用の設定にします。ほかのページは変わりません"));
+    button(hwnd, tr("解除"), x0 + full - 62, 191, 62, ID_BIND_CLEAR);
+    tip(ID_BIND_CLEAR, tr("このページ専用の設定をやめます"));
+    create(hwnd, "STATIC", "", 0, 0, x0, 220, full, 18, ID_BIND_LABEL);
+    button(hwnd, tr("試しに再生成"), x0, 241, (full - 8) / 2, ID_RERUN);
+    tip(ID_RERUN, tr("いまの設定で、このページの動きを作り直して見せます。保存するまで前の結果は残ります"));
+    button(hwnd, tr("このページに保存"), x0 + (full + 8) / 2, 241, (full - 8) / 2, ID_SAVE_PAGE);
+    tip(ID_SAVE_PAGE, tr("試した動きを、このページの保存済みの動きと入れ替えます"));
+    button(hwnd, tr("ファイル・自由文…"), x0, 272, (full - 8) / 2, ID_PROMPT_ADVANCED);
+    create(hwnd, "STATIC", "", 0, 0, x0 + (full + 8) / 2, 270, (full - 8) / 2, 34, ID_PROMPT_STATUS);
+    create(hwnd, "STATIC", "", 0, 0, x0, 308, full, 48, ID_PAGE_GUIDE);
 
     building(Some(1));
-    label(hwnd, tr("作り置き（フォルダの本を先に作っておく）"), x0, y, full);
+    heading(hwnd, tr("作り置き（フォルダの本を先に作っておく）"), 62);
     // ES_AUTOHSCROLL | ES_READONLY, WS_EX_CLIENTEDGE
-    create(hwnd, "EDIT", "", 0x80 | 0x800, 0x200, x0, y + 24, full - 72, 22, ID_FOLDER);
-    button(hwnd, tr("選ぶ…"), CLIENT_W - x0 - 66, y + 22, 66, ID_PICK);
-    label(hwnd, tr("サブフォルダ"), x0, y + 54, 74);
-    combo(hwnd, x0 + 76, y + 54, 84, ID_DEPTH, &[tr("なし"), tr("1階層"), tr("すべて")]);
-    check(hwnd, tr("読書中も作る"), 186, y + 54, full - 174, ID_WHILE);
+    create(hwnd, "EDIT", "", 0x80 | 0x800, 0x200, x0, 90, full - 72, 22, ID_FOLDER);
+    button(hwnd, tr("選ぶ…"), x0 + full - 66, 88, 66, ID_PICK);
+    label(hwnd, tr("サブフォルダ"), x0, 120, 84);
+    combo(hwnd, x0 + 86, 120, 84, ID_DEPTH, &[tr("なし"), tr("1階層"), tr("すべて")]);
+    check(hwnd, tr("読書中も作る"), x0 + 186, 120, full - 186, ID_WHILE);
+    tip(ID_WHILE, tr("オフのときは、NeeViewが最小化されているか、5分操作がないときだけ作ります"));
     let bw = (full - 16) / 3;
-    button(hwnd, tr("開始"), x0, y + 86, bw, ID_START);
-    button(hwnd, tr("一時停止"), x0 + bw + 8, y + 86, bw, ID_PAUSE);
-    button(hwnd, tr("停止"), x0 + 2 * (bw + 8), y + 86, bw, ID_STOP);
-    let bar = create(hwnd, "msctls_progress32", "", 0, 0, x0, y + 122, full, 10, ID_BAR);
+    button(hwnd, tr("開始"), x0, 152, bw, ID_START);
+    button(hwnd, tr("一時停止"), x0 + bw + 8, 152, bw, ID_PAUSE);
+    button(hwnd, tr("停止"), x0 + 2 * (bw + 8), 152, bw, ID_STOP);
+    let bar = create(hwnd, "msctls_progress32", "", 0, 0, x0, 188, full, 10, ID_BAR);
     unsafe {
         SendMessageW(bar, 0x0406, 0, 1000); // PBM_SETRANGE32
     }
-    create(hwnd, "STATIC", "", 0, 0, x0, y + 138, full, 36, ID_STATUS);
+    create(hwnd, "STATIC", "", 0, 0, x0, 204, full, 36, ID_STATUS);
+    create(hwnd, "STATIC", "", 0, 0, x0, 246, full, 68, ID_GUIDE);
     building(None);
-    // Rerun results and make-ahead hints alike: shown under both tabs.
-    create(hwnd, "STATIC", "", 0, 0, x0, if embedded { y + 230 } else { CLIENT_H - 54 }, full, 48, ID_GUIDE);
-    let tab = TAB.load(Ordering::Relaxed).min(1);
-    if tabs != 0 {
-        unsafe { SendMessageW(tabs, 0x130C, tab, 0); } // TCM_SETCURSEL
-    }
-    show_tab(tab);
+    show_tab(0);
 }
 
 /// Controls made from now on belong to this tab page (None: always shown).
@@ -487,7 +470,6 @@ fn building(page: Option<usize>) {
 }
 
 fn show_tab(tab: usize) {
-    TAB.store(tab, Ordering::Relaxed);
     let pages = UI.with(|ui| ui.borrow().pages.clone());
     for (h, page) in pages {
         unsafe { ShowWindow(h, if page == tab { 5 } else { 0 }); }
@@ -610,6 +592,12 @@ pub fn refresh(view: &View) {
     if first || old.as_ref().is_some_and(|o| o.guide != view.guide) {
         set_text(ID_GUIDE, &view.guide);
     }
+    if first || old.as_ref().is_some_and(|o| o.page_guide != view.page_guide) {
+        set_text(ID_PAGE_GUIDE, &view.page_guide);
+    }
+    if changed(&|v| v.no_pack) {
+        unsafe { ShowWindow(ctl(ID_SETUP), if view.no_pack { 5 } else { 0 }); }
+    }
     let on = view.ai_ready && view.mode != 0;
     enable(ID_MODE, view.ai_ready);
     enable(ID_GENTLE, on);
@@ -697,6 +685,7 @@ fn command(id: usize, code: u32) {
         ID_WHILE if clicked => push(Change::WhileReading(get_check(ID_WHILE))),
         ID_FAST if clicked => push(Change::Fast(get_check(ID_FAST))),
         ID_DEPTH if selected => push(Change::Depth(combo_selection(ID_DEPTH).unwrap_or(0).min(2))),
+        ID_SETUP if clicked => crate::settings_window::select_tab(crate::settings_window::TAB_SETUP),
         ID_START if clicked => push(Change::Start),
         ID_TUNING_RESET if clicked => push(Change::ResetTuning),
         ID_TUNING_IMPORT if clicked => push(Change::ImportTuning),
@@ -780,31 +769,9 @@ fn pick_folder(owner: Handle, initial: &str) -> Option<PathBuf> {
     }
 }
 
-fn remember_position(hwnd: Handle) {
-    let mut r = Rect::default();
-    if unsafe { GetWindowRect(hwnd, &mut r) } != 0 {
-        if let Ok(mut p) = POSITION.lock() {
-            *p = Some((r.left, r.top));
-        }
-        push(Change::Position(r.left, r.top));
-    }
-}
-
 unsafe extern "system" fn proc_(hwnd: Handle, msg: u32, wp: usize, lp: isize) -> Lresult {
     unsafe {
         match msg {
-            0x004E => {
-                // WM_NOTIFY: TCN_SELCHANGE
-                if let Some(h) = (lp as *const NmHdr).as_ref() {
-                    if h.id == ID_TAB && h.code == (-551i32) as u32 {
-                        let tab = SendMessageW(h.from, 0x130B, 0, 0); // TCM_GETCURSEL
-                        if tab >= 0 {
-                            show_tab(tab as usize);
-                        }
-                    }
-                }
-                0
-            }
             0x0111 => {
                 // WM_COMMAND
                 if UI.with(|ui| ui.try_borrow().is_ok_and(|ui| !ui.updating)) && lp != 0 {
@@ -818,25 +785,25 @@ unsafe extern "system" fn proc_(hwnd: Handle, msg: u32, wp: usize, lp: isize) ->
                 SetBkMode(wp as Handle, 1);
                 GetSysColorBrush(5)
             }
-            0x0010 => {
-                remember_position(hwnd);
-                DestroyWindow(hwnd);
-                0
-            }
-            0x0232 => {
-                remember_position(hwnd);
-                0
-            }
             0x0002 => {
                 HWND.store(0, Ordering::Relaxed);
-                UI.with(|ui| {
+                let fonts = UI.with(|ui| {
                     let mut ui = ui.borrow_mut();
                     ui.controls.clear();
                     ui.pages.clear();
                     ui.building = None;
                     ui.view = None;
+                    [std::mem::take(&mut ui.font), std::mem::take(&mut ui.bold)]
                 });
+                DROPPED.with(|d| d.borrow_mut().extend(fonts));
                 0
+            }
+            0x0082 => {
+                // WM_NCDESTROY: the controls that used the fonts are gone.
+                for font in DROPPED.with(|d| std::mem::take(&mut *d.borrow_mut())) {
+                    DeleteObject(font);
+                }
+                DefWindowProcW(hwnd, msg, wp, lp)
             }
             _ => DefWindowProcW(hwnd, msg, wp, lp),
         }

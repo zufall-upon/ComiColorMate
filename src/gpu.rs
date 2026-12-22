@@ -169,38 +169,54 @@ pub fn adapter_index(luid: u64) -> Option<i32> {
 /// own models leave the GPU first and its GPU work waits until the lease is
 /// dropped. With them resident the card ran over its 16 GB and the driver
 /// reset (TDR, NOTES 2026-12-18 15:23).
-static LENT: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+struct Lent {
+    leases: usize,
+    /// Leases of an idle worker kept warm between batches (ai_loop::park_warm_worker).
+    parked: usize,
+}
+static LENT: std::sync::Mutex<Lent> = std::sync::Mutex::new(Lent { leases: 0, parked: 0 });
 static RETURNED: std::sync::Condvar = std::sync::Condvar::new();
 
-pub struct Lease(());
+/// Whether it is parked belongs to the lease itself: whoever takes or drops the
+/// warm worker, the count goes with it. (A separate flag could stay set after the
+/// worker was gone, and the page then kept moving beside a generating GPU.)
+pub struct Lease {
+    parked: bool,
+}
 
 /// Lends the GPU; only one lease at a time (see `lent`).
 pub fn lend() -> Lease {
-    *LENT.lock().unwrap() = true;
-    Lease(())
+    LENT.lock().unwrap().leases += 1;
+    Lease { parked: false }
+}
+
+impl Lease {
+    /// Parked: its worker waits idle, nothing runs on the GPU.
+    pub fn set_parked(&mut self, on: bool) {
+        if self.parked != on {
+            let mut lent = LENT.lock().unwrap();
+            if on { lent.parked += 1 } else { lent.parked -= 1 }
+            self.parked = on;
+        }
+    }
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        *LENT.lock().unwrap() = false;
+        self.set_parked(false);
+        LENT.lock().unwrap().leases -= 1;
         RETURNED.notify_all();
     }
 }
 
 pub fn lent() -> bool {
-    *LENT.lock().unwrap()
-}
-
-/// A warm AniSora worker waits idle with the lease between batches (ai_loop::park_warm_worker).
-static PARKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-pub fn set_parked(on: bool) {
-    PARKED.store(on, std::sync::atomic::Ordering::Relaxed);
+    LENT.lock().unwrap().leases > 0
 }
 
 /// Lent and generating: a parked, idle worker does not count (the page keeps moving).
 pub fn lent_busy() -> bool {
-    lent() && !PARKED.load(std::sync::atomic::Ordering::Relaxed)
+    let lent = LENT.lock().unwrap();
+    lent.leases > lent.parked
 }
 
 /// Blocks while the GPU is lent (call before the app's own GPU work).
@@ -208,7 +224,7 @@ pub fn wait_returned() {
     loop {
         crate::ai_loop::clear_warm_worker();
         let lent = LENT.lock().unwrap();
-        if !*lent { return; }
+        if lent.leases == 0 { return; }
         // An active batch may park just after we first checked the slot.
         let _ = RETURNED.wait_timeout(lent, std::time::Duration::from_millis(100)).unwrap();
     }

@@ -143,6 +143,7 @@ unsafe extern "system" {
     ) -> Handle;
     fn SetBkMode(dc: Handle, mode: i32) -> i32;
     fn SetTextColor(dc: Handle, color: u32) -> u32;
+    fn DeleteObject(object: Handle) -> Bool;
 }
 #[link(name = "comctl32")]
 unsafe extern "system" {
@@ -289,6 +290,8 @@ struct Ui {
     view: Option<View>,
     tab: usize,
     font: Handle,
+    /// For the headings.
+    bold: Handle,
     scale: f32,
     /// True while the window sets control values itself.
     updating: bool,
@@ -308,6 +311,8 @@ struct Ui {
 
 thread_local! {
     static UI: RefCell<Ui> = RefCell::new(Ui::default());
+    /// The closing window's fonts, deleted after its controls.
+    static DROPPED: RefCell<Vec<Handle>> = const { RefCell::new(Vec::new()) };
 }
 
 /// The open settings window, or 0. Window tracking treats it as part of the
@@ -333,16 +338,25 @@ fn push(change: Change) {
 }
 
 const CLASS: &str = "ComiColorMate.Settings";
+const TAB_BOOK: usize = 0;
+const TAB_MOTION: usize = 1;
+const TAB_COLOR: usize = 2;
+const TAB_AI: usize = 3;
+const TAB_AHEAD: usize = 4;
+pub const TAB_SETUP: usize = 5;
+const TAB_DATA: usize = 6;
 const TABS: [&str; 7] = ["この作品", "動き", "着色", "AI生成", "作り置き", "導入", "データ"];
 /// The tabs showing the AI window's pages (ai_window::embed): (tab, page).
-pub const AI_TABS: [(usize, usize); 2] = [(3, 0), (4, 1)];
+pub const AI_TABS: [(usize, usize); 2] = [(TAB_AI, 0), (TAB_AHEAD, 1)];
+/// The tab shown last, kept while the app runs.
+static LAST_TAB: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(TAB_MOTION);
 /// Whether each "詳細設定" part (0 motion, 1 coloring) is open; kept while the app runs.
 static MORE: [std::sync::atomic::AtomicBool; 2] = [std::sync::atomic::AtomicBool::new(false), std::sync::atomic::AtomicBool::new(false)];
 const CLIENT_W: i32 = 400;
 /// The tabs' content is laid out for this width; the scroll bar sits beside it.
 const WINDOW_W: i32 = CLIENT_W + 16;
 /// The client height of a new window (window units); it can be made taller or shorter.
-const CLIENT_H: i32 = 420;
+const CLIENT_H: i32 = 452;
 /// The least client height (window units): the AI pages fit (they do not scroll).
 const MIN_CLIENT_H: i32 = CLIENT_H;
 /// The area under the tab headers where the content scrolls.
@@ -350,9 +364,11 @@ const VIEW_TOP: i32 = TOP + 32;
 const VIEW_MARGIN: i32 = 14;
 const ID_SCROLL: usize = 12;
 const ID_AI_WINDOW: usize = 207;
-/// Room above the tabs for the summary line.
-const TOP: i32 = 24;
+/// Room above the tabs for the summary and what the settings apply to.
+const TOP: i32 = 48;
 const ID_SUMMARY: usize = 11;
+const ID_TARGET: usize = 13;
+const ID_SAVE_TOP: usize = 14;
 
 // Control ids.
 const ID_TAB: usize = 10;
@@ -386,7 +402,6 @@ const ID_DET: usize = 240; // ..245
 const ID_DET_VALUE: usize = 245; // ..250
 const ID_DET_RESET: usize = 230;
 const ID_DET_LABEL: usize = 250; // ..255
-const ID_DET_HEAD: usize = 235;
 const ID_LANG: usize = 420;
 const ID_MODEL: usize = 300;
 const ID_STRENGTH: usize = 301;
@@ -422,6 +437,7 @@ const ID_LOG_NOTE: usize = 508;
 const ID_PREFETCH: usize = 509;
 const ID_PREFETCH_NOTE: usize = 510;
 const ID_PREFETCH_WARN: usize = 511;
+const ID_NEEVIEW_NOTE: usize = 512;
 const ID_MORE: usize = 520;
 const ID_SANA_HEAD: usize = 522;
 const ID_LABEL: usize = 900;
@@ -434,7 +450,8 @@ const DETECTION: [(&str, i32, i32); 5] = [
     ("頭の範囲（上へ）", 0, 100),
     ("自動の基準", 10, 90),
 ];
-const MODE_NAMES: [&str; 3] = ["head_slide", "shaft_bob", "hip_bob_aggressive"];
+const MODE_IDS: [&str; 3] = ["head_slide", "shaft_bob", "hip_bob_aggressive"];
+const MODE_NAMES: [&str; 3] = ["頭のスライド", "棒に沿う動き", "腰の揺れ（強め）"];
 /// The size combo, in order of panel_motion::SIZES.
 const SIZE_NAMES: [&str; 3] = ["size|控えめ", "size|ふつう", "size|大きめ"];
 /// What each of them moves, shown under its row and as its tooltip.
@@ -491,7 +508,7 @@ pub fn open(view: View) {
             let mut ui = ui.borrow_mut();
             ui.scale = scale;
             ui.view = None;
-            ui.tab = 1;
+            ui.tab = LAST_TAB.load(Ordering::Relaxed);
             ui.bottom = CLIENT_H - VIEW_MARGIN;
         });
         let style = 0x00C00000 | 0x00080000 | 0x00040000; // WS_CAPTION | WS_SYSMENU | WS_THICKFRAME
@@ -519,7 +536,7 @@ pub fn open(view: View) {
         // Made for CLIENT_H: the remembered height may differ.
         resized(h - frame_h);
         refresh(&view);
-        show_tab(1);
+        show_tab(LAST_TAB.load(Ordering::Relaxed));
         ShowWindow(hwnd, 5);
         SetForegroundWindow(hwnd);
     }
@@ -573,7 +590,7 @@ struct ToolInfo {
 }
 
 /// A hover tip on one control. The tip window copies the text.
-fn tooltip(parent: Handle, control: Handle, text: &str) {
+pub(crate) fn tooltip(parent: Handle, control: Handle, text: &str) {
     let tip = UI.with(|ui| ui.borrow().tip);
     let tip = if tip != 0 {
         tip
@@ -621,7 +638,6 @@ pub fn close() {
 
 /// Keeps the window above the color overlay when the overlay is raised.
 pub fn keep_on_top() {
-    crate::ai_window::keep_on_top();
     let h = hwnd();
     if h != 0 && unsafe { IsWindowVisible(h) } != 0 {
         unsafe {
@@ -637,8 +653,11 @@ fn create(parent: Handle, class: &str, text: &str, style: u32, x: i32, y: i32, w
         let px = |v: i32| (v as f32 * s) as i32;
         let y = if tab == usize::MAX && id != ID_TAB { y } else { y + TOP };
         let class_name = class;
+        // "&" is a character here, not an underline mark.
+        let style = if class == "STATIC" { style | 0x80 } else { style }; // SS_NOPREFIX
+        let text = if class == "BUTTON" { text.replace('&', "&&") } else { text.to_owned() };
         let class = wide(class);
-        let text = wide(text);
+        let text = wide(&text);
         let hwnd = unsafe {
             CreateWindowExW(
                 0,
@@ -672,7 +691,15 @@ fn create(parent: Handle, class: &str, text: &str, style: u32, x: i32, y: i32, w
 }
 
 fn label(parent: Handle, text: &str, x: i32, y: i32, w: i32, tab: usize) -> Handle {
-    create(parent, "STATIC", text, 0, x, y + 3, w, 18, ID_LABEL, tab)
+    create(parent, "STATIC", text, 0x100, x, y + 3, w, 18, ID_LABEL, tab) // SS_NOTIFY: for the hover tips
+}
+/// A group's title, with a line under it.
+fn heading(parent: Handle, text: &str, y: i32, tab: usize) {
+    let h = create(parent, "STATIC", text, 0, 20, y, CLIENT_W - 40, 17, ID_LABEL, tab);
+    unsafe {
+        SendMessageW(h, 0x0030, UI.with(|ui| ui.borrow().bold) as usize, 1); // WM_SETFONT
+    }
+    create(parent, "STATIC", "", 0x10, 20, y + 19, CLIENT_W - 40, 2, ID_LABEL, tab); // SS_ETCHEDHORZ
 }
 fn check(parent: Handle, text: &str, x: i32, y: i32, w: i32, id: usize, tab: usize) {
     create(parent, "BUTTON", text, 0x00010000 | 3, x, y, w, 22, id, tab); // BS_AUTOCHECKBOX
@@ -704,10 +731,30 @@ fn build(hwnd: Handle) {
         let face = wide("Yu Gothic UI");
         unsafe { CreateFontW(-(12. * s) as i32, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr()) }
     });
-    UI.with(|ui| ui.borrow_mut().font = font);
-    create(hwnd, "STATIC", "", 0, 12, 8, CLIENT_W - 24, 18, ID_SUMMARY, usize::MAX);
+    let bold = UI.with(|ui| {
+        let s = ui.borrow().scale;
+        let face = wide("Yu Gothic UI");
+        unsafe { CreateFontW(-(12. * s) as i32, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr()) }
+    });
+    UI.with(|ui| {
+        let mut ui = ui.borrow_mut();
+        ui.font = font;
+        ui.bold = bold;
+    });
+    create(hwnd, "STATIC", "", 0, 12, 8, WINDOW_W - 24, 18, ID_SUMMARY, usize::MAX);
+    // On every tab: whose settings are being changed, and saving them.
+    create(hwnd, "STATIC", "", 0x4000, 12, 30, WINDOW_W - 24 - 116, 18, ID_TARGET, usize::MAX); // SS_ENDELLIPSIS
+    create(hwnd, "BUTTON", tr("変更を保存"), 0x00010000, WINDOW_W - 120, 25, 108, 25, ID_SAVE_TOP, usize::MAX);
+    unsafe { ShowWindow(ctl(ID_SAVE_TOP), 0) };
     let tab = create(hwnd, "SysTabControl32", "", 0x04000000, 6, 6, WINDOW_W - 12, CLIENT_H - 12 - TOP, ID_TAB, usize::MAX);
     create(hwnd, "SCROLLBAR", "", 0x1, CLIENT_W - 8, VIEW_TOP, 14, CLIENT_H - VIEW_MARGIN - VIEW_TOP, ID_SCROLL, usize::MAX); // SBS_VERT
+    unsafe {
+        // Narrow tabs: all of them in the window's width, without the strip's scroll arrows
+        // (the last two were out of sight).
+        let px = |v: i32| (v as f32 * UI.with(|ui| ui.borrow().scale)) as isize;
+        SendMessageW(tab, 0x132B, 0, px(3) << 16 | px(5)); // TCM_SETPADDING
+        SendMessageW(tab, 0x1331, 0, px(40)); // TCM_SETMINTABWIDTH
+    }
     for (i, name) in TABS.iter().enumerate() {
         let text = wide(tr(name));
         let item = TcItem { mask: 1, state: 0, state_mask: 0, text: text.as_ptr(), text_max: 0, image: 0, param: 0 };
@@ -717,100 +764,132 @@ fn build(hwnd: Handle) {
     }
     let (x0, lw, cx) = (20, 120, 145);
     let cw = CLIENT_W - cx - 22;
+    let full = CLIENT_W - 2 * x0;
 
     // この作品
-    let t = 0;
-    create(hwnd, "STATIC", "", 0, x0, 44, CLIENT_W - 40, 36, ID_BOOK, t);
-    check(hwnd, tr("この作品では着色しない"), x0, 84, 300, ID_COLOR_ON, t);
-    check(hwnd, tr("この作品ではアニメしない"), x0, 108, 300, ID_MOTION_ON, t);
-    label(hwnd, tr("プリセット"), x0, 142, 70, t);
-    combo(hwnd, x0 + 72, 140, CLIENT_W - 40 - 72, ID_PRESET, t);
-    create(hwnd, "STATIC", "", 0, x0, 170, CLIENT_W - 40, 36, ID_PRESET_STATE, t);
-    button(hwnd, tr("保存"), x0, 208, 100, ID_PRESET_SAVE, t);
-    button(hwnd, tr("元に戻す"), x0 + 108, 208, 100, ID_PRESET_REVERT, t);
-    button(hwnd, tr("削除"), x0 + 216, 208, 100, ID_PRESET_DELETE, t);
-    label(hwnd, tr("名前"), x0, 244, 40, t);
-    create(hwnd, "EDIT", "", 0x00800000 | 0x80, x0 + 42, 242, 132, 24, ID_PRESET_NAME, t); // WS_BORDER | ES_AUTOHSCROLL
-    button(hwnd, tr("新しく保存"), x0 + 182, 241, 86, ID_PRESET_NEW, t);
-    button(hwnd, tr("名前を変更"), x0 + 274, 241, 86, ID_PRESET_RENAME, t);
-    label(hwnd, tr("読んでいるページをGIFに保存（6秒・着色と動きごと）"), x0, 288, CLIENT_W - 40, t);
-    button(hwnd, tr("GIFに保存"), x0, 310, 150, ID_GIF, t);
-    button(hwnd, tr("保存先を開く"), x0 + 160, 310, 150, ID_GIF_OPEN, t);
-    create(hwnd, "STATIC", "", 0, x0, 342, CLIENT_W - 40, 40, ID_GIF_STATE, t);
+    let t = TAB_BOOK;
+    create(hwnd, "STATIC", "", 0, x0, 38, full, 34, ID_BOOK, t);
+    check(hwnd, tr("この作品では着色しない"), x0, 74, 174, ID_COLOR_ON, t);
+    check(hwnd, tr("この作品ではアニメしない"), x0 + 180, 74, 180, ID_MOTION_ON, t);
+    heading(hwnd, tr("プリセット（作品ごとに使い分ける設定）"), 108, t);
+    combo(hwnd, x0, 134, full, ID_PRESET, t);
+    create(hwnd, "STATIC", "", 0, x0, 163, full, 36, ID_PRESET_STATE, t);
+    button(hwnd, tr("変更を保存"), x0, 202, 114, ID_PRESET_SAVE, t);
+    button(hwnd, tr("変更を取り消す"), x0 + 123, 202, 114, ID_PRESET_REVERT, t);
+    button(hwnd, tr("プリセットを削除"), x0 + 246, 202, 114, ID_PRESET_DELETE, t);
+    label(hwnd, tr("名前"), x0, 238, 40, t);
+    create(hwnd, "EDIT", "", 0x00800000 | 0x80, x0 + 42, 237, 126, 24, ID_PRESET_NAME, t); // WS_BORDER | ES_AUTOHSCROLL
+    button(hwnd, tr("新しく保存"), x0 + 176, 236, 90, ID_PRESET_NEW, t);
+    button(hwnd, tr("名前を変更"), x0 + 270, 236, 90, ID_PRESET_RENAME, t);
+    tooltip(hwnd, ctl(ID_PRESET_NEW), tr("いまの設定に名前を付けて新しいプリセットを作り、この作品で使います"));
+    heading(hwnd, tr("読んでいるページをGIFに保存（6秒・着色と動きごと）"), 276, t);
+    button(hwnd, tr("GIFに保存"), x0, 302, 150, ID_GIF, t);
+    button(hwnd, tr("保存先を開く"), x0 + 160, 302, 150, ID_GIF_OPEN, t);
+    create(hwnd, "STATIC", "", 0, x0, 333, full, 36, ID_GIF_STATE, t);
+    heading(hwnd, tr("プリセットを使っている作品"), 374, t);
+    create(hwnd, "LISTBOX", "", 0x00010000 | 0x00200000 | 0x00800000 | 1 | 0x100, x0, 400, full, 92, ID_LIST, t);
+    button(hwnd, tr("選んだ作品を全体の設定に戻す"), x0, 498, 220, ID_DELETE_BOOK, t);
 
     // 動き
-    let t = 1;
+    let t = TAB_MOTION;
     let mut y = 40;
-    label(hwnd, tr("方式"), x0, y, lw, t);
+    let row = |text: &str, tip: &str, id: usize, y: i32| {
+        let l = label(hwnd, text, x0, y, lw, t);
+        tooltip(hwnd, l, tip);
+        tooltip(hwnd, ctl(id), tip);
+    };
     combo(hwnd, cx, y, cw, ID_ENGINE, t);
+    row(tr("方式"), tr("軽量はCPUだけで動きます。高品質はGPUパックを使い、人物や表情をより細かく見つけます"), ID_ENGINE, y);
     y += 28;
-    label(hwnd, tr("頻度"), x0, y, lw, t);
     combo(hwnd, cx, y, cw, ID_FREQ, t);
+    row(tr("頻度"), tr("動きをくり返す間隔。「1回だけ」は各コマがひと通り動いて止まり、「常に」は動き続けます"), ID_FREQ, y);
     y += 28;
-    label(hwnd, tr("大きさ"), x0, y, lw, t);
     combo(hwnd, cx, y, cw, ID_SIZE, t);
+    row(tr("大きさ"), tr("人物が動く幅"), ID_SIZE, y);
     y += 28;
-    label(hwnd, tr("スピード"), x0, y, lw, t);
     slider(hwnd, cx - 4, y, cw - 50, ID_SPEED, t, 0, SPEEDS.len() as i32 - 1);
+    row(tr("スピード"), tr("動きの速さ（1.0倍が標準）"), ID_SPEED, y);
     create(hwnd, "STATIC", "", 2, CLIENT_W - 70, y + 3, 48, 18, ID_SPEED_VALUE, t);
     y += 30;
-    check(hwnd, tr("表情"), x0, y, 62, ID_EXPR, t);
-    check(hwnd, tr("擬音"), x0 + 66, y, 62, ID_SFX, t);
-    button(hwnd, tr("AI生成補完・作り置き…"), x0 + 132, y - 2, 150, ID_AI_WINDOW, t);
-    check(hwnd, "60fps", x0 + 288, y, 72, ID_FPS60, t);
+    label(hwnd, tr("いっしょに動かす"), x0, y, lw, t);
+    check(hwnd, tr("表情"), cx, y, 106, ID_EXPR, t);
+    check(hwnd, tr("擬音"), cx + 112, y, 120, ID_SFX, t);
+    tooltip(hwnd, ctl(ID_EXPR), tr("顔の表情に合わせた動きも足します"));
+    tooltip(hwnd, ctl(ID_SFX), tr("描き文字の擬音も動かします"));
+    y += 26;
+    label(hwnd, tr("なめらかさ"), x0, y, lw, t);
+    check(hwnd, "60fps", cx, y, 106, ID_FPS60, t);
     tooltip(hwnd, ctl(ID_FPS60), tr("オフにすると30fpsで再生します（なめらかすぎて気になるとき）"));
-    y += 30;
-    button(hwnd, "", x0, y, 200, ID_MORE, t);
     y += 34;
+    button(hwnd, "", x0, y, 144, ID_MORE, t);
+    button(hwnd, tr("AI生成補完・作り置き…"), x0 + 152, y, 208, ID_AI_WINDOW, t);
+    y += 36;
     building_more(Some(0));
-    for (i, name) in MODE_NAMES.iter().enumerate() {
+    heading(hwnd, tr("特別な動き"), y, t);
+    y += 26;
+    for i in 0..MODE_WHAT.len() {
         let what = tr(MODE_WHAT[i]);
-        let l = create(hwnd, "STATIC", name, 0x100, x0, y + 3, lw + 10, 18, ID_LABEL, t); // SS_NOTIFY
+        let l = create(hwnd, "STATIC", tr(MODE_NAMES[i]), 0x100, x0, y + 3, lw + 4, 18, ID_LABEL, t); // SS_NOTIFY
         combo(hwnd, cx, y, 110, ID_MODE + i, t);
         combo(hwnd, cx + 118, y, cw - 118, ID_MODE_SIZE + i, t);
-        let d = create(hwnd, "STATIC", what, 0x100, x0 + 10, y + 25, CLIENT_W - 50, 16, ID_LABEL, t);
-        tooltip(hwnd, l, what);
-        tooltip(hwnd, d, what);
+        let d = create(hwnd, "STATIC", what, 0x100, x0 + 10, y + 25, full - 10, 16, ID_LABEL, t);
+        // The name in the README and the log.
+        let tip = format!("{what} ({})", MODE_IDS[i]);
+        tooltip(hwnd, l, &tip);
+        tooltip(hwnd, d, &tip);
         tooltip(hwnd, ctl(ID_MODE + i), tr("自動: 確かに人物と分かるコマだけ。オン: いつも。オフ: 使わない。"));
         tooltip(hwnd, ctl(ID_MODE_SIZE + i), tr("動く幅。小=60%、普=100%、大=150%"));
         y += 44;
     }
-    label(hwnd, tr("自動: 確かに人物と分かるコマだけ動かす"), x0, y - 2, CLIENT_W - 40, t);
-    y += 22;
-    create(hwnd, "STATIC", "", 0, x0, y + 3, CLIENT_W - 40, 36, ID_DET_HEAD, t);
-    y += 22;
+    label(hwnd, tr("自動: 確かに人物と分かるコマだけ動かす"), x0, y - 2, full, t);
+    y += 26;
+    // Both methods run the same analysis, so the values apply to either.
+    heading(hwnd, tr("検出の調整（▲が既定）"), y, t);
+    y += 26;
     for (i, (name, min, max)) in DETECTION.iter().enumerate() {
         let l = create(hwnd, "STATIC", tr(name), 0x100, x0, y + 3, lw, 18, ID_DET_LABEL + i, t);
         slider(hwnd, cx - 4, y, cw - 50, ID_DET + i, t, *min, *max);
-        if i == 1 || i == 4 {
-            let tip = tr(if i == 1 { "体の枠の中にある顔は、この値まで低くても顔とみなす" } else { "「自動」で動かす人物の確からしさ。下げるほど多く動く" });
-            tooltip(hwnd, l, tip);
-            tooltip(hwnd, ctl(ID_DET + i), tip);
-        }
+        let tip = match i {
+            0 => tr("顔とみなす確からしさ。下げるほど多く見つけ、まちがいも増える"),
+            1 => tr("体の枠の中にある顔は、この値まで低くても顔とみなす"),
+            2 => tr("体とみなす確からしさ。下げるほど多く見つけ、まちがいも増える"),
+            3 => tr("顔の枠から上へどこまでを頭として動かすか"),
+            _ => tr("「自動」で動かす人物の確からしさ。下げるほど多く動く"),
+        };
+        tooltip(hwnd, l, tip);
+        tooltip(hwnd, ctl(ID_DET + i), tip);
         create(hwnd, "STATIC", "", 2, CLIENT_W - 70, y + 3, 48, 18, ID_DET_VALUE + i, t);
         y += 28;
     }
     button(hwnd, tr("検出の調整を既定に戻す"), x0, y + 2, 200, ID_DET_RESET, t);
     building_more(None);
 
-    // 着色
-    let t = 2;
+    // 着色 (the model names are long: a wider column)
+    let t = TAB_COLOR;
+    let (cx, lw) = (118, 94);
+    let cw = CLIENT_W - cx - 20;
     let mut y = 40;
-    label(hwnd, tr("モデル"), x0, y, lw, t);
+    let row = |text: &str, tip: &str, id: usize, y: i32| {
+        let l = label(hwnd, text, x0, y, lw, t);
+        tooltip(hwnd, l, tip);
+        tooltip(hwnd, ctl(id), tip);
+    };
     combo(hwnd, cx, y, cw, ID_MODEL, t);
+    unsafe { SendMessageW(ctl(ID_MODEL), 0x0160, (330. * UI.with(|ui| ui.borrow().scale)) as usize, 0) }; // CB_SETDROPPEDWIDTH: the whole names
+    row(tr("モデル"), tr("色の付け方を決めるAI。（未導入）を選ぶと「導入」タブへ移ります"), ID_MODEL, y);
     y += 28;
-    label(hwnd, tr("着色の濃さ"), x0, y, lw, t);
     combo(hwnd, cx, y, cw, ID_STRENGTH, t);
+    row(tr("着色の濃さ"), tr("0%に近いほど白黒のまま、大きいほど濃い色になります"), ID_STRENGTH, y);
     y += 28;
-    label(hwnd, tr("推論デバイス"), x0, y, lw, t);
     combo(hwnd, cx, y, cw, ID_DEVICE, t);
-    y += 32;
-    button(hwnd, "", x0, y, 200, ID_MORE + 1, t);
+    row(tr("使うGPU・CPU"), tr("着色と高品質アニメの計算をどこで行うか。迷ったら「自動」。AI生成は別に専用GPUを使います"), ID_DEVICE, y);
     y += 34;
+    button(hwnd, "", x0, y, 144, ID_MORE + 1, t);
+    y += 36;
     building_more(Some(1));
-    check(hwnd, tr("ブラウザでも着色・アニメーション"), x0, y, 340, ID_WEB, t);
+    check(hwnd, tr("ブラウザでも着色・アニメーション"), x0, y, full, ID_WEB, t);
     y += 24;
-    check(hwnd, tr("直前のウィンドウのアプリを対象にする"), x0, y, 340, ID_GENERIC, t);
+    check(hwnd, tr("直前のウィンドウのアプリを対象にする"), x0, y, full, ID_GENERIC, t);
     y += 32;
     building_more(None);
     // Shown only with Sana chosen as the model (refresh).
@@ -823,57 +902,55 @@ fn build(hwnd: Handle) {
     }
 
     // 導入
-    let t = 5;
-    create(hwnd, "STATIC", "", 0, x0, 46, CLIENT_W - 40, 36, ID_LITE_STATE, t);
-    create(hwnd, "STATIC", "", 0, x0, 96, CLIENT_W - 150, 36, ID_GPU_STATE, t);
-    button(hwnd, "", CLIENT_W - 124, 98, 100, ID_GPU_BTN, t);
-    progress_bar(hwnd, x0, 134, CLIENT_W - 40, ID_GPU_BAR, t);
-    create(hwnd, "STATIC", "", 0, x0, 148, CLIENT_W - 40, 18, ID_GPU_DETAIL, t);
-    create(hwnd, "STATIC", "", 0, x0, 180, CLIENT_W - 150, 36, ID_SANA_STATE, t);
-    button(hwnd, "", CLIENT_W - 124, 182, 100, ID_SANA_BTN, t);
-    progress_bar(hwnd, x0, 218, CLIENT_W - 40, ID_SANA_BAR, t);
-    create(hwnd, "STATIC", "", 0, x0, 232, CLIENT_W - 40, 18, ID_SANA_DETAIL, t);
-    create(hwnd, "STATIC", "", 0, x0, 264, CLIENT_W - 150, 36, ID_AI_STATE, t);
-    button(hwnd, "", CLIENT_W - 124, 266, 100, ID_AI_BTN, t);
-    progress_bar(hwnd, x0, 302, CLIENT_W - 40, ID_AI_BAR, t);
-    create(hwnd, "STATIC", "", 0, x0, 316, CLIENT_W - 40, 18, ID_AI_DETAIL, t);
-    create(hwnd, "STATIC", "", 0, x0, 340, CLIENT_W - 150, 54, ID_FAST_STATE, t);
-    button(hwnd, "", CLIENT_W - 124, 342, 100, ID_FAST_BTN, t);
-    label(hwnd, tr("NeeView にページ送りとメニューを登録します。"), x0, 410, CLIENT_W - 150, t);
-    button(hwnd, tr("NeeViewに登録…"), CLIENT_W - 124, 408, 100, ID_NEEVIEW, t);
-    label(hwnd, tr("ダウンロードはこの画面を閉じても続きます。"), x0, 454, CLIENT_W - 40, t);
-    // Also in the tray menu, under a name every language can read.
-    label(hwnd, "表示言語 / Language / 显示语言", x0, 494, CLIENT_W - 40, t);
-    combo(hwnd, x0, 518, 200, ID_LANG, t);
-    label(hwnd, tr("先読みページ数"), x0, 556, 150, t);
-    combo(hwnd, x0 + 160, 556, 100, ID_PREFETCH, t);
+    let t = TAB_SETUP;
+    let (tw, bx) = (full - 110, CLIENT_W - 128); // the text beside a button, the button
+    heading(hwnd, tr("NeeViewとつなぐ"), 38, t);
+    create(hwnd, "STATIC", tr("NeeView にページ送りとメニューを登録します。"), 0, x0, 64, tw, 52, ID_NEEVIEW_NOTE, t);
+    // In its place while NeeView's page script is an old version.
+    create(hwnd, "STATIC", tr("NeeViewのスクリプトが古い版で、次の2画面しか先読みできません。もう一度登録してください。"), 0, x0, 64, tw, 52, ID_PREFETCH_WARN, t);
+    button(hwnd, tr("NeeViewに登録…"), bx, 64, 108, ID_NEEVIEW, t);
+    label(hwnd, tr("先読みページ数"), x0, 120, 150, t);
+    combo(hwnd, bx, 119, 108, ID_PREFETCH, t);
     create(hwnd, "STATIC", tr("NeeViewで次のページの色と動きを、手が空いているときに先に作ります。多いほどGPUを長く使い、メモリも1ページ約7MB使います。"),
-           0, x0, 586, CLIENT_W - 40, 54, ID_PREFETCH_NOTE, t);
-    create(hwnd, "STATIC", tr("NeeViewのページ送りスクリプトが古い版のため、次の2画面しか先読みできません。上の「NeeViewに登録…」をもう一度押してください。"),
-           0, x0, 640, CLIENT_W - 40, 54, ID_PREFETCH_WARN, t);
+           0, x0, 148, full, 52, ID_PREFETCH_NOTE, t);
+    heading(hwnd, tr("追加パック（なくても使えます）"), 208, t);
+    create(hwnd, "STATIC", "", 0, x0, 234, full, 34, ID_LITE_STATE, t);
+    for (i, (state, btn)) in [(ID_GPU_STATE, ID_GPU_BTN), (ID_SANA_STATE, ID_SANA_BTN), (ID_AI_STATE, ID_AI_BTN), (ID_FAST_STATE, ID_FAST_BTN)].into_iter().enumerate() {
+        let y = 272 + 58 * i as i32;
+        create(hwnd, "STATIC", "", 0, x0, y, tw, 52, state, t);
+        button(hwnd, "", bx, y, 108, btn, t);
+    }
+    // One download at a time: the three share the place under the list.
+    for (bar, detail) in [(ID_GPU_BAR, ID_GPU_DETAIL), (ID_SANA_BAR, ID_SANA_DETAIL), (ID_AI_BAR, ID_AI_DETAIL)] {
+        progress_bar(hwnd, x0, 526, full, bar, t);
+        create(hwnd, "STATIC", "", 0, x0, 540, full, 18, detail, t);
+    }
+    label(hwnd, tr("ダウンロードはこの画面を閉じても続きます。"), x0, 504, full, t);
+    // Also in the tray menu, under a name every language can read.
+    heading(hwnd, "表示言語 / Language / 显示语言", 566, t);
+    combo(hwnd, x0, 592, 200, ID_LANG, t);
 
     // データ
-    let t = 6;
-    create(hwnd, "STATIC", "", 0, x0, 46, CLIENT_W - 40, 40, ID_CACHE_STATE, t);
-    button(hwnd, tr("この作品の保存データを消す"), x0, 96, 220, ID_CLEAR_BOOK, t);
-    button(hwnd, tr("すべての保存データを消す"), x0, 130, 220, ID_CLEAR_ALL, t);
+    let t = TAB_DATA;
+    heading(hwnd, tr("保存した着色と動き"), 38, t);
+    create(hwnd, "STATIC", "", 0, x0, 66, full, 18, ID_CACHE_STATE, t);
+    create(hwnd, "STATIC", tr(NOTE), 0, x0, 88, full, 36, ID_CACHE_NOTE, t);
+    button(hwnd, tr("この作品の保存データを消す"), x0, 128, 220, ID_CLEAR_BOOK, t);
+    button(hwnd, tr("すべての保存データを消す"), x0, 160, 220, ID_CLEAR_ALL, t);
     // Asked here, not in a dialog box that the topmost window could cover.
-    button(hwnd, tr("本当にすべて消す"), x0, 130, 140, ID_CLEAR_ALL_YES, t);
-    button(hwnd, tr("やめる"), x0 + 150, 130, 70, ID_CLEAR_ALL_NO, t);
-    create(hwnd, "STATIC", tr(NOTE), 0, x0, 171, CLIENT_W - 40, 36, ID_CACHE_NOTE, t);
-    create(hwnd, "STATIC", "", 0, x0, 212, CLIENT_W - 40, 54, ID_CACHE_RESULT, t);
-    button(hwnd, tr("ログを開く"), x0, 280, 120, ID_OPEN_LOG, t);
+    button(hwnd, tr("本当にすべて消す"), x0, 160, 140, ID_CLEAR_ALL_YES, t);
+    button(hwnd, tr("やめる"), x0 + 150, 160, 70, ID_CLEAR_ALL_NO, t);
+    create(hwnd, "STATIC", "", 0, x0, 194, full, 54, ID_CACHE_RESULT, t);
+    heading(hwnd, tr("困ったとき"), 256, t);
+    button(hwnd, tr("ログを開く"), x0, 282, 120, ID_OPEN_LOG, t);
     create(hwnd, "STATIC", tr("保存から表示したか、新しく作ったか（とその理由）が「着色:」「動き:」の行に出ます。"),
-           0, x0, 314, CLIENT_W - 40, 54, ID_LOG_NOTE, t);
-    label(hwnd, tr("プリセットを使っている作品"), x0, 376, 300, t);
-    create(hwnd, "LISTBOX", "", 0x00010000 | 0x00200000 | 0x00800000 | 1 | 0x100, x0, 398, CLIENT_W - 40, 126, ID_LIST, t);
-    button(hwnd, tr("選んだ作品を全体の設定に戻す"), x0, 528, 220, ID_DELETE_BOOK, t);
+           0, x0, 314, full, 54, ID_LOG_NOTE, t);
     arm_clear_all(false);
     set_more_labels();
 
     // The AI window's pages, under the tab headers (shown on AI_TABS).
     let scale = UI.with(|ui| ui.borrow().scale);
-    crate::ai_window::embed(hwnd, 8, VIEW_TOP, 352, CLIENT_H - VIEW_MARGIN - VIEW_TOP, scale);
+    crate::ai_window::embed(hwnd, 8, VIEW_TOP, crate::ai_window::CLIENT_W, CLIENT_H - VIEW_MARGIN - VIEW_TOP, scale);
     unsafe {
         // The tab draws below its sibling controls.
         SetWindowPos(tab, 1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);
@@ -887,6 +964,7 @@ fn ctl(id: usize) -> Handle {
 fn show_tab(tab: usize) {
     UI.with(|ui| {
         let mut ui = ui.borrow_mut();
+        LAST_TAB.store(tab, Ordering::Relaxed);
         ui.tab = tab;
         ui.offset = 0;
         layout(&mut ui);
@@ -1139,8 +1217,16 @@ pub fn refresh(view: &View) {
     set_text(ID_PRESET_STATE, tr(match (view.preset.is_some(), view.preset_changed) {
         (false, _) => "動き・AI生成・着色タブの設定が、プリセットのない作品すべてに使われます。",
         (true, false) => "動き・AI生成・着色タブの設定を、このプリセットの作品で使います。",
-        (true, true) => "（変更あり）「保存」で、このプリセットを使う作品すべてに反映します。",
+        (true, true) => "変更はまだ保存されていません。「変更を保存」で、このプリセットを使う作品すべてに反映します。",
     }));
+    set_text(ID_TARGET, &match preset_name {
+        None => tr("設定の対象: すべての作品（全体の設定）").to_owned(),
+        Some(name) if view.preset_changed => trf("設定の対象: プリセット「{}」（未保存）", &[&name]),
+        Some(name) => trf("設定の対象: プリセット「{}」", &[&name]),
+    });
+    if changed(&|v| v.preset_changed) {
+        unsafe { ShowWindow(ctl(ID_SAVE_TOP), if view.preset_changed { 5 } else { 0 }) };
+    }
     enable(ID_PRESET, has_book);
     enable(ID_PRESET_SAVE, view.preset_changed);
     enable(ID_PRESET_REVERT, view.preset_changed);
@@ -1204,8 +1290,6 @@ pub fn refresh(view: &View) {
     set_check(ID_EXPR, p.expressions);
     set_check(ID_SFX, p.sfx);
     set_check(ID_FPS60, p.fps60);
-    // Both methods run the same analysis, so the values apply to either.
-    set_text(ID_DET_HEAD, tr("検出の調整（▲が既定）"));
     for i in 0..DETECTION.len() {
         let v = detection(p, i);
         set_slider(ID_DET + i, i32::from(v));
@@ -1261,7 +1345,7 @@ pub fn refresh(view: &View) {
     }
     show(ID_SANA_HEAD, view.sana_selected);
 
-    // セットアップ
+    // 導入
     use crate::installer::Pack;
     set_text(ID_LITE_STATE, tr(if view.lite_ready {
         "軽量アニメ（同梱）: 使えます"
@@ -1270,13 +1354,19 @@ pub fn refresh(view: &View) {
     }));
     let state = |ready: bool, pack: Pack, name: &'static str, size: &str| -> (String, &'static str) {
         let name = tr(name);
-        if view.installing == Some(pack) {
+        let what = match pack {
+            Pack::Motion => tr("人物や表情をGPUで細かく見つけます"),
+            Pack::Sana => tr("雰囲気や配色を選べる着色モデルです"),
+            Pack::AiLoop => tr("コマの動きをAIの絵で作ります"),
+        };
+        let (text, button) = if view.installing == Some(pack) {
             (trf("{}（{}）: 導入中…", &[&name, &size]), tr("導入中…"))
         } else if ready {
             (trf("{}（{}）: 導入済み", &[&name, &size]), tr("削除"))
         } else {
             (trf("{}（{}）: 未導入", &[&name, &size]), tr("ダウンロード"))
-        }
+        };
+        (format!("{text}\n{what}"), button)
     };
     let (text, btn) = state(view.gpu_ready, Pack::Motion, "高品質アニメ GPUパック", "1.12 GB");
     set_text(ID_GPU_STATE, &text);
@@ -1340,12 +1430,17 @@ pub fn refresh(view: &View) {
         fill_combo(ID_PREFETCH, &pages, view.prefetch_pages);
     }
     show(ID_PREFETCH_WARN, view.script_outdated);
+    show(ID_NEEVIEW_NOTE, !view.script_outdated);
 
     UI.with(|ui| {
         let mut ui = ui.borrow_mut();
         ui.view = Some(view.clone());
         ui.updating = false;
     });
+    if changed(&|v| v.preset_changed) {
+        // Its color follows the view stored just now.
+        unsafe { RedrawWindow(ctl(ID_TARGET), std::ptr::null(), 0, 0x1 | 0x4) }; // INVALIDATE | ERASE
+    }
     let tab = UI.with(|ui| ui.borrow().tab);
     if first {
         show_tab(tab);
@@ -1410,7 +1505,7 @@ fn command(id: usize, code: u32) {
             crate::fast_pack::Status::Off | crate::fast_pack::Status::Failed(_) => push(Change::FastPack(true)),
             _ => {}
         },
-        ID_PRESET_SAVE if clicked => push(Change::SavePreset),
+        ID_PRESET_SAVE | ID_SAVE_TOP if clicked => push(Change::SavePreset),
         ID_PRESET_REVERT if clicked => push(Change::RevertPreset),
         ID_PRESET_DELETE if clicked => {
             if let Some((_, name)) = view.preset.and_then(|id| view.presets.iter().find(|(i, _)| *i == id)) {
@@ -1457,7 +1552,7 @@ fn command(id: usize, code: u32) {
                 unsafe {
                     SendMessageW(ctl(ID_ENGINE), 0x014E, engine_index(&view.profile), 0);
                 }
-                show_tab(3);
+                show_tab(TAB_SETUP);
                 return;
             }
             edit(|p| {
@@ -1469,7 +1564,7 @@ fn command(id: usize, code: u32) {
         ID_SIZE if selected => edit(|p| p.size = combo_selection(ID_SIZE).unwrap_or(1).min(2) as u8),
         ID_EXPR if clicked => edit(|p| p.expressions = get_check(ID_EXPR)),
         ID_SFX if clicked => edit(|p| p.sfx = get_check(ID_SFX)),
-        ID_AI_WINDOW if clicked => show_tab(AI_TABS[0].0),
+        ID_AI_WINDOW if clicked => show_tab(TAB_AI),
         ID_FPS60 if clicked => edit(|p| p.fps60 = get_check(ID_FPS60)),
         id if (ID_MORE..ID_MORE + 2).contains(&id) && clicked => toggle_more(id - ID_MORE),
         id if (ID_MODE..ID_MODE + 3).contains(&id) && selected => {
@@ -1489,7 +1584,7 @@ fn command(id: usize, code: u32) {
                     unsafe {
                         SendMessageW(ctl(ID_MODEL), 0x014E, view.model, 0);
                     }
-                    show_tab(3);
+                    show_tab(TAB_SETUP);
                 }
             }
         }
@@ -1635,8 +1730,11 @@ unsafe extern "system" fn proc_(hwnd: Handle, msg: u32, wp: usize, lp: isize) ->
             0x0138 | 0x0135 => {
                 // WM_CTLCOLORSTATIC / BTN: the window's own background.
                 SetBkMode(wp as Handle, 1);
-                let warn = UI.with(|ui| ui.try_borrow().ok().and_then(|ui| ui.controls.iter().find(|c| c.id == ID_PREFETCH_WARN).map(|c| c.hwnd)));
-                if lp != 0 && Some(lp) == warn {
+                let warn = UI.with(|ui| ui.try_borrow().is_ok_and(|ui| {
+                    let unsaved = ui.view.as_ref().is_some_and(|v| v.preset_changed);
+                    ui.controls.iter().any(|c| c.hwnd == lp && (c.id == ID_PREFETCH_WARN || c.id == ID_TARGET && unsaved))
+                }));
+                if lp != 0 && warn {
                     SetTextColor(wp as Handle, 0x0000_00C8); // red (COLORREF is 0x00BBGGRR)
                 }
                 GetSysColorBrush(5)
@@ -1667,14 +1765,23 @@ unsafe extern "system" fn proc_(hwnd: Handle, msg: u32, wp: usize, lp: isize) ->
             }
             0x0002 => {
                 HWND.store(0, Ordering::Relaxed);
-                UI.with(|ui| {
+                let fonts = UI.with(|ui| {
                     let mut ui = ui.borrow_mut();
                     ui.controls.clear();
                     ui.view = None;
                     ui.hidden.clear();
                     ui.tip = 0;
+                    [std::mem::take(&mut ui.font), std::mem::take(&mut ui.bold)]
                 });
+                DROPPED.with(|d| d.borrow_mut().extend(fonts));
                 0
+            }
+            0x0082 => {
+                // WM_NCDESTROY: the controls that used the fonts are gone.
+                for font in DROPPED.with(|d| std::mem::take(&mut *d.borrow_mut())) {
+                    DeleteObject(font);
+                }
+                DefWindowProcW(hwnd, msg, wp, lp)
             }
             _ => DefWindowProcW(hwnd, msg, wp, lp),
         }
@@ -1689,12 +1796,142 @@ mod tests {
     fn control_ids_do_not_share_a_number() {
         // (first id, how many in a row). Two controls on one id lose their settings:
         // hip_bob_aggressive and the language list were left empty in v0.5.0.
-        let ids = [(ID_SCROLL, 1), (ID_AI_WINDOW, 1), (ID_SUMMARY, 1), (ID_TAB, 1), (ID_BOOK, 1), (ID_PRESET, 1), (ID_COLOR_ON, 1), (ID_MOTION_ON, 1), (ID_PRESET_STATE, 1), (ID_PRESET_SAVE, 6), (ID_LIST, 1), (ID_DELETE_BOOK, 1), (ID_GIF, 1), (ID_GIF_OPEN, 1), (ID_GIF_STATE, 1), (ID_ENGINE, 1), (ID_FREQ, 1), (ID_SIZE, 1), (ID_SPEED, 1), (ID_SPEED_VALUE, 1), (ID_EXPR, 1), (ID_SFX, 1), (ID_FPS60, 1), (ID_MODE, 3), (ID_MODE_SIZE, 3), (ID_DET, 5), (ID_DET_VALUE, 5), (ID_DET_RESET, 1), (ID_DET_LABEL, 5), (ID_DET_HEAD, 1), (ID_LANG, 1), (ID_MODEL, 1), (ID_STRENGTH, 1), (ID_DEVICE, 1), (ID_WEB, 1), (ID_GENERIC, 1), (ID_SANA, 5), (ID_LITE_STATE, 1), (ID_GPU_STATE, 1), (ID_GPU_BTN, 1), (ID_SANA_STATE, 1), (ID_SANA_BTN, 1), (ID_NEEVIEW, 1), (ID_GPU_BAR, 1), (ID_GPU_DETAIL, 1), (ID_SANA_BAR, 1), (ID_SANA_DETAIL, 1), (ID_AI_STATE, 1), (ID_AI_BTN, 1), (ID_AI_BAR, 1), (ID_AI_DETAIL, 1), (ID_FAST_STATE, 2), (ID_CACHE_STATE, 1), (ID_CLEAR_BOOK, 1), (ID_CLEAR_ALL, 1), (ID_CLEAR_ALL_YES, 1), (ID_CLEAR_ALL_NO, 1), (ID_CACHE_NOTE, 1), (ID_CACHE_RESULT, 1), (ID_OPEN_LOG, 1), (ID_LOG_NOTE, 1), (ID_PREFETCH, 1), (ID_PREFETCH_NOTE, 1), (ID_PREFETCH_WARN, 1), (ID_MORE, 2), (ID_SANA_HEAD, 1)];
+        let ids = [(ID_SCROLL, 1), (ID_TARGET, 2), (ID_AI_WINDOW, 1), (ID_SUMMARY, 1), (ID_TAB, 1), (ID_BOOK, 1), (ID_PRESET, 1), (ID_COLOR_ON, 1), (ID_MOTION_ON, 1), (ID_PRESET_STATE, 1), (ID_PRESET_SAVE, 6), (ID_LIST, 1), (ID_DELETE_BOOK, 1), (ID_GIF, 1), (ID_GIF_OPEN, 1), (ID_GIF_STATE, 1), (ID_ENGINE, 1), (ID_FREQ, 1), (ID_SIZE, 1), (ID_SPEED, 1), (ID_SPEED_VALUE, 1), (ID_EXPR, 1), (ID_SFX, 1), (ID_FPS60, 1), (ID_MODE, 3), (ID_MODE_SIZE, 3), (ID_DET, 5), (ID_DET_VALUE, 5), (ID_DET_RESET, 1), (ID_DET_LABEL, 5), (ID_LANG, 1), (ID_MODEL, 1), (ID_STRENGTH, 1), (ID_DEVICE, 1), (ID_WEB, 1), (ID_GENERIC, 1), (ID_SANA, 5), (ID_LITE_STATE, 1), (ID_GPU_STATE, 1), (ID_GPU_BTN, 1), (ID_SANA_STATE, 1), (ID_SANA_BTN, 1), (ID_NEEVIEW, 1), (ID_GPU_BAR, 1), (ID_GPU_DETAIL, 1), (ID_SANA_BAR, 1), (ID_SANA_DETAIL, 1), (ID_AI_STATE, 1), (ID_AI_BTN, 1), (ID_AI_BAR, 1), (ID_AI_DETAIL, 1), (ID_FAST_STATE, 2), (ID_CACHE_STATE, 1), (ID_CLEAR_BOOK, 1), (ID_CLEAR_ALL, 1), (ID_CLEAR_ALL_YES, 1), (ID_CLEAR_ALL_NO, 1), (ID_CACHE_NOTE, 1), (ID_CACHE_RESULT, 1), (ID_OPEN_LOG, 1), (ID_LOG_NOTE, 1), (ID_PREFETCH, 1), (ID_PREFETCH_NOTE, 1), (ID_PREFETCH_WARN, 1), (ID_NEEVIEW_NOTE, 1), (ID_MORE, 2), (ID_SANA_HEAD, 1)];
         let mut used = std::collections::HashSet::new();
         for (first, count) in ids {
             for id in first..first + count {
                 assert!(used.insert(id), "control id {id} used twice");
             }
         }
+    }
+
+    fn sample() -> View {
+        View {
+            book: Some("花屋さんの一日 第1巻.zip".into()),
+            presets: vec![(1, "アクション向け".into()), (2, "日常もの".into())],
+            preset: Some(2),
+            preset_changed: true,
+            skip_color: false,
+            skip_motion: false,
+            summary: trf("いま: 着色{}・アニメ{}", &[&tr("オン"), &tr("オン（軽量）")]),
+            engine_lite: true,
+            books: vec![("book_preset_v1/book/a".into(), "花屋さんの一日 第1巻.zip → 日常もの".into())],
+            profile: MotionProfile::default(),
+            lite_ready: true,
+            gpu_ready: false,
+            ai_model: Some(crate::ai_loop::Model::AniSora),
+            models: crate::engine::Model::ALL.iter().map(|m| (m.name().to_owned(), *m != crate::engine::Model::Sana)).collect(),
+            model: 0,
+            strengths: vec![30, 45, 60],
+            strength: 1,
+            devices: vec![crate::gpu::AUTO_NAME.into(), "CPU".into()],
+            device: 0,
+            web: true,
+            generic: false,
+            sana_fields: crate::engine::sana::FIELDS.iter().map(|(n, o)| (n.to_string(), o.iter().map(|o| o.to_string()).collect())).collect(),
+            sana: [0; 5],
+            sana_ready: false,
+            sana_selected: false,
+            installing: None,
+            install_progress: None,
+            fast: crate::fast_pack::Status::Off,
+            cache_bytes: 734 << 20,
+            prefetch_pages: 1,
+            script_outdated: false,
+            can_clear_book: true,
+            cache_busy: false,
+            cache_message: String::new(),
+            gif_busy: false,
+            gif_message: String::new(),
+            position: Some((40, 40)),
+            height: None,
+            language: 0,
+        }
+    }
+
+    /// CCM_SHOT_DIR=<folder> cargo test draws_every_tab -- --ignored: a PNG of each tab in
+    /// each language, to look at after a change (cut or overlapping text). CCM_SHOT_H: the
+    /// window's height.
+    #[test]
+    #[ignore]
+    fn draws_every_tab() {
+        #[repr(C)]
+        #[derive(Default)]
+        struct Msg { hwnd: Handle, msg: u32, wp: usize, lp: isize, time: u32, x: i32, y: i32, private: u32 }
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn PeekMessageW(msg: *mut Msg, hwnd: Handle, min: u32, max: u32, remove: u32) -> Bool;
+            fn DispatchMessageW(msg: *const Msg) -> Lresult;
+            fn GetDC(hwnd: Handle) -> Handle;
+            fn ReleaseDC(hwnd: Handle, dc: Handle) -> i32;
+        }
+        #[link(name = "gdi32")]
+        unsafe extern "system" {
+            fn GetPixel(dc: Handle, x: i32, y: i32) -> u32;
+            fn CreateCompatibleDC(dc: Handle) -> Handle;
+            fn CreateCompatibleBitmap(dc: Handle, w: i32, h: i32) -> Handle;
+            fn SelectObject(dc: Handle, o: Handle) -> Handle;
+            fn BitBlt(dc: Handle, x: i32, y: i32, w: i32, h: i32, from: Handle, sx: i32, sy: i32, op: u32) -> Bool;
+            fn DeleteDC(dc: Handle) -> Bool;
+            fn DeleteObject(o: Handle) -> Bool;
+        }
+        let Some(dir) = std::env::var_os("CCM_SHOT_DIR").map(std::path::PathBuf::from) else { return };
+        let height = std::env::var("CCM_SHOT_H").ok().and_then(|h| h.parse().ok());
+        let pump = |ms: u64| {
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+            while std::time::Instant::now() < until {
+                let mut m = Msg::default();
+                while unsafe { PeekMessageW(&mut m, 0, 0, 0, 1) } != 0 {
+                    unsafe { DispatchMessageW(&m); }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let shot = |name: String| unsafe {
+            let mut r = Rect::default();
+            GetWindowRect(hwnd(), &mut r);
+            let (w, h) = (r.right - r.left, r.bottom - r.top);
+            let screen = GetDC(0);
+            let dc = CreateCompatibleDC(screen);
+            let bitmap = CreateCompatibleBitmap(screen, w, h);
+            let old = SelectObject(dc, bitmap);
+            BitBlt(dc, 0, 0, w, h, screen, r.left, r.top, 0x00CC_0020);
+            let img = image::RgbImage::from_fn(w as u32, h as u32, |x, y| {
+                let c = GetPixel(dc, x as i32, y as i32);
+                image::Rgb([c as u8, (c >> 8) as u8, (c >> 16) as u8])
+            });
+            SelectObject(dc, old);
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+            ReleaseDC(0, screen);
+            img.save(dir.join(name)).unwrap();
+        };
+        for (lang, code) in [(crate::i18n::Lang::Ja, "ja"), (crate::i18n::Lang::En, "en"), (crate::i18n::Lang::Zh, "zh")] {
+            crate::i18n::set(lang);
+            open(View { height, ..sample() });
+            crate::ai_window::refresh(&crate::ai_window::View {
+                ai_ready: true, mode: 2, rerun_generation: Some(1), binding_generation: Some(1),
+                tuning: crate::ai_window::Tuning::default(), binding_label: tr("割り当てなし").into(),
+                prompt_label: tr("標準プロンプトを使用").into(), folder: "D:\\comics".into(),
+                page_guide: tr("オンです。開いたページの動きをAIが裏で作り、できたら差し替えます。結果は保存され、次からすぐ出ます。").into(),
+                guide: tr("読書中は待ちます。NeeViewを最小化するか、5分操作しないと作り始めます。読書中も作るときは「読書中も作る」をオンにしてください。").into(),
+                no_pack: true, ..Default::default()
+            });
+            pump(300);
+            for tab in 0..TABS.len() {
+                show_tab(tab);
+                pump(250);
+                shot(format!("{code}-{tab}.png"));
+                if let Some(part) = [TAB_MOTION, TAB_COLOR].iter().position(|t| *t == tab) {
+                    toggle_more(part);
+                    pump(250);
+                    shot(format!("{code}-{tab}-details.png"));
+                    toggle_more(part);
+                }
+            }
+            close();
+            pump(100);
+        }
+        crate::i18n::set(crate::i18n::Lang::Ja);
     }
 }

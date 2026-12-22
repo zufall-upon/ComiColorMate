@@ -325,12 +325,28 @@ impl Api {
 }
 
 
+/// `ccm_ffn_clear_cache` of the loaded bridge.
+static CLEAR_FFN_CACHE: std::sync::OnceLock<unsafe extern "C" fn()> = std::sync::OnceLock::new();
+
+/// Frees the FFN weights (about 3.2 GB of VRAM) the bridge keeps for a while after a
+/// `Hybrid` that opened with `cache_weights` is dropped.
+pub fn clear_ffn_cache() {
+    if let Some(clear) = CLEAR_FFN_CACHE.get() {
+        unsafe { clear() }
+    }
+}
+
 pub struct Hybrid {
     handle: Handle,
     call: unsafe extern "C" fn(Handle, i32, Handle, Handle, Handle, Handle, Handle, Handle, Handle) -> i32,
     close: unsafe extern "C" fn(Handle),
 }
 impl Hybrid {
+    /// Closes it to make room: its weights leave the GPU too (a plain drop keeps them cached).
+    pub fn free(self) {
+        drop(self);
+        clear_ffn_cache();
+    }
     pub fn open(pack: &Path, l: usize, cache_weights: bool) -> Result<Self, String> {
         use std::os::windows::ffi::OsStrExt;
         let dir = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -340,9 +356,12 @@ impl Hybrid {
         unsafe {
             let cached = GetProcAddress(dll, c"ccm_ffn_open_cached".as_ptr());
             let clear = GetProcAddress(dll, c"ccm_ffn_clear_cache".as_ptr());
-            if !cache_weights && !clear.is_null() {
+            if !clear.is_null() {
                 let clear: unsafe extern "C" fn() = mem::transmute(clear);
-                clear();
+                let _ = CLEAR_FFN_CACHE.set(clear);
+            }
+            if !cache_weights {
+                clear_ffn_cache();
             }
             let op = if cache_weights && !cached.is_null() { cached }
                 else { GetProcAddress(dll, c"ccm_ffn_open".as_ptr()) };

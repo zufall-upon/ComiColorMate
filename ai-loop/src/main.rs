@@ -492,6 +492,7 @@ fn serve(a: &Args) -> i32 {
             }
         } else if f.len() == 3 || (f.len() == 4 && a.engine.is_some()) {
             warm = None;
+            ort::clear_ffn_cache();
             let mut job = a.clone();
             job.files = vec![f[0].into(), f[1].into()];
             job.out = Some(f[2].into());
@@ -510,6 +511,7 @@ fn serve(a: &Args) -> i32 {
                 // Start clean after a failure (GPU memory released).
                 ctx = None;
                 warm = None;
+                ort::clear_ffn_cache();
                 println!("JOB error {}", e.replace('\n', " "));
             }
         }

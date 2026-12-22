@@ -1164,7 +1164,6 @@ fn finish_with(ai: &[Vec<u8>], w: usize, h: usize, d: &Draft, detail: bool, dire
         .collect()
 }
 
-/// (width, height, frame ms, RGB frames) from the tool's raw output.
 /// The tool's raw output (CCMAL001) of these frames, as `decode` reads it.
 pub fn encode_raw(w: usize, h: usize, frame_ms: u32, frames: &[Vec<u8>]) -> Vec<u8> {
     let mut b = MAGIC.to_vec();
@@ -1189,6 +1188,7 @@ pub(crate) fn raw_layout(bytes: &[u8]) -> Option<(usize, usize, u32, usize, &[u8
     Some((w, h, ms, size, body))
 }
 
+/// (width, height, frame ms, RGB frames) from the tool's raw output.
 pub fn decode(bytes: &[u8]) -> Option<(usize, usize, u32, Vec<Vec<u8>>)> {
     let (w, h, ms, size, body) = raw_layout(bytes)?;
     Some((w, h, ms, body.chunks_exact(size).map(<[u8]>::to_vec).collect()))
@@ -1218,8 +1218,9 @@ fn wait_turn(root: &Path, gpu_free: &AtomicBool, stop: &AtomicBool, want: &Atomi
             }
             // The app's work came first (or another copy runs the tool): give it back.
             drop(lease);
+            std::thread::sleep(Duration::from_millis(150));
         }
-        std::thread::sleep(Duration::from_millis(200));
+        std::thread::sleep(Duration::from_millis(50));
     };
     want.store(false, Ordering::Relaxed);
     r
@@ -2006,6 +2007,8 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
                 match res {
                     Ok(raw) => {
                         say(format!("AIループ: パーツ{n} 作成 {:.1}秒（{count}個まとめて） rect={:?}", started.elapsed().as_secs_f32(), d.rect));
+                        // On screen first: saving encodes an AVI and writes it.
+                        gone = !show(*n, d, &raw, false);
                         save(key, &raw, d, spots[*n].as_ref());
                         if fresh {
                             let path = dir.join(format!("save-part-{n}.rgb"));
@@ -2013,7 +2016,6 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
                                 staged_preview.push((key.clone(), path, look(d)));
                             }
                         }
-                        gone = !show(*n, d, &raw, false);
                         !gone
                     }
                     Err(e) => {
@@ -2188,9 +2190,7 @@ fn worker_progress(line: &str) -> Option<f32> {
     (total > 0 && done <= total).then(|| (1. + done as f32) / (2. + total as f32))
 }
 
-/// The tool running resident (--serve) for a page's parts: one job line per
-/// part, "JOB ok" / "JOB error ..." back. Dropping it closes its input (it
-/// ends by itself), or kills it after 3 s.
+/// A running tool with the turn (the lock file) and the GPU, dropped in that order.
 type WorkerTurn = (Server, std::fs::File, crate::gpu::Lease);
 #[derive(PartialEq)]
 struct WarmKey {
@@ -2208,10 +2208,12 @@ struct WarmWorker {
 static WARM_WORKER: std::sync::Mutex<Option<WarmWorker>> = std::sync::Mutex::new(None);
 
 fn take_warm_worker(key: Option<&WarmKey>) -> Option<WorkerTurn> {
-    let warm = WARM_WORKER.lock().ok()?.take()?;
-    crate::gpu::set_parked(false);
-    (std::time::Instant::now() < warm.deadline && key == Some(&warm.key))
-        .then_some(warm.turn)
+    let mut warm = WARM_WORKER.lock().ok()?.take()?;
+    if std::time::Instant::now() >= warm.deadline || key != Some(&warm.key) {
+        return None;
+    }
+    warm.turn.2.set_parked(false);
+    Some(warm.turn)
 }
 
 // Called before other ComiColorMate GPU work waits for the existing lease.
@@ -2219,29 +2221,28 @@ fn take_warm_worker(key: Option<&WarmKey>) -> Option<WorkerTurn> {
 pub(crate) fn clear_warm_worker() {
     let warm = WARM_WORKER.lock().ok().and_then(|mut slot| slot.take());
     drop(warm);
-    crate::gpu::set_parked(false);
 }
 
-fn park_warm_worker(key: WarmKey, turn: WorkerTurn, ttl: Duration) {
+fn park_warm_worker(key: WarmKey, mut turn: WorkerTurn, ttl: Duration) {
+    turn.2.set_parked(true);
     let deadline = std::time::Instant::now() + ttl;
     let old = WARM_WORKER.lock().unwrap().replace(WarmWorker { key, turn, deadline });
     drop(old);
-    crate::gpu::set_parked(true);
     // Don't keep GPU allocations indefinitely while waiting for a page turn.
     if std::thread::Builder::new().spawn(move || {
         std::thread::sleep(ttl);
         let expired = WARM_WORKER.lock().ok().and_then(|mut slot| {
             if slot.as_ref().is_some_and(|entry| entry.deadline <= deadline) { slot.take() } else { None }
         });
-        if expired.is_some() {
-            drop(expired);
-            crate::gpu::set_parked(false);
-        }
+        drop(expired);
     }).is_err() {
         clear_warm_worker();
     }
 }
 
+/// The tool running resident (--serve) for a page's parts: one job line per
+/// part, "JOB ok" / "JOB error ..." back. Dropping it closes its input (it
+/// ends by itself), or kills it after 3 s.
 struct Server {
     weights_cached: bool,
     child: std::process::Child,
@@ -2306,6 +2307,24 @@ impl Drop for Server {
     }
 }
 
+/// One part's draft (GIF) and clean picture (PNG) for the tool.
+fn write_draft(dir: &Path, n: usize, d: &Draft) -> Result<(PathBuf, PathBuf), String> {
+    // Page-sized drafts shrunk first: the tool reads all of the GIF into memory.
+    let (w, h) = (d.rect.2, d.rect.3);
+    let s = (TOOL_MAX as f32 / w.max(h) as f32).min(1.);
+    let (tw, th) = (((w as f32 * s).round() as usize).max(32), ((h as f32 * s).round() as usize).max(32));
+    let small = |img: &[u8]| if (tw, th) == (w, h) { img.to_vec() } else { shrink(img, w, h, tw, th) };
+    let clip = crate::gif_record::Clip { width: tw, height: th, frames: d.frames.iter().map(|f| small(f)).collect() };
+    let gif = dir.join(format!("part{n}.gif"));
+    std::fs::write(&gif, crate::gif_record::encode(&clip)?).map_err(|e| e.to_string())?;
+    let png = dir.join(format!("part{n}.png"));
+    image::RgbImage::from_raw(tw as u32, th as u32, small(&d.clean))
+        .ok_or("clean image size")?
+        .save(&png)
+        .map_err(|e| e.to_string())?;
+    Ok((gif, png))
+}
+
 /// Sends the parts to the tool as one batch and hands each over as the tool
 /// reports it: `part(index in todo, raw frames or its error)`; false stops.
 #[allow(clippy::too_many_arguments)]
@@ -2313,22 +2332,24 @@ fn run_batch(server: &mut Server, dir: &Path, ckpt_dir: &Path, todo: &[(usize, D
     use std::io::Write;
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     server.weights_cached = false;
+    // Left by a batch that ended just as it was asked to stop, it would end this
+    // one at once (a warm worker is not started anew). The turn is ours here.
+    let _ = std::fs::remove_file(stop_file);
     let mut batch = format!("BATCH\t{}\n", todo.len());
     let mut outs = Vec::new();
-    for (n, d, key) in todo {
-        // Page-sized drafts shrunk first: the tool reads all of the GIF into memory.
-        let (w, h) = (d.rect.2, d.rect.3);
-        let s = (TOOL_MAX as f32 / w.max(h) as f32).min(1.);
-        let (tw, th) = (((w as f32 * s).round() as usize).max(32), ((h as f32 * s).round() as usize).max(32));
-        let small = |img: &[u8]| if (tw, th) == (w, h) { img.to_vec() } else { shrink(img, w, h, tw, th) };
-        let clip = crate::gif_record::Clip { width: tw, height: th, frames: d.frames.iter().map(|f| small(f)).collect() };
-        let gif = dir.join(format!("part{n}.gif"));
-        std::fs::write(&gif, crate::gif_record::encode(&clip)?).map_err(|e| e.to_string())?;
-        let png = dir.join(format!("part{n}.png"));
-        image::RgbImage::from_raw(tw as u32, th as u32, small(&d.clean))
-            .ok_or("clean image size")?
-            .save(&png)
-            .map_err(|e| e.to_string())?;
+    // A few at a time: building one GIF's palettes takes 0.2 to 1.4 s, and the GPU
+    // waits for the last of them.
+    let mut written = Vec::with_capacity(todo.len());
+    for few in todo.chunks(4) {
+        std::thread::scope(|sc| {
+            let jobs: Vec<_> = few.iter().map(|(n, d, _)| sc.spawn(move || write_draft(dir, *n, d))).collect();
+            jobs.into_iter().try_for_each(|j| {
+                written.push(j.join().unwrap_or_else(|_| Err("下絵を書き出せません".into()))?);
+                Ok::<_, String>(())
+            })
+        })?;
+    }
+    for ((n, _, key), (gif, png)) in todo.iter().zip(written) {
         let base = dir.join(format!("part{n}-ai"));
         let out = base.with_extension("rgb");
         let _ = std::fs::remove_file(&out);
@@ -2404,8 +2425,10 @@ mod tests {
         };
         let long = Duration::from_secs(1);
         park_warm_worker(key(0), start(), long);
+        assert!(crate::gpu::lent() && !crate::gpu::lent_busy());
         let got = take_warm_worker(Some(&key(0))).unwrap();
         assert!(crate::gpu::lent());
+        assert!(crate::gpu::lent_busy(), "taken over: generating again");
         drop(got);
         assert!(!crate::gpu::lent());
 
@@ -2417,6 +2440,11 @@ mod tests {
         crate::gpu::wait_returned();
         assert!(!crate::gpu::lent());
         assert!(take_warm_worker(Some(&key(0))).is_none());
+
+        // The next batch counts as busy, whatever became of the parked one.
+        let next = crate::gpu::lend();
+        assert!(crate::gpu::lent_busy());
+        drop(next);
 
         park_warm_worker(key(0), start(), Duration::from_millis(25));
         let deadline = std::time::Instant::now() + Duration::from_secs(3);

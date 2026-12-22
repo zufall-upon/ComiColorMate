@@ -22,27 +22,28 @@
 <li>着色や解析の途中は、画面の右上に小さなゲージと数字が出ます（橙: このページの着色、水色: 動きの解析、灰色: 先読みで残っているページ数）。</li>
 </ol>
 <h3>設定ウィンドウ</h3>
-<p>犬アイコンを左クリックで開きます（右クリック →「設定…」でも開けます）。開いたままでも着色とアニメーションは動き、変更はすぐ反映されます。位置は次回も同じ場所に出ます。いまの状態は一番上に1行で出ます。</p>
+<p>犬アイコンを左クリックで開きます（右クリック →「設定…」でも開けます）。開いたままでも着色とアニメーションは動き、変更はすぐ反映されます。位置は次回も同じ場所に出ます。一番上に、いまの状態と、設定が全作品向けかプリセット向けかが出ます。プリセットの設定を変えたときは、そこの「変更を保存」で保存します。</p>
 <ul>
-<li><b>この作品</b>: この作品だけ着色・アニメを止める、この作品だけの動きの設定を使う。「GIFに保存」で、読んでいるページを着色と動きごと6秒のGIFにします（下の「GIFに保存」）。</li>
-<li><b>動き</b>: 方式（自動・軽量・高品質）、頻度、大きさ、スピード、表情・擬音、head_slide・shaft_bob・hip_bob_aggressive（自動／オン／オフと大きさ）、検出の調整。各項目の下に何が動くかの説明があり、マウスを重ねると詳しい説明が出ます。</li>
-<li><b>着色</b>: モデル、着色の濃さ、推論デバイス、ブラウザでも使うか、Sanaの設定。</li>
-<li><b>セットアップ</b>: GPUパック・Sanaのダウンロードと削除、NeeViewへの登録、表示言語。</li>
-<li><b>保存データ</b>: 「この作品の保存データを消す」はすぐ消します。「すべての保存データを消す」は、押すと出る「本当にすべて消す」で消します。設定や表紙から覚えた配色は残ります。</li>
+<li><b>この作品</b>: この作品だけ着色・アニメを止める、作品ごとに使い分けるプリセットを選ぶ・作る。「GIFに保存」で、読んでいるページを着色と動きごと6秒のGIFにします（下の「GIFに保存」）。</li>
+<li><b>動き</b>: 方式（自動・軽量・高品質）、頻度、大きさ、スピード、表情・擬音、特別な動き（頭のスライド・棒に沿う動き・腰の揺れ。自動／オン／オフと大きさ）、検出の調整。各項目の下に何が動くかの説明があり、マウスを重ねると詳しい説明が出ます。</li>
+<li><b>着色</b>: モデル、着色の濃さ、使うGPU・CPU、ブラウザでも使うか、Sanaの設定。</li>
+<li><b>AI生成</b>・<b>作り置き</b>: AIでの動きづくりのオン・オフと見え方、このページだけの設定、フォルダーの本の作り置き。</li>
+<li><b>導入</b>: NeeViewへの登録と先読みページ数、GPUパック・Sana・AI生成補完パックのダウンロードと削除、表示言語。</li>
+<li><b>データ</b>: 「この作品の保存データを消す」はすぐ消します。「すべての保存データを消す」は、押すと出る「本当にすべて消す」で消します。設定や表紙から覚えた配色は残ります。</li>
 </ul>
 <p>着色とアニメーションのオン・オフ（トレイ）は全作品共通です。表示言語はWindowsに合わせるのが既定で、トレイの「言語 / Language / 语言」でも切り替えられます。</p>
 <h3>検出の調整と判定表示</h3>
-<p>「動き」タブの検出の調整は軽量アニメのときだけ使います。スライダーを動かすと、読んでいるページの上に人物の判定が数秒だけ薄く出て、自動で消えます。水色が顔、緑が体の枠で、数字は確からしさです。点線はしきい値に届かず使われない候補です。H（head_slide）・S（shaft_bob）・P（hip_bob_aggressive）の○は「自動」で動かす対象、×は自動では動かさない対象です。</p>
+<p>「動き」タブの検出の調整は軽量アニメのときだけ使います。スライダーを動かすと、読んでいるページの上に人物の判定が数秒だけ薄く出て、自動で消えます。水色が顔、緑が体の枠で、数字は確からしさです。点線はしきい値に届かず使われない候補です。H（頭のスライド）・S（棒に沿う動き）・P（腰の揺れ）の○は「自動」で動かす対象、×は自動では動かさない対象です。</p>
 <h3>表紙の色</h3>
 <p>本の表紙ファイル（またはカラーページ）の色を覚えて、どの着色モデルでも塗ったあとに色味を表紙へ寄せます。全体の色味をそろえ、髪や服などは表紙に近い色があるときだけ弱めに寄せます。近い色がないところは変えません。表紙が見つかると、保存済みのページにもすぐ反映されます。</p>
 <h3>GPUでより細かく動かす</h3>
-<p>「セットアップ」タブでGPUパックをダウンロードし（導入時は約3 GBの空きが必要）、「着色」タブの推論デバイスでGPUを選びます。方式が「自動」なら高品質（GPU）で動きます。GPUで解析済みのページはその結果を優先して使います。高品質も軽量と同じ解析をアプリ内で行うので、検出の調整や判定表示も使えます。</p>
+<p>「導入」タブでGPUパックをダウンロードし（導入時は約3 GBの空きが必要）、「着色」タブの使うGPU・CPUでGPUを選びます。方式が「自動」なら高品質（GPU）で動きます。GPUで解析済みのページはその結果を優先して使います。高品質も軽量と同じ解析をアプリ内で行うので、検出の調整や判定表示も使えます。</p>
 <h3>AI生成補完（専用VRAM 13GB以上）</h3>
-<p>表示中のページの動きのパーツを、AI（Index-AniSora V3.1）が裏で作り直して重ねます。「セットアップ」タブでAI生成補完パック（約11.4 GB、導入時は約23 GBの空きが必要）をダウンロードし、通知領域メニューか「動き」タブの「AI生成補完・作り置き…」で「体と顔」か「顔のみ」を選びます。1パーツに約1分（RX 6950 XT）かかり、AIがGPUを使っている間は画面の動きが止まります。できたパーツはページごとに保存され、次に開くとすぐ動きます。</p>
+<p>表示中のページの動きのパーツを、AI（Index-AniSora V3.1）が裏で作り直して重ねます。「導入」タブでAI生成補完パック（約11.4 GB、導入時は約23 GBの空きが必要）をダウンロードし、通知領域メニューか「動き」タブの「AI生成補完・作り置き…」で「体と顔」か「顔のみ」を選びます。1パーツに約1分（RX 6950 XT）かかり、AIがGPUを使っている間は画面の動きが止まります。できたパーツはページごとに保存され、次に開くとすぐ動きます。</p>
 <p>同じ画面で、フォルダーの本を先に作り置きできます。とても時間がかかり、数百画面で十数時間になることがあります。読書中は待ち、NeeViewを最小化しているときや5分操作がないときに進めます（「読書中も作る」で読書中も進めます）。NeeViewを閉じても続き、終わるとアプリも終了します。</p>
 <p><strong>お試しの実験機能です。</strong>保存の仕組みは今後の版で変わることがあり、そのときは作り置きしたパーツが使えなくなって、作り直しになることがあります。要望や不具合は、なるべく<a href="https://github.com/zufall-upon/ComiColorMate/issues">GitHubのIssues</a>に書いてください（GitHubのアカウントが必要です）。</p>
 <h3>NeeView</h3>
-<p>「セットアップ」タブの「NeeViewに登録…」で、ページ送り・メニュー（再開・一時停止・終了）・先読み・GIF録画を登録します。NeeViewの設定でスクリプトを有効にしてください。GIF録画には別途 <a href="https://ffmpeg.org/download.html#build-windows">Windows用FFmpeg</a> が必要です。<a href="neeview-scripts/README.txt">登録手順とコマンド一覧</a></p>
+<p>「導入」タブの「NeeViewに登録…」で、ページ送り・メニュー（再開・一時停止・終了）・先読み・GIF録画を登録します。NeeViewの設定でスクリプトを有効にしてください。GIF録画には別途 <a href="https://ffmpeg.org/download.html#build-windows">Windows用FFmpeg</a> が必要です。<a href="neeview-scripts/README.txt">登録手順とコマンド一覧</a></p>
 <h3>GIFに保存</h3>
 <p>漫画を手前に表示し、アニメが見えている状態で「この作品」タブの「GIFに保存」を押します。6秒間録画して、「ビデオ」内の <code>ComiColorMate</code> にループGIFを保存します。進み具合と結果はボタンの下に出て、「保存先を開く」でフォルダーを開けます。FFmpegや再起動は不要で、NeeView以外のビューアやブラウザでも使えます。録画中は右上のゲージを隠し、設定ウィンドウもGIFに映りません。ページの上にほかのウィンドウや通知が重なると、それも映ります。</p>
 <h3>前の版</h3>
@@ -61,11 +62,12 @@
 <h3>The settings window</h3>
 <p>Left-click the dog icon to open it (or right-click and choose Settings…). Coloring and animation keep running while it is open, and changes apply at once. It opens where you left it. The top line shows the current state.</p>
 <ul>
-<li><b>This title</b>: stop coloring or animation for this title only, or give this title its own motion settings. Save GIF turns the page on screen into a six-second GIF with its colors and motion (see Save GIF below).</li>
-<li><b>Motion</b>: method (Auto, light, high quality), frequency, size, speed, expressions and sound effects, head_slide, shaft_bob and hip_bob_aggressive (Auto / On / Off and a size), and detection tuning. Each mode has a short description below it and a longer one when you hover.</li>
-<li><b>Coloring</b>: model, strength, device, whether to work in browsers, and Sana options.</li>
-<li><b>Setup</b>: download or remove the GPU pack and Sana, register with NeeView, and the display language.</li>
-<li><b>Saved data</b>: "Clear this title's saved data" clears at once. "Clear all saved data" asks you to confirm in the window. Your settings and the colors learned from covers are kept.</li>
+<li><b>This title</b>: stop coloring or animation for this title only, or choose or make the preset it uses. Save GIF turns the page on screen into a six-second GIF with its colors and motion (see Save GIF below).</li>
+<li><b>Motion</b>: method (Auto, light, high quality), frequency, size, speed, expressions and sound effects, the special motions (head slide, along a stick, hip bob; Auto / On / Off and a size), and detection tuning. Each mode has a short description below it and a longer one when you hover.</li>
+<li><b>Coloring</b>: model, strength, GPU / CPU, whether to work in browsers, and Sana options.</li>
+<li><b>AI</b> and <b>Make ahead</b>: turn AI motion on or off and set how it looks, settings for one page, and making a folder of books ahead.</li>
+<li><b>Setup</b>: register with NeeView, pages to prepare ahead, download or remove the GPU, Sana and AI generation packs, and the display language.</li>
+<li><b>Data</b>: "Clear this title's saved data" clears at once. "Clear all saved data" asks you to confirm in the window. Your settings and the colors learned from covers are kept.</li>
 </ul>
 <p>The tray's color and animation switches apply to all titles. The display language follows Windows by default; you can also switch it under "言語 / Language / 语言" in the tray menu.</p>
 <h3>Detection tuning and the detection check</h3>
@@ -73,7 +75,7 @@
 <h3>Cover colors</h3>
 <p>The app remembers the colors of the book's cover file (or a color page) and, with every coloring model, nudges each colored page toward them. The overall color balance is matched, and hair, clothes and the like move only a little, and only when the cover has a close color. Colors with no close match on the cover are left alone. Once a cover is found, pages colored earlier show the change right away.</p>
 <h3>Finer motion on the GPU</h3>
-<p>Download the GPU pack on the Setup tab (about 3 GB of free space is needed while installing), then choose your GPU under Device on the Coloring tab. With the method on Auto, motion uses high quality (GPU). Pages already analysed on the GPU keep that result. High quality runs the same analysis as light inside the app, so detection tuning and its overlay work there too.</p>
+<p>Download the GPU pack on the Setup tab (about 3 GB of free space is needed while installing), then choose your GPU under GPU / CPU on the Coloring tab. With the method on Auto, motion uses high quality (GPU). Pages already analysed on the GPU keep that result. High quality runs the same analysis as light inside the app, so detection tuning and its overlay work there too.</p>
 <h3>AI generation (13 GB or more of dedicated VRAM)</h3>
 <p>The AI (Index-AniSora V3.1) remakes the moving parts of the page on screen in the background and lays them over the motion. Download the AI generation pack on the Setup tab (about 11.4 GB; about 23 GB of free space is needed while installing), then choose "Body and face" or "Faces only" in "AI generation and make-ahead…" from the notification area menu or the Motion tab. A part takes about a minute (RX 6950 XT), and the screen's motion pauses while the AI uses the GPU. Finished parts are saved by page and move at once the next time you open it.</p>
 <p>The same window makes parts ahead for the books in a folder. It is very slow: a few hundred screens can take over ten hours. It waits while you read and works while NeeView is minimized or nobody has used the PC for 5 minutes ("Also while reading" lets it go on while you read). It keeps going after NeeView closes, and the app exits when it is done.</p>
@@ -98,11 +100,12 @@
 <h3>设置窗口</h3>
 <p>左键单击小狗图标即可打开（也可右键单击并选择"设置…"）。窗口打开时上色和动画照常运行，修改立即生效。下次会在相同位置打开。最上方一行显示当前状态。</p>
 <ul>
-<li><b>此作品</b>：只对此作品停止上色或动画，或为此作品使用单独的动画设置。"保存 GIF"可把正在阅读的页面连同上色和动画保存为 6 秒 GIF（见下方"保存 GIF"）。</li>
-<li><b>动画</b>：方式（自动、轻量、高质量）、频率、幅度、速度、表情和拟声词、head_slide・shaft_bob・hip_bob_aggressive（自动／开／关 和幅度）、检测调整。每项下方有简短说明，鼠标悬停时显示详细说明。</li>
-<li><b>上色</b>：模型、上色浓度、推理设备、是否在浏览器中使用、Sana 设置。</li>
-<li><b>安装</b>：下载或删除 GPU 包和 Sana、注册到 NeeView、显示语言。</li>
-<li><b>保存数据</b>："删除此作品的保存数据"会立即删除。"删除所有保存数据"需要在窗口中再次确认。设置和从封面记住的配色会保留。</li>
+<li><b>此作品</b>：只对此作品停止上色或动画，或选择、新建此作品使用的预设。"保存 GIF"可把正在阅读的页面连同上色和动画保存为 6 秒 GIF（见下方"保存 GIF"）。</li>
+<li><b>动画</b>：方式（自动、轻量、高质量）、频率、幅度、速度、表情和拟声词、特殊动作（头部滑动、沿棒状物的动作、腰部摇动。自动／开／关 和幅度）、检测调整。每项下方有简短说明，鼠标悬停时显示详细说明。</li>
+<li><b>上色</b>：模型、上色浓度、使用的GPU/CPU、是否在浏览器中使用、Sana 设置。</li>
+<li><b>AI生成</b>、<b>预先生成</b>：开关 AI 动作及其呈现、仅用于此页的设置、预先生成文件夹中的书。</li>
+<li><b>安装</b>：注册到 NeeView、预读页数、下载或删除 GPU 包・Sana・AI 生成补全包、显示语言。</li>
+<li><b>数据</b>："删除此作品的保存数据"会立即删除。"删除所有保存数据"需要在窗口中再次确认。设置和从封面记住的配色会保留。</li>
 </ul>
 <p>托盘中的上色和动画开关对所有作品通用。显示语言默认跟随 Windows，也可以在托盘菜单的"言語 / Language / 语言"中切换。</p>
 <h3>检测调整与判定显示</h3>
@@ -110,7 +113,7 @@
 <h3>封面配色</h3>
 <p>应用会记住本书封面文件（或彩页）的颜色，并在任何上色模型上色后，把颜色往封面方向调整。整体色调会对齐，头发、衣服等只有在封面上有相近颜色时才会轻微靠近；封面上没有相近颜色的部分保持不变。找到封面后，已保存的页面也会立即反映。</p>
 <h3>用 GPU 获得更细致的动画</h3>
-<p>在"安装"标签页下载 GPU 包（安装时需要约 3 GB 空闲空间），再在"上色"标签页的"推理设备"中选择 GPU。方式为"自动"时会使用高质量（GPU）。已用 GPU 分析过的页面会优先使用该结果。高质量与轻量在应用内进行相同的分析，因此检测调整及其显示也可使用。</p>
+<p>在"安装"标签页下载 GPU 包（安装时需要约 3 GB 空闲空间），再在"上色"标签页的"使用的GPU/CPU"中选择 GPU。方式为"自动"时会使用高质量（GPU）。已用 GPU 分析过的页面会优先使用该结果。高质量与轻量在应用内进行相同的分析，因此检测调整及其显示也可使用。</p>
 <h3>AI 生成补全（需要专用显存 13GB 以上）</h3>
 <p>AI（Index-AniSora V3.1）会在后台重新生成当前页面的动作部件并叠加显示。在"安装"标签页下载 AI 生成补全包（约 11.4 GB，安装时需要约 23 GB 空闲空间），再在通知区域菜单或"动作"标签页的"AI生成补全・预先生成…"中选择"身体和脸"或"仅脸部"。每个部件约需 1 分钟（RX 6950 XT），AI 使用 GPU 期间画面的动画会暂停。完成的部件按页面保存，下次打开时立即动起来。</p>
 <p>在同一窗口中可以为文件夹中的书预先生成。这非常耗时，几百个画面可能需要十几个小时。阅读期间会等待，在 NeeView 最小化或 5 分钟无操作时进行（开启"阅读时也生成"后阅读期间也会继续）。关闭 NeeView 后也会继续，完成后应用也会退出。</p>

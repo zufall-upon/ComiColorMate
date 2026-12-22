@@ -798,6 +798,12 @@ impl Plan {
         }
     }
 
+    /// One panel without any motion: marked in the record, so that `decode` can tell it
+    /// from the ones saved by mistake before 2026-12-22.
+    fn still(&self) -> bool {
+        self.panels.len() == 1 && !self.replies.is_empty() && self.replies.iter().all(|l| l.ends_with(" NONE"))
+    }
+
     fn encode(&self) -> String {
         let panels: Vec<_> = self
             .panels
@@ -805,6 +811,9 @@ impl Plan {
             .map(|p| format!("{} {} {} {}", p.x, p.y, p.w, p.h))
             .collect();
         let mut out = if self.lite { "LITE\n".to_owned() } else { String::new() };
+        if self.still() {
+            out += "STILL\n";
+        }
         out += &format!("PANELS {}\n", panels.join(";"));
         for reply in &self.replies {
             out += reply;
@@ -827,6 +836,7 @@ impl Plan {
         if text.contains("| P straw ") {
             return None;
         }
+        let (text, still) = text.strip_prefix("STILL\n").map_or((text, false), |rest| (rest, true));
         let mut lines = text.lines();
         let panels = parse_panels(lines.next()?.strip_prefix("PANELS ")?, width, height)?;
         // Saved before one picture's overlapping halves became one panel (NOTES
@@ -839,7 +849,7 @@ impl Plan {
         if let [one] = panels.as_slice() {
             let wide = u64::from(width) * 10 >= u64::from(height) * 13
                 && u64::from(one.w) * u64::from(one.h) * 100 >= u64::from(width) * u64::from(height) * 60;
-            if wide && lines.clone().all(|l| l.ends_with(" NONE")) {
+            if wide && !still && lines.clone().all(|l| l.ends_with(" NONE")) {
                 return None;
             }
         }
@@ -1881,6 +1891,10 @@ mod tests {
         let one = |w: u32| format!("PANELS 1 0 {w} 1680\nF 0 NONE\nL 0 NONE\nA 0 NONE\n");
         assert!(Plan::decode(&one(2690), "k".into(), 1, 2692, 1683).is_none());
         assert!(Plan::decode(&one(1190), "k".into(), 1, 1200, 1683).is_some());
+        // Read since then and really without motion: kept, not read again at every visit.
+        let plan = Plan::decode(&format!("STILL\n{}", one(2690)), "k".into(), 1, 2692, 1683).unwrap();
+        let again = Plan::decode(&plan.encode(), "k".into(), 1, 2692, 1683).unwrap();
+        assert!(again.persisted && again.replies == plan.replies);
     }
 
     #[test]

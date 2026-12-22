@@ -64,7 +64,9 @@ pub struct Task {
 pub fn start(data: &Path) -> Task {
     let (progress, (tx, done)) = (Arc::new(AtomicU16::new(0)), std::sync::mpsc::channel());
     let (pack, shown) = (pack_dir(data), Arc::clone(&progress));
+    let data = data.to_path_buf();
     std::thread::spawn(move || {
+        clean(&data);
         let tmp = pack.join(format!("hybrid-make-{}", std::process::id()));
         let result = assets().ok_or_else(|| "tools folder".to_owned()).and_then(|a| make(&pack, &tmp, &a, &shown));
         if result.is_err() {
@@ -75,7 +77,48 @@ pub fn start(data: &Path) -> Task {
     Task { progress, done }
 }
 
+/// Removes what an app that was closed or killed in the middle left behind
+/// ("hybrid-make-PID", "hybrid-delete-PID", up to 3.2 GB each). The pack's own files in
+/// there are hard links: the pack keeps them.
+pub fn clean(data: &Path) {
+    let Ok(list) = std::fs::read_dir(pack_dir(data)) else { return };
+    for entry in list.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(leftover) else { continue };
+        // Another copy of the app may be making one right now.
+        if pid != std::process::id() && !running(pid) && entry.file_type().is_ok_and(|t| t.is_dir()) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// The process a leftover folder was named after.
+fn leftover(name: &str) -> Option<u32> {
+    name.strip_prefix("hybrid-make-").or_else(|| name.strip_prefix("hybrid-delete-"))?.parse().ok()
+}
+
+fn running(pid: u32) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, WAIT_TIMEOUT};
+    use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
+    // SAFETY: the handle is only waited on and closed.
+    unsafe {
+        match OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+            Ok(h) => {
+                let alive = WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
+                let _ = CloseHandle(h);
+                alive
+            }
+            Err(e) => e.code() == ERROR_ACCESS_DENIED.to_hresult(),
+        }
+    }
+}
+
 fn make(pack: &Path, tmp: &Path, assets: &Path, progress: &AtomicU16) -> Result<(), String> {
+    // The two weight files, and room to go on with.
+    let need = 2 * FFN_LEN + 400_000_000;
+    if crate::ai_cache::free_bytes(pack).is_some_and(|free| free < need) {
+        return Err(crate::i18n::tr("ディスクの空きが足りません（約3.6GB必要です）").to_string());
+    }
     let list = std::fs::read_to_string(assets.join("files.sha256")).map_err(|e| format!("tools/anisora-fast: {e}"))?;
     let _ = std::fs::remove_dir_all(tmp);
     std::fs::create_dir_all(tmp).map_err(|e| e.to_string())?;
@@ -273,6 +316,27 @@ mod tests {
         let tmp = pack.join("hybrid-make-test");
         make(&pack, &tmp, &assets, &AtomicU16::new(0)).unwrap();
         assert!(pack.join("hybrid").join("ffn-up.q4").is_file());
+    }
+
+    #[test]
+    fn cleans_up_only_what_a_gone_app_left() {
+        let data = std::env::temp_dir().join(format!("ccm-fast-clean-{}", std::process::id()));
+        let pack = pack_dir(&data);
+        let (gone, own) = (4_000_000_000u32, std::process::id());
+        std::fs::create_dir_all(&pack).unwrap();
+        std::fs::write(pack.join(WEIGHTS), b"weights").unwrap();
+        let folders = [format!("hybrid-make-{gone}"), format!("hybrid-delete-{gone}"), format!("hybrid-make-{own}"),
+            "hybrid".to_owned(), "hybrid-make-test".to_owned()];
+        for f in &folders {
+            std::fs::create_dir_all(pack.join(f)).unwrap();
+            std::fs::hard_link(pack.join(WEIGHTS), pack.join(f).join(WEIGHTS)).unwrap();
+        }
+        clean(&data);
+        let left: Vec<bool> = folders.iter().map(|f| pack.join(f).exists()).collect();
+        let weights = std::fs::read(pack.join(WEIGHTS)).unwrap();
+        std::fs::remove_dir_all(&data).unwrap();
+        assert_eq!(left, [false, false, true, true, true]);
+        assert_eq!(weights, b"weights");
     }
 
     #[test]

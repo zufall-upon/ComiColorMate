@@ -932,7 +932,7 @@ fn tray_menu(state: &TrayState) -> Handle {
                     (true, true) => "アニメーション（軽量）",
                     (false, true) => "アニメーション（高品質）",
                     (true, false) => "アニメーション（軽量モデルなし）",
-                    (false, false) if state.has_motion => "アニメーション（推論デバイスでGPUを選択）",
+                    (false, false) if state.has_motion => "アニメーション（使うGPU・CPUでGPUを選択）",
                     (false, false) => "アニメーション（GPUパック未導入）",
                 }))
                 .as_ptr(),

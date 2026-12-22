@@ -71,8 +71,8 @@ NeeView・Chrome・Edge・Firefoxで開いた白黒漫画に、元の線と明�
 
 1. ZIPを展開して `ComiColorMate.exe` を起動します。通知領域に犬のアイコンが出ます。`motion-lite` フォルダーはexeの隣に置いたままにしてください。
 2. NeeViewか対応ブラウザで白黒ページを開くと色がつき、コマが動きます。オフラインで使えます。
-3. GPUでより細かく動かしたいときは、設定の「セットアップ」タブでGPUパックをダウンロードし、「着色」タブの推論デバイスでGPUを選びます。
-4. AI生成補完を使うときは、設定の「セットアップ」タブでAI生成補完パック（約11.4 GB）をダウンロードし、通知領域メニューの「AI生成補完・作り置き…」でオンにします。専用VRAMが13GB以上のGPUが必要です。動きのパーツをAI（Index-AniSora）が裏で作り、できたものは保存されて次からすぐ表示されます。同じ画面からフォルダーの本をまとめて作り置きすることもできます。
+3. GPUでより細かく動かしたいときは、設定の「導入」タブでGPUパックをダウンロードし、「着色」タブの「使うGPU・CPU」でGPUを選びます。
+4. AI生成補完を使うときは、設定の「導入」タブでAI生成補完パック（約11.4 GB）をダウンロードし、通知領域メニューの「AI生成補完・作り置き…」でオンにします。専用VRAMが13GB以上のGPUが必要です。動きのパーツをAI（Index-AniSora）が裏で作り、できたものは保存されて次からすぐ表示されます。同じ画面からフォルダーの本をまとめて作り置きすることもできます。
 
 着色とアニメーションのオン・オフは全作品共通です。特定の作品だけ止めたいときは、設定の「この作品」タブで「この作品では着色しない／アニメしない」を選びます。
 
@@ -81,14 +81,14 @@ NeeView・Chrome・Edge・Firefoxで開いた白黒漫画に、元の線と明�
 | 操作 | 方法 |
 | --- | --- |
 | 着色のオン・オフ | `Ctrl + Alt + C`、またはアイコンを右クリック →「自動着色」 |
-| 設定（動き・着色・セットアップ・保存データ） | アイコンを左クリック（右クリック →「設定…」でも可） |
+| 設定（この作品・動き・着色・AI生成・作り置き・導入・データ） | アイコンを左クリック（右クリック →「設定…」でも可） |
 | 表示言語 | アイコンを右クリック →「言語 / Language / 语言」 |
 | 別のビューアを対象にする・解除する | そのウィンドウを手前にして `Ctrl + Alt + Shift + C` |
 | 読んでいるページをGIFに保存 | 設定の「この作品」タブ →「GIFに保存」 |
 | 保存データを消す | 設定の「保存データ」タブ |
 | 終了 | アイコンを右クリック →「終了」 |
 
-NeeViewへの登録（ページ送り・メニュー・先読み・GIF録画）は、設定の「セットアップ」タブの「NeeViewに登録…」から行えます。詳しくは同梱の `はじめに.html` と [詳しい説明](docs/details-ja.md) をご覧ください。
+NeeViewへの登録（ページ送り・メニュー・先読み・GIF録画）は、設定の「導入」タブの「NeeViewに登録…」から行えます。詳しくは同梱の `はじめに.html` と [詳しい説明](docs/details-ja.md) をご覧ください。
 
 ## English
 
@@ -149,7 +149,7 @@ ComiColorMate adds soft colors to black-and-white manga in NeeView, Chrome, Edge
 
 1. Extract the ZIP and run `ComiColorMate.exe`. A dog icon appears in the notification area. Keep the `motion-lite` folder next to the EXE.
 2. Open a black-and-white page in NeeView or a supported browser. It is colored and its panels move. No internet connection is needed.
-3. For finer GPU motion, download the GPU pack on the Setup tab in Settings, then choose your GPU under Device on the Coloring tab.
+3. For finer GPU motion, download the GPU pack on the Setup tab in Settings, then choose your GPU under GPU / CPU on the Coloring tab.
 4. For AI generation, download the AI generation pack (about 11.4 GB) on the Setup tab in Settings, then turn it on in "AI generation and make-ahead…" in the notification area menu. It needs a GPU with 13 GB or more of dedicated VRAM. The AI (Index-AniSora) makes the moving parts in the background; finished parts are saved and show at once next time. The same window can also make them ahead for the books in a folder.
 
 Color and animation are turned on or off for all books at once. To skip one book, tick "Don't color this title" or "Don't animate this title" on the This title tab in Settings.
@@ -159,7 +159,7 @@ Color and animation are turned on or off for all books at once. To skip one book
 | Action | How |
 | --- | --- |
 | Turn color on or off | `Ctrl + Alt + C`, or right-click the icon → Auto color |
-| Settings (motion, coloring, setup, saved data) | Left-click the icon (or right-click → Settings…) |
+| Settings (this title, motion, coloring, AI, make ahead, setup, data) | Left-click the icon (or right-click → Settings…) |
 | Language | Right-click the icon → 言語 / Language / 语言 |
 | Follow another viewer, or stop following it | Bring its window to the front and press `Ctrl + Alt + Shift + C` |
 | Save the page on screen as a GIF | This title tab in Settings → Save GIF |
@@ -227,7 +227,7 @@ ComiColorMate 为在 NeeView、Chrome、Edge、Firefox 中打开的黑白漫画�
 
 1. 解压 ZIP 并运行 `ComiColorMate.exe`。通知区域会出现小狗图标。请把 `motion-lite` 文件夹保留在 exe 旁边。
 2. 在 NeeView 或支持的浏览器中打开黑白页面，即可上色并让分格动起来。无需联网。
-3. 想用 GPU 获得更细致的动画时，在设置的"安装"标签页下载 GPU 包，再在"上色"标签页的"推理设备"中选择 GPU。
+3. 想用 GPU 获得更细致的动画时，在设置的"安装"标签页下载 GPU 包，再在"上色"标签页的"使用的GPU/CPU"中选择 GPU。
 4. 使用 AI 生成补全时，在设置的"安装"标签页下载 AI 生成补全包（约 11.4 GB），再在通知区域菜单的"AI生成补全・预先生成…"中开启。需要专用显存 13GB 以上的 GPU。AI（Index-AniSora）会在后台生成动作部件，完成后会保存，下次立即显示。在同一窗口中还可以为文件夹中的书预先生成。
 
 上色和动画的开关对所有作品通用。只想停用某部作品时，在设置的"此作品"标签页中勾选"此作品不上色"或"此作品不播放动画"。
@@ -237,7 +237,7 @@ ComiColorMate 为在 NeeView、Chrome、Edge、Firefox 中打开的黑白漫画�
 | 操作 | 方法 |
 | --- | --- |
 | 开启或关闭上色 | `Ctrl + Alt + C`，或右键单击图标 →"自动上色" |
-| 设置（动画、上色、安装、保存数据） | 左键单击图标（或右键单击 →"设置…"） |
+| 设置（此作品、动画、上色、AI生成、预先生成、安装、数据） | 左键单击图标（或右键单击 →"设置…"） |
 | 显示语言 | 右键单击图标 →"言語 / Language / 语言" |
 | 跟随或取消跟随其他阅读器 | 将其窗口置于前台并按 `Ctrl + Alt + Shift + C` |
 | 将正在阅读的页面保存为 GIF | 设置的"此作品"标签页 →"保存 GIF" |

@@ -308,7 +308,7 @@ impl LiteSession {
     pub fn launch_gpu(data: &Path, device: Device, head_aggressive: bool, hip: bool, options: Options) -> Result<Self, String> {
         let dir = gpu_dir(data);
         if !gpu_installed(data) {
-            return Err(crate::i18n::tr("高品質アニメのGPUパックが見つかりません（設定→セットアップで導入）").into());
+            return Err(crate::i18n::tr("高品質アニメのGPUパックが見つかりません（設定の「導入」タブで入れてください）").into());
         }
         let runtime = data.join("runtime-0.1");
         #[cfg(windows)]

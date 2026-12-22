@@ -527,9 +527,42 @@ const RESIDENT_ROOM_GB: f64 = 3.1;
 // Room for the decode alone once the decoder sessions are loaded (2.3 GB measured).
 const DECODE_ROOM_GB: f64 = 2.5;
 
-thread_local! {
-    // CLIP on the CPU for the resident face path: kept in RAM with its own ORT env between batches.
-    static CPU_CLIP: std::cell::RefCell<Option<(crate::ort::Api, Owned, Owned)>> = const { std::cell::RefCell::new(None) };
+/// CLIP on the CPU for the resident face path: kept in RAM with its own ORT env between batches.
+static CPU_CLIP: std::sync::Mutex<Option<CpuClip>> = std::sync::Mutex::new(None);
+
+struct CpuClip {
+    // The session goes before its environment.
+    session: Owned,
+    _env: Owned,
+    api: crate::ort::Api,
+}
+
+/// The image half of each part's context, on the CPU: runs beside the VAE encode on the GPU.
+/// With each, the seconds it took (the first includes loading the model).
+fn cpu_clip(runtime: &Path, model: &Path, pictures: &[Vec<f32>], tokens: usize, dim: usize,
+    stop: &(dyn Fn() -> Result<(), String> + Sync)) -> Result<Vec<(Vec<u16>, f64)>, String> {
+    let mut kept = CPU_CLIP.lock().map_err(|_| "CPU CLIP lock")?;
+    let mut t0 = Instant::now();
+    if kept.is_none() {
+        let api = crate::ort::Api::load(runtime)?;
+        let env = api.env()?;
+        let session = api.session(&env, model, None, true, 8)?;
+        *kept = Some(CpuClip { session, _env: env, api });
+    }
+    let clip = kept.as_ref().ok_or("CPU CLIP missing")?;
+    let cpu = clip.api.cpu_memory()?;
+    pictures.iter().map(|pix| {
+        stop()?;
+        let mut out = vec![0u16; tokens * dim];
+        {
+            let pt = clip.api.tensor(&cpu, pix.as_ptr().cast(), pix.len() * 4, &[1, 3, 224, 224], F32)?;
+            let ot = clip.api.tensor(&cpu, out.as_mut_ptr().cast(), out.len() * 2, &[1, tokens as i64, dim as i64], F16)?;
+            clip.api.run(&clip.session, &[(c"pix", &pt)], &[(c"ctx", &ot)])?;
+        }
+        let took = t0.elapsed().as_secs_f64();
+        t0 = Instant::now();
+        Ok((out, took))
+    }).collect()
 }
 
 /// `saved`: the face stack (Vulkan FFN and its DirectML stages) a resident tool keeps between batches.
@@ -647,23 +680,31 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
         put(&mut brec, "vram_limit_gb", format!("{:.2}", duty.vram_limit));
     }
 
+    // On the CPU (GIF decoding, scaling: 0.2 to 1 s each), a few side by side.
+    let prep_start = Instant::now();
     let mut parts = Vec::new();
-    for (i, job) in jobs.iter().enumerate() {
-        match prep(a, &m, i, job) {
-            Ok(p) => parts.push(p),
-            Err(e) => done(i, Err(e)),
+    for (few, base) in jobs.chunks(4).zip((0..).step_by(4)) {
+        let ready: Vec<_> = std::thread::scope(|sc| {
+            let m = &m;
+            let running: Vec<_> = few.iter().enumerate().map(|(k, job)| sc.spawn(move || prep(a, m, base + k, job))).collect();
+            running.into_iter().map(|r| r.join().unwrap_or_else(|_| Err("draft clip failed".into()))).collect()
+        });
+        for (k, r) in ready.into_iter().enumerate() {
+            match r {
+                Ok(p) => parts.push(p),
+                Err(e) => done(base + k, Err(e)),
+            }
         }
     }
+    put(&mut brec, "prep_s", format!("{:.2}", prep_start.elapsed().as_secs_f64()));
     let resident = resident && !parts.is_empty() && parts.iter().all(|p| m.grids[p.gi].l == 960);
     if !quick {
         duty.vram_limit = duty.vram_limit.min(crate::VRAM_LIMIT_GB);
     }
-    if !resident {
-        carried = None;
-    } else if carried.is_some() {
+    if carried.is_some() {
         let (ded, shared) = gp.usage();
-        if ded + RESIDENT_ROOM_GB > duty.vram_limit || shared > crate::SHARED_LIMIT_GB {
-            carried = None;
+        if !resident || ded + RESIDENT_ROOM_GB > duty.vram_limit || shared > crate::SHARED_LIMIT_GB {
+            carried.take().unwrap().free();
         }
     }
     put(&mut brec, "quick", quick.to_string());
@@ -737,58 +778,51 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
         let mut loading_enc = (overlap || quick).then(|| scope.spawn(encoder));
         let mut loading_stack = None;
         let mut loading_dec = None;
+        // Image tokens, then the text tokens (the part's own, or the pack's).
+        let text = m.u16s("text_ctx")?;
+        let context = |p: &mut Part, image: Vec<u16>| {
+            let mut ctx = image;
+            ctx.resize((it + tt) * dim, 0);
+            let selected = if p.liquid_receiver.is_some() {liquid_text.as_deref()} else {None};
+            ctx[it * dim..].copy_from_slice(custom_text.as_deref().or(selected).unwrap_or(&text));
+            if custom_text.is_some() { put(&mut p.rec, "text_profile", json_str("custom")); }
+            if let Some(cue) = &expression_text {
+                mix_expression(&mut ctx[it * dim..], cue, a.ani_expression);
+                put(&mut p.rec, "expression_strength", a.ani_expression.to_string());
+            }
+            if selected.is_some(){put(&mut p.rec,"text_profile",json_str("viscous-face"));}
+
+            if a.dump.is_some() {
+                dump_bytes(&a.dump, "ani_ctx_f16.bin", &ctx.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
+            }
+            p.ctx = ctx;
+        };
+        let mut clip_beside = None;
         if !parts.is_empty() {
             println!("CLIP ({} parts)", parts.len());
-            let tl = Instant::now();
-            let gpu_clip = if resident {
-                CPU_CLIP.with(|c| -> Result<(), String> {
-                    if c.borrow().is_none() {
-                        let capi = crate::ort::Api::load(&runtime)?;
-                        let cenv = capi.env()?;
-                        let cs = capi.session(&cenv, &pack_dir.join("clip.onnx"), None, true, 8)?;
-                        *c.borrow_mut() = Some((capi, cenv, cs));
-                    }
-                    Ok(())
-                })?;
+            if resident {
+                let pictures: Vec<_> = parts.iter().map(|p| clip_pixels(&p.clip_src)).collect();
+                let (runtime, pack_dir, stop) = (&runtime, &pack_dir, &stop);
+                clip_beside = Some(scope.spawn(move || cpu_clip(runtime, &pack_dir.join("clip.onnx"), &pictures, it, dim, stop)));
                 put(&mut brec, "cpu_clip", "true".into());
-                None
             } else {
-                Some(api.session(&env, &pack_dir.join("clip.onnx"), Some(gp.index), true, 4)?)
-            };
-            load[0] += tl.elapsed().as_secs_f64();
-            let text = m.u16s("text_ctx")?;
-            for p in &mut parts {
-                let t0 = Instant::now();
-                let mut ctx = vec![0u16; (it + tt) * dim];
-                stop()?;
-                let pix = clip_pixels(&p.clip_src);
-                {
-                    let pt = api.tensor(&cpu, pix.as_ptr().cast(), pix.len() * 4, &[1, 3, 224, 224], F32)?;
-                    let ot = api.tensor(&cpu, ctx.as_mut_ptr().cast(), it * dim * 2, &[1, it as i64, dim as i64], F16)?;
-                    match &gpu_clip {
-                        Some(s) => duty.call(&mut gp, || api.run(s, &[(c"pix", &pt)], &[(c"ctx", &ot)]))?,
-                        None => CPU_CLIP.with(|c| {
-                            let c = c.borrow();
-                            let (_, _, s) = c.as_ref().ok_or("CPU CLIP missing")?;
-                            api.run(s, &[(c"pix", &pt)], &[(c"ctx", &ot)])
-                        })?,
+                let tl = Instant::now();
+                let clip = api.session(&env, &pack_dir.join("clip.onnx"), Some(gp.index), true, 4)?;
+                load[0] += tl.elapsed().as_secs_f64();
+                for p in &mut parts {
+                    let t0 = Instant::now();
+                    let mut image = vec![0u16; it * dim];
+                    stop()?;
+                    let pix = clip_pixels(&p.clip_src);
+                    {
+                        let pt = api.tensor(&cpu, pix.as_ptr().cast(), pix.len() * 4, &[1, 3, 224, 224], F32)?;
+                        let ot = api.tensor(&cpu, image.as_mut_ptr().cast(), it * dim * 2, &[1, it as i64, dim as i64], F16)?;
+                        duty.call(&mut gp, || api.run(&clip, &[(c"pix", &pt)], &[(c"ctx", &ot)]))?;
+                        advance(1);
                     }
-                    advance(1);
+                    context(p, image);
+                    put(&mut p.rec, "clip_s", format!("{:.1}", t0.elapsed().as_secs_f64()));
                 }
-                let selected = if p.liquid_receiver.is_some() {liquid_text.as_deref()} else {None};
-                ctx[it * dim..].copy_from_slice(custom_text.as_deref().or(selected).unwrap_or(&text));
-                if custom_text.is_some() { put(&mut p.rec, "text_profile", json_str("custom")); }
-                if let Some(cue) = &expression_text {
-                    mix_expression(&mut ctx[it * dim..], cue, a.ani_expression);
-                    put(&mut p.rec, "expression_strength", a.ani_expression.to_string());
-                }
-                if selected.is_some(){put(&mut p.rec,"text_profile",json_str("viscous-face"));}
-
-                if a.dump.is_some() {
-                    dump_bytes(&a.dump, "ani_ctx_f16.bin", &ctx.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
-                }
-                p.ctx = ctx;
-                put(&mut p.rec, "clip_s", format!("{:.1}", t0.elapsed().as_secs_f64()));
             }
         }
 
@@ -902,6 +936,18 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
                     }
                     p.cond = cond;
                 }
+            }
+        }
+
+        // Only the time still waited for counts as load time, like the sessions loaded ahead.
+        if let Some(running) = clip_beside.take() {
+            let tl = Instant::now();
+            let images = running.join().map_err(|_| "CPU CLIP failed")??;
+            load[0] += tl.elapsed().as_secs_f64();
+            for (p, (image, took)) in parts.iter_mut().zip(images) {
+                context(p, image);
+                put(&mut p.rec, "clip_s", format!("{took:.1}"));
+                advance(1);
             }
         }
 
@@ -1229,7 +1275,7 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
             };
             load[3] += tl.elapsed().as_secs_f64();
             if carried.is_some() && gp.usage().0 + DECODE_ROOM_GB > duty.vram_limit {
-                carried = None;
+                carried.take().unwrap().free();
                 put(&mut brec, "resident_dropped", "true".into());
             }
             for &k in &todo {

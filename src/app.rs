@@ -1073,20 +1073,15 @@ impl Reader {
         let Some(parts) = parts else { return false };
         let planned = parts.len();
         let base = self.platform.animation_base();
-        let mut shown = Vec::new();
-        for part in parts {
-            let kept = part.clone();
-            if self.platform.add_ai_part(part, true) {
-                shown.push(kept);
-            }
-        }
+        // All of them or none: with some missing the usual run finds and makes the rest.
+        let shown = parts.clone();
         self.ai_ahead = None;
-        if shown.is_empty() {
+        if !self.platform.replay_ai_parts(parts) {
             crate::record(&self.log, &format!("AI先読み: 使いません（表示が変わった） gen={}", self.generation));
             return false;
         }
         crate::record(&self.log, &format!("AI先読みから表示 gen={} parts={}/{planned} ずれ({dx},{dy}) elapsed={}ms",
-            self.generation, shown.len(), self.page_changed.elapsed().as_millis()));
+            self.generation, planned, self.page_changed.elapsed().as_millis()));
         self.ai_hold = None;
         self.ai_loop = Some(AiLoopRun { planned: Some(planned), done: shown.len(), finished: true, replay_base: Some(base), replay_parts: shown, faces,
             ..AiLoopRun::idle(self.generation, play.cues.len()) });
@@ -1458,7 +1453,6 @@ impl Reader {
                     crate::record(&self.log, if b.paused { "AI一括: 一時停止" } else { "AI一括: 再開" });
                 }
             }
-            Change::Position(x, y) => self.save_pref("ai_window_pos", &format!("{x},{y}")),
             Change::Stop => {
                 if self.batch_pick.take().is_some() {
                     // Still looking through the folder: the scan ends and nothing starts.
@@ -1531,22 +1525,30 @@ impl Reader {
         let paused = self.batch.as_ref().is_some_and(|b| b.paused);
         let page_ai = self.ai_loop.as_ref().and_then(|r| r.job.as_ref()).is_some_and(|j| j.wants_gpu());
         let fresh_run = self.ai_loop.as_ref().filter(|r| r.generation == self.generation && r.fresh);
-        let guide = if let Some(status) = self.ai_save_status { tr(status) } else if self.ai_rerun == Some(self.generation) || fresh_run.is_some_and(|r| !r.finished) {
-            tr("この画面を再生成中です。ページをめくると中止します。")
+        // What concerns the page on screen; else each tab says what it does next.
+        let page_note = if let Some(status) = self.ai_save_status { Some(tr(status)) } else if self.ai_rerun == Some(self.generation) || fresh_run.is_some_and(|r| !r.finished) {
+            Some(tr("この画面を再生成中です。ページをめくると中止します。"))
         } else if let Some(r) = fresh_run {
             if r.planned.is_some_and(|p| p != 0 && p == r.done) {
-                tr(if r.preview_save.is_some() {
+                Some(tr(if r.preview_save.is_some() {
                     "試しの再生成が完了しました。残すには「このページに保存」。"
                 } else {
                     "再生成は完了しましたが、この結果は保存できません。"
-                })
+                }))
             } else {
-                tr("この画面の再生成は一部または全部が完了しませんでした。")
+                Some(tr("この画面の再生成は一部または全部が完了しませんでした。"))
             }
-        } else if let Err(why) = model {
+        } else {
+            None
+        };
+        let off = match model {
+            Err(why) => Some(why),
+            Ok(_) if mode == 0 => Some(tr("AI生成補完はオフです。上でオンにすると、表示中のページの動きをAIが作ります。")),
+            Ok(_) => None,
+        };
+        let page_guide = page_note.or(off).unwrap_or_else(|| tr("オンです。開いたページの動きをAIが裏で作り、できたら差し替えます。結果は保存され、次からすぐ出ます。"));
+        let guide = if let Some(why) = off {
             why
-        } else if mode == 0 {
-            tr("AI生成補完はオフです。上でオンにすると、表示中のページの動きをAIが作ります。")
         } else if self.batch.is_none() && self.batch_pick.is_none() {
             if folder.is_empty() {
                 tr("「選ぶ…」で本のあるフォルダを選んで、「開始」を押してください。")
@@ -1605,7 +1607,8 @@ impl Reader {
             progress,
             status,
             guide: guide.to_owned(),
-            position: None,
+            page_guide: page_guide.to_owned(),
+            no_pack: crate::ai_loop::Model::installed(self.log.parent().unwrap()).is_none(),
         }
     }
 
@@ -2028,7 +2031,7 @@ impl Reader {
 
     /// Saves a preset (a new id when None) and returns its id.
     fn save_preset(&mut self, id: Option<u32>, preset: &crate::settings::Preset) -> Option<u32> {
-        let id = id.unwrap_or_else(|| self.preset_list().iter().map(|(i, _)| i + 1).max().unwrap_or(1));
+        let id = id.unwrap_or_else(|| self.new_preset_id());
         self.presets = None;
         self.profile_books = None;
         match self.settings.save_setting(&crate::settings::preset_key(id), &preset.encode()) {
@@ -2038,6 +2041,17 @@ impl Reader {
                 None
             }
         }
+    }
+
+    /// Above every preset and every book's choice: a book can still name a deleted
+    /// preset, and must not get a new one that took its number.
+    fn new_preset_id(&mut self) -> u32 {
+        let presets: Vec<u32> = self.preset_list().iter().map(|(id, _)| *id).collect();
+        let named: Vec<u32> = self.settings.setting_names(crate::settings::BOOK_PRESET_PREFIX).unwrap_or_default()
+            .iter()
+            .filter_map(|k| self.settings.setting(k).ok().flatten()?.parse().ok())
+            .collect();
+        next_preset_id(&presets, &named)
     }
 
     /// The open book uses preset `id` (None: the global settings, kept as "-").
@@ -2114,16 +2128,25 @@ impl Reader {
             model: Some(self.platform.model().setting_id().to_owned()), strength: Some(self.platform.strength()) }
     }
 
-    fn preset_changed(&self) -> bool {
-        let Some((_, saved)) = &self.book_preset else { return false };
+    /// The same for a preset already saved: a coloring model or strength it leaves to the
+    /// global settings stays so unless changed, and so does a model this PC does not have.
+    fn preset_now(&self, saved: &crate::settings::Preset) -> crate::settings::Preset {
         let mut now = self.current_preset(saved.name.clone());
-        if saved.model.is_none() && Some(self.platform.model()) == Some(self.globals().model) {
-            now.model = None;
+        let g = self.globals();
+        let here = saved.model.as_deref().is_some_and(|id| {
+            crate::engine::Model::ALL.into_iter().any(|m| m.setting_id() == id && self.platform.model_available(m))
+        });
+        if !here && self.platform.model() == g.model {
+            now.model = saved.model.clone();
         }
-        if saved.strength.is_none() && self.platform.strength() == self.globals().strength {
+        if saved.strength.is_none() && self.platform.strength() == g.strength {
             now.strength = None;
         }
-        now != *saved
+        now
+    }
+
+    fn preset_changed(&self) -> bool {
+        self.book_preset.as_ref().is_some_and(|(_, saved)| self.preset_now(saved) != *saved)
     }
 
     /// A preset's AI and coloring choices in effect (the global ones are kept to put back).
@@ -2242,7 +2265,7 @@ impl Reader {
             }
             Change::SavePreset => {
                 if let Some((id, saved)) = self.book_preset.clone() {
-                    let preset = self.current_preset(saved.name);
+                    let preset = self.preset_now(&saved);
                     if self.save_preset(Some(id), &preset).is_some() {
                         self.book_preset = Some((id, preset));
                     }
@@ -2402,9 +2425,6 @@ impl Reader {
         );
         if book.is_some() && (skip.color || skip.motion) {
             summary += tr("・この作品は例外あり");
-        }
-        if let Some((_, p)) = &self.book_preset {
-            summary += &trf("・プリセット「{}」", &[&p.name]);
         }
         crate::settings_window::View {
             book,
@@ -4490,9 +4510,15 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
     }
     app.platform
         .notify(tr("NeeViewや対応ブラウザを前面にすると、作品ごとの設定で着色やアニメーションを表示します。"));
+    let data_dir = data.to_path_buf();
+    std::thread::spawn(move || crate::fast_pack::clean(&data_dir));
     app.run();
     crate::record(&app.log, "終了");
     Ok(())
+}
+
+fn next_preset_id(presets: &[u32], named: &[u32]) -> u32 {
+    presets.iter().chain(named).max().map_or(1, |id| id.saturating_add(1))
 }
 
 fn reader_ahead_span(now: &crate::prefetch::Pages, previous: Option<&crate::prefetch::Pages>, next: &[String]) -> usize {
@@ -4510,6 +4536,14 @@ fn is_immediate_ahead(next: &[String], view_count: usize, candidate: &[String]) 
 
 #[cfg(test)]
 mod scheduling_tests {
+    #[test]
+    fn a_new_preset_never_takes_a_number_a_book_still_names() {
+        assert_eq!(super::next_preset_id(&[], &[]), 1);
+        assert_eq!(super::next_preset_id(&[1, 2], &[1, 2, 2]), 3);
+        // Preset 3 was deleted; a book on it goes on with the global settings.
+        assert_eq!(super::next_preset_id(&[1, 2], &[3]), 4);
+    }
+
     #[test]
     fn local_bindings_have_no_title_and_separate_books_and_pages() {
         let b = super::tuning_key(123, r"book:M:\private\volume.cbz", None);
