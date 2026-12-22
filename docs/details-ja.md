@@ -167,7 +167,7 @@ Chrome・Edge・Firefoxでは前面のウィンドウに表示された白黒の
 NeeView 46のイベントスクリプトを一度設定すると、作品の途中から読み始めても、ComiColorMateが本の保存場所からカラー表紙を探せます。通常の画面着色はEXEを起動するだけで使えます。
 
 1. NeeViewの設定で「スクリプト」→「スクリプトを使用する」を有効にし、「スクリプト フォルダーの場所」を開きます。
-2. 初回起動時に展開された `ComiColorMate-data\runtime-0.1\neeview\OnBookLoaded.nvjs` をそのフォルダーにコピーします。すでに同名のイベントを使っている場合は、同梱ファイルを `ComiColorMateBook.nvjs` に改名してコピーし、既存の `OnBookLoaded.nvjs` の末尾に `include("ComiColorMateBook.nvjs");` を追記します。
+2. 設定画面の「導入」タブの「NeeViewに登録…」で、そのフォルダーを選びます。`OnBookLoaded.nvjs` もほかのスクリプトと一緒に入ります。すでに同名のイベントを使っている場合は、その中身を残したまま `ComiColorMateBook.nvjs` を置き、既存の `OnBookLoaded.nvjs` の末尾に `include("ComiColorMateBook.nvjs");` を追記します。手作業で入れる場合は、`ComiColorMate-data\runtime-0.1\neeview\OnBookLoaded.nvjs` を同じようにコピーします。
 3. NeeViewで本を開き直します。対象はZIP・CBZ・画像フォルダーです。JPEG・PNG・WebPのうち、`cover` や `表紙` を含む候補、続いて先頭付近の画像を調べ、色のあるものを採用します。
 
 スクリプトは本を開いた時だけWindows PowerShellを使い、作品パスを一時フォルダー内の小さなファイルに渡します。画面から取り込んだカラー原稿も参照に使います。表紙と登場人物の色の対応はモデルの推定です。表紙情報が得られない本では、白黒画像だけで色を推定します。 [NeeView 46のスクリプトマニュアル](https://neelabo.github.io/NeeView/ja-jp/script-manual.html)

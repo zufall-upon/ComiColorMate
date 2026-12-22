@@ -156,6 +156,49 @@ function Install-ComiNeeViewScripts {
         }
     }
 
+    # The book hook (the book's path for the cover colors). It takes no application
+    # path. Our own copy (as bundled, an older bundled one, or the manual copy of
+    # the docs) is updated in place; a custom OnBookLoaded.nvjs keeps its code and
+    # includes ComiColorMateBook.nvjs, as the manual setup did.
+    $bookEvent = 'OnBookLoaded.nvjs'
+    $bookHelper = 'ComiColorMateBook.nvjs'
+    function Book-Code([string]$s) {
+        $s = $s.TrimStart([char]0xfeff).Replace("`r`n","`n")
+        return ([regex]::Replace($s, '\A(?:(?:[ \t]*//[^\n]*)?[ \t]*\n)*', '')).Trim()
+    }
+    $bookTemplate = Read-Script (Join-Path $source $bookEvent)
+    if (!$bookTemplate) { throw "Missing template: $bookEvent" }
+    $bookCode = Book-Code $bookTemplate
+    $bookHash = Script-Hash $bookCode
+    function Test-BookScript([string]$s) {
+        $code = Book-Code $s
+        return $code -ceq $bookCode -or $code.Contains('ComiColorMate-NeeView-') -or
+            $s.TrimStart([char]0xfeff) -cmatch "(?m)^// ComiColorMate book hook $(Script-Hash $code)\r?$"
+    }
+    function Updated-Book($prior) {
+        $header = if ($null -eq $prior) { Script-Header $bookTemplate } else { Script-Header $prior }
+        $header = [regex]::Replace($header, '(?m)(?<=^|\uFEFF)// ComiColorMate book hook [0-9a-f]{64}\r?\n', '')
+        return $header + "// ComiColorMate book hook $bookHash`r`n" + $bookCode + "`r`n"
+    }
+    function Add-Book([string]$name, $old) {
+        $new = Updated-Book $old
+        if ($null -eq $old -or (Book-Code $old) -cne $bookCode -or $old -cne $new) { Add-Change $name $old $new }
+    }
+    $oldBook = Read-Script (Join-Path $dir $bookEvent)
+    if ($null -eq $oldBook -or (Test-BookScript $oldBook)) {
+        Add-Book $bookEvent $oldBook
+    } else {
+        $oldHelperBook = Read-Script (Join-Path $dir $bookHelper)
+        if ($null -ne $oldHelperBook -and !(Test-BookScript $oldHelperBook)) {
+            throw "A custom script already uses this name. Existing file preserved: $bookHelper"
+        }
+        Add-Book $bookHelper $oldHelperBook
+        if ($oldBook.IndexOf($bookHelper, [StringComparison]::OrdinalIgnoreCase) -lt 0) {
+            $nl = if ($oldBook.Contains("`r`n")) { "`r`n" } else { "`n" }
+            Add-Change $bookEvent $oldBook ($oldBook + $nl + ';include("ComiColorMateBook.nvjs");' + $nl)
+        }
+    }
+
     if ($changes.Count -gt 0) {
         [void][IO.Directory]::CreateDirectory($dir)
         $stage = Join-Path $dir ('.ComiColorMate-setup-' + [guid]::NewGuid().ToString('N'))

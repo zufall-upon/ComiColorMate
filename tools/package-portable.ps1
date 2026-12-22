@@ -32,7 +32,7 @@ foreach ($relative in @('LICENSE','Install-NeeView.cmd','tools/install-neeview.p
     $files[$relative] = Join-Path $root $relative
 }
 foreach ($name in @('ComiColorMate-On.nvjs', 'ComiColorMate-Off.nvjs', 'ComiColorMate-Toggle.nvjs', 'ComiColorMate-Quit.nvjs', 'OnPageChanged.nvjs', 'ComiColorMateMenu.nvjs',
-                    'ComiColorMate-RecordGif.nvjs', 'Record-ComiColorMateGif.ps1', 'Start-ComiColorMateRecording.ps1')) {
+                    'ComiColorMate-RecordGif.nvjs', 'Record-ComiColorMateGif.ps1', 'Start-ComiColorMateRecording.ps1', 'OnBookLoaded.nvjs')) {
     $relative = "neeview-scripts/$name"
     $files[$relative] = Join-Path $root $relative
 }

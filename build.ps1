@@ -54,7 +54,7 @@ if ($RefreshAssets.IsPresent) {
 }
 $hookDir = Join-Path $assets 'neeview'
 [void][IO.Directory]::CreateDirectory($hookDir)
-Copy-Item -LiteralPath (Join-Path $root 'tools/neeview/OnBookLoaded.nvjs') -Destination $hookDir -Force
+Copy-Item -LiteralPath (Join-Path $root 'neeview-scripts/OnBookLoaded.nvjs') -Destination $hookDir -Force
 Copy-Item -LiteralPath (Join-Path $root 'third-party/Rust-NOTICES.txt') -Destination (Join-Path $assets 'licenses') -Force
 Copy-Item -LiteralPath (Join-Path $root 'LICENSE') -Destination (Join-Path $assets 'licenses/ComiColorMate-MIT.txt') -Force
 
