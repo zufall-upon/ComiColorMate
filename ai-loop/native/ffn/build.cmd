@@ -3,7 +3,7 @@ rem Builds ccm-ffn.dll with MSVC (VS 2022 Build Tools) and the Vulkan SDK.
 rem GGML: a ggml b11368 tree with ggml-b11368.patch applied and its shared Vulkan
 rem backend built (build-native). The output goes to %1 (default: dist\ffn).
 setlocal
-if "%GGML%"=="" set GGML=M:\_work\__ComiColorMate\tmp\cover-motion-benchmark\ggml-shared-b11368
+if "%GGML%"=="" (echo Set GGML to the ggml tree. & exit /b 1)
 set OUT=%~1
 if "%OUT%"=="" set OUT=%~dp0..\..\..\dist\ffn
 if not exist "%OUT%" mkdir "%OUT%"
