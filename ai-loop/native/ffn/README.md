@@ -7,6 +7,8 @@ Link ggml-base, ggml-vulkan, d3d12, dxgi and vulkan-1. The local runtime
 uses ONNX Runtime 1.22.1 with DirectML. Build the existing ggml b11368
 (1fb7ef3e3327f18f1e99d294115b8493d54e196a) shared Vulkan backend with
 ggml-b11368.patch applied; no model or new runtime assets are included.
+The patch leaves integer dot products off; CCM_FFN_INTDOT=1 turns them on, to
+measure ("int dot: 1" on stderr). They round the activations to 8 bits as well.
 
 The reader can retain the existing face-only worker for up to six
 seconds after a completed batch. Only the two immutable FFN GPU weight

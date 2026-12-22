@@ -1,25 +1,37 @@
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index 033c117..859d25d 100644
+index 033c117..eb023a1 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-@@ -1,4 +1,7 @@
+@@ -1,4 +1,19 @@
  #include "ggml-vulkan-common.h"
 +#ifdef _WIN32
 +#include <vulkan/vulkan_win32.h>
 +#endif
++
++// CCM: only the route without integer dot products is validated on the RX 6950 XT.
++// CCM_FFN_INTDOT=1 tries the other. Asked of Windows itself: a value another DLL's
++// C runtime sets does not reach this one's getenv.
++static bool ccm_integer_dot() {
++#ifdef _WIN32
++    char v[2] = {};
++    return GetEnvironmentVariableA("CCM_FFN_INTDOT", v, sizeof(v)) == 1 && v[0] == '1';
++#else
++    return false;
++#endif
++}
  
  namespace {
  inline std::ostream & operator<<(std::ostream & os, vk::Buffer buffer) {
-@@ -4082,7 +4085,7 @@ vk_device ggml_vk_get_device(size_t idx) {
+@@ -4082,7 +4097,7 @@ vk_device ggml_vk_get_device(size_t idx) {
                  coopmat2_decode_vector_support = true;
  #if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
              } else if (strcmp("VK_KHR_shader_integer_dot_product", properties.extensionName) == 0 &&
 -                       !getenv("GGML_VK_DISABLE_INTEGER_DOT_PRODUCT")) {
-+                       false /* CCM RX 6950 XT: validated non-integer route */) {
++                       ccm_integer_dot()) {
                  device->integer_dot_product = true;
  #endif
  #if defined(GGML_VULKAN_BFLOAT16_GLSLC_SUPPORT)
-@@ -4099,7 +4102,7 @@ vk_device ggml_vk_get_device(size_t idx) {
+@@ -4099,7 +4114,7 @@ vk_device ggml_vk_get_device(size_t idx) {
                  shader_float8_extension = true;
  #endif
              } else if (strcmp("VK_VALVE_shader_mixed_float_dot_product", properties.extensionName) == 0 &&
@@ -28,7 +40,7 @@ index 033c117..859d25d 100644
                  dot2_f16_support = true;
              } else if (strcmp("VK_KHR_pipeline_executable_properties", properties.extensionName) == 0) {
                  pipeline_executable_properties_support = true;
-@@ -4304,6 +4307,11 @@ vk_device ggml_vk_get_device(size_t idx) {
+@@ -4304,6 +4319,11 @@ vk_device ggml_vk_get_device(size_t idx) {
          std::vector<vk::DeviceQueueCreateInfo> device_queue_create_infos;
          vk::DeviceCreateInfo device_create_info{};
          std::vector<const char *> device_extensions;
@@ -40,16 +52,16 @@ index 033c117..859d25d 100644
          vk::PhysicalDeviceFeatures device_features = device->physical_device.getFeatures();
  
          VkPhysicalDeviceFeatures2 device_features2;
-@@ -4981,7 +4989,7 @@ static void ggml_vk_print_gpu_info(size_t idx) {
+@@ -4981,7 +5001,7 @@ static void ggml_vk_print_gpu_info(size_t idx) {
              coopmat2_decode_vector_support = true;
  #if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
          } else if (strcmp("VK_KHR_shader_integer_dot_product", properties.extensionName) == 0 &&
 -                    !getenv("GGML_VK_DISABLE_INTEGER_DOT_PRODUCT")) {
-+                    false /* CCM RX 6950 XT: validated non-integer route */) {
++                    ccm_integer_dot()) {
              integer_dot_product = true;
  #endif
  #if defined(GGML_VULKAN_BFLOAT16_GLSLC_SUPPORT)
-@@ -4998,7 +5006,7 @@ static void ggml_vk_print_gpu_info(size_t idx) {
+@@ -4998,7 +5018,7 @@ static void ggml_vk_print_gpu_info(size_t idx) {
              shader_float8_extension = true;
  #endif
          } else if (strcmp("VK_VALVE_shader_mixed_float_dot_product", properties.extensionName) == 0 &&
@@ -58,7 +70,7 @@ index 033c117..859d25d 100644
              dot2_f16_support = true;
          }
      }
-@@ -16574,3 +16582,115 @@ void ggml_vk_debug_label::begin(vk_context & ctx, const std::string & name) {
+@@ -16574,3 +16594,115 @@ void ggml_vk_debug_label::begin(vk_context & ctx, const std::string & name) {
      ggml_vk_cmd_label_begin(subctx->s->buffer->buf, subctx->debug_labels.back().c_str());
  }
  
