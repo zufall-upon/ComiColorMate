@@ -11,6 +11,9 @@ Integer dot products ("int dot: 1" on stderr) are on when CCM_FFN_INTDOT is 1; t
 worker sets that unless the variable is there already (0: off). They round the
 activations to 8 bits as well: the two FFN products of a body went from 100 to
 70 ms on the RX 6950 XT, their error in the check below from 0.024 to 0.005.
+CCM_FA_SHMEM_KIB (unset: off) is only for block-bench, which times a whole block in
+ggml: it holds down how many flash attention workgroups run at once. ggml does so
+itself where the driver has 64 KiB of shared memory; AMD's Windows driver has 32.
 
 The reader can retain the existing face-only worker for up to six
 seconds after a completed batch. Only the two immutable FFN GPU weight

@@ -2,6 +2,7 @@
 // (integer dot products, flash attention) instead of DirectML around the FFN. Random weights and
 // inputs of the real shapes; no pack, no picture. Build with build-bench.cmd.
 //   block-bench.exe [part of the GPU's name = 6950] [tokens = 3168] [runs = 10]
+// It tries the ways to do self attention first, then the whole block with the fastest.
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -12,6 +13,15 @@
 #include <functional>
 #include <string>
 #include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+static void shmem(int kib){SetEnvironmentVariableA("CCM_FA_SHMEM_KIB",std::to_string(kib).c_str());}
+#else
+static void shmem(int kib){setenv("CCM_FA_SHMEM_KIB",std::to_string(kib).c_str(),1);}
+#endif
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
@@ -44,10 +54,10 @@ struct Bench {
   }
  }
  // Builds the graph, runs it, prints the median time; `check` sees the result once.
- void time(const char* name,const std::function<T(ggml_context*)>& build,const std::function<void(T)>& check=nullptr){
+ double time(const char* name,const std::function<T(ggml_context*)>& build,const std::function<void(T)>& check=nullptr){
   ggml_context* g=ggml_init({4*1024*1024,nullptr,true});T out=build(g);
   ggml_cgraph* gr=ggml_new_graph(g);ggml_build_forward_expand(gr,out);
-  for(int i=0;i<ggml_graph_n_nodes(gr);i++){T n=ggml_graph_node(gr,i);if(!ggml_backend_supports_op(be,n)){printf("%-34s not supported: %s\n",name,ggml_op_name(n->op));ggml_free(g);return;}}
+  for(int i=0;i<ggml_graph_n_nodes(gr);i++){T n=ggml_graph_node(gr,i);if(!ggml_backend_supports_op(be,n)){printf("%-34s not supported: %s\n",name,ggml_op_name(n->op));ggml_free(g);return 1e9;}}
   ggml_gallocr_t al=ggml_gallocr_new(ggml_backend_get_default_buffer_type(be));need(ggml_gallocr_alloc_graph(al,gr),"work buffers");
   std::vector<double> ms;
   for(int i=0;i<runs+2;i++){
@@ -60,15 +70,26 @@ struct Bench {
   bool finite=true;for(float x:v)finite&=std::isfinite(x);
   printf("%-34s median %7.1f ms, best %7.1f, worst %7.1f, work %5.0f MB%s\n",name,ms[ms.size()/2],ms[0],ms.back(),ggml_gallocr_get_buffer_size(al,0)/1048576.,finite?"":"  NOT FINITE");
   if(check)check(out);
-  fflush(stdout);ggml_gallocr_free(al);ggml_free(g);
+  fflush(stdout);ggml_gallocr_free(al);ggml_free(g);return ms[ms.size()/2];
  }
 };
-// q, k, v: [C, H, tokens]
-static T attend(ggml_context* g,T q,T k,T v,bool exact=false){
- auto p=[&](T t){return ggml_permute(g,t,0,2,1,3);};
- T a=ggml_flash_attn_ext(g,p(q),p(k),p(v),nullptr,1/std::sqrt((float)C),0,0);
- if(exact)ggml_prec_set_acc(a,GGML_PREC_F32);
- return a;
+// How self attention is done. 0: flash, keys and values as the products leave them (a token's 40 heads
+// together, so one head's rows are 10 KB apart); 1: flash, each head's rows together; 2: with a table of
+// weights, ten heads at a time. `kib`: see CCM_FA_SHMEM_KIB in the patch.
+struct Way{int how,kib;};
+static T by_head(ggml_context* g,T t){return ggml_permute(g,t,0,2,1,3);} // [C, H, tokens] <-> [C, tokens, H]
+static T attend(ggml_context* g,T q,T k,T v,int how=0){
+ const float scale=1/std::sqrt((float)C);
+ if(how==0)return ggml_flash_attn_ext(g,by_head(g,q),by_head(g,k),by_head(g,v),nullptr,scale,0,0);
+ T kk=ggml_cast(g,by_head(g,k),GGML_TYPE_F16),vv=ggml_cast(g,how==1?by_head(g,v):ggml_permute(g,v,1,2,0,3),GGML_TYPE_F16);
+ if(how==1)return ggml_flash_attn_ext(g,by_head(g,q),kk,vv,nullptr,scale,0,0);
+ T qq=ggml_cont(g,by_head(g,q)),all=nullptr;
+ for(int64_t h=0;h<H;h+=10){
+  auto part=[&](T t){return ggml_view_3d(g,t,t->ne[0],t->ne[1],10,t->nb[1],t->nb[2],h*t->nb[2]);};
+  T w=ggml_soft_max_ext_inplace(g,ggml_mul_mat(g,part(kk),part(qq)),nullptr,scale,0);
+  T y=ggml_mul_mat(g,part(vv),w);all=all?ggml_concat(g,all,y,2):y;
+ }
+ return ggml_cont(g,by_head(g,all));
 }
 template<class V> static std::vector<float> floats(T t){std::vector<V> r(ggml_nelements(t));ggml_backend_tensor_get(t,r.data(),0,ggml_nbytes(t));std::vector<float> f(r.size());
  for(size_t i=0;i<r.size();i++){if constexpr(sizeof(V)==2)f[i]=ggml_fp16_to_fp32(r[i]);else f[i]=r[i];}return f;}
@@ -99,8 +120,16 @@ int main(int argc,char** argv){
   printf("%-34s error %.5f\n","  against the CPU",std::sqrt(off/all));};};
  b.time("one 5120x5120 product",[&](ggml_context* g){return ggml_mul_mat(g,wq,x);});
  b.time("FFN up",[&](ggml_context* g){return ggml_mul_mat(g,up,x);});
- b.time("self attention",[&](ggml_context* g){return attend(g,q,k,v);},against(k,v));
- b.time("self attention, exact",[&](ggml_context* g){return attend(g,q,k,v,true);},against(k,v));
+ const std::vector<std::pair<const char*,Way>> ways={
+  {"self: flash",{0,0}},{"self: flash, 20 KiB",{0,20}},{"self: flash, 26 KiB",{0,26}},{"self: flash, 32 KiB",{0,32}},
+  {"self: flash, heads apart",{1,0}},{"self: flash, heads apart, 20 KiB",{1,20}},{"self: flash, heads apart, 26 KiB",{1,26}},{"self: flash, heads apart, 32 KiB",{1,32}},
+  {"self: with a table",{2,0}}};
+ Way way{};const char* fastest="";double least=1e9;
+ for(auto& [name,w]:ways){
+  shmem(w.kib);const double ms=b.time(name,[&,how=w.how](ggml_context* g){return attend(g,q,k,v,how);},against(k,v));
+  if(ms<least){least=ms;way=w;fastest=name;}
+ }
+ printf("fastest: %s\n",fastest);shmem(way.kib);
  b.time("text attention",[&](ggml_context* g){return attend(g,q,tk,tv);},against(tk,tv));
  b.time("picture attention",[&](ggml_context* g){return attend(g,q,ik,iv);},against(ik,iv));
  auto lin=[&](ggml_context* g,T w,T h,T o){return ggml_add(g,ggml_mul_mat(g,w,h),o);};
@@ -111,7 +140,8 @@ int main(int argc,char** argv){
  auto prefix=[&](ggml_context* g){
   T h=shifted(g,x,e[0],e[1]);
   T qq=rope(g,normed(g,lin(g,wq,h,bias))),kk=rope(g,normed(g,lin(g,wk,h,bias))),vv=heads(g,lin(g,wv,h,bias));
-  T a=attend(g,qq,ggml_cast(g,kk,GGML_TYPE_F16),ggml_cast(g,vv,GGML_TYPE_F16));
+  if(way.how==0){kk=ggml_cast(g,kk,GGML_TYPE_F16);vv=ggml_cast(g,vv,GGML_TYPE_F16);}
+  T a=attend(g,qq,kk,vv,way.how);
   T y=ggml_add(g,x,ggml_mul(g,lin(g,wo,ggml_reshape_2d(g,a,D,L),bias),e[2]));
   T n=ggml_add(g,ggml_mul(g,ggml_norm(g,y,1e-6f),n2w),n2b);
   T q2=normed(g,lin(g,wq2,n,bias));
