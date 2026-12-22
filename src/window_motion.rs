@@ -1646,7 +1646,7 @@ pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole:
         } else {
             String::new()
         };
-        if tx.send(Drafting::Count(ranked.len(), faces, note)).is_err() {
+        if tx.send(Drafting::Count(ranked.len(), faces, note, hit)).is_err() {
             return;
         }
         // The drafted cues side by side; their parts go out in the cues' order.
@@ -1952,7 +1952,7 @@ mod tests {
             let motion=Scene::parse(&spec, area.w,area.h).unwrap();
             let cue=Cue::grounded(area,area,"calm").unwrap().with_scene(Some(std::sync::Arc::new(motion)));
             let rx=ai_drafts_from(&bgra,area.w,area.h,&[cue],true,faces,std::path::PathBuf::new(),None);
-            let Drafting::Count(n,chosen,note)=rx.recv().unwrap() else { panic!("missing count") };
+            let Drafting::Count(n,chosen,note,_)=rx.recv().unwrap() else { panic!("missing count") };
             assert_eq!(chosen,faces);
             let rects=rx.iter().map(|m| match m {
                 Drafting::Part(d) => { assert_eq!(d.whole,!faces);d.rect },

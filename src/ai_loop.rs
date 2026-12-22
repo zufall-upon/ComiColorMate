@@ -739,6 +739,8 @@ impl Part {
 pub enum Event {
     /// How many parts were drafted.
     Planned(usize),
+    /// How many of them snapped to parts saved on the screen's pages (the page waits for those).
+    SavedOnPage(usize),
     /// A part's draft, to play until the AI's part replaces it.
     Preview(Part),
     Part(Part),
@@ -755,8 +757,9 @@ pub enum Event {
 /// What the drafting thread hands over: the part count, then one part at a
 /// time (drafts are page-sized, so at most one waits).
 pub enum Drafting {
-    /// Parts to come, whether they are face crops (the tool's --face), a note for the log.
-    Count(usize, bool, String),
+    /// Parts to come, whether they are face crops (the tool's --face), a note for the log,
+    /// how many snapped to parts saved on the screen's pages.
+    Count(usize, bool, String, usize),
     Part(Draft),
 }
 
@@ -1256,7 +1259,7 @@ fn check_drafts(p: &Placed, cues: &[crate::panel_motion::Cue], whole: bool, face
     let d = &p.drawn;
     let bgra: Vec<u8> = d.rgb.chunks_exact(3).flat_map(|c| [c[2], c[1], c[0], 255]).collect();
     let rx = crate::window::ai_drafts_from(&bgra, d.width, d.height, cues, whole, faces, data.to_path_buf(), None);
-    let Ok(Drafting::Count(n, _, _)) = rx.recv() else { return "下絵なし".into() };
+    let Ok(Drafting::Count(n, _, _, _)) = rx.recv() else { return "下絵なし".into() };
     let hidden: Vec<Draft> = rx.iter().take(n).filter_map(|m| match m {
         Drafting::Part(d) => Some(d),
         Drafting::Count(..) => None,
@@ -1665,7 +1668,7 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
                 return;
             }
         };
-        let Ok(Drafting::Count(total, faces, note)) = drafts.recv() else {
+        let Ok(Drafting::Count(total, faces, note, saved_on_page)) = drafts.recv() else {
             let _ = tx.send(Event::Finished);
             return;
         };
@@ -1686,6 +1689,7 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
         }
         say(format!("AIループ: 動きパーツ {total} 個（下絵の準備 {:.2}秒）", drafting.elapsed().as_secs_f32()));
         let _ = tx.send(Event::Planned(total));
+        let _ = tx.send(Event::SavedOnPage(saved_on_page));
         // Parts go to the AI cache (files + index); the main database is only
         // read for parts saved there before it.
         if fresh {
@@ -2409,7 +2413,7 @@ mod tests {
         cache.put(&key(&d), model.variant(false, false), &encode_raw(32, 32, 80, &[frame.clone(), frame]), &look(&d)).unwrap();
         drop(cache);
         let (tx, rx) = mpsc::channel();
-        tx.send(Drafting::Count(1, false, String::new())).unwrap();
+        tx.send(Drafting::Count(1, false, String::new(), 0)).unwrap();
         tx.send(Drafting::Part(d)).unwrap();
         drop(tx);
         let job = start(dir.clone(), model, Some(dir.join("worker-does-not-exist.exe")), rx, 0.75, None, false, false, 0, None, None);
@@ -2417,6 +2421,7 @@ mod tests {
         loop {
             match job.events.recv_timeout(std::time::Duration::from_secs(5)).unwrap() {
                 Event::Planned(n) => assert_eq!(n, 1),
+                Event::SavedOnPage(n) => assert_eq!(n, 0),
                 Event::CachedPart(p) => {
                     assert_eq!(p.frames.len(), 2);
                     cache_parts += 1;

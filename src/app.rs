@@ -321,6 +321,9 @@ fn tuning_key(salt: u64, book: &str, screen: Option<&str>) -> String {
     format!("ai_tuning_binding_v1_{}_{:016x}", if screen.is_some() { "page" } else { "book" }, h.finish())
 }
 
+/// The longest a page waits still for its saved AI parts (from the page change).
+const AI_HOLD_MAX: Duration = Duration::from_secs(6);
+
 fn use_ai_replay(profile: &crate::settings::MotionProfile, motion_enabled: bool, paused: bool) -> bool {
     motion_enabled && profile.ai_loop && !profile.ai_draft_only && !paused
 }
@@ -329,8 +332,10 @@ fn use_ai_replay(profile: &crate::settings::MotionProfile, motion_enabled: bool,
 struct ReplayCache(std::collections::VecDeque<ReplayScreen>);
 
 impl ReplayCache {
-    const LIMIT: usize = 448 * 1024 * 1024;
-    const SCREENS: usize = 4;
+    // A whole-picture part is about 330 MB (29 frames of 1680 x 1680), so the old
+    // 448 MB kept only the last such screen and going back made it again.
+    const LIMIT: usize = 1536 * 1024 * 1024;
+    const SCREENS: usize = 8;
 
     fn remember(&mut self, mut replay: ReplayScreen) {
         replay.bytes = replay.parts.iter().map(AiPart::resident_bytes).sum();
@@ -580,6 +585,9 @@ struct Reader {
     /// The motion held still since then: the GPU is lent to the AniSora tool
     /// (the app drawing beside it preceded a PC reset, NOTES 2026-12-18 15:40).
     motion_frozen: Option<Instant>,
+    /// The page (generation) that stays still until its AI parts saved on the page
+    /// show, instead of first moving without them (see AI_HOLD_MAX).
+    ai_hold: Option<u64>,
     /// Page appearances, including pages turned before inference could start.
     recent_pages: std::collections::VecDeque<Instant>,
     /// The latest page list from NeeView's OnPageChanged script.
@@ -690,7 +698,7 @@ impl Reader {
     /// any normal-motion preview for this generation.
     fn replay_ai_if_ready(&mut self) {
         let enabled = use_ai_replay(&self.motion_profile, self.platform.motion_enabled(), self.paused);
-        if !enabled || self.playback.is_some() || crate::gpu::lent()
+        if !enabled || self.playback.is_some() || crate::gpu::lent_busy()
             || self.candidate.as_ref().is_none_or(|c| c.motion_after.is_none() || c.preview.is_some())
         {
             return;
@@ -726,6 +734,7 @@ impl Reader {
         self.ai_loop = Some(AiLoopRun { planned: Some(planned), done: planned, finished: true, replayed: true,
             faces: self.page_motion_profile().ai_faces, ..AiLoopRun::idle(self.generation, cues.len()) });
         self.playback = Some(Playback { cues, duration, start, has_played: false, pending: Vec::new() });
+        self.ai_hold = None;
         crate::record(&self.log, &format!("AI instant replay gen={} parts={} elapsed={}ms",
             self.generation, planned, self.page_changed.elapsed().as_millis()));
     }
@@ -762,10 +771,16 @@ impl Reader {
             while let Some(event) = run.job.as_ref().and_then(|j| j.events.try_recv().ok()) {
                 match event {
                     crate::ai_loop::Event::Preview(part) => {
+                        // To be generated: the page moves meanwhile.
+                        self.ai_hold = None;
                         self.platform.add_ai_part(part, false);
                     }
                     crate::ai_loop::Event::Planned(n) => {
                         run.planned = Some(n);
+                        if n == 0 { self.ai_hold = None; }
+                    }
+                    crate::ai_loop::Event::SavedOnPage(n) => {
+                        if n == 0 { self.ai_hold = None; }
                     }
                     crate::ai_loop::Event::Part(part) if run.fresh => {
                         run.replacements.push(part);
@@ -777,6 +792,7 @@ impl Reader {
                             crate::ai_loop::Event::CachedPart(p) => (p, true),
                             _ => unreachable!(),
                         };
+                        self.ai_hold = None;
                         let rect = part.rect;
                         let ready = part.clone();
                         if self.platform.add_ai_part(part, instant) {
@@ -801,6 +817,7 @@ impl Reader {
                             }
                         }
                         run.finished = true;
+                        self.ai_hold = None;
                         crate::record(&self.log, &format!("AIループ: 完了 {}/{} パーツ gen={}", run.done, run.planned.unwrap_or(0), run.generation));
                     }
                     crate::ai_loop::Event::Log(line) => crate::record(&self.log, &line),
@@ -850,6 +867,7 @@ impl Reader {
             Ok(m) => m,
             Err(why) => {
                 crate::record(&self.log, &format!("AIループ: 対象外（{why}） gen={}", self.generation));
+                self.ai_hold = None;
                 self.ai_loop = Some(AiLoopRun::idle(self.generation, play.cues.len()));
                 return;
             }
@@ -888,6 +906,9 @@ impl Reader {
             }
         }
         let replay_base = (!fresh && exe.is_some()).then(|| self.platform.animation_base());
+        if fresh || exe.is_none() {
+            self.ai_hold = None;
+        }
         let job = Some(crate::ai_loop::start(data.clone(), model, exe, self.platform.ai_drafts(&cues, whole, faces, data, screen.clone()), model.gpu_duty(self.motion_profile.ai_gentle), screen, fast17, fresh, expression, prompt.clone(), if fresh { None } else { self.ai_saved_preview }));
         let preview_choice = fresh.then_some((expression, prompt.map(|p| p.id)));
         self.ai_loop = Some(AiLoopRun { job, draft_only, faces, fresh, preview_choice, replay_base, ..AiLoopRun::idle(self.generation, play.cues.len()) });
@@ -2298,6 +2319,7 @@ impl Reader {
         self.ai_prompt_bound = None;
         self.ai_prompt_draft = self.ai_prompt_active;
         self.page_changed = Instant::now();
+        self.ai_hold = (self.motion_profile.ai_loop && !self.motion_profile.ai_draft_only).then_some(self.generation);
         self.platform.hide();
         self.fade_started = None;
         self.reference_fade = None;
@@ -2731,14 +2753,18 @@ impl Reader {
                 let _ = self.platform.set_opacity((f64::from(crate::window::REFERENCE_ALPHA) * remaining) as u8);
             }
         }
+        let generating = crate::gpu::lent_busy();
+        let holding = self.ai_hold == Some(self.generation) && self.page_changed.elapsed() < AI_HOLD_MAX;
         if let Some(play) = &mut self.playback {
             let now = Instant::now();
             // While the AniSora tool generates the page stays on its last frame;
             // afterwards (also while its warm worker waits idle) the motion goes on from there.
-            if crate::gpu::lent_busy() {
+            // A page with AI parts saved on it waits still for them rather than first
+            // moving without them.
+            if generating || holding {
                 if self.motion_frozen.is_none() {
                     self.motion_frozen = Some(now);
-                    crate::record(&self.log, "AIループ: 生成中は動きを止めます");
+                    crate::record(&self.log, if generating { "AIループ: 生成中は動きを止めます" } else { "AIループ: 保存済みのAIを待つ間は動きを止めます" });
                 }
             } else if let Some(t) = self.motion_frozen.take() {
                 play.start += now.duration_since(t);
@@ -4002,6 +4028,7 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         cache_bytes: (0, now - Duration::from_secs(60)),
         paused: false,
         motion_frozen: None,
+        ai_hold: None,
         recent_pages: std::collections::VecDeque::new(),
         log,
         next_capture: now,
