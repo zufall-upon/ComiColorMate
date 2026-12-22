@@ -48,16 +48,17 @@
 <figure class="example"><img loading="lazy" decoding="async" width="1172" height="889" src="https://raw.githubusercontent.com/zufall-upon/ComiColorMate/v0.3.13/docs/hokusai-comparison.jpg" alt="葛飾北斎が描いた旅人と馬。左は着色オフ、右は標準モデルで淡い色を重ねた画面"><figcaption><p class="caption-label">古典の作例</p><h3>葛飾北斎『北斎漫画』</h3><p>標準モデルで着色、濃さ45%。原画像：<a href="https://www.metmuseum.org/art/collection/search/57679">The Met（CC0、JIB81.1）</a>。</p></figcaption></figure>
 </div></div></section>
 <section class="section download" id="download" aria-labelledby="download-title"><div class="wrap">
-<div class="section-title"><p class="eyebrow">ダウンロード</p><h2 id="download-title">使いたい機能で選ぶ。</h2><p class="intro">どちらもWindows x64用。以下は v0.3.13 のZIPです。<a href="https://github.com/zufall-upon/ComiColorMate/releases/latest">GitHubで最新版を確認</a>。</p></div>
+<div class="section-title"><p class="eyebrow">ダウンロード</p><h2 id="download-title">使いたい機能で選ぶ。</h2><p class="intro">Windows x64用のZIPと、Android版があります。以下は v0.5.2 のZIPです。<a href="https://github.com/zufall-upon/ComiColorMate/releases/latest">GitHubで最新版と変更点を確認</a>。</p></div>
 <div class="options">
-<article class="option"><span class="badge">まず着色を試す</span><h3>通常版</h3><p>標準の着色モデル入り。展開後すぐに試せます。あとからトレイでアニメーションモデルを追加できます。</p><a class="btn alt" href="https://github.com/zufall-upon/ComiColorMate/releases/download/v0.3.13/ComiColorMate-v0.3.13-windows-x64.zip">通常版を入手（約141 MB）</a></article>
-<article class="option motion"><span class="badge">動画のように動かしたい</span><h3>GPUアニメ同梱版</h3><p>アニメーション用モデルも入った版。対応GPUと空き容量を確認し、設定で推論デバイスとアニメーションを有効にします。</p><a class="btn" href="https://github.com/zufall-upon/ComiColorMate/releases/download/v0.3.13/ComiColorMate-v0.3.13-windows-x64-motion.zip">GPUアニメ同梱版を入手（約1.12 GB）</a></article>
+<article class="option motion"><span class="badge">Windows x64</span><h3>Windows版</h3><p>着色と軽い動きは、展開してすぐに使えます。GPUでのアニメーションやAI生成補完は、あとから設定の「導入」タブで追加できます。</p><a class="btn" href="https://github.com/zufall-upon/ComiColorMate/releases/download/v0.5.2/ComiColorMate-v0.5.2-windows-x64.zip">Windows版を入手（約338 MB）</a></article>
+<article class="option"><span class="badge">Android</span><h3>Android版</h3><p>Android用の版（ComittoNxX-CCMver）は、別のリポジトリで公開しています。</p><a class="btn alt" href="https://github.com/zufall-upon/ComittoNxX-CCMver-oss">Android版を見る</a></article>
 </div></div></section>
 <section class="section" id="requirements" aria-labelledby="start-title"><div class="wrap start">
-<div><p class="eyebrow">使い方</p><h2 id="start-title">いつものビューアで開く。</h2><ol class="quick"><li><strong>ZIPを展開</strong>して <code>ComiColorMate.exe</code> を起動。</li><li><strong>NeeView・Chrome・Edge・Firefox</strong>で漫画を開く。着色は <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>C</kbd> で切り替え。</li><li><strong>アニメーションを試す</strong>ときは、タスクトレイの犬のアイコンを右クリックし、モデルとGPUを確認してオンに。</li></ol><a class="textlink" href="https://github.com/zufall-upon/ComiColorMate/blob/main/docs/details-ja.md">GPU条件・詳しい使い方</a></div>
+<div><p class="eyebrow">使い方</p><h2 id="start-title">いつものビューアで開く。</h2><ol class="quick"><li><strong>ZIPを展開</strong>して <code>ComiColorMate.exe</code> を起動。</li><li><strong>NeeView・Chrome・Edge・Firefox</strong>で漫画を開く。着色は <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>C</kbd> で切り替え。</li><li><strong>GPUでのアニメーションやAI生成補完</strong>を使うときは、タスクトレイの犬のアイコンをクリックして設定を開き、「導入」タブから追加。</li></ol><a class="textlink" href="https://github.com/zufall-upon/ComiColorMate/blob/main/docs/details-ja.md">GPU条件・詳しい使い方</a></div>
 <div class="faq"><h3>よくある質問</h3>
 <details><summary>漫画ファイルは書き換わる？</summary><p>原本は変わりません。表示したページに効果を重ね、処理は手元のPCで行います。通常版の標準着色はオフラインでも動きます。</p></details>
-<details><summary>着色だけ、アニメーションだけにできる？</summary><p>別々にオン・オフでき、その設定を作品ごとに記憶します。結果と処理時間は絵柄やPC構成で変わります。</p></details>
+<details><summary>着色だけ、アニメーションだけにできる？</summary><p>別々にオン・オフできます（全作品共通）。作品ごとに止めたり、プリセットで設定を使い分けたりもできます。結果と処理時間は絵柄やPC構成で変わります。</p></details>
+<details><summary>AI生成補完とは？</summary><p>表示中のページの動きのパーツを、AI（Index-AniSora）が裏で作り直して重ねる試験的な機能です。設定の「導入」タブでAI生成補完パック（約11.4 GB）を入れて使います。専用VRAM 13GB以上のGPUが必要で、16GB以上なら「高速版にする」で速くなります。RX 6950 XTの高速版で、顔のみ約14秒、顔と体の3パーツで約62秒です。処理はすべて手元のPCで行います。</p></details>
 <details><summary>NeeViewのスクリプトは必須？</summary><p>基本の利用には不要です。起動・一時停止の連携や、次のページを先に着色する機能を使う場合は、<a href="https://github.com/zufall-upon/ComiColorMate/blob/main/neeview-scripts/README.txt">NeeView連携の手順</a>をご覧ください。</p></details>
 </div></div></section>
 </main>
