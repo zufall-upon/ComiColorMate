@@ -195,6 +195,8 @@ pub struct View {
     pub installing: Option<crate::installer::Pack>,
     /// The download's progress line and bar (per mille, None while it has no measure).
     pub install_progress: Option<(String, Option<u16>)>,
+    /// The fast AniSora path made from the installed pack.
+    pub fast: crate::fast_pack::Status,
     pub cache_bytes: u64,
     /// Index in app::PREFETCH_PAGES.
     pub prefetch_pages: usize,
@@ -230,6 +232,8 @@ pub enum Change {
     NewPreset(String),
     RenamePreset(String),
     DeletePreset,
+    /// Make the fast AniSora files (true) or remove them.
+    FastPack(bool),
     /// The book of this assignment key goes back to the global settings.
     DeleteBook(String),
     Profile(MotionProfile),
@@ -404,6 +408,8 @@ const ID_AI_STATE: usize = 410;
 const ID_AI_BTN: usize = 411;
 const ID_AI_BAR: usize = 412;
 const ID_AI_DETAIL: usize = 413;
+const ID_FAST_STATE: usize = 414;
+const ID_FAST_BTN: usize = 415;
 const ID_CACHE_STATE: usize = 500;
 const ID_CLEAR_BOOK: usize = 501;
 const ID_CLEAR_ALL: usize = 502;
@@ -831,18 +837,20 @@ fn build(hwnd: Handle) {
     button(hwnd, "", CLIENT_W - 124, 266, 100, ID_AI_BTN, t);
     progress_bar(hwnd, x0, 302, CLIENT_W - 40, ID_AI_BAR, t);
     create(hwnd, "STATIC", "", 0, x0, 316, CLIENT_W - 40, 18, ID_AI_DETAIL, t);
-    label(hwnd, tr("NeeView にページ送りとメニューを登録します。"), x0, 352, CLIENT_W - 150, t);
-    button(hwnd, tr("NeeViewに登録…"), CLIENT_W - 124, 350, 100, ID_NEEVIEW, t);
-    label(hwnd, tr("ダウンロードはこの画面を閉じても続きます。"), x0, 396, CLIENT_W - 40, t);
+    create(hwnd, "STATIC", "", 0, x0, 340, CLIENT_W - 150, 54, ID_FAST_STATE, t);
+    button(hwnd, "", CLIENT_W - 124, 342, 100, ID_FAST_BTN, t);
+    label(hwnd, tr("NeeView にページ送りとメニューを登録します。"), x0, 410, CLIENT_W - 150, t);
+    button(hwnd, tr("NeeViewに登録…"), CLIENT_W - 124, 408, 100, ID_NEEVIEW, t);
+    label(hwnd, tr("ダウンロードはこの画面を閉じても続きます。"), x0, 454, CLIENT_W - 40, t);
     // Also in the tray menu, under a name every language can read.
-    label(hwnd, "表示言語 / Language / 显示语言", x0, 436, CLIENT_W - 40, t);
-    combo(hwnd, x0, 460, 200, ID_LANG, t);
-    label(hwnd, tr("先読みページ数"), x0, 498, 150, t);
-    combo(hwnd, x0 + 160, 498, 100, ID_PREFETCH, t);
+    label(hwnd, "表示言語 / Language / 显示语言", x0, 494, CLIENT_W - 40, t);
+    combo(hwnd, x0, 518, 200, ID_LANG, t);
+    label(hwnd, tr("先読みページ数"), x0, 556, 150, t);
+    combo(hwnd, x0 + 160, 556, 100, ID_PREFETCH, t);
     create(hwnd, "STATIC", tr("NeeViewで次のページの色と動きを、手が空いているときに先に作ります。多いほどGPUを長く使い、メモリも1ページ約7MB使います。"),
-           0, x0, 528, CLIENT_W - 40, 54, ID_PREFETCH_NOTE, t);
+           0, x0, 586, CLIENT_W - 40, 54, ID_PREFETCH_NOTE, t);
     create(hwnd, "STATIC", tr("NeeViewのページ送りスクリプトが古い版のため、次の2画面しか先読みできません。上の「NeeViewに登録…」をもう一度押してください。"),
-           0, x0, 582, CLIENT_W - 40, 54, ID_PREFETCH_WARN, t);
+           0, x0, 640, CLIENT_W - 40, 54, ID_PREFETCH_WARN, t);
 
     // データ
     let t = 6;
@@ -1288,6 +1296,19 @@ pub fn refresh(view: &View) {
     set_text(ID_AI_STATE, &text);
     set_text(ID_AI_BTN, btn);
     enable(ID_AI_BTN, view.installing.is_none());
+    {
+        use crate::fast_pack::Status;
+        let (text, btn, on) = match &view.fast {
+            Status::NoPack => (tr("AI生成の高速版（試験的）: AI生成補完パックを入れると使えます。").to_owned(), "高速版にする", false),
+            Status::Off => (tr("AI生成の高速版（試験的）: 専用VRAM 16GB以上のGPUで速くなります。手元のパックから約3.2GBのファイルを作ります。").to_owned(), "高速版にする", true),
+            Status::Making(p) => (trf("AI生成の高速版を作っています… {}%", &[&(p / 10)]), "高速版にする", false),
+            Status::On => (tr("AI生成の高速版を使っています（専用VRAM 16GB以上のGPUのとき）。").to_owned(), "元に戻す", true),
+            Status::Failed(e) => (trf("AI生成の高速版を作れませんでした: {}", &[e]), "高速版にする", true),
+        };
+        set_text(ID_FAST_STATE, &text);
+        set_text(ID_FAST_BTN, tr(btn));
+        enable(ID_FAST_BTN, on && view.installing.is_none());
+    }
     for (pack, bar, detail) in [(Pack::Motion, ID_GPU_BAR, ID_GPU_DETAIL), (Pack::Sana, ID_SANA_BAR, ID_SANA_DETAIL), (Pack::AiLoop, ID_AI_BAR, ID_AI_DETAIL)] {
         let progress = view.installing.filter(|p| *p == pack).and(view.install_progress.as_ref());
         show(bar, progress.is_some());
@@ -1380,6 +1401,15 @@ fn command(id: usize, code: u32) {
                 }
             }
         }
+        ID_FAST_BTN if clicked => match view.fast {
+            crate::fast_pack::Status::On => {
+                if confirm(tr("AI生成の高速版のファイル（約3.2GB）を消して、元の処理に戻しますか？")) {
+                    push(Change::FastPack(false));
+                }
+            }
+            crate::fast_pack::Status::Off | crate::fast_pack::Status::Failed(_) => push(Change::FastPack(true)),
+            _ => {}
+        },
         ID_PRESET_SAVE if clicked => push(Change::SavePreset),
         ID_PRESET_REVERT if clicked => push(Change::RevertPreset),
         ID_PRESET_DELETE if clicked => {
@@ -1659,7 +1689,7 @@ mod tests {
     fn control_ids_do_not_share_a_number() {
         // (first id, how many in a row). Two controls on one id lose their settings:
         // hip_bob_aggressive and the language list were left empty in v0.5.0.
-        let ids = [(ID_SCROLL, 1), (ID_AI_WINDOW, 1), (ID_SUMMARY, 1), (ID_TAB, 1), (ID_BOOK, 1), (ID_PRESET, 1), (ID_COLOR_ON, 1), (ID_MOTION_ON, 1), (ID_PRESET_STATE, 1), (ID_PRESET_SAVE, 6), (ID_LIST, 1), (ID_DELETE_BOOK, 1), (ID_GIF, 1), (ID_GIF_OPEN, 1), (ID_GIF_STATE, 1), (ID_ENGINE, 1), (ID_FREQ, 1), (ID_SIZE, 1), (ID_SPEED, 1), (ID_SPEED_VALUE, 1), (ID_EXPR, 1), (ID_SFX, 1), (ID_FPS60, 1), (ID_MODE, 3), (ID_MODE_SIZE, 3), (ID_DET, 5), (ID_DET_VALUE, 5), (ID_DET_RESET, 1), (ID_DET_LABEL, 5), (ID_DET_HEAD, 1), (ID_LANG, 1), (ID_MODEL, 1), (ID_STRENGTH, 1), (ID_DEVICE, 1), (ID_WEB, 1), (ID_GENERIC, 1), (ID_SANA, 5), (ID_LITE_STATE, 1), (ID_GPU_STATE, 1), (ID_GPU_BTN, 1), (ID_SANA_STATE, 1), (ID_SANA_BTN, 1), (ID_NEEVIEW, 1), (ID_GPU_BAR, 1), (ID_GPU_DETAIL, 1), (ID_SANA_BAR, 1), (ID_SANA_DETAIL, 1), (ID_AI_STATE, 1), (ID_AI_BTN, 1), (ID_AI_BAR, 1), (ID_AI_DETAIL, 1), (ID_CACHE_STATE, 1), (ID_CLEAR_BOOK, 1), (ID_CLEAR_ALL, 1), (ID_CLEAR_ALL_YES, 1), (ID_CLEAR_ALL_NO, 1), (ID_CACHE_NOTE, 1), (ID_CACHE_RESULT, 1), (ID_OPEN_LOG, 1), (ID_LOG_NOTE, 1), (ID_PREFETCH, 1), (ID_PREFETCH_NOTE, 1), (ID_PREFETCH_WARN, 1), (ID_MORE, 2), (ID_SANA_HEAD, 1)];
+        let ids = [(ID_SCROLL, 1), (ID_AI_WINDOW, 1), (ID_SUMMARY, 1), (ID_TAB, 1), (ID_BOOK, 1), (ID_PRESET, 1), (ID_COLOR_ON, 1), (ID_MOTION_ON, 1), (ID_PRESET_STATE, 1), (ID_PRESET_SAVE, 6), (ID_LIST, 1), (ID_DELETE_BOOK, 1), (ID_GIF, 1), (ID_GIF_OPEN, 1), (ID_GIF_STATE, 1), (ID_ENGINE, 1), (ID_FREQ, 1), (ID_SIZE, 1), (ID_SPEED, 1), (ID_SPEED_VALUE, 1), (ID_EXPR, 1), (ID_SFX, 1), (ID_FPS60, 1), (ID_MODE, 3), (ID_MODE_SIZE, 3), (ID_DET, 5), (ID_DET_VALUE, 5), (ID_DET_RESET, 1), (ID_DET_LABEL, 5), (ID_DET_HEAD, 1), (ID_LANG, 1), (ID_MODEL, 1), (ID_STRENGTH, 1), (ID_DEVICE, 1), (ID_WEB, 1), (ID_GENERIC, 1), (ID_SANA, 5), (ID_LITE_STATE, 1), (ID_GPU_STATE, 1), (ID_GPU_BTN, 1), (ID_SANA_STATE, 1), (ID_SANA_BTN, 1), (ID_NEEVIEW, 1), (ID_GPU_BAR, 1), (ID_GPU_DETAIL, 1), (ID_SANA_BAR, 1), (ID_SANA_DETAIL, 1), (ID_AI_STATE, 1), (ID_AI_BTN, 1), (ID_AI_BAR, 1), (ID_AI_DETAIL, 1), (ID_FAST_STATE, 2), (ID_CACHE_STATE, 1), (ID_CLEAR_BOOK, 1), (ID_CLEAR_ALL, 1), (ID_CLEAR_ALL_YES, 1), (ID_CLEAR_ALL_NO, 1), (ID_CACHE_NOTE, 1), (ID_CACHE_RESULT, 1), (ID_OPEN_LOG, 1), (ID_LOG_NOTE, 1), (ID_PREFETCH, 1), (ID_PREFETCH_NOTE, 1), (ID_PREFETCH_WARN, 1), (ID_MORE, 2), (ID_SANA_HEAD, 1)];
         let mut used = std::collections::HashSet::new();
         for (first, count) in ids {
             for id in first..first + count {

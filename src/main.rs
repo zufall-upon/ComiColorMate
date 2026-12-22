@@ -17,6 +17,7 @@ mod browser;
 mod cover;
 mod effects;
 mod engine;
+mod fast_pack;
 #[cfg(any(windows, test))]
 mod frame_pool;
 #[cfg(windows)]

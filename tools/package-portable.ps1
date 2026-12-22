@@ -8,6 +8,8 @@ param(
     [string]$AppExe,
     [string]$WorkerExe,
     [string]$AniSoraUpdateDirectory,
+    # ccm-ffn.dll (ai-loop/native/ffn/build.cmd) and the ggml DLLs it was linked with (not in git).
+    [string]$FastDllDirectory,
     [switch]$NeeViewSetupOnly
 )
 $ErrorActionPreference = 'Stop'
@@ -44,7 +46,8 @@ if ($NeeViewSetupOnly) {
     $files['ComiColorMate-AiLoop.exe'] = (Get-Item -LiteralPath $WorkerExe).FullName
     # Keep the original installed pack unchanged. The worker reads this update
     # only for the matching base pack; fresh installs retain the old setup.
-    if ($ReleaseVersion -eq '0.5.1' -or $AniSoraUpdateDirectory) {
+    # (Since v0.5.1; later releases keep shipping it for packs installed before.)
+    if ($true) {
         if (!$AniSoraUpdateDirectory) { $AniSoraUpdateDirectory = Join-Path $PSScriptRoot 'anisora-v051' }
         foreach ($name in @('stock-manifest.txt','manifest.txt','tables.bin','stack_960.onnx','text-ctx-viscous-jet.f16','expression.f16','files.sha256','README.txt')) {
             $path = Join-Path $AniSoraUpdateDirectory $name
@@ -58,8 +61,22 @@ if ($NeeViewSetupOnly) {
             }
         }
     }
+    # The fast AniSora path: the Vulkan FFN DLLs, and the stage graphs the app adds to the
+    # installed pack with "高速版にする" (src/fast_pack.rs checks them with this list).
+    if (!$FastDllDirectory) { $FastDllDirectory = Join-Path $root 'dist\ffn' }
+    foreach ($name in @('ccm-ffn.dll', 'ggml-base.dll', 'ggml-vulkan.dll')) {
+        $files[$name] = (Get-Item -LiteralPath (Join-Path $FastDllDirectory $name) -ErrorAction Stop).FullName
+    }
+    $fastList = Join-Path $PSScriptRoot 'anisora-fast\files.sha256'
+    $files['tools/anisora-fast/files.sha256'] = (Get-Item -LiteralPath $fastList -ErrorAction Stop).FullName
+    foreach ($line in [IO.File]::ReadLines($fastList)) {
+        if ($line -notmatch '^([0-9a-f]{64})  ([a-zA-Z0-9_.-]+)$') { throw 'Invalid fast AniSora checksum list' }
+        $path = Join-Path $PSScriptRoot "anisora-fast\$($Matches[2])"
+        if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $Matches[1]) { throw "Invalid fast AniSora file: $($Matches[2])" }
+        $files["tools/anisora-fast/$($Matches[2])"] = (Get-Item -LiteralPath $path).FullName
+    }
     foreach ($relative in @('README.md', 'docs/details-ja.md', 'docs/animation-tuning.md', 'docs/prompt-setup.html', 'neeview-scripts/README.txt', 'Install-Motion.cmd', 'tools/install-motion.ps1', 'tools/motion-release.json', 'tools/install-sana.ps1', 'tools/sana-directml.json', 'tools/sana-NOTICE.txt', 'third-party/Rust-NOTICES.txt',
-                          'tools/install-anisora.ps1', 'tools/anisora-release.json', 'tools/anisora-prompt-encode.py', 'third-party/AniSora-NOTICE.txt')) {
+                          'tools/install-anisora.ps1', 'tools/anisora-release.json', 'tools/anisora-prompt-encode.py', 'third-party/AniSora-NOTICE.txt', 'third-party/ggml-MIT.txt')) {
         $files[$relative] = Join-Path $root $relative
     }
     foreach ($guide in (Get-ChildItem -LiteralPath $root -File -Filter '*.html')) {

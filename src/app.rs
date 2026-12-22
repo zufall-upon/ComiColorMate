@@ -589,6 +589,9 @@ struct Reader {
     preset_globals: Option<PresetGlobals>,
     /// All presets by id (read again after a change).
     presets: Option<Vec<(u32, crate::settings::Preset)>>,
+    /// The fast AniSora files being made, and why the last try failed.
+    fast_task: Option<crate::fast_pack::Task>,
+    fast_error: Option<String>,
     /// The book key the motion settings were loaded for ("" for the global ones).
     profile_loaded_for: Option<String>,
     /// Books using a preset (refreshed when they change).
@@ -2263,6 +2266,24 @@ impl Reader {
                     }
                 }
             }
+            Change::FastPack(on) => {
+                let data = self.log.parent().unwrap().to_path_buf();
+                self.fast_error = None;
+                if on {
+                    if self.fast_task.is_none() {
+                        crate::record(&self.log, "AI生成の高速版を作り始めました");
+                        self.fast_task = Some(crate::fast_pack::start(&data));
+                    }
+                } else {
+                    match crate::fast_pack::undo(&data) {
+                        Ok(()) => crate::record(&self.log, "AI生成の高速版を外しました"),
+                        Err(e) => {
+                            crate::record(&self.log, &format!("AI生成の高速版を外せませんでした: {e}"));
+                            self.platform.notify(tr("AI生成が動いている間は元に戻せません。少し待ってからもう一度押してください。"));
+                        }
+                    }
+                }
+            }
             Change::DeletePreset => {
                 if let Some((id, _)) = self.book_preset {
                     if let Err(e) = self.settings.delete_setting(&crate::settings::preset_key(id)) {
@@ -2339,6 +2360,19 @@ impl Reader {
         let now = Instant::now();
         let data = self.log.parent().unwrap().to_path_buf();
         let presets = self.preset_list();
+        if let Some(Ok(result)) = self.fast_task.as_ref().map(|t| t.done.try_recv()) {
+            self.fast_task = None;
+            crate::record(&self.log, &match &result {
+                Ok(()) => "AI生成の高速版を作りました".to_owned(),
+                Err(e) => format!("AI生成の高速版を作れませんでした: {e}"),
+            });
+            self.fast_error = result.err();
+        }
+        let fast = match (&self.fast_task, &self.fast_error) {
+            (Some(t), _) => crate::fast_pack::Status::Making(t.progress.load(std::sync::atomic::Ordering::Relaxed)),
+            (None, Some(e)) => crate::fast_pack::Status::Failed(e.clone()),
+            _ => crate::fast_pack::status(&data),
+        };
         if self.profile_books.is_none() {
             let names = self.settings.setting_names(crate::settings::BOOK_PRESET_PREFIX).unwrap_or_default();
             self.profile_books = Some(
@@ -2410,6 +2444,7 @@ impl Reader {
                 (p.text(*pack == crate::installer::Pack::Motion), p.permille())
             }),
             cache_bytes: self.cache_bytes.0,
+            fast,
             prefetch_pages: PREFETCH_PAGES.iter().position(|n| *n == self.prefetch_pages).unwrap_or(1),
             script_outdated: self.script_outdated,
             can_clear_book: self.cache_clear.is_none() && self.cache_target.is_some(),
@@ -4423,6 +4458,8 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         book_preset: None,
         preset_globals: None,
         presets: None,
+        fast_task: None,
+        fast_error: None,
         profile_loaded_for: None,
         profile_books: None,
         settings_view_at: now,
