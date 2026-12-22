@@ -215,7 +215,7 @@ static PICKING: AtomicBool = AtomicBool::new(false);
 
 const CLASS: &str = "ComiColorMate.AiWindow";
 const CLIENT_W: i32 = 340;
-const CLIENT_H: i32 = 336;
+const CLIENT_H: i32 = 384;
 const ID_MODE: usize = 10;
 const ID_GENTLE: usize = 11;
 const ID_WHILE: usize = 12;
@@ -433,8 +433,10 @@ fn build(hwnd: Handle) {
     let full = CLIENT_W - 2 * x0;
     label(hwnd, tr("AI生成補完"), x0, 10, 90);
     combo(hwnd, 104, 10, full - 92, ID_MODE, &[tr("オフ"), tr("体と顔（VRAM13GB要）"), tr("顔のみ（VRAM13GB要）")]);
+    // Paces generation on both tabs (reading and make ahead).
+    check(hwnd, tr("GPU控えめ（50%）"), x0, 38, full, ID_GENTLE);
     // Only the tab strip; the pages' controls are the window's own children below it.
-    let tabs = create(hwnd, "SysTabControl32", "", 0x04000000, 0, x0 - 4, 40, full + 8, 26, ID_TAB);
+    let tabs = create(hwnd, "SysTabControl32", "", 0x04000000, 0, x0 - 4, 64, full + 8, 26, ID_TAB);
     for (i, name) in [tr("生成"), tr("作り置き")].into_iter().enumerate() {
         let text = wide(name);
         let item = TcItem { mask: 1, state: 0, state_mask: 0, text: text.as_ptr(), text_max: 0, image: 0, param: 0 };
@@ -442,28 +444,27 @@ fn build(hwnd: Handle) {
     }
 
     building(Some(0));
-    let y = 74;
-    check(hwnd, tr("GPU控えめ（50%）"), x0, y, full, ID_GENTLE);
-    check(hwnd, tr("2倍速で再生（アクション向け）"), x0, y + 24, full, ID_FAST);
-    label(hwnd, tr("AIアニメの重ね具合"), x0, y + 52, 138);
-    trackbar(hwnd, 153, y + 49, 126, ID_BLEND);
-    create(hwnd, "STATIC", "", 0, 0, 284, y + 52, 44, 20, ID_BLEND_PC);
-    label(hwnd, tr("まばたき・口の動き"), x0, y + 78, 138);
-    trackbar(hwnd, 153, y + 75, 126, ID_EXPRESSION);
-    create(hwnd, "STATIC", "", 0, 0, 284, y + 78, 44, 20, ID_EXPRESSION_PC);
-    combo(hwnd, x0, y + 106, 104, ID_TUNING_SLOT, &[tr("自分の設定 1"), tr("自分の設定 2"), tr("自分の設定 3")]);
-    button(hwnd, tr("保存"), 124, y + 104, 58, ID_TUNING_SAVE);
-    button(hwnd, tr("読み込み"), 188, y + 104, 67, ID_TUNING_LOAD);
-    button(hwnd, tr("初期値"), 263, y + 104, 65, ID_TUNING_RESET);
-    combo(hwnd, x0, y + 140, 84, ID_BIND_SCOPE, &[tr("このページ"), tr("この本")]);
-    combo(hwnd, 100, y + 140, 100, ID_BIND_MODE, &[tr("既定の範囲"), tr("顔のみ"), tr("顔と体")]);
-    button(hwnd, tr("割り当て"), 206, y + 138, 62, ID_BIND_SAVE);
-    button(hwnd, tr("解除"), 272, y + 138, 56, ID_BIND_CLEAR);
-    create(hwnd, "STATIC", "", 0, 0, x0, y + 168, full, 18, ID_BIND_LABEL);
-    button(hwnd, tr("試しに再生成"), x0, y + 190, 152, ID_RERUN);
-    button(hwnd, tr("このページに保存"), 171, y + 190, 157, ID_SAVE_PAGE);
-    button(hwnd, tr("ファイル・自由文…"), x0, y + 222, 152, ID_PROMPT_ADVANCED);
-    create(hwnd, "STATIC", "", 0, 0, 172, y + 223, full - 160, 30, ID_PROMPT_STATUS);
+    let y = 98;
+    check(hwnd, tr("2倍速で再生（アクション向け）"), x0, y, full, ID_FAST);
+    label(hwnd, tr("AIアニメの重ね具合"), x0, y + 28, 138);
+    trackbar(hwnd, 153, y + 25, 126, ID_BLEND);
+    create(hwnd, "STATIC", "", 0, 0, 284, y + 28, 44, 20, ID_BLEND_PC);
+    label(hwnd, tr("まばたき・口の動き"), x0, y + 54, 138);
+    trackbar(hwnd, 153, y + 51, 126, ID_EXPRESSION);
+    create(hwnd, "STATIC", "", 0, 0, 284, y + 54, 44, 20, ID_EXPRESSION_PC);
+    combo(hwnd, x0, y + 82, 104, ID_TUNING_SLOT, &[tr("自分の設定 1"), tr("自分の設定 2"), tr("自分の設定 3")]);
+    button(hwnd, tr("保存"), 124, y + 80, 58, ID_TUNING_SAVE);
+    button(hwnd, tr("読み込み"), 188, y + 80, 67, ID_TUNING_LOAD);
+    button(hwnd, tr("初期値"), 263, y + 80, 65, ID_TUNING_RESET);
+    combo(hwnd, x0, y + 116, 84, ID_BIND_SCOPE, &[tr("このページ"), tr("この本")]);
+    combo(hwnd, 100, y + 116, 100, ID_BIND_MODE, &[tr("既定の範囲"), tr("顔のみ"), tr("顔と体")]);
+    button(hwnd, tr("割り当て"), 206, y + 114, 62, ID_BIND_SAVE);
+    button(hwnd, tr("解除"), 272, y + 114, 56, ID_BIND_CLEAR);
+    create(hwnd, "STATIC", "", 0, 0, x0, y + 144, full, 18, ID_BIND_LABEL);
+    button(hwnd, tr("試しに再生成"), x0, y + 166, 152, ID_RERUN);
+    button(hwnd, tr("このページに保存"), 171, y + 166, 157, ID_SAVE_PAGE);
+    button(hwnd, tr("ファイル・自由文…"), x0, y + 198, 152, ID_PROMPT_ADVANCED);
+    create(hwnd, "STATIC", "", 0, 0, 172, y + 199, full - 160, 30, ID_PROMPT_STATUS);
 
     building(Some(1));
     label(hwnd, tr("作り置き（フォルダの本を先に作っておく）"), x0, y, full);
@@ -482,8 +483,9 @@ fn build(hwnd: Handle) {
         SendMessageW(bar, 0x0406, 0, 1000); // PBM_SETRANGE32
     }
     create(hwnd, "STATIC", "", 0, 0, x0, y + 138, full, 36, ID_STATUS);
-    create(hwnd, "STATIC", "", 0, 0, x0, y + 176, full, 50, ID_GUIDE);
     building(None);
+    // Rerun results and make-ahead hints alike: shown under both tabs.
+    create(hwnd, "STATIC", "", 0, 0, x0, CLIENT_H - 54, full, 48, ID_GUIDE);
     let tab = TAB.load(Ordering::Relaxed).min(1);
     unsafe { SendMessageW(tabs, 0x130C, tab, 0); } // TCM_SETCURSEL
     show_tab(tab);
