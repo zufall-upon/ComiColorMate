@@ -361,6 +361,21 @@ impl ReplayCache {
     }
 }
 
+/// The next screen's saved AI parts finished ahead (ai_loop::ahead): its files, its cues as
+/// read ahead, the choices they were made with, and the parts once finished.
+struct AiAhead {
+    pages: Vec<String>,
+    cues: Vec<crate::panel_motion::Cue>,
+    /// (expression, prompt, saved preview) the parts were looked up with.
+    tuning: (u8, Option<u64>, Option<u64>),
+    whole: bool,
+    faces: bool,
+    job: Option<crate::ai_loop::Job>,
+    planned: Option<usize>,
+    parts: Vec<AiPart>,
+    finished: bool,
+}
+
 /// The experimental AI loop of one page: its generation, the playlist length
 /// it was drafted from, and the running tool (None: the pack is missing).
 struct PagePreviewTask {
@@ -588,6 +603,9 @@ struct Reader {
     /// The page (generation) that stays still until its AI parts saved on the page
     /// show, instead of first moving without them (see AI_HOLD_MAX).
     ai_hold: Option<u64>,
+    ai_ahead: Option<AiAhead>,
+    /// The next screen read ahead, waiting to have its saved AI parts finished (from when).
+    ai_ahead_wait: Option<(crate::qwen::AheadScreen, Instant)>,
     /// Page appearances, including pages turned before inference could start.
     recent_pages: std::collections::VecDeque<Instant>,
     /// The latest page list from NeeView's OnPageChanged script.
@@ -882,6 +900,10 @@ impl Reader {
         let draft_only = self.motion_profile.ai_draft_only;
         let fresh = self.ai_rerun.take() == Some(self.generation);
         let faces = if fresh && self.ai_binding_mode != 0 { self.ai_binding_mode == 1 } else { self.page_motion_profile().ai_faces };
+        if !fresh && !draft_only && self.use_ai_ahead(whole, faces) {
+            return;
+        }
+        let Some(play) = &self.playback else { return };
         crate::record(&self.log, &format!("AIループ: 開始 gen={} cues={} ページ表示から{:.1}秒{}{}{}", self.generation, play.cues.len(), self.page_changed.elapsed().as_secs_f32(), if whole { " 1枚絵まるごと" } else { "" }, if draft_only { " 下絵のみ" } else { "" }, if faces { " 顔のみ" } else { "" }));
         let exe = if draft_only { None } else { crate::ai_loop::exe(&data) };
         if !draft_only && exe.is_none() {
@@ -912,6 +934,149 @@ impl Reader {
         let job = Some(crate::ai_loop::start(data.clone(), model, exe, self.platform.ai_drafts(&cues, whole, faces, data, screen.clone()), model.gpu_duty(self.motion_profile.ai_gentle), screen, fast17, fresh, expression, prompt.clone(), if fresh { None } else { self.ai_saved_preview }));
         let preview_choice = fresh.then_some((expression, prompt.map(|p| p.id)));
         self.ai_loop = Some(AiLoopRun { job, draft_only, faces, fresh, preview_choice, replay_base, ..AiLoopRun::idle(self.generation, play.cues.len()) });
+    }
+
+    /// Finishes the next screen's saved AI parts off screen once the page's own AI is done
+    /// (one screen, CPU only), so that page starts with them (use_ai_ahead).
+    fn poll_ai_ahead(&mut self) {
+        if let Some(ahead) = &mut self.ai_ahead {
+            while let Some(event) = ahead.job.as_ref().and_then(|j| j.events.try_recv().ok()) {
+                match event {
+                    crate::ai_loop::Event::Planned(n) => ahead.planned = Some(n),
+                    crate::ai_loop::Event::CachedPart(part) => ahead.parts.push(part),
+                    crate::ai_loop::Event::Finished => {
+                        ahead.finished = true;
+                        ahead.job = None;
+                        let names: Vec<_> = ahead.pages.iter().map(|p| p.rsplit(['\\', '/']).next().unwrap_or_default().to_owned()).collect();
+                        crate::record(&self.log, &format!("AI先読み: 表示の準備 {}/{} パーツ {names:?}", ahead.parts.len(), ahead.planned.unwrap_or(0)));
+                    }
+                    crate::ai_loop::Event::Log(line) => crate::record(&self.log, &line.replacen("AIループ:", "AI先読み:", 1)),
+                    _ => {}
+                }
+            }
+        }
+        let Some((_, since)) = &self.ai_ahead_wait else { return };
+        if since.elapsed() < Duration::from_millis(300)
+            || self.ai_ahead.as_ref().is_some_and(|a| !a.finished)
+            || self.ai_loop.as_ref().is_some_and(|r| r.generation == self.generation && !r.finished)
+            || crate::gpu::lent_busy() && self.ai_loop.as_ref().is_some_and(|r| r.generation == self.generation)
+        {
+            return;
+        }
+        let (screen, _) = self.ai_ahead_wait.take().unwrap();
+        let immediate = match (&self.pages, &self.view) {
+            (Some(p), Some(v)) => reader_pages(p, v, &self.book) && is_immediate_ahead(&p.next, self.motion_span, &screen.pages),
+            _ => false,
+        };
+        if !immediate || !self.motion_profile.ai_loop || self.motion_profile.ai_draft_only {
+            return;
+        }
+        let Ok(model) = self.ai_model() else { return };
+        let data = self.log.parent().unwrap().to_path_buf();
+        let Some(exe) = crate::ai_loop::exe(&data) else { return };
+        let panels: Vec<_> = screen.cues.iter().filter(|c| c.effect.scene.is_some()).map(|c| c.panel).collect();
+        if panels.is_empty() {
+            return;
+        }
+        // Colored on screen: drawn from the pages colored ahead (as the prebuild).
+        let color_ok = self.color_enabled && self.platform.model() != crate::engine::Model::Sana;
+        let colored = if color_ok {
+            match self.worker.colored_pages(self.platform.model(), &screen.pages) {
+                Some(c) => Some(c.into_iter().map(Some).collect()),
+                None => {
+                    // Its colors are still being made: again shortly.
+                    self.ai_ahead_wait = Some((screen, Instant::now()));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let whole = screen.illustration && one_picture(&panels, screen.width, screen.height);
+        let faces = self.page_motion_profile().ai_faces;
+        let prompt = self.effective_prompt();
+        let tuning = (self.ai_bound_expression, prompt.as_ref().map(|p| p.id), self.ai_saved_preview);
+        let fast17 = self.motion_profile.ai_fast17 && model.supports_fast17(&data);
+        let job = crate::ai_loop::ahead(data, model, exe, crate::ai_loop::Prebuild {
+            screen: crate::ai_loop::ScreenFiles { fast17, files: screen.pages.clone(), width: screen.width, height: screen.height, view: (screen.width, 0), background: screen.background, check: None, capture: None },
+            cues: screen.cues.clone(),
+            whole,
+            faces,
+            colored,
+        }, tuning.0, prompt);
+        self.ai_ahead = Some(AiAhead { pages: screen.pages, cues: screen.cues, tuning, whole, faces, job: Some(job), planned: None, parts: Vec::new(), finished: false });
+    }
+
+    /// The page shown is the screen finished ahead, with the same cues (moved alike, as
+    /// NeeView may place the page a little apart): its parts start now, no drafting.
+    fn use_ai_ahead(&mut self, whole: bool, faces: bool) -> bool {
+        let (Some(ahead), Some(pages), Some(play)) = (self.ai_ahead.as_ref(), self.pages.as_ref(), self.playback.as_ref()) else { return false };
+        if pages.view != ahead.pages {
+            return false;
+        }
+        let tuning = (self.ai_bound_expression, self.effective_prompt().map(|p| p.id), self.ai_saved_preview);
+        let mut cues = play.cues.clone();
+        for (i, cue) in &play.pending {
+            if let Some(c) = cues.get_mut(*i) {
+                *c = cue.clone();
+            }
+        }
+        let shift = |a: Area, b: Area| (i64::from(a.x) - i64::from(b.x), i64::from(a.y) - i64::from(b.y));
+        let (dx, dy) = match (cues.first(), ahead.cues.first()) {
+            (Some(c), Some(h)) => shift(c.effect.area(), h.effect.area()),
+            _ => (0, 0),
+        };
+        let same_cues = cues.len() == ahead.cues.len() && cues.iter().zip(&ahead.cues).all(|(c, h)| {
+            let (a, b) = (c.effect.area(), h.effect.area());
+            let (sx, sy) = shift(a, b);
+            (sx - dx).abs() <= 2 && (sy - dy).abs() <= 2
+                && (i64::from(a.w) - i64::from(b.w)).abs() <= 2 && (i64::from(a.h) - i64::from(b.h)).abs() <= 2
+        });
+        let why = if !ahead.finished {
+            "準備中"
+        } else if ahead.parts.is_empty() || ahead.planned != Some(ahead.parts.len()) {
+            "保存のないパーツあり"
+        } else if ahead.tuning != tuning || ahead.faces != faces || ahead.whole != whole {
+            "設定が違う"
+        } else if !same_cues {
+            "動きが違う"
+        } else {
+            ""
+        };
+        if !why.is_empty() {
+            crate::record(&self.log, &format!("AI先読み: 使いません（{why}） gen={}", self.generation));
+            self.ai_ahead = None;
+            return false;
+        }
+        let moved = |v: u32, d: i64| u32::try_from(i64::from(v) + d).ok();
+        let parts: Option<Vec<AiPart>> = ahead.parts.iter().map(|p| {
+            let mut p = p.clone();
+            p.area.x = moved(p.area.x, dx)?;
+            p.area.y = moved(p.area.y, dy)?;
+            p.shown = Instant::now();
+            Some(p)
+        }).collect();
+        let Some(parts) = parts else { return false };
+        let planned = parts.len();
+        let base = self.platform.animation_base();
+        let mut shown = Vec::new();
+        for part in parts {
+            let kept = part.clone();
+            if self.platform.add_ai_part(part, true) {
+                shown.push(kept);
+            }
+        }
+        self.ai_ahead = None;
+        if shown.is_empty() {
+            crate::record(&self.log, &format!("AI先読み: 使いません（表示が変わった） gen={}", self.generation));
+            return false;
+        }
+        crate::record(&self.log, &format!("AI先読みから表示 gen={} parts={}/{planned} ずれ({dx},{dy}) elapsed={}ms",
+            self.generation, shown.len(), self.page_changed.elapsed().as_millis()));
+        self.ai_hold = None;
+        self.ai_loop = Some(AiLoopRun { planned: Some(planned), done: shown.len(), finished: true, replay_base: Some(base), replay_parts: shown, faces,
+            ..AiLoopRun::idle(self.generation, play.cues.len()) });
+        true
     }
 
     /// The AI may run off screen: the reader is behind other windows, or nobody has
@@ -2260,6 +2425,8 @@ impl Reader {
         }
         if pack == Pack::AiLoop {
             self.replay_cache.0.clear();
+            self.ai_ahead = None;
+            self.ai_ahead_wait = None;
             // Stop every AI run before its files go away: the page's, the read-ahead
             // and the folder prebuild (installer::Pack::remove waits for the tool).
             self.ai_loop = None;
@@ -2301,6 +2468,8 @@ impl Reader {
     fn invalidate(&mut self, reason: &str) {
         if matches!(reason, "clear cache" | "motion pack installed" | "model" | "device") {
             self.replay_cache.0.clear();
+            self.ai_ahead = None;
+            self.ai_ahead_wait = None;
         }
         if self.candidate.is_some() {
             crate::record(
@@ -2830,6 +2999,7 @@ impl Reader {
             }
         }
         self.poll_ai_loop();
+        self.poll_ai_ahead();
         let mut motion_surface_ready = false;
         while let Ok(event) = self.worker.completed.try_recv() {
             let done = match event {
@@ -2973,6 +3143,11 @@ impl Reader {
                 }
                 crate::qwen::Event::Ahead(screen) if screen.batch => self.batch_analyzed(screen),
                 crate::qwen::Event::Ahead(screen) => {
+                    if self.motion_profile.ai_loop && !self.motion_profile.ai_draft_only
+                        && self.ai_ahead.as_ref().is_none_or(|a| a.pages != screen.pages)
+                    {
+                        self.ai_ahead_wait = Some((screen.clone(), Instant::now()));
+                    }
                     if self.motion_profile.ai_loop && !self.motion_profile.ai_draft_only
                         && !self.prebuild_queue.iter().any(|q| q.pages == screen.pages)
                         && self.prebuild.as_ref().is_none_or(|r| r.screen.pages != screen.pages)
@@ -4031,6 +4206,8 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         paused: false,
         motion_frozen: None,
         ai_hold: None,
+        ai_ahead: None,
+        ai_ahead_wait: None,
         recent_pages: std::collections::VecDeque::new(),
         log,
         next_capture: now,

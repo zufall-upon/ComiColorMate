@@ -1656,20 +1656,30 @@ pub fn fit_raw(raw: &[u8], from: [f64; 4], to: [f64; 4]) -> Option<Vec<u8>> {
 /// `screen`: the page files on screen, to file and find parts by page.
 /// Without a reliable page match the draft's own key still identifies the part.
 pub fn start(data: PathBuf, model: Model, exe: Option<PathBuf>, drafts: mpsc::Receiver<Drafting>, util: f32, screen: Option<ScreenFiles>, fast17: bool, fresh: bool, expression: u8, prompt: Option<crate::ai_prompt::Context>, saved: Option<u64>) -> Job {
-    launch(data, model, exe, util, screen, false, fast17, fresh, expression.min(100), prompt, saved, Box::new(move |_| Ok((drafts, None))))
+    launch(data, model, exe, util, screen, false, fast17, fresh, expression.min(100), prompt, saved, false, Box::new(move |_| Ok((drafts, None))))
 }
 
 /// Makes the AI parts of a screen not shown yet and saves them (filed by page):
 /// nothing goes on screen; the log and Finished come back.
 pub fn prebuild(data: PathBuf, model: Model, exe: PathBuf, util: f32, job: Prebuild) -> Job {
     let screen = ScreenFiles { check: None, capture: None, ..job.screen.clone() };
-    launch(data, model, Some(exe), util, Some(screen), true, job.screen.fast17, false, 0, None, None, Box::new(move |data| prebuild_drafts(job, data).map(|(rx, p)| (rx, Some(p)))))
+    launch(data, model, Some(exe), util, Some(screen), true, job.screen.fast17, false, 0, None, None, false, Box::new(move |data| prebuild_drafts(job, data).map(|(rx, p)| (rx, Some(p)))))
+}
+
+/// The next screen's saved AI parts, finished off screen from its page files, so the
+/// page starts with them when it comes (CPU only: nothing is generated or filed; parts
+/// not saved yet are left to the page's own AI loop).
+pub fn ahead(data: PathBuf, model: Model, exe: PathBuf, job: Prebuild, expression: u8, prompt: Option<crate::ai_prompt::Context>) -> Job {
+    let screen = ScreenFiles { check: None, capture: None, ..job.screen.clone() };
+    let fast17 = job.screen.fast17;
+    launch(data, model, Some(exe), 0.5, Some(screen), false, fast17, false, expression.min(100), prompt, None, true, Box::new(move |data| prebuild_drafts(job, data).map(|(rx, p)| (rx, Some(p)))))
 }
 
 type Drafts = Box<dyn FnOnce(PathBuf) -> Result<(mpsc::Receiver<Drafting>, Option<Placed>), String> + Send>;
 
-/// `hidden`: a prebuild (no previews or parts sent).
-fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: Option<ScreenFiles>, hidden: bool, fast17: bool, fresh: bool, expression: u8, prompt: Option<crate::ai_prompt::Context>, saved: Option<u64>, drafts: Drafts) -> Job {
+/// `hidden`: a prebuild (no previews or parts sent). `ahead`: only saved parts,
+/// finished and sent, nothing filed or generated (see `ahead`).
+fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: Option<ScreenFiles>, hidden: bool, fast17: bool, fresh: bool, expression: u8, prompt: Option<crate::ai_prompt::Context>, saved: Option<u64>, ahead: bool, drafts: Drafts) -> Job {
     let cancel = Arc::new(AtomicBool::new(false));
     let gpu_free = Arc::new(AtomicBool::new(false));
     let (tx, events) = mpsc::channel();
@@ -1727,6 +1737,9 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
             }
         }};
         let save = |key: &str, raw: &[u8], d: &Draft, spot: Option<&Spot>| {
+            if ahead {
+                return;
+            }
             if let Some(c) = &cache {
                 let filed = c.put(key, variant, raw, &look(d)).and_then(|()| match spot {
                     Some(s) => c.add_page_part(&s.page, variant, s.rect, key),
@@ -1884,7 +1897,7 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
                     // it at once: a link to the saved part (no second AVI); parts from the main
                     // database move to the AI cache.
                     let linked = || {
-                        let c = cache.as_ref().filter(|_| moved)?;
+                        let c = cache.as_ref().filter(|_| moved && !ahead)?;
                         let filed = c.link(&key, variant, &from, fit, &look(&d)).and_then(|()| match spot {
                             Some(s) => c.add_page_part(&s.page, variant, s.rect, &key),
                             None => Ok(()),
@@ -1895,7 +1908,7 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
                         if linked().is_none() {
                             save(&key, &raw, &d, spot);
                         }
-                    } else if let (Some(c), Some(s)) = (cache.as_ref(), spot) {
+                    } else if let (Some(c), Some(s)) = (cache.as_ref().filter(|_| !ahead), spot) {
                         // Found by its own key: filed again where it is on its page now. Parts
                         // filed before the pages were found on screen sat where a centred page
                         // would be, and no draft overlapped them (NOTES 2026-12-19).
@@ -1929,6 +1942,10 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
             }
         }
         drop(hits);
+        if ahead {
+            let _ = tx.send(Event::Finished);
+            return;
+        }
         if !hidden && !fresh {
             for (_, d, _) in &todo {
                 if stop.load(Ordering::Relaxed) {
@@ -2467,6 +2484,49 @@ mod tests {
         }
         assert_eq!(cache_parts, 1);
         assert!(!job.wants_gpu());
+    }
+
+    #[test]
+    fn ahead_sends_saved_parts_only_and_files_or_generates_nothing() {
+        let dir = std::env::temp_dir().join(format!("ccm-ai-ahead-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let model = Model::AniSora;
+        let variant = model.variant(false, false);
+        let draft = |shade: u8, x: u32| {
+            let frame = vec![shade; 32 * 32 * 3];
+            Draft { cue: 0, area: Area { x, y: 0, w: 32, h: 32 }, rect: (0, 0, 32, 32),
+                clean: frame.clone(), frames: vec![frame; 2], eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: false }
+        };
+        let (saved, missing) = (draft(90, 0), draft(30, 40));
+        let frame = vec![90; 32 * 32 * 3];
+        let cache = crate::ai_cache::Cache::open(&dir).unwrap();
+        cache.put(&key(&saved), variant, &encode_raw(32, 32, 80, &[frame.clone(), frame]), &look(&saved)).unwrap();
+        drop(cache);
+        let missing_key = key(&missing);
+        let (tx, rx) = mpsc::channel();
+        tx.send(Drafting::Count(2, false, String::new(), 0)).unwrap();
+        tx.send(Drafting::Part(saved)).unwrap();
+        tx.send(Drafting::Part(missing)).unwrap();
+        drop(tx);
+        let job = launch(dir.clone(), model, Some(dir.join("worker-does-not-exist.exe")), 0.5, None, false, false, false, 0, None, None, true,
+            Box::new(move |_| Ok((rx, None))));
+        let mut cache_parts = 0;
+        loop {
+            match job.events.recv_timeout(std::time::Duration::from_secs(5)).unwrap() {
+                Event::Planned(n) => assert_eq!(n, 2),
+                Event::SavedOnPage(_) | Event::Log(_) => {}
+                Event::CachedPart(_) => cache_parts += 1,
+                Event::Finished => break,
+                _ => panic!("read-ahead must not show drafts or run the worker"),
+            }
+        }
+        assert_eq!(cache_parts, 1);
+        assert!(!job.wants_gpu());
+        let cache = crate::ai_cache::Cache::open(&dir).unwrap();
+        assert!(cache.read(&missing_key, variant).is_none());
+        drop(cache);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
