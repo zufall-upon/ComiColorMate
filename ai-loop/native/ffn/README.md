@@ -24,3 +24,12 @@ ccm_ffn_times gives the time in each part of a block (block_parts_ms in the
 worker's log: attention and the first part, FFN up, GELU, FFN down, the rest).
 CCM_FFN_QUEUE=compute puts the DirectML work on a compute queue instead of the
 direct one, to compare how smooth the desktop stays; not measured yet.
+
+The keys and values of the cross attention depend only on the text and the
+picture. With keys_text.onnx, keys_image.onnx and stack_L_prefix-kv.onnx beside
+the weights (made by make_kv.py, shipped in tools/anisora-fast, added to fast
+files made earlier when the app starts) the bridge makes them on the GPU when
+the text or the picture changes ("Attention keys: ..." on stderr) instead of in
+every call. Prefix alone, RX 6950 XT, median per block: 239 to 202 ms at L=3168,
+93 to 70 ms at L=960. Without those files, or with CCM_FFN_CTX=1, it runs the
+first prefix graphs as before.

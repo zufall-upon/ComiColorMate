@@ -267,6 +267,59 @@ struct Stage {
  void run(){r.o.ok(r.o.fn<OH(WINAPI*)(OH,OH,OH)>(133)(s,nullptr,b));r.o.ok(r.o.fn<OH(WINAPI*)(OH)>(203)(b));}
  ~Stage(){r.o.rel(135,b);r.o.rel(95,s);}
 };
+static bool there(const std::wstring& f){return GetFileAttributesW(f.c_str())!=INVALID_FILE_ATTRIBUTES;}
+// The cross attention's keys and values, 40 blocks, on the GPU (0.63 GB). They depend only on the
+// text and the picture, so they are made when those change: the picture's once a part, the
+// text's once for as long as it stays the same. The text's weights (1.2 GB) leave again.
+struct Keys {
+ static constexpr int64_t text_tokens=512,image_tokens=257;
+ struct Half {
+  const wchar_t* file;std::string k,v;int64_t tokens;
+  std::vector<char> made_from;std::vector<std::unique_ptr<Value>> kv; // k, v of block 0, of block 1, ...
+ };
+ Runtime& r;std::wstring dir;OH cpu{};
+ Half text{L"keys_text.onnx","text_k","text_v",text_tokens},image{L"keys_image.onnx","image_k","image_v",image_tokens};
+ std::unique_ptr<Stage> image_stage;
+ static bool usable(const std::wstring& dir,int l){
+  return there(dir+L"\\keys_text.onnx")&&there(dir+L"\\keys_image.onnx")&&there(prefix(dir,l));
+ }
+ static std::wstring prefix(const std::wstring& dir,int l){return dir+L"\\stack_"+std::to_wstring(l)+L"_prefix-kv.onnx";}
+ Keys(Runtime& rt,const std::wstring& dir):r(rt),dir(dir){
+  r.o.ok(r.o.fn<OH(WINAPI*)(int,int,OH*)>(69)(0,0,&cpu));
+  for(Half* h:{&text,&image})for(int i=0;i<40;i++){
+   h->kv.push_back(std::make_unique<Value>(r,std::initializer_list<int64_t>{1,40,128,h->tokens},10,false));
+   h->kv.push_back(std::make_unique<Value>(r,std::initializer_list<int64_t>{1,40,h->tokens,128},10,false));
+  }
+ }
+ ~Keys(){r.o.rel(94,cpu);}
+ void make(Half& h,Stage& s,OH ctx,const char* from,size_t bytes){
+  h.made_from.clear(); // nothing valid until all 40 are done
+  s.in("ctx",ctx);
+  for(int64_t i=0;i<40;i++){
+   OH bi{};r.o.ok(r.o.fn<OH(WINAPI*)(OH,void*,size_t,const int64_t*,size_t,int,OH*)>(49)(cpu,&i,sizeof i,nullptr,0,7,&bi));
+   try{s.in("bi",bi);s.out(h.k.c_str(),h.kv[2*i]->v);s.out(h.v.c_str(),h.kv[2*i+1]->v);s.run();}catch(...){r.o.rel(96,bi);throw;}
+   r.o.rel(96,bi);
+  }
+  h.made_from.assign(from,from+bytes);
+ }
+ // ctx: 257 picture tokens, then 512 text tokens, fp16, on the CPU.
+ void ready(OH ctx){
+  const char* p{};r.o.ok(r.o.fn<OH(WINAPI*)(OH,void**)>(51)(ctx,(void**)&p));
+  constexpr size_t token=5120*2,pictures=image_tokens*token,texts=text_tokens*token;
+  auto same=[](const Half& h,const char* q,size_t n){return h.made_from.size()==n&&!std::memcmp(h.made_from.data(),q,n);};
+  const bool new_text=!same(text,p+pictures,texts),new_image=!same(image,p,pictures);
+  if(!new_text&&!new_image)return;
+  const auto t0=Clock::now();
+  if(new_text){image_stage.reset();Stage s(r,dir+L"\\"+text.file);make(text,s,ctx,p+pictures,texts);}
+  const double ms=since(t0);
+  if(new_image){
+   if(!image_stage)image_stage=std::make_unique<Stage>(r,dir+L"\\"+image.file);
+   make(image,*image_stage,ctx,p,pictures);
+  }
+  fprintf(stderr,"Attention keys: text %.0f ms, picture %.0f ms\n",ms,since(t0)-ms);
+ }
+ void give(Stage& s,int i){for(Half* h:{&text,&image}){s.in(h->k.c_str(),h->kv[2*i]->v);s.in(h->v.c_str(),h->kv[2*i+1]->v);}}
+};
 // Experimental single-worker, one-shot cache: no sessions or work buffers.
 struct CachedWeights {
  std::wstring dir;
@@ -278,6 +331,7 @@ static std::unique_ptr<CachedWeights> pending_weights;
 struct Hybrid {
  Test t;Runtime r;
  Value px,res,gate,up,gelu,down,act0,act1;
+ std::unique_ptr<Keys> keys; // none: the first prefix graphs, which make them in every call
  Stage prefix,mid,tail;
  BG gg;CG ctx;
  Buf vg0,vg1,vg2,vg3;
@@ -294,7 +348,9 @@ struct Hybrid {
  Hybrid(const wchar_t* pack,int L,bool allow_cache):
   r(t),px(r,{1,L,5120},1,true),res(r,{1,L,5120},1,false),gate(r,{1,1,5120},1,false),
   up(r,{1,L,13824},1,true),gelu(r,{1,L,13824},1,true),down(r,{1,L,5120},1,true),act0(r,{1,L,5120},10,false),act1(r,{1,L,5120},10,false),
-  prefix(r,file(pack,L,L"prefix")),mid(r,file(pack,L,L"middle")),tail(r,file(pack,L,L"suffix")){
+  // CCM_FFN_CTX=1: the first prefix graphs, to compare with.
+  keys(Keys::usable(pack,L)&&!std::getenv("CCM_FFN_CTX")?std::make_unique<Keys>(r,pack):nullptr),
+  prefix(r,keys?Keys::prefix(pack,L):file(pack,L,L"prefix")),mid(r,file(pack,L,L"middle")),tail(r,file(pack,L,L"suffix")){
   _putenv_s("GGML_VK_DISABLE_INTEGER_DOT_PRODUCT","1");_putenv_s("GGML_VK_DISABLE_DOT2","1");
   DXGI_ADAPTER_DESC1 d{};hr(t.adapter->GetDesc1(&d),"adapter LUID");
   auto uid=reinterpret_cast<const uint8_t*>(&d.AdapterLuid);
@@ -405,10 +461,12 @@ struct Hybrid {
   if(i<0||i>=40)fail("block index");
   if(i==0)expecting=0;
   if(i!=expecting)fail("block order");
-  prefix.in("x",i==0?x:(i%2?act1.v:act0.v));prefix.in("ctx",ctx);prefix.in("tproj",tp);
+  prefix.in("x",i==0?x:(i%2?act1.v:act0.v));prefix.in("tproj",tp);
   prefix.in("cos",cos);prefix.in("sin",sin);prefix.in("bi",bi);
   auto from=Clock::now();int part=0;
   auto lap=[&]{const auto now=Clock::now();spent[part++]+=std::chrono::duration<double>(now-from).count();from=now;};
+  if(!keys)prefix.in("ctx",ctx);
+  else{if(i==0)keys->ready(ctx);keys->give(prefix,i);}
   prefix.run();lap();
   ffn(vg0,vg1,gup[i]);lap();
   mid.in("bi",bi);mid.run();lap();

@@ -113,26 +113,61 @@ fn running(pid: u32) -> bool {
     }
 }
 
+/// The stage graphs shipped with the app, checked against their list: (name, contents).
+fn graphs(assets: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let list = std::fs::read_to_string(assets.join("files.sha256")).map_err(|e| format!("tools/anisora-fast: {e}"))?;
+    list.lines().filter(|l| !l.trim().is_empty()).map(|line| {
+        let (hash, name) = line.split_once("  ").ok_or("tools/anisora-fast/files.sha256")?;
+        let bytes = std::fs::read(assets.join(name)).map_err(|e| format!("{name}: {e}"))?;
+        if hex(&sha256(&bytes)) != hash.trim() {
+            return Err(format!("{name}: damaged"));
+        }
+        Ok((name.to_owned(), bytes))
+    }).collect()
+}
+
+/// Gives fast files made by an earlier version the graphs that came since (0.5 MB; the
+/// weights stay as they are). What cannot be written now is tried at the next start: the
+/// worker runs with the older graphs too.
+pub fn refresh(data: &Path) -> Result<(), String> {
+    if !ready(data) {
+        return Ok(());
+    }
+    add_graphs(&pack_dir(data).join("hybrid"), &graphs(&assets().ok_or("tools folder")?)?)
+}
+
+fn add_graphs(hybrid: &Path, graphs: &[(String, Vec<u8>)]) -> Result<(), String> {
+    for (name, bytes) in graphs {
+        let file = hybrid.join(name);
+        if std::fs::read(&file).is_ok_and(|old| old == *bytes) {
+            continue;
+        }
+        // Whole or not at all: the worker may start at any moment.
+        let new = hybrid.join(format!("{name}.{}.new", std::process::id()));
+        let written = std::fs::write(&new, bytes).and_then(|_| std::fs::rename(&new, &file));
+        if let Err(e) = written {
+            let _ = std::fs::remove_file(&new);
+            return Err(format!("{name}: {e}"));
+        }
+    }
+    Ok(())
+}
+
 fn make(pack: &Path, tmp: &Path, assets: &Path, progress: &AtomicU16) -> Result<(), String> {
     // The two weight files, and room to go on with.
     let need = 2 * FFN_LEN + 400_000_000;
     if crate::ai_cache::free_bytes(pack).is_some_and(|free| free < need) {
         return Err(crate::i18n::tr("ディスクの空きが足りません（約3.6GB必要です）").to_string());
     }
-    let list = std::fs::read_to_string(assets.join("files.sha256")).map_err(|e| format!("tools/anisora-fast: {e}"))?;
+    let graphs = graphs(assets)?;
     let _ = std::fs::remove_dir_all(tmp);
     std::fs::create_dir_all(tmp).map_err(|e| e.to_string())?;
     // The graphs read the weights beside them: the pack's own files, linked (no copy).
     for name in [WEIGHTS, BLOCK_DATA] {
         std::fs::hard_link(pack.join(name), tmp.join(name)).map_err(|e| format!("{name}: {e}"))?;
     }
-    for line in list.lines().filter(|l| !l.trim().is_empty()) {
-        let (hash, name) = line.split_once("  ").ok_or("tools/anisora-fast/files.sha256")?;
-        let bytes = std::fs::read(assets.join(name)).map_err(|e| format!("{name}: {e}"))?;
-        if hex(&sha256(&bytes)) != hash.trim() {
-            return Err(format!("{name}: damaged"));
-        }
-        std::fs::write(tmp.join(name), &bytes).map_err(|e| format!("{name}: {e}"))?;
+    for (name, bytes) in &graphs {
+        std::fs::write(tmp.join(name), bytes).map_err(|e| format!("{name}: {e}"))?;
     }
     let mut weights = std::fs::File::open(pack.join(WEIGHTS)).map_err(|e| format!("{WEIGHTS}: {e}"))?;
     for (done, &(name, n, k, values, scales, want)) in FFN.iter().enumerate() {
@@ -337,6 +372,33 @@ mod tests {
         std::fs::remove_dir_all(&data).unwrap();
         assert_eq!(left, [false, false, true, true, true]);
         assert_eq!(weights, b"weights");
+    }
+
+    #[test]
+    fn the_shipped_graphs_match_their_list() {
+        let list = graphs(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tools").join("anisora-fast")).unwrap();
+        let has = |n: &str| list.iter().any(|(name, _)| name == n);
+        assert!(has("keys_text.onnx") && has("keys_image.onnx"));
+        for l in [960, 1568, 2888, 3168] {
+            assert!(["prefix", "prefix-kv", "middle", "suffix"].iter().all(|s| has(&format!("stack_{l}_{s}.onnx"))), "{l}");
+        }
+    }
+
+    #[test]
+    fn new_graphs_join_older_fast_files() {
+        let dir = std::env::temp_dir().join(format!("ccm-fast-graphs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, text) in [("same.onnx", "same"), ("old.onnx", "old"), ("ffn-up.q4", "weights")] {
+            std::fs::write(dir.join(name), text).unwrap();
+        }
+        let graphs = [("same.onnx", "same"), ("old.onnx", "newer"), ("added.onnx", "added")].map(|(n, b)| (n.to_owned(), b.as_bytes().to_vec()));
+        add_graphs(&dir, &graphs).unwrap();
+        let mut now: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten()
+            .map(|e| (e.file_name().into_string().unwrap(), std::fs::read_to_string(e.path()).unwrap())).collect();
+        now.sort();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let want = [("added.onnx", "added"), ("ffn-up.q4", "weights"), ("old.onnx", "newer"), ("same.onnx", "same")];
+        assert_eq!(now, want.map(|(n, b)| (n.to_owned(), b.to_owned())));
     }
 
     #[test]

@@ -4511,7 +4511,13 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
     app.platform
         .notify(tr("NeeViewや対応ブラウザを前面にすると、作品ごとの設定で着色やアニメーションを表示します。"));
     let data_dir = data.to_path_buf();
-    std::thread::spawn(move || crate::fast_pack::clean(&data_dir));
+    let log = app.log.clone();
+    std::thread::spawn(move || {
+        crate::fast_pack::clean(&data_dir);
+        if let Err(e) = crate::fast_pack::refresh(&data_dir) {
+            crate::record(&log, &format!("高速版のグラフ更新: {e}"));
+        }
+    });
     app.run();
     crate::record(&app.log, "終了");
     Ok(())
