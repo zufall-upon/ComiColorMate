@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ComiColorMate | 为正在阅读的漫画添加颜色与动作的 Windows 应用</title>
+<meta name="description" content="为在 NeeView 或浏览器中阅读的漫画上色，并让人物和拟声词动起来的 Windows 应用。公开实际动起来的示例。不会修改漫画原文件。">
+<link rel="canonical" href="https://zufall-upon.github.io/ComiColorMate/zh/">
+<meta property="og:type" content="website">
+<meta property="og:title" content="ComiColorMate | 正在阅读的分格动起来。">
+<meta property="og:description" content="为 NeeView 或浏览器中的漫画加上颜色和动作。用视频展示花店的小示例。">
+<meta property="og:url" content="https://zufall-upon.github.io/ComiColorMate/zh/">
+<meta property="og:image" content="https://zufall-upon.github.io/ComiColorMate/motion-poster.jpg">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="theme-color" content="#fff8ee">
+<link rel="stylesheet" href="../style.css">
+<link rel="alternate" hreflang="ja" href="https://zufall-upon.github.io/ComiColorMate/">
+<link rel="alternate" hreflang="en" href="https://zufall-upon.github.io/ComiColorMate/en/">
+<link rel="alternate" hreflang="zh-Hans" href="https://zufall-upon.github.io/ComiColorMate/zh/">
+<link rel="alternate" hreflang="x-default" href="https://zufall-upon.github.io/ComiColorMate/">
+<meta property="og:locale" content="zh_CN">
+<script>
+(() => {
+  const here = 'zh', root = '../', pages = { ja: '', en: 'en/', zh: 'zh/' };
+  try {
+    if (/bot|crawl|spider|slurp|lighthouse/i.test(navigator.userAgent)) return;
+    let want = localStorage.getItem('ccm-lang');
+    if (!(want in pages)) {
+      want = 'en';
+      for (const l of (navigator.languages && navigator.languages.length ? navigator.languages : [navigator.language || ''])) {
+        const s = l.toLowerCase();
+        if (s.startsWith('ja')) { want = 'ja'; break; }
+        if (s.startsWith('zh')) { want = 'zh'; break; }
+        if (s.startsWith('en')) { want = 'en'; break; }
+      }
+    }
+    if (want !== here) location.replace(root + pages[want] + location.hash);
+  } catch (e) {}
+})();
+</script>
+</head>
+<body>
+<a class="skip" href="#content">跳到正文</a>
+<header class="top"><div class="wrap">
+<a class="brand" href="./"><svg aria-hidden="true" class="mark" viewBox="0 0 32 32" fill="none"><rect x="3.5" y="3.5" width="25" height="25" rx="5" stroke="currentColor" stroke-width="2.5"/><path d="m10 22 4-9 4 9m-6.5-3.5h5M21 8v8m-4-4h8" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>ComiColorMate</a>
+<nav aria-label="页面内与相关链接"><a class="wide" href="#examples">示例</a><a href="#download">下载</a><a href="https://github.com/zufall-upon/ComiColorMate">GitHub</a><a class="lng" href="../" lang="ja" hreflang="ja" data-lang="ja">日本語</a><a class="lng" href="../en/" lang="en" hreflang="en" data-lang="en">English</a><a class="lng" href="../zh/" lang="zh-Hans" hreflang="zh-Hans" data-lang="zh" aria-current="page">中文</a></nav>
+</div></header>
+<main id="content" tabindex="-1">
+<section class="hero" aria-labelledby="title"><div class="wrap">
+<div class="hero-copy"><p class="eyebrow">漫画上色与动画 · WINDOWS</p>
+<h1 id="title">正在阅读的<br>分格<span>动起来。</span></h1>
+<p class="lead">为在 NeeView 或浏览器中打开的漫画，加上保留原有线条的颜色，并让人物和拟声词动起来。用平常的阅读器阅读，漫画原文件保持不变。</p>
+<div class="actions"><a class="btn" href="#download">获取 Windows 版</a><a class="textlink" href="#examples">查看上色示例</a></div>
+<p class="meta">Windows x64 · 解压 ZIP 即可使用的便携版</p></div>
+<figure class="showcase" id="motion"><div class="showcase-head"><span>动画示例</span><span>NeeView · 约 6 秒</span></div>
+<video id="motion-demo" aria-label="原创漫画《花盆里的新来客》的动画示例（无声音）" src="../motion-demo.mp4" poster="../motion-poster.jpg" muted loop playsinline controls preload="metadata" style="--video-ratio:720/398">
+<a href="https://raw.githubusercontent.com/zufall-upon/ComiColorMate/v0.3.13/docs/animation-demo.gif">以 GIF 打开动画</a>
+</video>
+<figcaption>《花盆里的新来客》。为示例创作的原创漫画，用 ComiColorMate 动起来的实际画面。 <a href="https://raw.githubusercontent.com/zufall-upon/ComiColorMate/v0.3.13/docs/animation-demo.gif">以 GIF 打开</a></figcaption>
+</figure>
+</div></section>
+<section class="section" id="examples" aria-labelledby="examples-title"><div class="wrap">
+<div class="section-title"><p class="eyebrow">上色示例</p><h2 id="examples-title">线条不变，叠加颜色。</h2><p class="intro">左为关闭上色，右为开启上色。上色和动画可以分别切换，也可以保持黑白只让画面动起来。</p></div>
+<div class="examples">
+<figure class="example"><img loading="lazy" decoding="async" width="1480" height="1158" src="https://raw.githubusercontent.com/zufall-upon/ComiColorMate/v0.3.13/docs/flower-shop-80.jpg" alt="花店店员和花盆里的小猫。左为关闭上色，右为默认模型上色，头发、衣服和花盆都有了颜色"><figcaption><p class="caption-label">原创漫画</p><h3>花盆里的新来客</h3><p>在 Chrome 中显示。默认模型上色，浓度 80%。黑白原稿为此示例由 AI 生成。</p><a class="textlink" href="https://raw.githubusercontent.com/zufall-upon/ComiColorMate/v0.3.13/docs/animation-original.gif">查看保持黑白的动画（GIF）</a></figcaption></figure>
+<figure class="example"><img loading="lazy" decoding="async" width="1172" height="889" src="https://raw.githubusercontent.com/zufall-upon/ComiColorMate/v0.3.13/docs/hokusai-comparison.jpg" alt="葛饰北斋所画的旅人和马。左为关闭上色，右为默认模型叠加淡色的画面"><figcaption><p class="caption-label">古典示例</p><h3>葛饰北斋《北斋漫画》</h3><p>默认模型上色，浓度 45%。原图：<a href="https://www.metmuseum.org/art/collection/search/57679">The Met（CC0，JIB81.1）</a>。</p></figcaption></figure>
+</div></div></section>
+<section class="section" id="ai" aria-labelledby="ai-title"><div class="wrap">
+<div class="section-title"><p class="eyebrow">AI 生成补全（实验性）</p><h2 id="ai-title">由 AI 重新绘制动作。</h2><p class="intro">AI（Index-AniSora）会在后台重新生成屏幕上分格的动作部件并叠加显示。生成的部件会保存，下次立即动起来。需要专用显存 13GB 以上的 GPU。</p></div>
+<figure class="example ai-example"><img loading="lazy" decoding="async" width="346" height="513" src="https://raw.githubusercontent.com/zufall-upon/ComiColorMate/v0.5.2/docs/ai-generation-demo.gif" alt="同一页面在 NeeView 中开启 AI 生成补全后的画面，店员和小猫在动"><figcaption><p class="caption-label">原创漫画</p><h3>花盆里的新来客（AI 生成补全）</h3><p>从 NeeView 的实际画面中裁剪出页面部分。店员和小猫的动作由 AI 生成。</p></figcaption></figure>
+</div></section>
+<section class="section download" id="download" aria-labelledby="download-title"><div class="wrap">
+<div class="section-title"><p class="eyebrow">下载</p><h2 id="download-title">按设备选择。</h2><p class="intro">提供 Windows x64 便携版和 Android 版。Windows 版的最新 ZIP 和更新内容发布在 GitHub Releases。</p></div>
+<div class="options">
+<article class="option motion"><span class="badge">Windows x64</span><h3>Windows 版</h3><p>解压 ZIP 后即可使用上色和轻量动画。GPU 动画和 AI 生成补全可以之后在设置的“安装”页添加。</p><a class="btn" href="https://github.com/zufall-upon/ComiColorMate/releases/latest">在 GitHub 获取最新版</a></article>
+<article class="option"><span class="badge">Android</span><h3>Android 版</h3><p>Android 版（ComittoNxX-CCMver）在另一个仓库中发布。</p><a class="btn alt" href="https://github.com/zufall-upon/ComittoNxX-CCMver-oss">查看 Android 版</a></article>
+</div></div></section>
+<section class="section" id="requirements" aria-labelledby="start-title"><div class="wrap start">
+<div><p class="eyebrow">使用方法</p><h2 id="start-title">用平常的阅读器打开。</h2><ol class="quick"><li><strong>解压 ZIP</strong> 并运行 <code>ComiColorMate.exe</code>。</li><li>在 <strong>NeeView、Chrome、Edge、Firefox</strong> 中打开漫画。按 <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>C</kbd> 切换上色。</li><li>使用 <strong>GPU 动画或 AI 生成补全</strong> 时，单击通知区域的小狗图标打开设置，在“安装”页添加。</li></ol><a class="textlink" href="https://github.com/zufall-upon/ComiColorMate#简体中文">GPU 条件与详细说明（GitHub）</a></div>
+<div class="faq"><h3>常见问题</h3>
+<details><summary>漫画文件会被修改吗？</summary><p>不会。效果叠加在显示的页面上，所有处理都在本机完成。默认上色也可以离线使用。</p></details>
+<details><summary>可以只上色或只用动画吗？</summary><p>可以分别开关（对所有作品通用）。也可以按作品停用，或用预设按作品切换设置。结果和处理时间因画风和电脑配置而异。</p></details>
+<details><summary>什么是 AI 生成补全？</summary><p>实验性功能：AI（Index-AniSora）会在后台重新生成显示页面的动作部件并叠加。在设置的“安装”页安装 AI 生成补全包（约 11.4 GB）后使用。需要专用显存 13GB 以上的 GPU；16GB 以上时可按“启用加速版”提速。所需时间因 GPU 和画面而异（参考值见各版本的<a href="https://github.com/zufall-upon/ComiColorMate/releases">更新说明</a>）。所有处理都在本机完成。</p></details>
+<details><summary>需要 NeeView 脚本吗？</summary><p>基本使用不需要。若要在 NeeView 中使用翻页、菜单、预读和 GIF 录制，可在设置的“安装”页按“注册…”安装。</p></details>
+</div></div></section>
+</main>
+<footer class="foot"><div class="wrap"><p>ComiColorMate · zufall-upon</p><a href="https://github.com/zufall-upon/ComiColorMate/issues">报告问题与建议</a></div></footer>
+<script>
+(() => {
+  const video = document.getElementById('motion-demo');
+  document.querySelectorAll('[data-lang]').forEach(a => a.addEventListener('click', () => { try { localStorage.setItem('ccm-lang', a.dataset.lang); } catch (e) {} }));
+  if (!matchMedia('(prefers-reduced-motion: reduce)').matches && !navigator.connection?.saveData) {
+    video.muted = true;
+    video.play().catch(() => {});
+  }
+})();
+</script>
+</body></html>

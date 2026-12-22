@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ComiColorMate | Color and motion for the manga you read, on Windows</title>
+<meta name="description" content="A Windows app that colors the manga you read in NeeView or a browser, and adds motion to characters and sound effects. See real examples. Your manga files are never changed.">
+<link rel="canonical" href="https://zufall-upon.github.io/ComiColorMate/en/">
+<meta property="og:type" content="website">
+<meta property="og:title" content="ComiColorMate | The panels you read come alive.">
+<meta property="og:description" content="Color and motion for manga in NeeView or a browser. A small flower-shop example in video.">
+<meta property="og:url" content="https://zufall-upon.github.io/ComiColorMate/en/">
+<meta property="og:image" content="https://zufall-upon.github.io/ComiColorMate/motion-poster.jpg">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="theme-color" content="#fff8ee">
+<link rel="stylesheet" href="../style.css">
+<link rel="alternate" hreflang="ja" href="https://zufall-upon.github.io/ComiColorMate/">
+<link rel="alternate" hreflang="en" href="https://zufall-upon.github.io/ComiColorMate/en/">
+<link rel="alternate" hreflang="zh-Hans" href="https://zufall-upon.github.io/ComiColorMate/zh/">
+<link rel="alternate" hreflang="x-default" href="https://zufall-upon.github.io/ComiColorMate/">
+<meta property="og:locale" content="en_US">
+<script>
+(() => {
+  const here = 'en', root = '../', pages = { ja: '', en: 'en/', zh: 'zh/' };
+  try {
+    if (/bot|crawl|spider|slurp|lighthouse/i.test(navigator.userAgent)) return;
+    let want = localStorage.getItem('ccm-lang');
+    if (!(want in pages)) {
+      want = 'en';
+      for (const l of (navigator.languages && navigator.languages.length ? navigator.languages : [navigator.language || ''])) {
+        const s = l.toLowerCase();
+        if (s.startsWith('ja')) { want = 'ja'; break; }
+        if (s.startsWith('zh')) { want = 'zh'; break; }
+        if (s.startsWith('en')) { want = 'en'; break; }
+      }
+    }
+    if (want !== here) location.replace(root + pages[want] + location.hash);
+  } catch (e) {}
+})();
+</script>
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<header class="top"><div class="wrap">
+<a class="brand" href="./"><svg aria-hidden="true" class="mark" viewBox="0 0 32 32" fill="none"><rect x="3.5" y="3.5" width="25" height="25" rx="5" stroke="currentColor" stroke-width="2.5"/><path d="m10 22 4-9 4 9m-6.5-3.5h5M21 8v8m-4-4h8" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>ComiColorMate</a>
+<nav aria-label="On this page and related links"><a class="wide" href="#examples">Examples</a><a href="#download">Download</a><a href="https://github.com/zufall-upon/ComiColorMate">GitHub</a><a class="lng" href="../" lang="ja" hreflang="ja" data-lang="ja">日本語</a><a class="lng" href="../en/" lang="en" hreflang="en" data-lang="en" aria-current="page">English</a><a class="lng" href="../zh/" lang="zh-Hans" hreflang="zh-Hans" data-lang="zh">中文</a></nav>
+</div></header>
+<main id="content" tabindex="-1">
+<section class="hero" aria-labelledby="title"><div class="wrap">
+<div class="hero-copy"><p class="eyebrow">Manga coloring and animation · WINDOWS</p>
+<h1 id="title">The panels you read<br><span>come alive.</span></h1>
+<p class="lead">Soft colors that keep the original lines, and motion for characters and sound effects, in the manga you open in NeeView or a browser. Read in your usual viewer; your manga files stay unchanged.</p>
+<div class="actions"><a class="btn" href="#download">Get the Windows version</a><a class="textlink" href="#examples">See coloring examples</a></div>
+<p class="meta">Windows x64 · portable, just extract the ZIP</p></div>
+<figure class="showcase" id="motion"><div class="showcase-head"><span>Motion example</span><span>NeeView · about 6 s</span></div>
+<video id="motion-demo" aria-label="Animation example of the original manga The New Arrival in a Pot (no sound)" src="../motion-demo.mp4" poster="../motion-poster.jpg" muted loop playsinline controls preload="metadata" style="--video-ratio:720/398">
+<a href="https://raw.githubusercontent.com/zufall-upon/ComiColorMate/v0.3.13/docs/animation-demo.gif">Open the animation as a GIF</a>
+</video>
+<figcaption><i>The New Arrival in a Pot</i>, an original manga made for this example, animated by ComiColorMate on a real screen. <a href="https://raw.githubusercontent.com/zufall-upon/ComiColorMate/v0.3.13/docs/animation-demo.gif">Open as GIF</a></figcaption>
+</figure>
+</div></section>
+<section class="section" id="examples" aria-labelledby="examples-title"><div class="wrap">
+<div class="section-title"><p class="eyebrow">Coloring examples</p><h2 id="examples-title">Keep the lines. Add the color.</h2><p class="intro">Left: coloring off. Right: coloring on. Coloring and motion switch separately, so you can also animate a page in black and white.</p></div>
+<div class="examples">
+<figure class="example"><img loading="lazy" decoding="async" width="1480" height="1158" src="https://raw.githubusercontent.com/zufall-upon/ComiColorMate/v0.3.13/docs/flower-shop-80.jpg" alt="A florist and a kitten in a flowerpot. Left: coloring off. Right: the default model adds color to the hair, clothes and pot"><figcaption><p class="caption-label">Original manga</p><h3>The New Arrival in a Pot</h3><p>Shown in Chrome. Default model, 80% strength. The black-and-white page was generated with AI for this example.</p><a class="textlink" href="https://raw.githubusercontent.com/zufall-upon/ComiColorMate/v0.3.13/docs/animation-original.gif">See the black-and-white animation (GIF)</a></figcaption></figure>
+<figure class="example"><img loading="lazy" decoding="async" width="1172" height="889" src="https://raw.githubusercontent.com/zufall-upon/ComiColorMate/v0.3.13/docs/hokusai-comparison.jpg" alt="A traveler and a horse by Katsushika Hokusai. Left: coloring off. Right: soft colors from the default model"><figcaption><p class="caption-label">A classic</p><h3>Katsushika Hokusai, <i>Hokusai Manga</i></h3><p>Default model, 45% strength. Source image: <a href="https://www.metmuseum.org/art/collection/search/57679">The Met (CC0, JIB81.1)</a>.</p></figcaption></figure>
+</div></div></section>
+<section class="section" id="ai" aria-labelledby="ai-title"><div class="wrap">
+<div class="section-title"><p class="eyebrow">AI generation (experimental)</p><h2 id="ai-title">AI redraws the motion.</h2><p class="intro">The AI (Index-AniSora) remakes the moving parts of the panels on screen in the background and lays them over the page. Finished parts are saved and move at once next time. Needs a GPU with 13 GB or more of dedicated VRAM.</p></div>
+<figure class="example ai-example"><img loading="lazy" decoding="async" width="346" height="513" src="https://raw.githubusercontent.com/zufall-upon/ComiColorMate/v0.5.2/docs/ai-generation-demo.gif" alt="The same page in NeeView with AI generation. The florist and the kitten move"><figcaption><p class="caption-label">Original manga</p><h3>The New Arrival in a Pot (AI generation)</h3><p>Cropped from a real NeeView screen. The AI made the florist's and the kitten's motion.</p></figcaption></figure>
+</div></section>
+<section class="section download" id="download" aria-labelledby="download-title"><div class="wrap">
+<div class="section-title"><p class="eyebrow">Download</p><h2 id="download-title">Choose your device.</h2><p class="intro">A portable version for Windows x64, and an Android version. The latest Windows ZIP and what changed are on GitHub Releases.</p></div>
+<div class="options">
+<article class="option motion"><span class="badge">Windows x64</span><h3>Windows</h3><p>Extract the ZIP, and coloring and light motion work right away. GPU animation and AI generation can be added later on the Setup tab in Settings.</p><a class="btn" href="https://github.com/zufall-upon/ComiColorMate/releases/latest">Get the latest on GitHub</a></article>
+<article class="option"><span class="badge">Android</span><h3>Android</h3><p>The Android version (ComittoNxX-CCMver) is published in a separate repository.</p><a class="btn alt" href="https://github.com/zufall-upon/ComittoNxX-CCMver-oss">See the Android version</a></article>
+</div></div></section>
+<section class="section" id="requirements" aria-labelledby="start-title"><div class="wrap start">
+<div><p class="eyebrow">Getting started</p><h2 id="start-title">Open it in your usual viewer.</h2><ol class="quick"><li><strong>Extract the ZIP</strong> and run <code>ComiColorMate.exe</code>.</li><li>Open manga in <strong>NeeView, Chrome, Edge or Firefox</strong>. Turn coloring on or off with <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>C</kbd>.</li><li>For <strong>GPU animation or AI generation</strong>, click the dog icon in the notification area to open Settings, and add them on the Setup tab.</li></ol><a class="textlink" href="https://github.com/zufall-upon/ComiColorMate#english">GPU requirements and more on GitHub</a></div>
+<div class="faq"><h3>FAQ</h3>
+<details><summary>Are my manga files changed?</summary><p>No. Effects are laid over the page on screen, and everything runs on your PC. The default coloring also works offline.</p></details>
+<details><summary>Can I use only coloring, or only animation?</summary><p>Yes. Each turns on or off separately (for all titles). You can also turn them off for one title, or choose presets per title. Results and processing time depend on the art and your PC.</p></details>
+<details><summary>What is AI generation?</summary><p>An experimental feature: the AI (Index-AniSora) remakes the moving parts of the page on screen in the background and lays them over it. Install the AI generation pack (about 11.4 GB) on the Setup tab in Settings. It needs a GPU with 13 GB or more of dedicated VRAM; with 16 GB or more, "Make faster" speeds it up. The time depends on your GPU and the art (see each version's <a href="https://github.com/zufall-upon/ComiColorMate/releases">release notes</a> for examples). Everything runs on your PC.</p></details>
+<details><summary>Do I need the NeeView scripts?</summary><p>Not for basic use. For page turning, the menu, prefetch and GIF recording from NeeView, install them with "Register…" on the Setup tab in Settings.</p></details>
+</div></div></section>
+</main>
+<footer class="foot"><div class="wrap"><p>ComiColorMate · zufall-upon</p><a href="https://github.com/zufall-upon/ComiColorMate/issues">Report a bug or request</a></div></footer>
+<script>
+(() => {
+  const video = document.getElementById('motion-demo');
+  document.querySelectorAll('[data-lang]').forEach(a => a.addEventListener('click', () => { try { localStorage.setItem('ccm-lang', a.dataset.lang); } catch (e) {} }));
+  if (!matchMedia('(prefers-reduced-motion: reduce)').matches && !navigator.connection?.saveData) {
+    video.muted = true;
+    video.play().catch(() => {});
+  }
+})();
+</script>
+</body></html>
