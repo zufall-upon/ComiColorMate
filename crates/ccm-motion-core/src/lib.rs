@@ -108,6 +108,24 @@ pub fn reading_panels(frame: &Frame) -> Vec<Area> {
     out
 }
 
+/// Two panels that are one picture split by the detector (the app's qwen.rs, NOTES 2026-12-19):
+/// they overlap by more than 15 % of the smaller, less than 80 % of the smaller is in the other
+/// (an inset panel is all in) and together they cover 60 % of the page. Then their union.
+pub fn overlapping_halves(panels: &[Area], page_w: u32, page_h: u32) -> Option<Area> {
+    let [a, b] = panels else { return None };
+    let w = (a.x + a.w).min(b.x + b.w).saturating_sub(a.x.max(b.x));
+    let h = (a.y + a.h).min(b.y + b.h).saturating_sub(a.y.max(b.y));
+    let shared = u64::from(w) * u64::from(h) * 100;
+    let smaller = (u64::from(a.w) * u64::from(a.h)).min(u64::from(b.w) * u64::from(b.h));
+    if shared <= smaller * 15 || shared >= smaller * 80 {
+        return None;
+    }
+    let (x0, y0) = (a.x.min(b.x), a.y.min(b.y));
+    let (x1, y1) = ((a.x + a.w).max(b.x + b.w).min(page_w), (a.y + a.h).max(b.y + b.h).min(page_h));
+    let one = Area { x: x0, y: y0, w: x1.saturating_sub(x0), h: y1.saturating_sub(y0) };
+    (u64::from(one.w) * u64::from(one.h) * 100 >= u64::from(page_w) * u64::from(page_h) * 60).then_some(one)
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct Timings {
     pub luma_ms: f64,
@@ -313,6 +331,10 @@ pub fn analyze_motion(frame: &Frame, detector: &mut dyn PeopleDetector, models: 
     let from_layout = !panels.is_empty();
     if panels.is_empty() {
         panels = reading_panels(frame);
+    }
+    // The app asks for the panels reported here; one picture's halves must be one of them.
+    if let Some(one) = overlapping_halves(&panels, frame.width, frame.height) {
+        panels = vec![one];
     }
     timings.panels_ms = ms(t);
     let t = Instant::now();
@@ -641,4 +663,19 @@ fn usable(d: &Detections, tuning: &Tuning) -> Detections {
     let fmin = tuning.face_score.min(tuning.face_in_body);
     let keep = |v: &[(f32, Box4)], min: f32| v.iter().copied().filter(|(s, _)| *s >= min).collect::<Vec<_>>();
     Detections { faces: keep(&d.faces, fmin), bodies: keep(&d.bodies, tuning.other_score), frames: keep(&d.frames, tuning.other_score), text: keep(&d.text, tuning.other_score) }
+}
+
+#[cfg(test)]
+mod halves_tests {
+    use super::*;
+
+    #[test]
+    fn overlapping_halves_match_the_app() {
+        let a = |x, y, w, h| Area { x, y, w, h };
+        assert_eq!(overlapping_halves(&[a(1072, 1, 1309, 1682), a(1, 1, 1309, 1681)], 2382, 1684), Some(a(1, 1, 2380, 1682)));
+        // NOTES 2026-12-22: a spread whose halves were merged by the app alone lost all motion.
+        assert_eq!(overlapping_halves(&[a(1340, 0, 1351, 1677), a(1, 0, 2019, 1680)], 2692, 1683), Some(a(1, 0, 2690, 1680)));
+        assert_eq!(overlapping_halves(&[a(1588, 1, 937, 1676), a(0, 1, 1507, 1676)], 2525, 1677), None);
+        assert_eq!(overlapping_halves(&[a(0, 0, 1000, 1000), a(600, 600, 300, 300)], 1000, 1000), None);
+    }
 }

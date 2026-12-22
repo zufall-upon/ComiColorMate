@@ -834,6 +834,15 @@ impl Plan {
         if overlapping_halves(&panels, width, height).is_some() {
             return None;
         }
+        // Until 2026-12-22 only the app merged such halves, and the worker had no answer
+        // for the union: those wide pages were saved as one panel without any motion.
+        if let [one] = panels.as_slice() {
+            let wide = u64::from(width) * 10 >= u64::from(height) * 13
+                && u64::from(one.w) * u64::from(one.h) * 100 >= u64::from(width) * u64::from(height) * 60;
+            if wide && lines.clone().all(|l| l.ends_with(" NONE")) {
+                return None;
+            }
+        }
         let mut plan = Plan {
             page_key,
             adapter,
@@ -1868,6 +1877,10 @@ mod tests {
         let saved = |panels: &str| format!("PANELS {panels}\nF 0 NONE\nF 1 NONE\nL 0 NONE\nL 1 NONE\nA 0 NONE\nA 1 NONE\n");
         assert!(Plan::decode(&saved("1072 1 1309 1682;1 1 1309 1681"), "k".into(), 1, 2382, 1684).is_none());
         assert!(Plan::decode(&saved("1588 1 937 1676;0 1 1507 1676"), "k".into(), 1, 2525, 1677).is_some());
+        // A wide page saved as one merged panel without any motion is read again; with a motion it is kept.
+        let one = |w: u32| format!("PANELS 1 0 {w} 1680\nF 0 NONE\nL 0 NONE\nA 0 NONE\n");
+        assert!(Plan::decode(&one(2690), "k".into(), 1, 2692, 1683).is_none());
+        assert!(Plan::decode(&one(1190), "k".into(), 1, 1200, 1683).is_some());
     }
 
     #[test]
