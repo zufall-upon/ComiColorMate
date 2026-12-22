@@ -1475,6 +1475,29 @@ fn page_spot(p: &Placed, d: &Draft) -> Option<Spot> {
     Some(Spot { page: page.clone(), rect: [(x - px) / scale, (y - py) / scale, d.rect.2 as f64 / scale, d.rect.3 as f64 / scale], shift: (dx, dy) })
 }
 
+/// The pages found on the capture without `place`'s pixel check, only to find parts
+/// already filed on them: a colour page drawn again from its file can differ more than
+/// PLACE_LIMIT (log 2026-12-22: shift (3,-3), mean 18.2) while its saved part is right there.
+fn locate_loose(sf: &ScreenFiles) -> Option<Vec<(String, f64, f64, f64, f64)>> {
+    let capture = sf.capture.as_ref()?;
+    let mut loader = crate::prefetch::Loader::default();
+    let files: Vec<crate::window::Frame> = sf.files.iter().map(|p| loader.load(p)).collect::<Result<_, _>>().ok()?;
+    if files.is_empty() || files.len() > 2 {
+        return None;
+    }
+    let refs: Vec<&crate::window::Frame> = files.iter().collect();
+    let (order, rects) = crate::prefetch::locate(capture, &refs).ok()?;
+    Some(order.iter().zip(rects).map(|(&i, r)| (page_id(&sf.files[i], files[i].width, files[i].height), r.0, r.1, r.2 / f64::from(files[i].width), r.2)).collect())
+}
+
+/// The draft's place on the loosely found pages (no shift measured).
+fn loose_spot(pages: &[(String, f64, f64, f64, f64)], d: &Draft) -> Option<Spot> {
+    let (x, y) = ((d.area.x as usize + d.rect.0) as f64, (d.area.y as usize + d.rect.1) as f64);
+    let cx = x + d.rect.2 as f64 / 2.;
+    let (page, px, py, scale, _) = pages.iter().find(|q| cx >= q.1 && cx < q.1 + q.4).or_else(|| pages.first())?;
+    Some(Spot { page: page.clone(), rect: [(x - px) / scale, (y - py) / scale, d.rect.2 as f64 / scale, d.rect.3 as f64 / scale], shift: (0, 0) })
+}
+
 /// A part filed under the draft's page at its place (within 2 screen pixels):
 /// its key and where it sits on this screen (x, y, w, h in screen pixels).
 ///
@@ -1482,8 +1505,8 @@ fn page_spot(p: &Placed, d: &Draft) -> Option<Spot> {
 /// comes out a few pixels apart (another resampling: 1189 vs 1197 wide, 198 vs 190),
 /// and NeeView shows the same page at other sizes (its menu shown or hidden: 1684 or
 /// 1715 tall), so the part filed nearest by overlap is taken and fit to the draft.
-fn on_page(c: &crate::ai_cache::Cache, p: &Placed, spot: &Spot, variant: &str) -> Option<(String, [f64; 4])> {
-    let (_, px, py, scale, _) = p.pages.iter().find(|q| q.0 == spot.page)?;
+fn on_page(c: &crate::ai_cache::Cache, pages: &[(String, f64, f64, f64, f64)], spot: &Spot, variant: &str) -> Option<(String, [f64; 4])> {
+    let (_, px, py, scale, _) = pages.iter().find(|q| q.0 == spot.page)?;
     let (key, r, overlap) = c
         .page_parts(&spot.page, variant)
         .into_iter()
@@ -1823,6 +1846,8 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
             _ => None,
         } };
         let spots: Vec<Option<Spot>> = waiting.iter().map(|d| placed.as_ref().and_then(|p| page_spot(p, d))).collect();
+        // Only looked up (nothing new is filed by it): see locate_loose.
+        let loose = if placed.is_none() && !all_exact && cache.is_some() { screen.as_ref().and_then(locate_loose) } else { None };
         let mut todo: Vec<(usize, Draft, String)> = Vec::new();
         let mut hits: Vec<(usize, Draft, Vec<u8>)> = Vec::new();
         for (n, (d, (key, raw))) in waiting.into_iter().zip(exact_hits).enumerate() {
@@ -1835,14 +1860,23 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
             // Filed under its page at its place (made off screen, or the capture changed).
             let by_page = || {
                 let (c, p, s) = (cache.as_ref()?, placed.as_ref()?, spot?);
-                let (from, at) = on_page(c, p, s, variant)?;
+                let (from, at) = on_page(c, &p.pages, s, variant)?;
                 let to = [(d.area.x as usize + d.rect.0) as f64, (d.area.y as usize + d.rect.1) as f64, d.rect.2 as f64, d.rect.3 as f64];
                 let raw = fit_raw(&c.read(&from, variant)?, at, to)?;
                 say(format!("AIループ: パーツ{n} 同じページの保存 ずれ({:.0},{:.0}) 大きさ{:.3}倍", at[0] - to[0], at[1] - to[1], to[2] / at[2]));
                 Some((from, raw, false, true, Some((at, to))))
             };
             let in_cache = || cache.as_ref().and_then(|c| cached(&c.index, &d, &key, variant).and_then(|(from, _, near)| c.read(&from, variant).filter(|raw| raw_layout(raw).is_some()).map(|raw| (from, raw, near, true, None))));
-            let found = exact.or_else(by_page).or_else(in_cache).or_else(|| store.as_ref().and_then(|s| cached(s, &d, &key, variant)).filter(|(_, raw, _)| raw_layout(raw).is_some()).map(|(from, raw, near)| (from, raw, near, false, None)));
+            let by_loose = || {
+                let (c, pages) = (cache.as_ref()?, loose.as_ref()?);
+                let s = loose_spot(pages, &d)?;
+                let (from, at) = on_page(c, pages, &s, variant)?;
+                let to = [(d.area.x as usize + d.rect.0) as f64, (d.area.y as usize + d.rect.1) as f64, d.rect.2 as f64, d.rect.3 as f64];
+                let raw = fit_raw(&c.read(&from, variant)?, at, to)?;
+                say(format!("AIループ: パーツ{n} 同じページの保存（位置の確認なし） ずれ({:.0},{:.0}) 大きさ{:.3}倍", at[0] - to[0], at[1] - to[1], to[2] / at[2]));
+                Some((from, raw, false, true, Some((at, to))))
+            };
+            let found = exact.or_else(by_page).or_else(in_cache).or_else(|| store.as_ref().and_then(|s| cached(s, &d, &key, variant)).filter(|(_, raw, _)| raw_layout(raw).is_some()).map(|(from, raw, near)| (from, raw, near, false, None))).or_else(by_loose);
             match found {
                 Some((from, raw, near, moved, fit)) => {
                     say(format!("AIループ: パーツ{n} 保存データから{} {from}", if near { "（ほぼ同じ下絵）" } else { "" }));
@@ -2501,16 +2535,16 @@ mod tests {
         let c = crate::ai_cache::Cache::open(&dir).unwrap();
         // A part made off screen from the drawn screen at x 40 (page x 60).
         c.add_page_part("page/x", "v", [60., 60., 128., 96.], "ai-loop/64x48-made-off-screen").unwrap();
-        let (key, at) = on_page(&c, &placed, &spot, "v").unwrap();
+        let (key, at) = on_page(&c, &placed.pages, &spot, "v").unwrap();
         // Page x 60 drawn at 10 + 60 * 0.5 = 40, shown 1 px right.
         assert_eq!((key.as_str(), at), ("ai-loop/64x48-made-off-screen", [41., 30., 64., 48.]));
-        assert!(on_page(&c, &placed, &spot, "other").is_none());
+        assert!(on_page(&c, &placed.pages, &spot, "other").is_none());
         // Made a little bigger elsewhere (another size or resampling): still that face.
         c.add_page_part("page/x", "w", [56., 58., 134., 100.], "ai-loop/near").unwrap();
-        assert_eq!(on_page(&c, &placed, &spot, "w").unwrap().0, "ai-loop/near");
+        assert_eq!(on_page(&c, &placed.pages, &spot, "w").unwrap().0, "ai-loop/near");
         // Another face beside it on the same page: not taken.
         c.add_page_part("page/x", "u", [130., 60., 128., 96.], "ai-loop/beside").unwrap();
-        assert!(on_page(&c, &placed, &spot, "u").is_none());
+        assert!(on_page(&c, &placed.pages, &spot, "u").is_none());
         drop(c);
         let _ = std::fs::remove_dir_all(&dir);
         // Moved one pixel to the right at the same size.

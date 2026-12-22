@@ -2320,6 +2320,8 @@ impl Reader {
         self.ai_prompt_draft = self.ai_prompt_active;
         self.page_changed = Instant::now();
         self.ai_hold = (self.motion_profile.ai_loop && !self.motion_profile.ai_draft_only).then_some(self.generation);
+        // A stop begun on the last page must not push the next page's motion back (log: "8秒止めました").
+        self.motion_frozen = None;
         self.platform.hide();
         self.fade_started = None;
         self.reference_fade = None;
