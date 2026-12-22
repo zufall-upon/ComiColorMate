@@ -14,6 +14,7 @@ mod model;
 mod ort;
 mod pace;
 mod pack;
+mod vae;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};

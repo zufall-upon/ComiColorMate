@@ -12,6 +12,7 @@ type Release = unsafe extern "system" fn(Handle);
 const GET_ERROR_MESSAGE: usize = 2;
 const CREATE_ENV: usize = 3;
 const CREATE_SESSION: usize = 7;
+const CREATE_SESSION_FROM_ARRAY: usize = 8;
 const RUN: usize = 9;
 const CREATE_SESSION_OPTIONS: usize = 10;
 const DISABLE_MEM_PATTERN: usize = 17;
@@ -153,6 +154,29 @@ impl Api {
 
     /// `dml`: DirectML device index (None = CPU). `fusion`: DML graph fusion (off saves VRAM on the core).
     pub fn session(&self, env: &Owned, path: &Path, dml: Option<i32>, fusion: bool, threads: i32) -> Result<Owned, String> {
+        use std::os::windows::ffi::OsStrExt;
+        let opts = self.options(dml, fusion, threads)?;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut s = ptr::null_mut();
+        unsafe {
+            let create: unsafe extern "system" fn(Handle, *const u16, Handle, *mut Handle) -> Status = self.f(CREATE_SESSION);
+            self.check(create(env.h, wide.as_ptr(), opts.h, &mut s)).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        Ok(Owned { h: s, rel: self.rel(RELEASE_SESSION) })
+    }
+
+    /// The same, for a model in memory; ORT keeps nothing of `model`.
+    pub fn session_of(&self, env: &Owned, name: &str, model: &[u8], dml: Option<i32>, fusion: bool, threads: i32) -> Result<Owned, String> {
+        let opts = self.options(dml, fusion, threads)?;
+        let mut s = ptr::null_mut();
+        unsafe {
+            let create: unsafe extern "system" fn(Handle, *const c_void, usize, Handle, *mut Handle) -> Status = self.f(CREATE_SESSION_FROM_ARRAY);
+            self.check(create(env.h, model.as_ptr().cast(), model.len(), opts.h, &mut s)).map_err(|e| format!("{name} (fast): {e}"))?;
+        }
+        Ok(Owned { h: s, rel: self.rel(RELEASE_SESSION) })
+    }
+
+    fn options(&self, dml: Option<i32>, fusion: bool, threads: i32) -> Result<Owned, String> {
         unsafe {
             let mut o = ptr::null_mut();
             let f: unsafe extern "system" fn(*mut Handle) -> Status = self.f(CREATE_SESSION_OPTIONS);
@@ -178,13 +202,7 @@ impl Api {
                 let append: unsafe extern "system" fn(Handle, i32) -> Status = mem::transmute(sym);
                 self.check(append(opts.h, dev))?;
             }
-            use std::os::windows::ffi::OsStrExt;
-            let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-            let mut s = ptr::null_mut();
-            let create: unsafe extern "system" fn(Handle, *const u16, Handle, *mut Handle) -> Status = self.f(CREATE_SESSION);
-            self.check(create(env.h, wide.as_ptr(), opts.h, &mut s))
-                .map_err(|e| format!("{}: {e}", path.display()))?;
-            Ok(Owned { h: s, rel: self.rel(RELEASE_SESSION) })
+            Ok(opts)
         }
     }
 

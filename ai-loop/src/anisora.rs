@@ -12,6 +12,7 @@ use image::RgbImage;
 use crate::ort::{Owned, F16, F32, I64};
 use crate::model::Model;
 use crate::pack::gauss;
+use crate::vae::{self, Host, Pair};
 use crate::{clip, dump_bytes, f32_bytes, find_up, gif, gpu, json_str, Args, Duty};
 
 #[derive(Clone)]
@@ -791,11 +792,21 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
     put(&mut brec, "lock_wait_s", format!("{lock_wait:.2}"));
     put(&mut brec, "overlap", overlap.to_string());
     let device = Some(gp.index);
-    let load_pair = |first: &str, next: &str| -> Result<_, String> {
+    let fast_vae = model == Model::AniSora && vae::wanted();
+    let load_pair = |first: &str, next: &str| -> Result<Pair, String> {
+        if fast_vae {
+            match vae::load(&api, &env, &pack_dir, first, next, device, &stop) {
+                Ok(pair) => return Ok(pair),
+                Err(e) => {
+                    stop()?;
+                    eprintln!("the fast VAE did not load, using the pack's own: {e}");
+                }
+            }
+        }
         let s0 = api.session(&env, &pack_dir.join(first), device, true, 4)?;
         stop()?;
         let s2 = api.session(&env, &pack_dir.join(next), device, true, 4)?;
-        Ok((s0, s2))
+        Ok(Pair { first: s0, next: s2, half: false })
     };
     let encoder = || load_pair("venc_e0a.onnx", "venc_e2.onnx");
     let decoder = || load_pair("vdec_g0a.onnx", "vdec_g2.onnx");
@@ -878,11 +889,12 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
                 let cin = cnames("c", m.venc_caches);
                 let cout = cnames("o", m.venc_caches);
                 let tl = Instant::now();
-                let (s0, s2) = match loading_enc.take() {
+                let Pair { first: s0, next: s2, half } = match loading_enc.take() {
                     Some(h) => h.join().map_err(|_| "encoder loader failed")??,
                     None => encoder()?,
                 };
                 load[1] += tl.elapsed().as_secs_f64();
+                put(&mut brec, "fast_vae_encoder", half.to_string());
                 if overlap {
                     stop()?;
                     let (total, others) = vram_budget(&gp, model)?;
@@ -907,7 +919,7 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
                             }
                             x
                         };
-                        let mut z = vec![0f32; 16 * lplane];
+                        let mut z = Host::empty(16 * lplane, half);
                         let mut put_z = |z: &[f32], fi: usize| {
                             for ch in 0..16 {
                                 cond[(ch * ff + fi) * lplane..(ch * ff + fi + 1) * lplane].copy_from_slice(&z[ch * lplane..(ch + 1) * lplane]);
@@ -915,9 +927,9 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
                         };
                         let mut bufs: [Vec<Owned>; 2] = [Vec::new(), Vec::new()];
                         {
-                            let x = chunk(0, 1);
-                            let xt = api.tensor(&cpu, x.as_ptr().cast(), x.len() * 4, &[1, 3, 1, h as i64, w as i64], F32)?;
-                            let zt = api.tensor(&cpu, z.as_mut_ptr().cast(), z.len() * 4, &[1, 16, 1, lh as i64, lw as i64], F32)?;
+                            let x = Host::new(chunk(0, 1), half);
+                            let xt = x.input(&api, &cpu, &[1, 3, 1, h as i64, w as i64])?;
+                            let zt = z.output(&api, &cpu, &[1, 16, 1, lh as i64, lw as i64])?;
                             stop()?;
                             let b = api.binding(&s0)?;
                             api.bind_input(&b, c"x", &xt)?;
@@ -930,13 +942,13 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
                             advance(1);
                             bufs[0] = api.bound_outputs(&b)?.into_iter().skip(1).collect();
                         }
-                        put_z(&z, 0);
+                        put_z(&z.read()?, 0);
                         for i in 1..ff {
                             let (src, dst) = if i % 2 == 1 { (0, 1) } else { (1, 0) };
                             stop()?;
-                            let x = chunk(1 + 4 * (i - 1), 4);
-                            let xt = api.tensor(&cpu, x.as_ptr().cast(), x.len() * 4, &[1, 3, 4, h as i64, w as i64], F32)?;
-                            let zt = api.tensor(&cpu, z.as_mut_ptr().cast(), z.len() * 4, &[1, 16, 1, lh as i64, lw as i64], F32)?;
+                            let x = Host::new(chunk(1 + 4 * (i - 1), 4), half);
+                            let xt = x.input(&api, &cpu, &[1, 3, 4, h as i64, w as i64])?;
+                            let zt = z.output(&api, &cpu, &[1, 16, 1, lh as i64, lw as i64])?;
                             let b = api.binding(&s2)?;
                             api.bind_input(&b, c"x", &xt)?;
                             for (n, v) in cin.iter().zip(&bufs[src]) {
@@ -958,7 +970,7 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
                                 bufs[dst] = api.bound_outputs(&b)?.into_iter().skip(1).collect();
                             }
                             drop(b);
-                            put_z(&z, i);
+                            put_z(&z.read()?, i);
                         }
                     }
                     put(&mut p.rec, "encode_s", format!("{:.1}", t0.elapsed().as_secs_f64()));
@@ -1320,11 +1332,12 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
             let cin = cnames("c", m.vdec_caches);
             let cout = cnames("o", m.vdec_caches);
             let tl = Instant::now();
-            let (s0, s2) = match loading_dec.take() {
+            let Pair { first: s0, next: s2, half } = match loading_dec.take() {
                 Some(h) => h.join().map_err(|_| "decoder loader failed")??,
                 None => decoder()?,
             };
             load[3] += tl.elapsed().as_secs_f64();
+            put(&mut brec, "fast_vae_decoder", half.to_string());
             if carried.is_some() && gp.usage().0 + DECODE_ROOM_GB > duty.vram_limit {
                 carried.take().unwrap().free();
                 put(&mut brec, "resident_dropped", "true".into());
@@ -1348,10 +1361,10 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
                     let mut bufs: [Vec<Owned>; 2] = [Vec::new(), Vec::new()];
                     {
                         stop()?;
-                        let z = zf(0);
-                        let mut v = vec![0f32; 3 * plane];
-                        let zt = api.tensor(&cpu, z.as_ptr().cast(), z.len() * 4, &[1, 16, 1, lh as i64, lw as i64], F32)?;
-                        let vt = api.tensor(&cpu, v.as_mut_ptr().cast(), v.len() * 4, &[1, 3, 1, h as i64, w as i64], F32)?;
+                        let z = Host::new(zf(0), half);
+                        let mut v = Host::empty(3 * plane, half);
+                        let zt = z.input(&api, &cpu, &[1, 16, 1, lh as i64, lw as i64])?;
+                        let vt = v.output(&api, &cpu, &[1, 3, 1, h as i64, w as i64])?;
                         let b = api.binding(&s0)?;
                         api.bind_input(&b, c"z", &zt)?;
                         api.bind_output(&b, c"video", &vt)?;
@@ -1363,15 +1376,15 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
                         advance(1);
                         bufs[0] = api.bound_outputs(&b)?.into_iter().skip(1).collect();
                         drop(b);
-                        put_v(&v, 0, 1);
+                        put_v(&v.read()?, 0, 1);
                     }
-                    let mut v = vec![0f32; 3 * 4 * plane];
+                    let mut v = Host::empty(3 * 4 * plane, half);
                     for i in 1..ff {
                         stop()?;
                         let (src, dst) = if i % 2 == 1 { (0, 1) } else { (1, 0) };
-                        let z = zf(i);
-                        let zt = api.tensor(&cpu, z.as_ptr().cast(), z.len() * 4, &[1, 16, 1, lh as i64, lw as i64], F32)?;
-                        let vt = api.tensor(&cpu, v.as_mut_ptr().cast(), v.len() * 4, &[1, 3, 4, h as i64, w as i64], F32)?;
+                        let z = Host::new(zf(i), half);
+                        let zt = z.input(&api, &cpu, &[1, 16, 1, lh as i64, lw as i64])?;
+                        let vt = v.output(&api, &cpu, &[1, 3, 4, h as i64, w as i64])?;
                         let b = api.binding(&s2)?;
                         api.bind_input(&b, c"z", &zt)?;
                         for (n, val) in cin.iter().zip(&bufs[src]) {
@@ -1393,7 +1406,7 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
                             bufs[dst] = api.bound_outputs(&b)?.into_iter().skip(1).collect();
                         }
                         drop(b);
-                        put_v(&v, 1 + 4 * (i - 1), 4);
+                        put_v(&v.read()?, 1 + 4 * (i - 1), 4);
                     }
                 }
                 put(&mut p.rec, "decode_s", format!("{:.1}", t0.elapsed().as_secs_f64()));

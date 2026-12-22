@@ -5,6 +5,9 @@ AI-finished seamless loop (about 3 s at 12 fps). A single image alone also works
 
 - Model: Kandinsky 6.0 Lite distill (MIT), video-to-video from PiFlow step 8 (2 model steps).
 - VAE: TAEHV (madebyollin/taehv, MIT) in place of the HunyuanVideo VAE.
+  AniSora's own VAE runs from graphs built into the exe (`vae/`, `src/vae.rs`): half precision, 3x3x3
+  convolutions as 3x3 ones, weights converted from the installed pack in memory. If they do not load,
+  the pack's graphs run as before; `CCM_VAE_FULL=1` asks for those, to compare.
 - Runtime: the app's ONNX Runtime 1.22 + DirectML (`ComiColorMate-data/runtime-0.1`), loaded at run time.
   No Python and no new crates (same pinned `image` / `windows` versions as the app).
 - GPU: the adapter with the most dedicated VRAM (never the integrated GPU), `--adapter N` to force.
