@@ -28,6 +28,21 @@ using Microsoft::WRL::ComPtr;
 static void fail(const char* s,long n=0){throw std::runtime_error(std::string(s)+": "+std::to_string(n));}
 static void hr(HRESULT r,const char* s){if(FAILED(r))fail(s,r);}
 static void vk(VkResult r,const char* s){if(r!=VK_SUCCESS)fail(s,r);}
+// The Vulkan name of the device with this LUID (the D3D12 adapter's), or "".
+static std::string vk_name_for_luid(const uint8_t* uid){
+ VkApplicationInfo ai{VK_STRUCTURE_TYPE_APPLICATION_INFO};ai.apiVersion=VK_API_VERSION_1_1;
+ VkInstanceCreateInfo ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};ci.pApplicationInfo=&ai;
+ VkInstance in{};if(vkCreateInstance(&ci,nullptr,&in)!=VK_SUCCESS)return {};
+ uint32_t n=0;vkEnumeratePhysicalDevices(in,&n,nullptr);std::vector<VkPhysicalDevice> ds(n);vkEnumeratePhysicalDevices(in,&n,ds.data());
+ std::string name;
+ for(auto p:ds){
+  VkPhysicalDeviceIDProperties id{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+  VkPhysicalDeviceProperties2 pp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};pp.pNext=&id;
+  vkGetPhysicalDeviceProperties2(p,&pp);
+  if(id.deviceLUIDValid&&std::memcmp(id.deviceLUID,uid,VK_LUID_SIZE)==0){name=pp.properties.deviceName;break;}
+ }
+ vkDestroyInstance(in,nullptr);return name;
+}
 using Clock=std::chrono::steady_clock;
 double since(Clock::time_point p){return std::chrono::duration<double,std::milli>(Clock::now()-p).count();}
 struct Handle{HANDLE h{}; ~Handle(){if(h) CloseHandle(h);} };
@@ -131,12 +146,17 @@ struct Test {
   ComPtr<IDXGIFactory6> f;
   hr(CreateDXGIFactory2(0,IID_PPV_ARGS(&f)),"DXGI");
   DXGI_ADAPTER_DESC1 chosen{};
+  // The worker's adapter (CCM_FFN_ADAPTER, its DXGI index), else the one with the most
+  // dedicated VRAM, as the worker picks it.
+  int want=-1;if(const char* e=std::getenv("CCM_FFN_ADAPTER"))want=std::atoi(e);
+  SIZE_T most=0;
   for(UINT i=0;;i++){
    ComPtr<IDXGIAdapter1> a; auto er=f->EnumAdapters1(i,&a); if(er==DXGI_ERROR_NOT_FOUND)break; hr(er,"adapter");
    DXGI_ADAPTER_DESC1 des{}; hr(a->GetDesc1(&des),"adapter desc");
-   if(std::wstring(des.Description).find(L"6950 XT")!=std::wstring::npos){ adapter=a;chosen=des;break; }
+   if(des.Flags&DXGI_ADAPTER_FLAG_SOFTWARE)continue;
+   if(want>=0?(int)i==want:des.DedicatedVideoMemory>most){adapter=a;chosen=des;most=des.DedicatedVideoMemory;}
   }
-  if(!adapter)fail("RX 6950 XT not found");
+  if(!adapter)fail("GPU adapter not found");
   printf("D3D12: %ls\n",chosen.Description);fflush(stdout);
   hr(D3D12CreateDevice(adapter.Get(),D3D_FEATURE_LEVEL_12_0,IID_PPV_ARGS(&d)),"D3D12");
   D3D12_COMMAND_QUEUE_DESC qd{};qd.Type=D3D12_COMMAND_LIST_TYPE_DIRECT;
@@ -271,13 +291,15 @@ struct Hybrid {
   up(r,{1,L,13824},1,true),gelu(r,{1,L,13824},1,true),down(r,{1,L,5120},1,true),act0(r,{1,L,5120},10,false),act1(r,{1,L,5120},10,false),
   prefix(r,file(pack,L,L"prefix")),mid(r,file(pack,L,L"middle")),tail(r,file(pack,L,L"suffix")){
   _putenv_s("GGML_VK_DISABLE_INTEGER_DOT_PRODUCT","1");_putenv_s("GGML_VK_DISABLE_DOT2","1");
-  int bs=ggml_backend_vk_get_device_count(),idx=-1;
-  for(int i=0;i<bs;i++){char name[512]{};ggml_backend_vk_get_device_description(i,name,sizeof(name));if(std::string(name).find("6950 XT")!=std::string::npos)idx=i;}
-  if(idx<0)fail("Vulkan Radeon not found");
-  gg.b=ggml_backend_vk_init(idx);if(!gg.b)fail("ggml init");
-  ctx.c=ggml_init({32*1024*1024,nullptr,true});if(!ctx.c)fail("ggml metadata");
   DXGI_ADAPTER_DESC1 d{};hr(t.adapter->GetDesc1(&d),"adapter LUID");
   auto uid=reinterpret_cast<const uint8_t*>(&d.AdapterLuid);
+  // The Vulkan device of the same adapter (the shared buffers check the LUID again).
+  const std::string vname=vk_name_for_luid(uid);
+  int bs=ggml_backend_vk_get_device_count(),idx=-1;
+  for(int i=0;i<bs&&!vname.empty();i++){char name[512]{};ggml_backend_vk_get_device_description(i,name,sizeof(name));if(vname==name){idx=i;break;}}
+  if(idx<0)fail("Vulkan device of the GPU not found");
+  gg.b=ggml_backend_vk_init(idx);if(!gg.b)fail("ggml init");
+  ctx.c=ggml_init({32*1024*1024,nullptr,true});if(!ctx.c)fail("ggml metadata");
   auto imp=[&](Value& v){return ccm_vk_import_d3d12(idx,v.handle.h,v.bytes,uid);};
   vg0.b=imp(px);vg1.b=imp(up);vg2.b=imp(gelu);vg3.b=imp(down);
   if(!vg0.b||!vg1.b||!vg2.b||!vg3.b)fail("shared FFN buffers");

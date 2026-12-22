@@ -516,6 +516,12 @@ pub fn run_batch(a: &Args, jobs: &[Job], done: &mut dyn FnMut(usize, Result<(), 
 
 // VRAM ceiling for the quick AniSora path on the measured card (approved by the owner, NOTES 2026-12-22).
 const RESIDENT_VRAM_LIMIT_GB: f64 = 13.5;
+/// Cards for the quick path and the Vulkan FFN: 16 GB of dedicated VRAM or more. Measured on
+/// an RX 6950 XT; on other cards the VRAM guard still watches, and an FFN that cannot open
+/// falls back to the DirectML stack.
+fn fast_card(gp: &gpu::Gpu) -> bool {
+    gp.vram().is_some_and(|(total, _)| total >= 15.5)
+}
 // Room a kept face stack must leave: the encoder and decoder sessions and the decode (2.9 GB measured).
 const RESIDENT_ROOM_GB: f64 = 3.1;
 // Room for the decode alone once the decoder sessions are loaded (2.3 GB measured).
@@ -590,6 +596,8 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
     let env = api.env()?;
     let cpu = api.cpu_memory()?;
     let mut gp = gpu::pick(a.adapter)?;
+    // ccm-ffn.dll opens the same adapter (by its DXGI index).
+    std::env::set_var("CCM_FFN_ADAPTER", gp.index.to_string());
     let dml = api.dml_memory(gp.index)?;
     let (util, unpaced) = gpu_policy(model, a.util);
     let mut duty = Duty { util, unpaced, vram_limit: crate::VRAM_LIMIT_GB, calls: Vec::new(), pause: 0.0 };
@@ -612,9 +620,10 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
     // On the measured card (NOTES 2026-12-22) the VAE sessions load beside other work and the
     // 1 s step rest is skipped. Faces only, for the app's warm worker, the face stack also stays
     // between batches and CLIP runs on the CPU.
-    let quick = a.serve && model == Model::AniSora && overlay.is_none() && !a.fast17
+    // The v0.5.1 update (overlay) only swaps the tables and the face graph: the same path.
+    let quick = a.serve && model == Model::AniSora && !a.fast17
         && a.stop_file.is_some() && reuse.is_none() && m.frames == 29 && m.calls_per_step == 40
-        && gp.name.eq_ignore_ascii_case("AMD Radeon RX 6950 XT");
+        && fast_card(&gp);
     let resident = quick && tuned_face && std::env::var_os("CCM_FFN_REUSE").is_some();
     if quick {
         duty.vram_limit = RESIDENT_VRAM_LIMIT_GB;
@@ -979,13 +988,26 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
                             put(&mut p.rec, "vram_others_before_stack_gb", format!("{others:.2}"));
                             let tl = Instant::now();
                             let h = pack_dir.join("hybrid");
-                            if overlay.is_none() && model == Model::AniSora && gp.name.eq_ignore_ascii_case("AMD Radeon RX 6950 XT")
+                            let ffn = if model == Model::AniSora && fast_card(&gp)
                                 && m.frames == 29 && m.calls_per_step == 40 && reuse.is_none() && duty.vram_limit >= 11.5
                                 && h.join("ffn-up.q4").is_file() && h.join("ffn-down.q4").is_file() {
                                 let cache_weights = a.serve && tuned_face && duty.vram_limit >= 12.0
                                     && a.stop_file.is_some() && l == 960
                                     && std::env::var_os("CCM_FFN_REUSE").is_some();
-                                hybrid = Some(crate::ort::Hybrid::open(&h, l, cache_weights)?);
+                                match crate::ort::Hybrid::open(&h, l, cache_weights) {
+                                    Ok(opened) => Some(opened),
+                                    Err(e) => {
+                                        // Not every card shares its memory with Vulkan: this job keeps DirectML.
+                                        println!("Vulkan FFN unavailable, DirectML stack used: {e}");
+                                        put(&mut p.rec, "vulkan_ffn_error", json_str(&e));
+                                        None
+                                    }
+                                }
+                            } else {
+                                None
+                            };
+                            if let Some(opened) = ffn {
+                                hybrid = Some(opened);
                                 put(&mut p.rec, "vulkan_ffn", "true".into());
                                 let (ded,shared)=gp.usage();
                                 if ded > duty.vram_limit || shared > crate::SHARED_LIMIT_GB {
