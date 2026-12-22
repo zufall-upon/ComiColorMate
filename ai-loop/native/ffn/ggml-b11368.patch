@@ -1,8 +1,8 @@
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index 033c117..3a12073 100644
+index 033c117..eb023a1 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-@@ -1,4 +1,30 @@
+@@ -1,4 +1,19 @@
  #include "ggml-vulkan-common.h"
 +#ifdef _WIN32
 +#include <vulkan/vulkan_win32.h>
@@ -19,44 +19,10 @@ index 033c117..3a12073 100644
 +    return false;
 +#endif
 +}
-+
-+// CCM: KiB of shared memory a flash attention workgroup should take, unused included (0: as upstream).
-+static uint32_t ccm_fa_shmem_kib() {
-+#ifdef _WIN32
-+    char v[8] = {};
-+    return GetEnvironmentVariableA("CCM_FA_SHMEM_KIB", v, sizeof(v)) < sizeof(v) ? (uint32_t) atoi(v) : 0;
-+#else
-+    const char * v = getenv("CCM_FA_SHMEM_KIB");
-+    return v ? (uint32_t) atoi(v) : 0;
-+#endif
-+}
  
  namespace {
  inline std::ostream & operator<<(std::ostream & os, vk::Buffer buffer) {
-@@ -1274,6 +1300,22 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device,
-         }
-     }
- 
-+    // CCM: the fix above is only for drivers with 64 KiB of shared memory (RADV). AMD's Windows driver
-+    // offers 32 KiB, so nothing holds the occupancy down there. Same idea, within the driver's limit.
-+    if (const uint32_t kib = ccm_fa_shmem_kib(); kib && result.limit_occupancy_shmem == 0 && n_rows >= 64 && hsk <= 128) {
-+        const uint32_t used = result.workgroup_size * 5 * sizeof(float) + // tmpsh, tmpshv4, masksh, the IQ table, Qf, kvsh
-+            (result.block_cols * (result.block_rows + 1) + 16 + (result.block_rows + 1) * (hsk + 4)) * (uint32_t) sizeof(float);
-+        const uint32_t want = std::min(kib * 1024, device->properties.limits.maxComputeSharedMemorySize);
-+        if (want > used) {
-+            result.limit_occupancy_shmem = (want - used) / 16;
-+            static uint32_t said = 0;
-+            if (said != kib) {
-+                said = kib;
-+                fprintf(stderr, "ggml_vulkan: flash attention: %u KiB of unused shared memory\n", result.limit_occupancy_shmem / 64);
-+            }
-+        }
-+    }
-+
-     return result;
- }
- 
-@@ -4082,7 +4124,7 @@ vk_device ggml_vk_get_device(size_t idx) {
+@@ -4082,7 +4097,7 @@ vk_device ggml_vk_get_device(size_t idx) {
                  coopmat2_decode_vector_support = true;
  #if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
              } else if (strcmp("VK_KHR_shader_integer_dot_product", properties.extensionName) == 0 &&
@@ -65,7 +31,7 @@ index 033c117..3a12073 100644
                  device->integer_dot_product = true;
  #endif
  #if defined(GGML_VULKAN_BFLOAT16_GLSLC_SUPPORT)
-@@ -4099,7 +4141,7 @@ vk_device ggml_vk_get_device(size_t idx) {
+@@ -4099,7 +4114,7 @@ vk_device ggml_vk_get_device(size_t idx) {
                  shader_float8_extension = true;
  #endif
              } else if (strcmp("VK_VALVE_shader_mixed_float_dot_product", properties.extensionName) == 0 &&
@@ -74,7 +40,7 @@ index 033c117..3a12073 100644
                  dot2_f16_support = true;
              } else if (strcmp("VK_KHR_pipeline_executable_properties", properties.extensionName) == 0) {
                  pipeline_executable_properties_support = true;
-@@ -4304,6 +4346,11 @@ vk_device ggml_vk_get_device(size_t idx) {
+@@ -4304,6 +4319,11 @@ vk_device ggml_vk_get_device(size_t idx) {
          std::vector<vk::DeviceQueueCreateInfo> device_queue_create_infos;
          vk::DeviceCreateInfo device_create_info{};
          std::vector<const char *> device_extensions;
@@ -86,7 +52,7 @@ index 033c117..3a12073 100644
          vk::PhysicalDeviceFeatures device_features = device->physical_device.getFeatures();
  
          VkPhysicalDeviceFeatures2 device_features2;
-@@ -4981,7 +5028,7 @@ static void ggml_vk_print_gpu_info(size_t idx) {
+@@ -4981,7 +5001,7 @@ static void ggml_vk_print_gpu_info(size_t idx) {
              coopmat2_decode_vector_support = true;
  #if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
          } else if (strcmp("VK_KHR_shader_integer_dot_product", properties.extensionName) == 0 &&
@@ -95,7 +61,7 @@ index 033c117..3a12073 100644
              integer_dot_product = true;
  #endif
  #if defined(GGML_VULKAN_BFLOAT16_GLSLC_SUPPORT)
-@@ -4998,7 +5045,7 @@ static void ggml_vk_print_gpu_info(size_t idx) {
+@@ -4998,7 +5018,7 @@ static void ggml_vk_print_gpu_info(size_t idx) {
              shader_float8_extension = true;
  #endif
          } else if (strcmp("VK_VALVE_shader_mixed_float_dot_product", properties.extensionName) == 0 &&
@@ -104,7 +70,7 @@ index 033c117..3a12073 100644
              dot2_f16_support = true;
          }
      }
-@@ -16574,3 +16621,115 @@ void ggml_vk_debug_label::begin(vk_context & ctx, const std::string & name) {
+@@ -16574,3 +16594,115 @@ void ggml_vk_debug_label::begin(vk_context & ctx, const std::string & name) {
      ggml_vk_cmd_label_begin(subctx->s->buffer->buf, subctx->debug_labels.back().c_str());
  }
  

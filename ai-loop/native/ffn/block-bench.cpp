@@ -2,7 +2,7 @@
 // (integer dot products, flash attention) instead of DirectML around the FFN. Random weights and
 // inputs of the real shapes; no pack, no picture. Build with build-bench.cmd.
 //   block-bench.exe [part of the GPU's name = 6950] [tokens = 3168] [runs = 10]
-// It tries the ways to do self attention first, then the whole block with the fastest.
+// Each attention alone in several ways, then the whole block.
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -13,15 +13,6 @@
 #include <functional>
 #include <string>
 #include <vector>
-#ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-static void shmem(int kib){SetEnvironmentVariableA("CCM_FA_SHMEM_KIB",std::to_string(kib).c_str());}
-#else
-static void shmem(int kib){setenv("CCM_FA_SHMEM_KIB",std::to_string(kib).c_str(),1);}
-#endif
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
@@ -73,21 +64,22 @@ struct Bench {
   fflush(stdout);ggml_gallocr_free(al);ggml_free(g);return ms[ms.size()/2];
  }
 };
-// How self attention is done. 0: flash, keys and values as the products leave them (a token's 40 heads
-// together, so one head's rows are 10 KB apart); 1: flash, each head's rows together; 2: with a table of
-// weights, ten heads at a time. `kib`: see CCM_FA_SHMEM_KIB in the patch.
-struct Way{int how,kib;};
+// How an attention is done. heads 0: ggml's flash attention (for a body 13 times slower than the other,
+// whatever the layout or the number of workgroups at once); else with a table of weights, that many heads at a time.
+// exact: 32-bit sums. In a table the 16-bit ones add up thousands of small weights.
+struct Way{int heads;bool exact;};
 static T by_head(ggml_context* g,T t){return ggml_permute(g,t,0,2,1,3);} // [C, H, tokens] <-> [C, tokens, H]
-static T attend(ggml_context* g,T q,T k,T v,int how=0){
+static T attend(ggml_context* g,T q,T k,T v,Way way){
  const float scale=1/std::sqrt((float)C);
- if(how==0)return ggml_flash_attn_ext(g,by_head(g,q),by_head(g,k),by_head(g,v),nullptr,scale,0,0);
- T kk=ggml_cast(g,by_head(g,k),GGML_TYPE_F16),vv=ggml_cast(g,how==1?by_head(g,v):ggml_permute(g,v,1,2,0,3),GGML_TYPE_F16);
- if(how==1)return ggml_flash_attn_ext(g,by_head(g,q),kk,vv,nullptr,scale,0,0);
+ if(!way.heads){auto f=[&](T t){return t->type==GGML_TYPE_F16?t:ggml_cast(g,t,GGML_TYPE_F16);};
+  return ggml_flash_attn_ext(g,by_head(g,q),by_head(g,f(k)),by_head(g,f(v)),nullptr,scale,0,0);}
+ T kk=ggml_cast(g,by_head(g,k),GGML_TYPE_F16),vv=ggml_cast(g,ggml_permute(g,v,1,2,0,3),GGML_TYPE_F16);
  T qq=ggml_cont(g,by_head(g,q)),all=nullptr;
- for(int64_t h=0;h<H;h+=10){
-  auto part=[&](T t){return ggml_view_3d(g,t,t->ne[0],t->ne[1],10,t->nb[1],t->nb[2],h*t->nb[2]);};
-  T w=ggml_soft_max_ext_inplace(g,ggml_mul_mat(g,part(kk),part(qq)),nullptr,scale,0);
-  T y=ggml_mul_mat(g,part(vv),w);all=all?ggml_concat(g,all,y,2):y;
+ auto times=[&](T a,T b){T y=ggml_mul_mat(g,a,b);if(way.exact)ggml_prec_set_acc(y,GGML_PREC_F32);return y;};
+ for(int64_t h=0;h<H;h+=way.heads){
+  auto part=[&](T t){return ggml_view_3d(g,t,t->ne[0],t->ne[1],way.heads,t->nb[1],t->nb[2],h*t->nb[2]);};
+  T w=ggml_soft_max_ext_inplace(g,times(part(kk),part(qq)),nullptr,scale,0);
+  T y=times(part(vv),w);all=all?ggml_concat(g,all,y,2):y;
  }
  return ggml_cont(g,by_head(g,all));
 }
@@ -120,38 +112,35 @@ int main(int argc,char** argv){
   printf("%-34s error %.5f\n","  against the CPU",std::sqrt(off/all));};};
  b.time("one 5120x5120 product",[&](ggml_context* g){return ggml_mul_mat(g,wq,x);});
  b.time("FFN up",[&](ggml_context* g){return ggml_mul_mat(g,up,x);});
- const std::vector<std::pair<const char*,Way>> ways={
-  {"self: flash",{0,0}},{"self: flash, 20 KiB",{0,20}},{"self: flash, 26 KiB",{0,26}},{"self: flash, 32 KiB",{0,32}},
-  {"self: flash, heads apart",{1,0}},{"self: flash, heads apart, 20 KiB",{1,20}},{"self: flash, heads apart, 26 KiB",{1,26}},{"self: flash, heads apart, 32 KiB",{1,32}},
-  {"self: with a table",{2,0}}};
- Way way{};const char* fastest="";double least=1e9;
- for(auto& [name,w]:ways){
-  shmem(w.kib);const double ms=b.time(name,[&,how=w.how](ggml_context* g){return attend(g,q,k,v,how);},against(k,v));
-  if(ms<least){least=ms;way=w;fastest=name;}
- }
- printf("fastest: %s\n",fastest);shmem(way.kib);
- b.time("text attention",[&](ggml_context* g){return attend(g,q,tk,tv);},against(tk,tv));
- b.time("picture attention",[&](ggml_context* g){return attend(g,q,ik,iv);},against(ik,iv));
+ struct Try{const char* name;Way way;};
+ auto tries=[&](const char* what,T kk,T vv,std::vector<Try> list){for(auto& t:list)
+  b.time((std::string(what)+t.name).c_str(),[&,w=t.way](ggml_context* g){return attend(g,q,kk,vv,w);},against(kk,vv));};
+ tries("self: ",k,v,{{"5 heads at a time",{5,false}},{"10 heads",{10,false}},{"20 heads",{20,false}},{"10 heads, exact",{10,true}}});
+ tries("text: ",tk,tv,{{"flash",{0,false}},{"10 heads",{10,false}},{"40 heads",{40,false}},{"40 heads, exact",{40,true}}});
+ tries("picture: ",ik,iv,{{"flash",{0,false}},{"40 heads",{40,false}},{"40 heads, exact",{40,true}}});
  auto lin=[&](ggml_context* g,T w,T h,T o){return ggml_add(g,ggml_mul_mat(g,w,h),o);};
  auto heads=[&](ggml_context* g,T h){return ggml_reshape_3d(g,h,C,H,L);};
  auto normed=[&](ggml_context* g,T h){return heads(g,ggml_mul(g,ggml_rms_norm(g,h,1e-6f),rms));};
  auto rope=[&](ggml_context* g,T h){return ggml_add(g,ggml_mul(g,h,co),ggml_mul(g,ggml_mul_mat(g,turn,h),si));};
  auto shifted=[&](ggml_context* g,T h,T shift,T scale){return ggml_add(g,ggml_mul(g,ggml_norm(g,h,1e-6f),ggml_add(g,scale,one)),shift);};
- auto prefix=[&](ggml_context* g){
+ auto prefix=[&](ggml_context* g,Way self,Way cross){
   T h=shifted(g,x,e[0],e[1]);
   T qq=rope(g,normed(g,lin(g,wq,h,bias))),kk=rope(g,normed(g,lin(g,wk,h,bias))),vv=heads(g,lin(g,wv,h,bias));
-  if(way.how==0){kk=ggml_cast(g,kk,GGML_TYPE_F16);vv=ggml_cast(g,vv,GGML_TYPE_F16);}
-  T a=attend(g,qq,kk,vv,way.how);
+  T a=attend(g,qq,kk,vv,self);
   T y=ggml_add(g,x,ggml_mul(g,lin(g,wo,ggml_reshape_2d(g,a,D,L),bias),e[2]));
   T n=ggml_add(g,ggml_mul(g,ggml_norm(g,y,1e-6f),n2w),n2b);
   T q2=normed(g,lin(g,wq2,n,bias));
-  T s=ggml_add(g,attend(g,q2,tk,tv),attend(g,q2,ik,iv));
+  T s=ggml_add(g,attend(g,q2,tk,tv,cross),attend(g,q2,ik,iv,cross));
   return ggml_add(g,y,lin(g,wo2,ggml_reshape_2d(g,s,D,L),bias));
  };
- b.time("all before the FFN",prefix);
- b.time("whole block",[&](ggml_context* g){
-  T y=prefix(g),h=ggml_gelu(g,lin(g,up,shifted(g,y,e[3],e[4]),bias_up));
+ auto block=[&](ggml_context* g,Way self,Way cross){
+  T y=prefix(g,self,cross),h=ggml_gelu(g,lin(g,up,shifted(g,y,e[3],e[4]),bias_up));
   return ggml_add(g,y,ggml_mul(g,lin(g,down,h,bias),e[5]));
- });
+ };
+ b.time("before the FFN",[&](ggml_context* g){return prefix(g,{10,false},{40,false});});
+ b.time("block: cross attention by flash",[&](ggml_context* g){return block(g,{10,false},{0,false});});
+ b.time("block",[&](ggml_context* g){return block(g,{10,false},{40,false});});
+ b.time("block, 5 heads at a time",[&](ggml_context* g){return block(g,{5,false},{40,false});});
+ b.time("block, exact",[&](ggml_context* g){return block(g,{10,true},{40,true});});
  ggml_backend_buffer_free(b.buf);ggml_free(b.c);ggml_backend_free(b.be);return 0;
 }
