@@ -147,7 +147,6 @@ pub struct View {
     pub tuning: Tuning,
     pub tuning_slot: usize,
     pub tuning_saved: bool,
-    pub binding_scope: usize,
     pub binding_mode: usize,
     pub binding_generation: Option<u64>,
     pub binding_label: String,
@@ -182,7 +181,6 @@ pub enum Change {
     ImportTuning,
     ExportTuning,
     ExportPromptTuning,
-    BindingScope(usize),
     BindingMode(usize),
     SaveBinding(u64),
     ClearBinding(u64),
@@ -455,7 +453,8 @@ fn build(hwnd: Handle) {
     button(hwnd, tr("保存"), 124, y + 80, 58, ID_TUNING_SAVE);
     button(hwnd, tr("読み込み"), 188, y + 80, 67, ID_TUNING_LOAD);
     button(hwnd, tr("初期値"), 263, y + 80, 65, ID_TUNING_RESET);
-    combo(hwnd, x0, y + 116, 84, ID_BIND_SCOPE, &[tr("このページ"), tr("この本")]);
+    // A whole book uses a preset (the settings window's この作品 tab).
+    create(hwnd, "STATIC", tr("このページ"), 0, 0, x0, y + 119, 84, 20, ID_BIND_SCOPE);
     combo(hwnd, 100, y + 116, 100, ID_BIND_MODE, &[tr("既定の範囲"), tr("顔のみ"), tr("顔と体")]);
     button(hwnd, tr("割り当て"), 206, y + 114, 62, ID_BIND_SAVE);
     button(hwnd, tr("解除"), 272, y + 114, 56, ID_BIND_CLEAR);
@@ -585,9 +584,6 @@ pub fn refresh(view: &View) {
     }
     if first || old.as_ref().is_some_and(|o| o.tuning_slot != view.tuning_slot) {
         set_combo(ID_TUNING_SLOT, view.tuning_slot);
-    }
-    if first || old.as_ref().is_some_and(|o| o.binding_scope != view.binding_scope) {
-        set_combo(ID_BIND_SCOPE, view.binding_scope);
     }
     if first || old.as_ref().is_some_and(|o| o.binding_mode != view.binding_mode) {
         set_combo(ID_BIND_MODE, view.binding_mode);
@@ -727,7 +723,6 @@ fn command(id: usize, code: u32) {
                 push(Change::SavePagePreview(g));
             }
         }
-        ID_BIND_SCOPE if selected => push(Change::BindingScope(combo_selection(ID_BIND_SCOPE).unwrap_or(0).min(1))),
         ID_BIND_MODE if selected => push(Change::BindingMode(combo_selection(ID_BIND_MODE).unwrap_or(0).min(2))),
         ID_BIND_SAVE | ID_BIND_CLEAR if clicked => {
             if let Some(g) = UI.with(|ui| ui.borrow().view.as_ref().and_then(|v| v.binding_generation)) {

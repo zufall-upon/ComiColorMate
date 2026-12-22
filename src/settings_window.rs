@@ -81,6 +81,7 @@ unsafe extern "system" {
     fn SetWindowLongW(hwnd: Handle, index: i32, value: i32) -> i32;
     fn EnableWindow(hwnd: Handle, enable: Bool) -> Bool;
     fn SetWindowTextW(hwnd: Handle, text: *const u16) -> Bool;
+    fn GetWindowTextW(hwnd: Handle, text: *mut u16, max: i32) -> i32;
     fn SetWindowPos(hwnd: Handle, after: Handle, x: i32, y: i32, w: i32, h: i32, flags: u32) -> Bool;
     fn SetForegroundWindow(hwnd: Handle) -> Bool;
     fn GetDpiForSystem() -> u32;
@@ -160,7 +161,11 @@ fn wide(text: &str) -> Vec<u16> {
 pub struct View {
     /// The book in front, as its name, or None when no book is open.
     pub book: Option<String>,
-    pub own: bool,
+    /// Presets (id, name), the open book's (None: the global settings) and
+    /// whether its values were changed since it was saved.
+    pub presets: Vec<(u32, String)>,
+    pub preset: Option<u32>,
+    pub preset_changed: bool,
     /// "この作品では着色しない／アニメしない".
     pub skip_color: bool,
     pub skip_motion: bool,
@@ -168,7 +173,7 @@ pub struct View {
     pub summary: String,
     /// The motion engine in effect (the light analysis or the GPU pack).
     pub engine_lite: bool,
-    /// Books with settings of their own: (profile key, name).
+    /// Books using a preset: (assignment key, "book → preset").
     pub books: Vec<(String, String)>,
     pub profile: MotionProfile,
     pub lite_ready: bool,
@@ -214,10 +219,18 @@ pub struct View {
 
 #[derive(Clone, Debug)]
 pub enum Change {
-    Own(bool),
     BookColor(bool),
     BookMotion(bool),
-    ToGlobal,
+    /// The open book uses this preset (None: the global settings).
+    UsePreset(Option<u32>),
+    /// The current values into the book's preset, or back to it.
+    SavePreset,
+    RevertPreset,
+    /// A new preset of the current values (the open book uses it), by name.
+    NewPreset(String),
+    RenamePreset(String),
+    DeletePreset,
+    /// The book of this assignment key goes back to the global settings.
     DeleteBook(String),
     Profile(MotionProfile),
     Model(usize),
@@ -340,10 +353,16 @@ const ID_SUMMARY: usize = 11;
 // Control ids.
 const ID_TAB: usize = 10;
 const ID_BOOK: usize = 100;
-const ID_OWN: usize = 101;
+const ID_PRESET: usize = 101;
 const ID_COLOR_ON: usize = 103;
 const ID_MOTION_ON: usize = 104;
-const ID_TO_GLOBAL: usize = 105;
+const ID_PRESET_STATE: usize = 105;
+const ID_PRESET_SAVE: usize = 112;
+const ID_PRESET_REVERT: usize = 113;
+const ID_PRESET_DELETE: usize = 114;
+const ID_PRESET_NAME: usize = 115;
+const ID_PRESET_NEW: usize = 116;
+const ID_PRESET_RENAME: usize = 117;
 const ID_LIST: usize = 107;
 const ID_DELETE_BOOK: usize = 108;
 const ID_GIF: usize = 109;
@@ -698,13 +717,20 @@ fn build(hwnd: Handle) {
     create(hwnd, "STATIC", "", 0, x0, 44, CLIENT_W - 40, 36, ID_BOOK, t);
     check(hwnd, tr("この作品では着色しない"), x0, 84, 300, ID_COLOR_ON, t);
     check(hwnd, tr("この作品ではアニメしない"), x0, 108, 300, ID_MOTION_ON, t);
-    check(hwnd, tr("この作品だけの設定を使う（動きタブの内容）"), x0, 140, 340, ID_OWN, t);
-    label(hwnd, tr("オフのときは、全体の設定を使います。"), x0 + 18, 162, 320, t);
-    button(hwnd, tr("この作品の設定を全体の既定にする"), x0, 190, 260, ID_TO_GLOBAL, t);
-    label(hwnd, tr("読んでいるページをGIFに保存（6秒・着色と動きごと）"), x0, 232, CLIENT_W - 40, t);
-    button(hwnd, tr("GIFに保存"), x0, 254, 150, ID_GIF, t);
-    button(hwnd, tr("保存先を開く"), x0 + 160, 254, 150, ID_GIF_OPEN, t);
-    create(hwnd, "STATIC", "", 0, x0, 286, CLIENT_W - 40, 40, ID_GIF_STATE, t);
+    label(hwnd, tr("プリセット"), x0, 142, 70, t);
+    combo(hwnd, x0 + 72, 140, CLIENT_W - 40 - 72, ID_PRESET, t);
+    create(hwnd, "STATIC", "", 0, x0, 170, CLIENT_W - 40, 36, ID_PRESET_STATE, t);
+    button(hwnd, tr("保存"), x0, 208, 100, ID_PRESET_SAVE, t);
+    button(hwnd, tr("元に戻す"), x0 + 108, 208, 100, ID_PRESET_REVERT, t);
+    button(hwnd, tr("削除"), x0 + 216, 208, 100, ID_PRESET_DELETE, t);
+    label(hwnd, tr("名前"), x0, 244, 40, t);
+    create(hwnd, "EDIT", "", 0x00800000 | 0x80, x0 + 42, 242, 132, 24, ID_PRESET_NAME, t); // WS_BORDER | ES_AUTOHSCROLL
+    button(hwnd, tr("新しく保存"), x0 + 182, 241, 86, ID_PRESET_NEW, t);
+    button(hwnd, tr("名前を変更"), x0 + 274, 241, 86, ID_PRESET_RENAME, t);
+    label(hwnd, tr("読んでいるページをGIFに保存（6秒・着色と動きごと）"), x0, 288, CLIENT_W - 40, t);
+    button(hwnd, tr("GIFに保存"), x0, 310, 150, ID_GIF, t);
+    button(hwnd, tr("保存先を開く"), x0 + 160, 310, 150, ID_GIF_OPEN, t);
+    create(hwnd, "STATIC", "", 0, x0, 342, CLIENT_W - 40, 40, ID_GIF_STATE, t);
 
     // 動き
     let t = 1;
@@ -831,9 +857,9 @@ fn build(hwnd: Handle) {
     button(hwnd, tr("ログを開く"), x0, 280, 120, ID_OPEN_LOG, t);
     create(hwnd, "STATIC", tr("保存から表示したか、新しく作ったか（とその理由）が「着色:」「動き:」の行に出ます。"),
            0, x0, 314, CLIENT_W - 40, 54, ID_LOG_NOTE, t);
-    label(hwnd, tr("作品ごとの設定がある作品"), x0, 376, 300, t);
+    label(hwnd, tr("プリセットを使っている作品"), x0, 376, 300, t);
     create(hwnd, "LISTBOX", "", 0x00010000 | 0x00200000 | 0x00800000 | 1 | 0x100, x0, 398, CLIENT_W - 40, 126, ID_LIST, t);
-    button(hwnd, tr("選んだ作品の設定を削除"), x0, 528, 200, ID_DELETE_BOOK, t);
+    button(hwnd, tr("選んだ作品を全体の設定に戻す"), x0, 528, 220, ID_DELETE_BOOK, t);
     arm_clear_all(false);
     set_more_labels();
 
@@ -1011,6 +1037,12 @@ fn set_text(id: usize, text: &str) {
         SetWindowTextW(ctl(id), w.as_ptr());
     }
 }
+fn get_text(id: usize) -> String {
+    let h = ctl(id);
+    let mut buf = vec![0u16; 256];
+    let n = unsafe { GetWindowTextW(h, buf.as_mut_ptr(), buf.len() as i32) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
 fn set_check(id: usize, on: bool) {
     unsafe {
         SendMessageW(ctl(id), 0x00F1, usize::from(on), 0);
@@ -1087,12 +1119,27 @@ pub fn refresh(view: &View) {
     set_text(ID_SUMMARY, &view.summary);
     set_check(ID_COLOR_ON, view.skip_color);
     set_check(ID_MOTION_ON, view.skip_motion);
-    set_check(ID_OWN, view.own);
     let has_book = view.book.is_some();
-    enable(ID_OWN, has_book);
+    let preset_name = view.preset.and_then(|id| view.presets.iter().find(|(i, _)| *i == id)).map(|(_, n)| n.as_str());
+    if first || old.as_ref().is_some_and(|o| o.presets != view.presets || o.preset != view.preset) {
+        let mut names = vec![tr("全体の設定（プリセットなし）").to_owned()];
+        names.extend(view.presets.iter().map(|(_, n)| n.clone()));
+        let at = view.preset.and_then(|id| view.presets.iter().position(|(i, _)| *i == id)).map_or(0, |i| i + 1);
+        fill_combo(ID_PRESET, &names, at);
+        set_text(ID_PRESET_NAME, preset_name.unwrap_or(""));
+    }
+    set_text(ID_PRESET_STATE, tr(match (view.preset.is_some(), view.preset_changed) {
+        (false, _) => "動き・AI生成・着色タブの設定が、プリセットのない作品すべてに使われます。",
+        (true, false) => "動き・AI生成・着色タブの設定を、このプリセットの作品で使います。",
+        (true, true) => "（変更あり）「保存」で、このプリセットを使う作品すべてに反映します。",
+    }));
+    enable(ID_PRESET, has_book);
+    enable(ID_PRESET_SAVE, view.preset_changed);
+    enable(ID_PRESET_REVERT, view.preset_changed);
+    enable(ID_PRESET_DELETE, view.preset.is_some());
+    enable(ID_PRESET_RENAME, view.preset.is_some());
     enable(ID_COLOR_ON, has_book);
     enable(ID_MOTION_ON, has_book);
-    enable(ID_TO_GLOBAL, has_book && view.own);
     if first || old.as_ref().is_some_and(|o| o.books != view.books) {
         let h = ctl(ID_LIST);
         unsafe {
@@ -1321,7 +1368,37 @@ fn command(id: usize, code: u32) {
     let clicked = code == 0;
     let selected = code == 1; // CBN_SELCHANGE
     match id {
-        ID_OWN if clicked => push(Change::Own(get_check(ID_OWN))),
+        ID_PRESET if selected => {
+            let i = combo_selection(ID_PRESET).unwrap_or(0);
+            let id = i.checked_sub(1).and_then(|i| view.presets.get(i)).map(|(id, _)| *id);
+            if id != view.preset {
+                if !view.preset_changed || confirm(tr("このプリセットの変更は保存されていません。保存せずに切り替えますか？")) {
+                    push(Change::UsePreset(id));
+                } else {
+                    let at = view.preset.and_then(|id| view.presets.iter().position(|(i, _)| *i == id)).map_or(0, |i| i + 1);
+                    unsafe { SendMessageW(ctl(ID_PRESET), 0x014E, at, 0) }; // CB_SETCURSEL
+                }
+            }
+        }
+        ID_PRESET_SAVE if clicked => push(Change::SavePreset),
+        ID_PRESET_REVERT if clicked => push(Change::RevertPreset),
+        ID_PRESET_DELETE if clicked => {
+            if let Some((_, name)) = view.preset.and_then(|id| view.presets.iter().find(|(i, _)| *i == id)) {
+                if confirm(&trf("プリセット「{}」を削除しますか？使っている作品は全体の設定に戻ります。", &[name])) {
+                    push(Change::DeletePreset);
+                }
+            }
+        }
+        ID_PRESET_NEW | ID_PRESET_RENAME if clicked => {
+            let mut name = get_text(ID_PRESET_NAME).trim().replace(['\r', '\n'], " ");
+            if name.is_empty() {
+                if id == ID_PRESET_RENAME {
+                    return;
+                }
+                name = trf("プリセット{}", &[&(view.presets.len() + 1)]);
+            }
+            push(if id == ID_PRESET_NEW { Change::NewPreset(name) } else { Change::RenamePreset(name) });
+        }
         ID_LANG if selected => {
             let i = unsafe { SendMessageW(ctl(ID_LANG), 0x0147, 0, 0) }; // CB_GETCURSEL
             if i >= 0 && i as usize != view.language {
@@ -1335,11 +1412,10 @@ fn command(id: usize, code: u32) {
         }
         ID_COLOR_ON if clicked => push(Change::BookColor(get_check(ID_COLOR_ON))),
         ID_MOTION_ON if clicked => push(Change::BookMotion(get_check(ID_MOTION_ON))),
-        ID_TO_GLOBAL if clicked => push(Change::ToGlobal),
         ID_DELETE_BOOK if clicked => {
             let i = unsafe { SendMessageW(ctl(ID_LIST), 0x0188, 0, 0) }; // LB_GETCURSEL
             if let Some((key, name)) = (i >= 0).then(|| view.books.get(i as usize)).flatten() {
-                if confirm(&trf("「{}」の作品ごとの設定を削除しますか？", &[name])) {
+                if confirm(&trf("「{}」を全体の設定に戻しますか？", &[name])) {
                     push(Change::DeleteBook(key.clone()));
                 }
             }
@@ -1583,7 +1659,7 @@ mod tests {
     fn control_ids_do_not_share_a_number() {
         // (first id, how many in a row). Two controls on one id lose their settings:
         // hip_bob_aggressive and the language list were left empty in v0.5.0.
-        let ids = [(ID_SCROLL, 1), (ID_AI_WINDOW, 1), (ID_SUMMARY, 1), (ID_TAB, 1), (ID_BOOK, 1), (ID_OWN, 1), (ID_COLOR_ON, 1), (ID_MOTION_ON, 1), (ID_TO_GLOBAL, 1), (ID_LIST, 1), (ID_DELETE_BOOK, 1), (ID_GIF, 1), (ID_GIF_OPEN, 1), (ID_GIF_STATE, 1), (ID_ENGINE, 1), (ID_FREQ, 1), (ID_SIZE, 1), (ID_SPEED, 1), (ID_SPEED_VALUE, 1), (ID_EXPR, 1), (ID_SFX, 1), (ID_FPS60, 1), (ID_MODE, 3), (ID_MODE_SIZE, 3), (ID_DET, 5), (ID_DET_VALUE, 5), (ID_DET_RESET, 1), (ID_DET_LABEL, 5), (ID_DET_HEAD, 1), (ID_LANG, 1), (ID_MODEL, 1), (ID_STRENGTH, 1), (ID_DEVICE, 1), (ID_WEB, 1), (ID_GENERIC, 1), (ID_SANA, 5), (ID_LITE_STATE, 1), (ID_GPU_STATE, 1), (ID_GPU_BTN, 1), (ID_SANA_STATE, 1), (ID_SANA_BTN, 1), (ID_NEEVIEW, 1), (ID_GPU_BAR, 1), (ID_GPU_DETAIL, 1), (ID_SANA_BAR, 1), (ID_SANA_DETAIL, 1), (ID_AI_STATE, 1), (ID_AI_BTN, 1), (ID_AI_BAR, 1), (ID_AI_DETAIL, 1), (ID_CACHE_STATE, 1), (ID_CLEAR_BOOK, 1), (ID_CLEAR_ALL, 1), (ID_CLEAR_ALL_YES, 1), (ID_CLEAR_ALL_NO, 1), (ID_CACHE_NOTE, 1), (ID_CACHE_RESULT, 1), (ID_OPEN_LOG, 1), (ID_LOG_NOTE, 1), (ID_PREFETCH, 1), (ID_PREFETCH_NOTE, 1), (ID_PREFETCH_WARN, 1), (ID_MORE, 2), (ID_SANA_HEAD, 1)];
+        let ids = [(ID_SCROLL, 1), (ID_AI_WINDOW, 1), (ID_SUMMARY, 1), (ID_TAB, 1), (ID_BOOK, 1), (ID_PRESET, 1), (ID_COLOR_ON, 1), (ID_MOTION_ON, 1), (ID_PRESET_STATE, 1), (ID_PRESET_SAVE, 6), (ID_LIST, 1), (ID_DELETE_BOOK, 1), (ID_GIF, 1), (ID_GIF_OPEN, 1), (ID_GIF_STATE, 1), (ID_ENGINE, 1), (ID_FREQ, 1), (ID_SIZE, 1), (ID_SPEED, 1), (ID_SPEED_VALUE, 1), (ID_EXPR, 1), (ID_SFX, 1), (ID_FPS60, 1), (ID_MODE, 3), (ID_MODE_SIZE, 3), (ID_DET, 5), (ID_DET_VALUE, 5), (ID_DET_RESET, 1), (ID_DET_LABEL, 5), (ID_DET_HEAD, 1), (ID_LANG, 1), (ID_MODEL, 1), (ID_STRENGTH, 1), (ID_DEVICE, 1), (ID_WEB, 1), (ID_GENERIC, 1), (ID_SANA, 5), (ID_LITE_STATE, 1), (ID_GPU_STATE, 1), (ID_GPU_BTN, 1), (ID_SANA_STATE, 1), (ID_SANA_BTN, 1), (ID_NEEVIEW, 1), (ID_GPU_BAR, 1), (ID_GPU_DETAIL, 1), (ID_SANA_BAR, 1), (ID_SANA_DETAIL, 1), (ID_AI_STATE, 1), (ID_AI_BTN, 1), (ID_AI_BAR, 1), (ID_AI_DETAIL, 1), (ID_CACHE_STATE, 1), (ID_CLEAR_BOOK, 1), (ID_CLEAR_ALL, 1), (ID_CLEAR_ALL_YES, 1), (ID_CLEAR_ALL_NO, 1), (ID_CACHE_NOTE, 1), (ID_CACHE_RESULT, 1), (ID_OPEN_LOG, 1), (ID_LOG_NOTE, 1), (ID_PREFETCH, 1), (ID_PREFETCH_NOTE, 1), (ID_PREFETCH_WARN, 1), (ID_MORE, 2), (ID_SANA_HEAD, 1)];
         let mut used = std::collections::HashSet::new();
         for (first, count) in ids {
             for id in first..first + count {

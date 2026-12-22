@@ -314,6 +314,15 @@ fn tuning_binding_modes_round_trip_with_legacy_default() {
     assert!(decode_tuning_binding("90,15;2;-;../other").is_none());
 }
 
+/// What the global settings had while a preset is in effect (put back after).
+#[derive(Clone, Copy)]
+struct PresetGlobals {
+    tuning: crate::ai_window::Tuning,
+    prompt: Option<u64>,
+    model: crate::engine::Model,
+    strength: u8,
+}
+
 fn tuning_key(salt: u64, book: &str, screen: Option<&str>) -> String {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -533,7 +542,6 @@ struct Reader {
     ai_tuning_slot: usize,
     ai_tuning_saved: [Option<crate::ai_window::Tuning>; 3],
     ai_binding_salt: u64,
-    ai_binding_scope: usize,
     ai_binding_source: Option<usize>,
     ai_bound_expression: u8,
     ai_bound_mode: usize,
@@ -575,12 +583,17 @@ struct Reader {
     /// Dedicated VRAM in GB on the largest GPU. The required amount depends on the pack.
     ai_card: Option<f64>,
     last_motion_scene: Option<(String, scene::Scene)>,
-    /// The motion settings in use, and whether they are the open book's own.
+    /// The motion settings in use.
     motion_profile: crate::settings::MotionProfile,
-    own_profile: bool,
+    /// The open book's preset as saved (id, values); None: the global settings.
+    book_preset: Option<(u32, crate::settings::Preset)>,
+    /// The global AI and coloring choices while a preset is in effect.
+    preset_globals: Option<PresetGlobals>,
+    /// All presets by id (read again after a change).
+    presets: Option<Vec<(u32, crate::settings::Preset)>>,
     /// The book key the motion settings were loaded for ("" for the global ones).
     profile_loaded_for: Option<String>,
-    /// Books with their own motion settings (refreshed when they change).
+    /// Books using a preset (refreshed when they change).
     profile_books: Option<Vec<(String, String)>>,
     settings_view_at: Instant,
     /// The top-right meter: progress estimates and the pages queued ahead.
@@ -1124,12 +1137,16 @@ impl Reader {
             return;
         }
         self.ai_tuning_free = self.ai_tuning;
-        let value = self.ai_tuning.encode();
-        self.save_pref("ai_tuning_free", &value);
+        if self.book_preset.is_none() {
+            // With a preset the values wait for its 保存.
+            let value = self.ai_tuning.encode();
+            self.save_pref("ai_tuning_free", &value);
+        }
     }
 
     fn restore_tuning_binding(&mut self) {
-        let found = [0, 1].into_iter().find_map(|scope| {
+        self.migrate_book_binding();
+        let found = [0].into_iter().find_map(|scope| {
             let key = self.current_tuning_key(scope)?;
             let value = self.settings.setting(&key).ok().flatten()?;
             decode_tuning_binding(&value).map(|(tuning, mode, prompt, saved)| (scope, tuning, mode, prompt, saved))
@@ -1258,9 +1275,12 @@ impl Reader {
 
     fn set_custom_prompt(&mut self, prompt: Option<u64>) {
         let value = prompt.map_or_else(|| "-".to_owned(), |id| format!("{id:016x}"));
-        if let Err(e) = self.settings.save_setting("ai_prompt_default_v1", &value) {
-            self.error(e, Instant::now());
-            return;
+        // With a preset the prompt waits for its 保存.
+        if self.book_preset.is_none() {
+            if let Err(e) = self.settings.save_setting("ai_prompt_default_v1", &value) {
+                self.error(e, Instant::now());
+                return;
+            }
         }
         let previous = self.ai_prompt_active;
         self.ai_prompt_active = prompt;
@@ -1354,7 +1374,6 @@ impl Reader {
                     Err(()) => self.ai_prompt_status = Some("書き出す自由文がありません。「標準文を編集」で保存してください。"),
                 }
             }
-            Change::BindingScope(scope) => self.ai_binding_scope = scope.min(1),
             Change::BindingMode(mode) => self.ai_binding_mode = mode.min(2),
             Change::EditPrompt => {
                 if self.log.parent().is_none_or(|p| crate::ai_prompt::edit(p, self.ai_prompt_import.as_deref()).is_err()) {
@@ -1378,7 +1397,7 @@ impl Reader {
             Change::SavePagePreview(generation) => self.start_save_page_preview(generation),
             Change::SaveBinding(generation) | Change::ClearBinding(generation) => {
                 if generation == self.generation && self.view.is_some() {
-                    if let Some(key) = self.current_tuning_key(self.ai_binding_scope) {
+                    if let Some(key) = self.current_tuning_key(0) {
                         let old = (self.ai_bound_expression, self.page_motion_profile().ai_faces, self.effective_prompt().map(|p| p.id), self.ai_saved_preview);
                         let result = if matches!(change, Change::SaveBinding(_)) {
                             let prompt = self.ai_prompt_draft.map_or_else(|| "-".to_owned(), |id| format!("{id:016x}"));
@@ -1575,9 +1594,8 @@ impl Reader {
             tuning: self.ai_tuning,
             tuning_slot: self.ai_tuning_slot,
             tuning_saved: self.ai_tuning_saved[self.ai_tuning_slot].is_some(),
-            binding_scope: self.ai_binding_scope,
             binding_mode: self.ai_binding_mode,
-            binding_generation: (self.view.is_some() && self.current_tuning_key(self.ai_binding_scope).is_some())
+            binding_generation: (self.view.is_some() && self.current_tuning_key(0).is_some())
                 .then_some(self.generation),
             binding_label: tr(match self.ai_binding_source {
                 Some(0) => "ページの設定を適用中",
@@ -1987,11 +2005,184 @@ impl Reader {
             return;
         }
         self.profile_loaded_for = Some(tag);
-        let read = |k: &str| self.settings.setting(k).ok().flatten().and_then(|v| MotionProfile::decode(&v));
-        let own = key.as_deref().and_then(read);
-        let profile = own.or_else(|| read(GLOBAL_KEY)).unwrap_or(self.motion_profile);
-        self.own_profile = own.is_some();
-        self.apply_motion_profile(profile, force);
+        match self.book_preset_in_use() {
+            Some((id, preset)) => {
+                self.apply_preset_choices(&preset);
+                let profile = preset.profile;
+                self.book_preset = Some((id, preset));
+                self.apply_motion_profile(profile, force);
+            }
+            None => {
+                self.book_preset = None;
+                if let Some(g) = self.preset_globals.take() {
+                    self.set_choices(g);
+                }
+                let profile = self.settings.setting(GLOBAL_KEY).ok().flatten().and_then(|v| MotionProfile::decode(&v));
+                self.apply_motion_profile(profile.unwrap_or(self.motion_profile), force);
+            }
+        }
+    }
+
+    /// All presets by id.
+    fn preset_list(&mut self) -> Vec<(u32, crate::settings::Preset)> {
+        use crate::settings::{Preset, PRESET_PREFIX};
+        if self.presets.is_none() {
+            let names = self.settings.setting_names(PRESET_PREFIX).unwrap_or_default();
+            let mut list: Vec<_> = names
+                .into_iter()
+                .filter_map(|k| {
+                    let id = k.strip_prefix(PRESET_PREFIX)?.parse::<u32>().ok()?;
+                    Some((id, Preset::decode(&self.settings.setting(&k).ok().flatten()?)?))
+                })
+                .collect();
+            list.sort_by_key(|(id, _)| *id);
+            self.presets = Some(list);
+        }
+        self.presets.clone().unwrap_or_default()
+    }
+
+    /// Saves a preset (a new id when None) and returns its id.
+    fn save_preset(&mut self, id: Option<u32>, preset: &crate::settings::Preset) -> Option<u32> {
+        let id = id.unwrap_or_else(|| self.preset_list().iter().map(|(i, _)| i + 1).max().unwrap_or(1));
+        self.presets = None;
+        self.profile_books = None;
+        match self.settings.save_setting(&crate::settings::preset_key(id), &preset.encode()) {
+            Ok(()) => Some(id),
+            Err(e) => {
+                self.error(e, Instant::now());
+                None
+            }
+        }
+    }
+
+    /// The open book uses preset `id` (None: the global settings, kept as "-").
+    fn assign_preset(&mut self, id: Option<u32>) -> bool {
+        let Some(key) = self.profiles.key().and_then(crate::settings::book_preset_key) else { return false };
+        self.profile_books = None;
+        match self.settings.save_setting(&key, &id.map_or_else(|| "-".to_owned(), |id| id.to_string())) {
+            Ok(()) => true,
+            Err(e) => {
+                self.error(e, Instant::now());
+                false
+            }
+        }
+    }
+
+    /// The open book's preset. A book that had motion settings of its own
+    /// (before presets) gets them as a preset named after it, once.
+    fn book_preset_in_use(&mut self) -> Option<(u32, crate::settings::Preset)> {
+        use crate::settings::{MotionProfile, Preset};
+        let reading = self.profiles.key()?.to_owned();
+        let key = crate::settings::book_preset_key(&reading)?;
+        if let Some(value) = self.settings.setting(&key).ok().flatten() {
+            let id = value.parse::<u32>().ok()?;
+            return self.preset_list().into_iter().find(|(i, _)| *i == id);
+        }
+        let own_key = crate::settings::book_key(&reading)?;
+        let profile = self.settings.setting(&own_key).ok().flatten().and_then(|v| MotionProfile::decode(&v))?;
+        let g = self.globals();
+        let preset = Preset { name: crate::settings::book_label(&own_key), profile, blend: g.tuning.blend,
+            expression: g.tuning.expression, prompt: g.prompt, model: None, strength: None };
+        let id = self.save_preset(None, &preset)?;
+        crate::record(&self.log, &format!("作品の設定をプリセットに移しました: {}", preset.name));
+        self.assign_preset(Some(id)).then_some((id, preset))
+    }
+
+    /// A book given AI values with 「この本」 (before presets) gets them, with
+    /// the motion in effect, as a preset named after it, once.
+    fn migrate_book_binding(&mut self) {
+        if self.book_preset.is_some() {
+            return;
+        }
+        let Some(binding) = self.current_tuning_key(1) else { return };
+        let Some((tuning, mode, prompt, _)) = self.settings.setting(&binding).ok().flatten().as_deref().and_then(decode_tuning_binding) else { return };
+        let Some(reading) = self.profiles.key().map(str::to_owned) else { return };
+        let Some(key) = crate::settings::book_preset_key(&reading) else { return };
+        if !matches!(self.settings.setting(&key), Ok(None)) {
+            return; // A preset or the global settings were chosen for it.
+        }
+        let mut profile = self.motion_profile;
+        if mode != 0 {
+            profile.ai_faces = mode == 1;
+        }
+        let preset = crate::settings::Preset { name: crate::settings::book_label(&reading), profile, blend: tuning.blend,
+            expression: tuning.expression, prompt, model: None, strength: None };
+        let Some(id) = self.save_preset(None, &preset) else { return };
+        if self.assign_preset(Some(id)) {
+            crate::record(&self.log, &format!("本のAI設定をプリセットに移しました: {}", preset.name));
+            self.apply_preset_choices(&preset);
+            self.book_preset = Some((id, preset));
+            self.apply_motion_profile(profile, false);
+        }
+    }
+
+    /// The global AI and coloring choices (also while a preset is in effect).
+    fn globals(&self) -> PresetGlobals {
+        self.preset_globals.unwrap_or(PresetGlobals { tuning: self.ai_tuning_free, prompt: self.ai_prompt_active,
+            model: self.platform.model(), strength: self.platform.strength() })
+    }
+
+    /// What 保存 would write for the open book's preset.
+    fn current_preset(&self, name: String) -> crate::settings::Preset {
+        crate::settings::Preset { name, profile: self.motion_profile, blend: self.ai_tuning_free.blend,
+            expression: self.ai_tuning_free.expression, prompt: self.ai_prompt_active,
+            model: Some(self.platform.model().setting_id().to_owned()), strength: Some(self.platform.strength()) }
+    }
+
+    fn preset_changed(&self) -> bool {
+        let Some((_, saved)) = &self.book_preset else { return false };
+        let mut now = self.current_preset(saved.name.clone());
+        if saved.model.is_none() && Some(self.platform.model()) == Some(self.globals().model) {
+            now.model = None;
+        }
+        if saved.strength.is_none() && self.platform.strength() == self.globals().strength {
+            now.strength = None;
+        }
+        now != *saved
+    }
+
+    /// A preset's AI and coloring choices in effect (the global ones are kept to put back).
+    fn apply_preset_choices(&mut self, preset: &crate::settings::Preset) {
+        let g = self.globals();
+        self.preset_globals = Some(g);
+        let model = preset.model.as_deref().and_then(|id| {
+            crate::engine::Model::ALL.into_iter().find(|m| m.setting_id() == id && self.platform.model_available(*m))
+        });
+        self.set_choices(PresetGlobals {
+            tuning: crate::ai_window::Tuning { blend: preset.blend, expression: preset.expression },
+            prompt: preset.prompt,
+            model: model.unwrap_or(g.model),
+            strength: preset.strength.filter(|s| STRENGTHS.contains(s)).unwrap_or(g.strength),
+        });
+    }
+
+    fn set_choices(&mut self, c: PresetGlobals) {
+        let free = self.ai_binding_source.is_none();
+        let ai_changed = free && (self.ai_prompt_active != c.prompt || self.ai_bound_expression != c.tuning.expression);
+        self.ai_tuning_free = c.tuning;
+        self.ai_prompt_active = c.prompt;
+        if free {
+            self.ai_tuning = c.tuning;
+            self.ai_bound_expression = c.tuning.expression;
+            self.ai_prompt_draft = c.prompt;
+            crate::window::set_ai_blend(c.tuning.blend);
+        }
+        let mut redo = ai_changed && self.candidate.is_some();
+        if c.model != self.platform.model() {
+            self.platform.select_model(c.model);
+            self.platform.suspend_capture();
+            crate::record(&self.log, &format!("着色モデルを選択: {}", c.model.name()));
+            redo = true;
+        }
+        if c.strength != self.platform.strength() {
+            self.platform.set_strength(c.strength);
+            redo = true;
+        }
+        if redo {
+            self.last_motion_scene = None;
+            self.invalidate("preset");
+            self.next_capture = Instant::now();
+        }
     }
     fn apply_motion_profile(&mut self, profile: crate::settings::MotionProfile, force: bool) {
         let previous = self.motion_profile;
@@ -2031,7 +2222,7 @@ impl Reader {
     fn handle_profile_change(&mut self, change: crate::settings_window::Change) {
         use crate::settings::GLOBAL_KEY;
         use crate::settings_window::Change;
-        let book = self.book_profile_key();
+        let book = self.profiles.key().and_then(crate::settings::book_preset_key);
         match change {
             Change::Language(i) => self.set_language(i),
             Change::Position(x, y) => {
@@ -2051,27 +2242,51 @@ impl Reader {
                     self.judge_asked = Some(Instant::now());
                     self.judge_shown = None;
                 }
-                let key = if self.own_profile { book.clone() } else { None }.unwrap_or_else(|| GLOBAL_KEY.into());
-                if self.save_motion_profile(&key, &profile) {
+                // With a preset the values wait for its 保存.
+                if self.book_preset.is_some() || self.save_motion_profile(GLOBAL_KEY, &profile) {
                     self.apply_motion_profile(profile, false);
                 }
             }
-            Change::Own(on) => {
-                let Some(key) = book else { return };
-                if on {
-                    let current = self.motion_profile;
-                    if self.save_motion_profile(&key, &current) {
-                        self.own_profile = true;
-                    }
-                } else if let Err(e) = self.settings.delete_setting(&key) {
-                    self.error(e, Instant::now());
+            Change::UsePreset(id) => {
+                if self.assign_preset(id) {
+                    self.load_motion_profile(true);
                 }
-                self.profile_books = None;
-                self.load_motion_profile(true);
             }
-            Change::ToGlobal => {
-                let current = self.motion_profile;
-                self.save_motion_profile(GLOBAL_KEY, &current);
+            Change::SavePreset => {
+                if let Some((id, saved)) = self.book_preset.clone() {
+                    let preset = self.current_preset(saved.name);
+                    if self.save_preset(Some(id), &preset).is_some() {
+                        self.book_preset = Some((id, preset));
+                    }
+                }
+            }
+            Change::RevertPreset => self.load_motion_profile(true),
+            Change::NewPreset(name) => {
+                let preset = self.current_preset(name);
+                // The open book uses it at once; its values are the ones in effect.
+                if let Some(id) = self.save_preset(None, &preset) {
+                    if self.assign_preset(Some(id)) {
+                        self.load_motion_profile(true);
+                    }
+                }
+            }
+            Change::RenamePreset(name) => {
+                if let Some((id, mut saved)) = self.book_preset.clone() {
+                    saved.name = name;
+                    if self.save_preset(Some(id), &saved).is_some() {
+                        self.book_preset = Some((id, saved));
+                    }
+                }
+            }
+            Change::DeletePreset => {
+                if let Some((id, _)) = self.book_preset {
+                    if let Err(e) = self.settings.delete_setting(&crate::settings::preset_key(id)) {
+                        self.error(e, Instant::now());
+                    }
+                    self.presets = None;
+                    self.profile_books = None;
+                    self.load_motion_profile(true);
+                }
             }
             Change::RecordGif => self.start_gif(),
             Change::RevealWanPack => {
@@ -2104,7 +2319,8 @@ impl Reader {
                 let _ = std::process::Command::new("notepad.exe").arg(&self.log).spawn();
             }
             Change::DeleteBook(key) => {
-                if let Err(e) = self.settings.delete_setting(&key) {
+                // "-": the global settings, so an older per-book setting is not moved in again.
+                if let Err(e) = self.settings.save_setting(&key, "-") {
                     self.error(e, Instant::now());
                 }
                 self.profile_books = None;
@@ -2137,15 +2353,17 @@ impl Reader {
         use crate::engine::Model;
         let now = Instant::now();
         let data = self.log.parent().unwrap().to_path_buf();
+        let presets = self.preset_list();
         if self.profile_books.is_none() {
-            let names = self.settings.setting_names("motion-profile/").unwrap_or_default();
+            let names = self.settings.setting_names(crate::settings::BOOK_PRESET_PREFIX).unwrap_or_default();
             self.profile_books = Some(
                 names
                     .into_iter()
-                    .filter(|k| k != crate::settings::GLOBAL_KEY)
-                    .map(|k| {
-                        let label = crate::settings::book_label(&k);
-                        (k, label)
+                    .filter_map(|k| {
+                        let id = self.settings.setting(&k).ok().flatten()?.parse::<u32>().ok()?;
+                        let (_, p) = presets.iter().find(|(i, _)| *i == id)?;
+                        let label = format!("{} → {}", crate::settings::book_label(&k), p.name);
+                        Some((k, label))
                     })
                     .collect(),
             );
@@ -2166,9 +2384,14 @@ impl Reader {
         if book.is_some() && (skip.color || skip.motion) {
             summary += tr("・この作品は例外あり");
         }
+        if let Some((_, p)) = &self.book_preset {
+            summary += &trf("・プリセット「{}」", &[&p.name]);
+        }
         crate::settings_window::View {
             book,
-            own: self.own_profile,
+            presets: presets.into_iter().map(|(id, p)| (id, p.name)).collect(),
+            preset: self.book_preset.as_ref().map(|(id, _)| *id),
+            preset_changed: self.preset_changed(),
             skip_color: skip.color,
             skip_motion: skip.motion,
             summary,
@@ -3718,7 +3941,8 @@ impl Reader {
             }
             if let Some(model) = events.model {
                 if model != self.platform.model() {
-                    match self.settings.save_setting("model", model.setting_id()) {
+                    let saved = if self.book_preset.is_some() { Ok(()) } else { self.settings.save_setting("model", model.setting_id()) };
+                    match saved {
                         Ok(()) => {
                             self.platform.select_model(model);
                             self.invalidate("model");
@@ -3898,10 +4122,12 @@ impl Reader {
                 }
             }
             if let Some(strength) = events.strength.filter(|s| *s != self.platform.strength()) {
-                match self
-                    .settings
-                    .save_setting("strength_percent", &strength.to_string())
-                {
+                let saved = if self.book_preset.is_some() {
+                    Ok(())
+                } else {
+                    self.settings.save_setting("strength_percent", &strength.to_string())
+                };
+                match saved {
                     Ok(()) => {
                         self.platform.set_strength(strength);
                         // Preblended surfaces bake strength into their pixels.
@@ -4184,7 +4410,6 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         ai_tuning_slot: 0,
         ai_tuning_saved,
         ai_binding_salt,
-        ai_binding_scope: 0,
         ai_binding_source: None,
         ai_bound_expression: ai_tuning_free.expression,
         ai_bound_mode: 0,
@@ -4214,7 +4439,9 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         ai_card: None,
         last_motion_scene: None,
         motion_profile,
-        own_profile: false,
+        book_preset: None,
+        preset_globals: None,
+        presets: None,
         profile_loaded_for: None,
         profile_books: None,
         settings_view_at: now,

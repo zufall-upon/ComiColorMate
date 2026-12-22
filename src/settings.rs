@@ -263,6 +263,74 @@ pub fn book_key(reading_key: &str) -> Option<String> {
     reading_key.strip_prefix("reading-modes/").map(|rest| format!("motion-profile/{rest}"))
 }
 
+/// A named set of choices a book can use: the motion (with the AI mode), the AI
+/// overlay and blink/mouth, the custom prompt, and the coloring model and strength.
+/// Books refer to it by id (book_preset_key), so changing it changes them all.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Preset {
+    pub name: String,
+    pub profile: MotionProfile,
+    pub blend: u8,
+    pub expression: u8,
+    pub prompt: Option<u64>,
+    /// Coloring model (engine::Model::setting_id) and strength; None keeps the current one.
+    pub model: Option<String>,
+    pub strength: Option<u8>,
+}
+
+/// Presets: preset_v1/<id>.
+pub const PRESET_PREFIX: &str = "preset_v1/";
+/// A book's preset: book_preset_v1/<the book's reading key without "reading-modes/">.
+pub const BOOK_PRESET_PREFIX: &str = "book_preset_v1/";
+
+pub fn preset_key(id: u32) -> String {
+    format!("{PRESET_PREFIX}{id}")
+}
+
+pub fn book_preset_key(reading_key: &str) -> Option<String> {
+    reading_key.strip_prefix("reading-modes/").map(|rest| format!("{BOOK_PRESET_PREFIX}{rest}"))
+}
+
+impl Preset {
+    pub fn encode(&self) -> String {
+        let hex = |v: Option<u64>| v.map_or_else(|| "-".to_owned(), |id| format!("{id:016x}"));
+        format!(
+            "preset1\nname={}\nprofile={}\ntuning={},{}\nprompt={}\nmodel={}\nstrength={}\n",
+            self.name.replace(['\r', '\n'], " "),
+            self.profile.encode(),
+            self.blend,
+            self.expression,
+            hex(self.prompt),
+            self.model.as_deref().unwrap_or("-"),
+            self.strength.map_or_else(|| "-".to_owned(), |s| s.to_string()),
+        )
+    }
+
+    pub fn decode(text: &str) -> Option<Self> {
+        let mut lines = text.lines();
+        if lines.next()? != "preset1" {
+            return None;
+        }
+        let mut field = |name: &str| lines.next()?.strip_prefix(name)?.strip_prefix('=').map(str::to_owned);
+        let name = field("name")?;
+        let profile = MotionProfile::decode(&field("profile")?)?;
+        let tuning = field("tuning")?;
+        let (blend, expression) = tuning.split_once(',')?;
+        let (blend, expression) = (blend.parse::<u8>().ok().filter(|v| *v <= 100)?, expression.parse::<u8>().ok().filter(|v| *v <= 100)?);
+        let prompt = match field("prompt")?.as_str() {
+            "-" => None,
+            hex if hex.len() == 16 => Some(u64::from_str_radix(hex, 16).ok()?),
+            _ => return None,
+        };
+        let model = Some(field("model")?).filter(|m| m != "-");
+        let strength = match field("strength")?.as_str() {
+            "-" => None,
+            s => Some(s.parse::<u8>().ok().filter(|v| *v <= 100)?),
+        };
+        Some(Self { name, profile, blend, expression, prompt, model, strength })
+    }
+}
+
 /// "book/C:\\…\\Title.zip" → "Title.zip"; "web/Site - Title" → "Site - Title".
 pub fn book_label(profile_key: &str) -> String {
     let rest = profile_key.strip_prefix("motion-profile/").unwrap_or(profile_key);
@@ -294,6 +362,20 @@ mod tests {
         assert!(auto.auto_engine && auto.engine_lite(false) && !auto.engine_lite(true));
         let lite = MotionProfile::decode("v1;e=lite").unwrap();
         assert!(!lite.auto_engine && lite.engine_lite(true));
+    }
+
+    #[test]
+    fn presets_round_trip_and_reject_bad_fields() {
+        let p = Preset { name: "アクション\n用".into(), profile: MotionProfile { speed: 150, ..MotionProfile::default() },
+            blend: 80, expression: 30, prompt: Some(42), model: Some("light".into()), strength: Some(60) };
+        let back = Preset::decode(&p.encode()).unwrap();
+        assert_eq!(back.name, "アクション 用");
+        assert_eq!(Preset { name: p.name.clone(), ..back }, p);
+        let none = Preset { prompt: None, model: None, strength: None, ..p.clone() };
+        assert_eq!(Preset { name: none.name.clone(), ..Preset::decode(&none.encode()).unwrap() }, none);
+        assert!(Preset::decode(&p.encode().replace("tuning=80", "tuning=180")).is_none());
+        assert!(Preset::decode("preset2\n").is_none());
+        assert_eq!(book_preset_key("reading-modes/book/C:\\a.zip").as_deref(), Some("book_preset_v1/book/C:\\a.zip"));
     }
 
     #[test]
