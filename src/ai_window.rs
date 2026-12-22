@@ -145,8 +145,6 @@ pub struct View {
     /// The AI parts play at double speed.
     pub fast: bool,
     pub tuning: Tuning,
-    pub tuning_slot: usize,
-    pub tuning_saved: bool,
     pub binding_mode: usize,
     pub binding_generation: Option<u64>,
     pub binding_label: String,
@@ -174,9 +172,6 @@ pub enum Change {
     Fast(bool),
     Blend(u8),
     Expression(u8),
-    TuningSlot(usize),
-    SaveTuning,
-    LoadTuning,
     ResetTuning,
     ImportTuning,
     ExportTuning,
@@ -228,9 +223,6 @@ const ID_BLEND: usize = 30;
 const ID_EXPRESSION: usize = 31;
 const ID_BLEND_PC: usize = 32;
 const ID_EXPRESSION_PC: usize = 33;
-const ID_TUNING_SLOT: usize = 34;
-const ID_TUNING_SAVE: usize = 35;
-const ID_TUNING_LOAD: usize = 36;
 const ID_TUNING_RESET: usize = 37;
 const ID_TUNING_IMPORT: usize = 38;
 const ID_TUNING_EXPORT: usize = 39;
@@ -449,10 +441,8 @@ fn build(hwnd: Handle) {
     label(hwnd, tr("まばたき・口の動き"), x0, y + 54, 138);
     trackbar(hwnd, 153, y + 51, 126, ID_EXPRESSION);
     create(hwnd, "STATIC", "", 0, 0, 284, y + 54, 44, 20, ID_EXPRESSION_PC);
-    combo(hwnd, x0, y + 82, 104, ID_TUNING_SLOT, &[tr("自分の設定 1"), tr("自分の設定 2"), tr("自分の設定 3")]);
-    button(hwnd, tr("保存"), 124, y + 80, 58, ID_TUNING_SAVE);
-    button(hwnd, tr("読み込み"), 188, y + 80, 67, ID_TUNING_LOAD);
-    button(hwnd, tr("初期値"), 263, y + 80, 65, ID_TUNING_RESET);
+    // Saved sets of values are presets now (the settings window's この作品 tab).
+    button(hwnd, tr("初期値"), x0, y + 80, 65, ID_TUNING_RESET);
     // A whole book uses a preset (the settings window's この作品 tab).
     create(hwnd, "STATIC", tr("このページ"), 0, 0, x0, y + 119, 84, 20, ID_BIND_SCOPE);
     combo(hwnd, 100, y + 116, 100, ID_BIND_MODE, &[tr("既定の範囲"), tr("顔のみ"), tr("顔と体")]);
@@ -582,9 +572,6 @@ pub fn refresh(view: &View) {
         set_text(ID_BLEND_PC, &format!("{}%", view.tuning.blend));
         set_text(ID_EXPRESSION_PC, &format!("{}%", view.tuning.expression));
     }
-    if first || old.as_ref().is_some_and(|o| o.tuning_slot != view.tuning_slot) {
-        set_combo(ID_TUNING_SLOT, view.tuning_slot);
-    }
     if first || old.as_ref().is_some_and(|o| o.binding_mode != view.binding_mode) {
         set_combo(ID_BIND_MODE, view.binding_mode);
     }
@@ -629,10 +616,9 @@ pub fn refresh(view: &View) {
     enable(ID_FAST, on);
     enable(ID_RERUN, on && view.rerun_generation.is_some());
     enable(ID_SAVE_PAGE, on && view.save_page_generation.is_some());
-    for id in [ID_BLEND, ID_EXPRESSION, ID_TUNING_SLOT, ID_TUNING_SAVE, ID_TUNING_RESET] {
+    for id in [ID_BLEND, ID_EXPRESSION, ID_TUNING_RESET] {
         enable(id, on);
     }
-    enable(ID_TUNING_LOAD, on && view.tuning_saved);
     for id in [ID_BIND_SCOPE, ID_BIND_MODE] {
         enable(id, on);
     }
@@ -712,9 +698,6 @@ fn command(id: usize, code: u32) {
         ID_FAST if clicked => push(Change::Fast(get_check(ID_FAST))),
         ID_DEPTH if selected => push(Change::Depth(combo_selection(ID_DEPTH).unwrap_or(0).min(2))),
         ID_START if clicked => push(Change::Start),
-        ID_TUNING_SLOT if selected => push(Change::TuningSlot(combo_selection(ID_TUNING_SLOT).unwrap_or(0).min(2))),
-        ID_TUNING_SAVE if clicked => push(Change::SaveTuning),
-        ID_TUNING_LOAD if clicked => push(Change::LoadTuning),
         ID_TUNING_RESET if clicked => push(Change::ResetTuning),
         ID_TUNING_IMPORT if clicked => push(Change::ImportTuning),
         ID_TUNING_EXPORT if clicked => push(Change::ExportTuning),

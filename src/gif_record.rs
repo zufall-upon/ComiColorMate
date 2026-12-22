@@ -7,7 +7,7 @@
 pub const SECONDS: u32 = 6;
 pub const FPS: u32 = 12;
 /// Longest side of the GIF.
-pub const MAX_SIDE: usize = 800;
+pub const MAX_SIDE: usize = 1200;
 
 /// Frames of one recording, RGB, all the same size.
 pub struct Clip {
@@ -367,11 +367,11 @@ mod tests {
 
     #[test]
     fn shrinks_to_the_longest_side() {
-        let (w, h) = (1600, 1000);
+        let (w, h) = (2400, 1500);
         let bgra = vec![200u8; w * h * 4];
         let (ow, oh, rgb) = shrink(&bgra, w, h);
-        assert_eq!((ow, oh), (800, 500));
-        assert_eq!(rgb.len(), 800 * 500 * 3);
+        assert_eq!((ow, oh), (1200, 750));
+        assert_eq!(rgb.len(), 1200 * 750 * 3);
         assert!(rgb.iter().all(|&v| v == 200));
         let (sw, sh, _) = shrink(&vec![0u8; 100 * 50 * 4], 100, 50);
         assert_eq!((sw, sh), (100, 50));
