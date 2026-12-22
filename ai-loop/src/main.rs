@@ -12,6 +12,7 @@ mod clip;
 mod gif;
 mod model;
 mod ort;
+mod pace;
 mod pack;
 
 use std::path::{Path, PathBuf};

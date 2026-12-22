@@ -407,7 +407,7 @@ fn build(hwnd: Handle) {
     tip(ID_MODE, tr("「顔のみ」は顔だけをAIで作り、体はアプリの動きのままにします。体と顔より早くできます"));
     // Paces generation on both tabs (reading and make ahead).
     check(hwnd, tr("GPU控えめ（50%）"), x0, 32, 190, ID_GENTLE);
-    tip(ID_GENTLE, tr("GPUを休ませながら作ります。発熱や音は減り、時間は長くなります（ふだんは75%）"));
+    tip(ID_GENTLE, tr("GPUを休ませながら作ります。発熱・音・画面の重さは減り、時間は長くなります"));
     // Only while there is no pack (refresh).
     button(hwnd, tr("パックを入れる…"), x0 + full - 150, 31, 150, ID_SETUP);
 

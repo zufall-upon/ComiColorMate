@@ -502,7 +502,7 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("AIで作る範囲", "Made by the AI", "AI生成范围"),
     ("パックを入れる…", "Get the pack…", "安装补全包…"),
     ("「顔のみ」は顔だけをAIで作り、体はアプリの動きのままにします。体と顔より早くできます", "\"Faces only\" makes just the faces with the AI and leaves the bodies to the app's motion. Quicker than body and face", "“仅脸部”只用AI生成脸部，身体保持应用的动作。比身体和脸更快完成"),
-    ("GPUを休ませながら作ります。発熱や音は減り、時間は長くなります（ふだんは75%）", "Lets the GPU rest between steps: less heat and noise, but slower (usually 75%)", "让GPU边休息边生成。发热和噪音减少，但耗时更长（平时为75%）"),
+    ("GPUを休ませながら作ります。発熱・音・画面の重さは減り、時間は長くなります", "Lets the GPU rest between steps: less heat, noise and screen lag, but slower", "让GPU边休息边生成。发热、噪音和画面卡顿减少，但耗时更长"),
     ("重ね具合を100%、まばたき・口の動きを0%に戻します", "Sets the overlay back to 100% and the blink & mouth cue to 0%", "将叠加恢复为100%，眨眼与口部动作恢复为0%"),
     ("100%でAIの動きだけ、下げるほど元の動きが混ざります。すぐ反映されます", "100% shows only the AI's motion; lower mixes in the usual motion. Takes effect at once", "100%时只显示AI动作，越低混入越多原动作。立即生效"),
     ("上げるほど、まばたきや口の動きを意識して作ります。次に作る動きから効きます", "Higher asks more for blinks and mouth motion. Applies to what is made next", "越高越注重眨眼和口部动作。从下次生成起生效"),

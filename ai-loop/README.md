@@ -11,6 +11,9 @@ AI-finished seamless loop (about 3 s at 12 fps). A single image alone also works
   Every GPU call is followed by a pause of `call * (1/util - 1)` (`--util`, default 0.95).
   Stops with exit code 91 when this process uses more than 12.5 GB dedicated or 1.5 GB shared GPU memory,
   90 when free RAM is below 6 GB. One run at a time (lock file in %TEMP%).
+  AniSora's quick path does not pause (`src/pace.rs`), except: `--util` under 0.75, no Vulkan
+  FFN, or a card named in `gpu-rest.txt` in the pack folder. That file is written after a GPU
+  error, or when the PC went down during a run; delete it to try full pace again.
 
 ## Use
 

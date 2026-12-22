@@ -13,3 +13,14 @@ seconds after a completed batch. Only the two immutable FFN GPU weight
 buffers persist, and are reused once under the existing GPU lease.
 Other settings, cancellation, timeout or local GPU demand discard the
 worker. Older DLLs keep the existing behavior.
+
+After its weights are loaded the bridge multiplies known numbers through the
+shared buffers (first and last block) and compares a few rows with the CPU's
+answer (ffn-check.h; "FFN check: error ..." on stderr). A wrong answer or an
+error makes the worker use the DirectML stack instead, the slower way: at most
+12.5 GB, no decoder loaded beside it, and rests between GPU calls.
+
+ccm_ffn_times gives the time in each part of a block (block_parts_ms in the
+worker's log: attention and the first part, FFN up, GELU, FFN down, the rest).
+CCM_FFN_QUEUE=compute puts the DirectML work on a compute queue instead of the
+direct one, to compare how smooth the desktop stays; not measured yet.

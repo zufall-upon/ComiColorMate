@@ -2248,6 +2248,15 @@ struct Server {
     child: std::process::Child,
     stdin: Option<std::process::ChildStdin>,
     lines: mpsc::Receiver<String>,
+    pack: PathBuf,
+}
+
+/// The tool went down with the GPU (92: its wait for the GPU timed out, else an abort in the
+/// Vulkan code): from now on it rests between GPU calls (gpu-rest.txt, see ai-loop/src/pace.rs).
+fn note_gpu_crash(pack: &Path, code: Option<i32>) {
+    if matches!(code, Some(92 | 3) | Some(-1073740791)) {
+        let _ = std::fs::write(pack.join("gpu-rest.txt"), "0 *\n");
+    }
 }
 
 impl Server {
@@ -2288,7 +2297,7 @@ impl Server {
                 }
             }
         });
-        Ok(Self { child, stdin, lines, weights_cached: false })
+        Ok(Self { child, stdin, lines, weights_cached: false, pack: pack.to_path_buf() })
     }
 }
 
@@ -2402,14 +2411,30 @@ fn run_batch(server: &mut Server, dir: &Path, ckpt_dir: &Path, todo: &[(usize, D
             Ok(line) if line.starts_with("JOB error") => return Err(if asked.is_some() { why() } else { line }),
             Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
             // 90: free RAM, 91: VRAM guard (see ai-loop/README.md).
-            Err(mpsc::RecvTimeoutError::Disconnected) if asked.is_some() => return Err(why()),
-            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(format!("ツールが終了しました（終了コード {:?}）", server.child.wait().ok().and_then(|s| s.code()))),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let code = server.child.wait().ok().and_then(|s| s.code());
+                note_gpu_crash(&server.pack, code);
+                return Err(if asked.is_some() { why() } else { format!("ツールが終了しました（終了コード {code:?}）") });
+            }
         }
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_gpu_crash_makes_the_tool_rest() {
+        let dir = std::env::temp_dir().join(format!("ccm-gpu-crash-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for code in [None, Some(0), Some(1), Some(90), Some(91), Some(101)] {
+            note_gpu_crash(&dir, code);
+        }
+        assert!(!dir.join("gpu-rest.txt").exists());
+        note_gpu_crash(&dir, Some(0xC000_0409_u32 as i32));
+        assert_eq!(std::fs::read_to_string(dir.join("gpu-rest.txt")).unwrap(), "0 *\n");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn warm_worker_reuses_matching_jobs_and_releases_gpu_on_expiry_or_demand() {
@@ -2420,7 +2445,7 @@ mod tests {
             let child = std::process::Command::new("cmd.exe")
                 .args(["/d", "/c", "exit", "0"]).creation_flags(0x0800_0000).spawn().unwrap();
             let (_tx, lines) = mpsc::channel();
-            let worker = Server { weights_cached: true, child, stdin: None, lines };
+            let worker = Server { weights_cached: true, child, stdin: None, lines, pack: PathBuf::new() };
             (worker, std::fs::File::open(std::env::current_exe().unwrap()).unwrap(), crate::gpu::lend())
         };
         let long = Duration::from_secs(1);

@@ -98,11 +98,11 @@ index 033c117..859d25d 100644
 +        }
 +        VkPhysicalDeviceMemoryProperties p{};
 +        vkGetPhysicalDeviceMemoryProperties(dev->physical_device, &p);
-+        uint32_t j = 0;
-+        for (; j < p.memoryTypeCount; ++j) {
-+            const auto f = p.memoryTypes[j].propertyFlags;
-+            if ((req.memoryTypeBits & same.memoryTypeBits & (1u << j)) &&
-+                (f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) && !(f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) break;
++        uint32_t j = p.memoryTypeCount; // device memory the CPU does not see, else any device memory
++        for (uint32_t i = p.memoryTypeCount; i-- > 0;) {
++            const auto f = p.memoryTypes[i].propertyFlags, seen = f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
++            if ((req.memoryTypeBits & same.memoryTypeBits & (1u << i)) && (f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
++                (j == p.memoryTypeCount || !seen || (p.memoryTypes[j].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))) j = i;
 +        }
 +        if (j == p.memoryTypeCount) { vkDestroyBuffer(d, buf, nullptr); return nullptr; }
 +        VkMemoryDedicatedAllocateInfo dedic{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
@@ -118,7 +118,7 @@ index 033c117..859d25d 100644
 +        }
 +        auto local = std::make_shared<vk_buffer_struct>();
 +        local->device = dev; local->buffer = buf; local->device_memory = mem;
-+        local->memory_property_flags = vk::MemoryPropertyFlags(p.memoryTypes[j].propertyFlags); local->ptr = nullptr; local->size = bytes;
++        local->memory_property_flags = vk::MemoryPropertyFlagBits::eDeviceLocal; local->ptr = nullptr; local->size = bytes;
 +        auto * imported = new ggml_backend_vk_buffer_context(dev, std::move(local), ctx->name);
 +        return ggml_backend_buffer_init(buft, ggml_backend_vk_buffer_interface, imported, bytes);
 +    } catch (const std::exception & e) { fprintf(stderr, "Vulkan import: %s\n", e.what()); return nullptr; }
@@ -167,7 +167,7 @@ index 033c117..859d25d 100644
 +        vk::SubmitInfo si;si.setCommandBuffers(c);
 +        queue->handle->submit({si}, vk::Fence(fence));
 +        auto res = vkWaitForFences(d, 1, &fence, VK_TRUE, 5000000000ull);
-+        if (res == VK_TIMEOUT) { fprintf(stderr, "shared barrier fence timed out\n"); std::_Exit(91); }
++        if (res == VK_TIMEOUT) { fprintf(stderr, "shared barrier fence timed out\n"); std::_Exit(92); }
 +        vkDestroyFence(d, fence, nullptr);vkDestroyCommandPool(d, p, nullptr);
 +        return static_cast<int>(res);
 +    } catch (const std::exception & e) { fprintf(stderr, "Vulkan ownership: %s\n", e.what()); return -8; }

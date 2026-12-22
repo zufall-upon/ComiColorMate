@@ -340,8 +340,15 @@ pub struct Hybrid {
     handle: Handle,
     call: unsafe extern "C" fn(Handle, i32, Handle, Handle, Handle, Handle, Handle, Handle, Handle) -> i32,
     close: unsafe extern "C" fn(Handle),
+    times: Option<unsafe extern "C" fn(Handle, *mut f64) -> i32>,
 }
 impl Hybrid {
+    /// Blocks run since the last call and the seconds in their five parts (None: an older bridge).
+    pub fn times(&self) -> Option<(i32, [f64; 5])> {
+        let mut five = [0.; 5];
+        let blocks = unsafe { self.times?(self.handle, five.as_mut_ptr()) };
+        (blocks > 0).then_some((blocks, five))
+    }
     /// Closes it to make room: its weights leave the GPU too (a plain drop keeps them cached).
     pub fn free(self) {
         drop(self);
@@ -367,11 +374,13 @@ impl Hybrid {
                 else { GetProcAddress(dll, c"ccm_ffn_open".as_ptr()) };
             let run = GetProcAddress(dll, c"ccm_ffn_run".as_ptr());
             let end = GetProcAddress(dll, c"ccm_ffn_close".as_ptr());
+            let times = GetProcAddress(dll, c"ccm_ffn_times".as_ptr());
             if op.is_null() || run.is_null() || end.is_null() { return Err("FFN bridge entry points missing".into()); }
             let open: unsafe extern "C" fn(*const u16, i32) -> Handle = mem::transmute(op);
             let handle = open(wide.as_ptr(), l as i32);
             if handle.is_null() { return Err("FFN bridge initialization failed".into()); }
-            Ok(Self { handle, call: mem::transmute(run), close: mem::transmute(end) })
+            Ok(Self { handle, call: mem::transmute(run), close: mem::transmute(end),
+                times: (!times.is_null()).then(|| mem::transmute(times)) })
         }
     }
     pub fn run(&self, i: usize, x: &Owned, aux: [(&CStr, &Owned);5], y: &Owned) -> Result<(), String> {

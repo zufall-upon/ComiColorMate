@@ -426,11 +426,14 @@ fn gpu_policy(model: Model, requested: f64) -> (f64, bool) {
     }
 }
 
-fn reader_unpaced(model: Model, util: f64, serve: bool, stop_file: Option<&Path>,
-    gpu: &str, frames: usize, limit_gb: f64) -> bool {
-    model == Model::AniSora && matches!(util, 0.50 | 0.75) && serve && stop_file.is_some()
-        && frames == 29 && reader_device_acts(gpu, util, limit_gb)
+/// Full pace (no rest after each GPU call): the quick path with its Vulkan FFN, on a card that
+/// never failed at it. The gentle setting (a duty under 0.75) always rests.
+fn full_pace(quick: bool, util: f64, limit_gb: f64, must_rest: bool) -> bool {
+    quick && util >= 0.75 && limit_gb >= 11.5 && !must_rest
 }
+
+/// The Vulkan FFN could not be used in this process: not tried again (each try costs seconds).
+static NO_VULKAN_FFN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn can_overlap(model: Model, fast17: bool, limit: f64, ram: f64, uniform_fresh_batch: bool) -> bool {
     model == Model::Wan13B && fast17 && limit >= 12. && ram >= 14. && uniform_fresh_batch
@@ -638,6 +641,7 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
     let stop = || -> Result<(), String> {
         if a.stop_file.as_ref().is_some_and(|p| p.exists()) { Err("stopped (GPU wanted)".into()) } else { Ok(()) }
     };
+    let gpu_name = gp.name.clone();
     let mut brec: Vec<(String, String)> = Vec::new();
     put(&mut brec, "stage", json_str(&format!("ccm_ai_loop_{}_batch", model.id())));
     put(&mut brec, "calls_per_step", m.calls_per_step.to_string());
@@ -654,9 +658,9 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
     // 1 s step rest is skipped. Faces only, for the app's warm worker, the face stack also stays
     // between batches and CLIP runs on the CPU.
     // The v0.5.1 update (overlay) only swaps the tables and the face graph: the same path.
-    let quick = a.serve && model == Model::AniSora && !a.fast17
+    let mut quick = a.serve && model == Model::AniSora && !a.fast17
         && a.stop_file.is_some() && reuse.is_none() && m.frames == 29 && m.calls_per_step == 40
-        && fast_card(&gp);
+        && fast_card(&gp) && !NO_VULKAN_FFN.load(std::sync::atomic::Ordering::Relaxed);
     let resident = quick && tuned_face && std::env::var_os("CCM_FFN_REUSE").is_some();
     if quick {
         duty.vram_limit = RESIDENT_VRAM_LIMIT_GB;
@@ -665,14 +669,10 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
         let (total, others) = vram_budget(&gp, model)?;
         // The guard follows the card: never past what the other processes leave (less a margin).
         duty.vram_limit = duty.vram_limit.min(total - others - VRAM_MARGIN_GB);
-        if cfg!(feature = "anisora-unpaced")
-            && reader_unpaced(model, a.util, a.serve, a.stop_file.as_deref(),
-                &gp.name, m.frames, duty.vram_limit) {
-            // Retain the selected duty for the existing GPU activation path.
-            // Duty::call checks memory before skipping the per-call delay.
-            duty.unpaced = true;
-            put(&mut brec, "reader_unpaced", "true".into());
-        }
+        let must_rest = quick && crate::pace::must_rest(&pack_dir, &gp.name);
+        if must_rest { put(&mut brec, "must_rest", "true".into()); }
+        // Duty::call still checks memory at every call.
+        duty.unpaced |= full_pace(quick, duty.util, duty.vram_limit, must_rest);
         put(&mut brec, "util", format!("{:.2}", duty.util));
         put(&mut brec, "unpaced", duty.unpaced.to_string());
         println!("VRAM {total:.2} GB, used by other processes {others:.2} GB, limit {:.2} GB", duty.vram_limit);
@@ -707,6 +707,7 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
             carried.take().unwrap().free();
         }
     }
+    let running = (quick && duty.unpaced).then(|| crate::pace::Running::start(&pack_dir, &gp.name));
     put(&mut brec, "quick", quick.to_string());
     put(&mut brec, "resident", resident.to_string());
     put(&mut brec, "resident_hit", carried.is_some().to_string());
@@ -774,6 +775,12 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
     let encoder = || load_pair("venc_e0a.onnx", "venc_e2.onnx");
     let decoder = || load_pair("vdec_g0a.onnx", "vdec_g2.onnx");
     let transformer = |name: &str| api.session(&env, &pack_dir.join(name), device, false, 4);
+    // Highest dedicated VRAM of our own in each phase, in GB.
+    let mut phases: Vec<(&str, f64)> = Vec::new();
+    let mut phase = |gp: &mut gpu::Gpu, name: &'static str| {
+        gp.usage();
+        phases.push((name, std::mem::take(&mut gp.peak_local)));
+    };
     std::thread::scope(|scope| -> Result<(), String> {
         let mut loading_enc = (overlap || quick).then(|| scope.spawn(encoder));
         let mut loading_stack = None;
@@ -951,6 +958,7 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
             }
         }
 
+        phase(&mut gp, "encode");
         // Portrait and landscape share a stack graph (the same token count): it loads once for both.
         let mut stacks: Vec<&str> = Vec::new();
         for &gi in &grids {
@@ -1035,6 +1043,7 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
                             let tl = Instant::now();
                             let h = pack_dir.join("hybrid");
                             let ffn = if model == Model::AniSora && fast_card(&gp)
+                                && !NO_VULKAN_FFN.load(std::sync::atomic::Ordering::Relaxed)
                                 && m.frames == 29 && m.calls_per_step == 40 && reuse.is_none() && duty.vram_limit >= 11.5
                                 && h.join("ffn-up.q4").is_file() && h.join("ffn-down.q4").is_file() {
                                 let cache_weights = a.serve && tuned_face && duty.vram_limit >= 12.0
@@ -1046,6 +1055,7 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
                                         // Not every card shares its memory with Vulkan: this job keeps DirectML.
                                         println!("Vulkan FFN unavailable, DirectML stack used: {e}");
                                         put(&mut p.rec, "vulkan_ffn_error", json_str(&e));
+                                        NO_VULKAN_FFN.store(true, std::sync::atomic::Ordering::Relaxed);
                                         None
                                     }
                                 }
@@ -1060,6 +1070,17 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
                                     return Err(format!("FFN pack exceeded GPU budget on load: {ded:.2}/{shared:.2} GB"));
                                 }
                             } else {
+                            if quick && !reader_device_acts(&gp.name, duty.util, duty.vram_limit) {
+                                // The whole stack on DirectML was only measured at speed on one card. Elsewhere the slower way:
+                                // nothing else on the card, its lower ceiling, and rests.
+                                quick = false;
+                                if let Some(h) = loading_dec.take() {
+                                    drop(h.join().map_err(|_| "decoder loader failed")??);
+                                }
+                                duty.unpaced = false;
+                                duty.vram_limit = duty.vram_limit.min(crate::VRAM_LIMIT_GB);
+                                put(&mut brec, "quick_dropped", "true".into());
+                            }
                             stack = Some(match loading_stack.take() {
                                 Some(h) => h.join().map_err(|_| "transformer loader failed")??,
                                 None => transformer(&g.stack)?,
@@ -1232,6 +1253,10 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
                         done(p.i, Err(e));
                         continue;
                     }
+                    if let Some((blocks, ms)) = hybrid.as_ref().and_then(|h| h.times()) {
+                        // Of one block: attention and the first part, FFN up, GELU, FFN down, the rest.
+                        put(&mut p.rec, "block_parts_ms", format!("[{}]", ms.iter().map(|v| format!("{:.1}", v * 1000. / blocks as f64)).collect::<Vec<_>>().join(",")));
+                    }
                     put(&mut p.rec, "denoise_s", format!("{:.1}", t0.elapsed().as_secs_f64()));
                     let bc = &block_calls;
                     put(&mut p.rec, "block_call_s", format!("[{:.3}, {:.3}]", bc.iter().sum::<f64>() / bc.len().max(1) as f64, bc.iter().cloned().fold(0.0, f64::max)));
@@ -1255,6 +1280,7 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
             if resident { carried = hybrid.take(); }
         }
 
+        phase(&mut gp, "denoise");
         for &gi in &grids {
             let g = &m.grids[gi];
             let gname = g.name.as_str();
@@ -1402,8 +1428,12 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
                 done(p.i, Ok(()));
             }
         }
+        phase(&mut gp, "decode");
         Ok(())
-    })?;
+    }).inspect_err(|e| if quick { crate::pace::failed(&pack_dir, &gpu_name, e) })?;
+    drop(running);
+    gp.peak_local = phases.iter().map(|p| p.1).fold(0., f64::max);
+    put(&mut brec, "vram_phase_gb", format!("{{{}}}", phases.iter().map(|(n, v)| format!("\"{n}\":{v:.2}")).collect::<Vec<_>>().join(",")));
     if resident && stop().is_ok() {
         if let Some(h) = carried.take() {
             *saved = Some(h);
@@ -1441,23 +1471,12 @@ mod tests {
     }
 
     #[test]
-    fn reader_unpaced_is_shared_by_normal_and_manual_jobs() {
-        let check = |model, util, serve, path: Option<&str>, gpu, frames, limit| {
-            reader_unpaced(model, util, serve, path.map(Path::new), gpu, frames, limit)
-        };
-        let card = "AMD Radeon RX 6950 XT";
-        let normal = Some("123/stop");
-        let rerun = Some("123/rerun-456-0/stop");
-        for p in [normal, rerun] {
-            assert!(check(Model::AniSora, 0.75, true, p, card, 29, 12.5));
-            assert!(check(Model::AniSora, 0.50, true, p, card, 29, 12.5));
-        }
-        assert!(!check(Model::AniSora, 0.75, true, None, card, 29, 12.5));
-        assert!(!check(Model::AniSora, 0.75, false, normal, card, 29, 12.5));
-        assert!(!check(Model::AniSora, 0.75, true, normal, card, 29, 11.4));
-        assert!(!check(Model::AniSora, 0.75, true, normal, "other", 29, 12.5));
-        assert!(!check(Model::AniSora, 0.75, true, normal, card, 25, 12.5));
-        assert!(!check(Model::Wan13B, 0.75, true, normal, card, 29, 12.5));
+    fn full_pace_needs_the_quick_path_and_yields_to_gentle_and_to_failures() {
+        assert!(full_pace(true, 0.75, 12.5, false));
+        assert!(!full_pace(true, 0.50, 12.5, false));
+        assert!(!full_pace(true, 0.75, 11.4, false));
+        assert!(!full_pace(true, 0.75, 12.5, true));
+        assert!(!full_pace(false, 0.75, 12.5, false));
     }
 
     #[test]

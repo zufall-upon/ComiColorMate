@@ -22,6 +22,7 @@
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-vulkan.h"
+#include "ffn-check.h"
 extern "C" __declspec(dllimport) ggml_backend_buffer_t ccm_vk_import_d3d12(size_t,HANDLE,size_t,const uint8_t*);
 extern "C" __declspec(dllimport) int ccm_vk_share_barrier(ggml_backend_buffer_t,ggml_backend_buffer_t,bool);
 using Microsoft::WRL::ComPtr;
@@ -160,6 +161,8 @@ struct Test {
   printf("D3D12: %ls\n",chosen.Description);fflush(stdout);
   hr(D3D12CreateDevice(adapter.Get(),D3D_FEATURE_LEVEL_12_0,IID_PPV_ARGS(&d)),"D3D12");
   D3D12_COMMAND_QUEUE_DESC qd{};qd.Type=D3D12_COMMAND_LIST_TYPE_DIRECT;
+  // To measure: on a compute queue the desktop's drawing may run beside ours (CCM_FFN_QUEUE=compute).
+  if(const char* e=std::getenv("CCM_FFN_QUEUE"))if(!std::strcmp(e,"compute"))qd.Type=D3D12_COMMAND_LIST_TYPE_COMPUTE;
   hr(d->CreateCommandQueue(&qd,IID_PPV_ARGS(&dq)),"D3D queue");
   hr(d->CreateCommandAllocator(qd.Type,IID_PPV_ARGS(&da)),"D3D allocator");
   hr(d->CreateCommandList(0,qd.Type,da.Get(),nullptr,IID_PPV_ARGS(&dc)),"D3D command list");
@@ -282,6 +285,8 @@ struct Hybrid {
  bool cache_on=false, cache_hit=false;
  ggml_cgraph* gup[40]{};ggml_cgraph* gdown[40]{};
  int expecting=0;
+ // Seconds in attention and the first part, up, GELU, down, the last part; and the blocks run.
+ double spent[5]{};int blocks=0;
  static std::wstring file(const wchar_t* pack,int l,const wchar_t* phase){return std::wstring(pack)+L"\\stack_"+std::to_wstring(l)+L"_"+phase+L".onnx";}
  static void bt(ggml_backend_buffer_t b,ggml_tensor* t,size_t offset=0){
   if(!b||ggml_backend_tensor_alloc(b,t,reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(ggml_backend_buffer_get_base(b))+offset))!=GGML_STATUS_SUCCESS)fail("ggml tensor binding");
@@ -295,13 +300,17 @@ struct Hybrid {
   auto uid=reinterpret_cast<const uint8_t*>(&d.AdapterLuid);
   // The Vulkan device of the same adapter (the shared buffers check the LUID again).
   const std::string vname=vk_name_for_luid(uid);
-  int bs=ggml_backend_vk_get_device_count(),idx=-1;
-  for(int i=0;i<bs&&!vname.empty();i++){char name[512]{};ggml_backend_vk_get_device_description(i,name,sizeof(name));if(vname==name){idx=i;break;}}
-  if(idx<0)fail("Vulkan device of the GPU not found");
+  int bs=ggml_backend_vk_get_device_count(),idx=-1;bool named=false;
+  // Of two cards with one name only the right one takes the shared buffer (it compares the LUID).
+  for(int i=0;i<bs&&!vname.empty()&&idx<0;i++){
+   char name[512]{};ggml_backend_vk_get_device_description(i,name,sizeof(name));if(vname!=name)continue;
+   named=true;vg0.b=ccm_vk_import_d3d12(i,px.handle.h,px.bytes,uid);if(vg0.b)idx=i;
+  }
+  if(idx<0)fail(named?"shared FFN buffer":"Vulkan device of the GPU not found");
   gg.b=ggml_backend_vk_init(idx);if(!gg.b)fail("ggml init");
   ctx.c=ggml_init({32*1024*1024,nullptr,true});if(!ctx.c)fail("ggml metadata");
   auto imp=[&](Value& v){return ccm_vk_import_d3d12(idx,v.handle.h,v.bytes,uid);};
-  vg0.b=imp(px);vg1.b=imp(up);vg2.b=imp(gelu);vg3.b=imp(down);
+  vg1.b=imp(up);vg2.b=imp(gelu);vg3.b=imp(down);
   if(!vg0.b||!vg1.b||!vg2.b||!vg3.b)fail("shared FFN buffers");
   cache_on=allow_cache && L==960;
   if(cache_on && pending_weights && pending_weights->dir==pack && pending_weights->adapter==idx
@@ -340,6 +349,7 @@ struct Hybrid {
   make(13824,5120,weights->down,vg2.b,vg3.b,gdown,L"ffn-down.q4");
   fprintf(stderr,"FFN weights: %s %.3fs\n",cache_hit?"hit":"upload",
           std::chrono::duration<double>(std::chrono::steady_clock::now()-weight_start).count());
+  if(!cache_hit)verify(pack,L);
   prefix.out("wide_x",px.v);prefix.out("residual",res.v);prefix.out("gate",gate.v);
   mid.in("wide_up",up.v);mid.out("wide_gelu",gelu.v);
   tail.in("wide_down",down.v);tail.in("_to_copy_11",res.v);tail.in("split_split_5",gate.v);
@@ -351,21 +361,60 @@ struct Hybrid {
    puts("FFN cached");fflush(stdout);
   }
  }
+ void ffn(Buf& a,Buf& b,ggml_cgraph* g){
+  if(ccm_vk_share_barrier(a.b,b.b,true)!=0)fail("acquire FFN");
+  if(ggml_backend_graph_compute(gg.b,g)!=GGML_STATUS_SUCCESS)fail("FFN dispatch");
+  ggml_backend_synchronize(gg.b);
+  if(ccm_vk_share_barrier(a.b,b.b,false)!=0)fail("release FFN");
+ }
+ // Known numbers through D3D12 -> Vulkan -> D3D12 against the CPU's answer. A card whose shared
+ // memory or matrix shaders go wrong gives ordinary looking numbers, so nothing else would tell.
+ void verify(const wchar_t* pack,int L){
+  const auto start=Clock::now();
+  const double e=std::max({row_error(pack,L"ffn-up.q4",5120,13824,L,px,up,vg0,vg1,gup),
+                           row_error(pack,L"ffn-down.q4",13824,5120,L,gelu,down,vg2,vg3,gdown)});
+  fprintf(stderr,"FFN check: error %.5f in %.0f ms\n",e,since(start));
+  if(!ffn_check::good(e))fail("FFN check: the GPU's answer differs from the CPU's");
+ }
+ double row_error(const wchar_t* pack,const wchar_t* f,uint64_t k,uint64_t n,int L,Value& a,Value& y,Buf& va,Buf& vy,ggml_cgraph** gs){
+  const uint64_t tokens[]={0,(uint64_t)L/2,(uint64_t)L-1},rows[]={0,1,n/3,n/2,n-2,n-1},in=k*4,out=n*4,row=k/32*18;
+  const auto x=ffn_check::pattern(k*3);
+  auto put=t.resource(in*3,D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ,false,false);
+  auto get=t.resource(out*3,D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST,false,false);
+  void* p{};D3D12_RANGE none{0,0},all{0,(SIZE_T)(out*3)};
+  hr(put->Map(0,&none,&p),"check input");std::memcpy(p,x.data(),in*3);put->Unmap(0,nullptr);
+  std::ifstream data((std::wstring(pack)+L"\\"+f).c_str(),std::ios::binary);std::vector<uint8_t> w(row);
+  double worst=0;
+  for(int i:{0,39}){
+   t.openDX();for(int c=0;c<3;c++)t.dc->CopyBufferRegion(a.dx.Get(),tokens[c]*in,put.Get(),c*in,in);t.doneDX();
+   ffn(va,vy,gs[i]);
+   t.openDX();for(int c=0;c<3;c++)t.dc->CopyBufferRegion(get.Get(),c*out,y.dx.Get(),tokens[c]*out,out);t.doneDX();
+   ffn_check::Error e;
+   hr(get->Map(0,&all,&p),"check output");
+   std::vector<float> got((float*)p,(float*)p+n*3);get->Unmap(0,&none);
+   for(auto r:rows){
+    if(!data.seekg((std::streamoff)((i*n+r)*row))||!data.read((char*)w.data(),row))fail("check weights");
+    for(int c=0;c<3;c++)e.add(got[c*n+r],ffn_check::dot(w.data(),x.data()+c*k,k));
+   }
+   if(!ffn_check::good(e.value()))return e.value();
+   worst=std::max(worst,e.value());
+  }
+  return worst;
+ }
  void calc(int i,OH x,OH ctx,OH tp,OH cos,OH sin,OH bi,OH out){
   if(i<0||i>=40)fail("block index");
   if(i==0)expecting=0;
   if(i!=expecting)fail("block order");
   prefix.in("x",i==0?x:(i%2?act1.v:act0.v));prefix.in("ctx",ctx);prefix.in("tproj",tp);
-  prefix.in("cos",cos);prefix.in("sin",sin);prefix.in("bi",bi);prefix.run();
-  auto dispatch=[&](Buf& a,Buf& b,ggml_cgraph* g){
-   if(ccm_vk_share_barrier(a.b,b.b,true)!=0)fail("acquire FFN");
-   if(ggml_backend_graph_compute(gg.b,g)!=GGML_STATUS_SUCCESS)fail("FFN dispatch");
-   ggml_backend_synchronize(gg.b);
-   if(ccm_vk_share_barrier(a.b,b.b,false)!=0)fail("release FFN");
-  };
-  dispatch(vg0,vg1,gup[i]);mid.in("bi",bi);mid.run();
-  dispatch(vg2,vg3,gdown[i]);tail.in("bi",bi);tail.out("out",i==39?out:(i%2?act0.v:act1.v));tail.run();
-  expecting=i+1;
+  prefix.in("cos",cos);prefix.in("sin",sin);prefix.in("bi",bi);
+  auto from=Clock::now();int part=0;
+  auto lap=[&]{const auto now=Clock::now();spent[part++]+=std::chrono::duration<double>(now-from).count();from=now;};
+  prefix.run();lap();
+  ffn(vg0,vg1,gup[i]);lap();
+  mid.in("bi",bi);mid.run();lap();
+  ffn(vg2,vg3,gdown[i]);lap();
+  tail.in("bi",bi);tail.out("out",i==39?out:(i%2?act0.v:act1.v));tail.run();lap();
+  blocks++;expecting=i+1;
  }
 };
 extern "C" __declspec(dllexport) void* ccm_ffn_open(const wchar_t* pack,int L) {
@@ -380,5 +429,11 @@ extern "C" __declspec(dllexport) void ccm_ffn_clear_cache(){pending_weights.rese
 extern "C" __declspec(dllexport) int ccm_ffn_run(void* h,int i,OH x,OH ctx,OH tp,OH cos,OH sin,OH bi,OH out){
  try {static_cast<Hybrid*>(h)->calc(i,x,ctx,tp,cos,sin,bi,out);return 0;}
  catch(const std::exception& e){fprintf(stderr,"FFN block %d: %s\n",i,e.what());return 1;}
+}
+// Seconds since the last call in each of the five parts of a block; returns the blocks run.
+extern "C" __declspec(dllexport) int ccm_ffn_times(void* h,double* five){
+ auto& x=*static_cast<Hybrid*>(h);const int n=x.blocks;
+ for(int i=0;i<5;i++){five[i]=x.spent[i];x.spent[i]=0;}
+ x.blocks=0;return n;
 }
 extern "C" __declspec(dllexport) void ccm_ffn_close(void* h){delete static_cast<Hybrid*>(h);}
