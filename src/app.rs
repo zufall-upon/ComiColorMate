@@ -2032,6 +2032,11 @@ impl Reader {
                     self.error(e, Instant::now());
                 }
             }
+            Change::Height(h) => {
+                if let Err(e) = self.settings.save_setting("settings_window_h", &h.to_string()) {
+                    self.error(e, Instant::now());
+                }
+            }
             Change::Profile(profile) => {
                 let (a, b) = (self.motion_profile.lite_options(), profile.lite_options());
                 if (a.face_score, a.body_score, a.face_in_body, a.head_up, a.auto_score) != (b.face_score, b.body_score, b.face_in_body, b.head_up, b.auto_score) {
@@ -2198,6 +2203,7 @@ impl Reader {
                 let (x, y) = v.split_once(',')?;
                 Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
             }),
+            height: self.settings.setting("settings_window_h").ok().flatten().and_then(|v| v.trim().parse().ok()),
             cache_message: self.cache_message.clone(),
             gif_busy: self.gif.is_some(),
             gif_message: self.gif_message.clone(),

@@ -96,6 +96,15 @@ unsafe extern "system" {
     fn GetParent(hwnd: Handle) -> Handle;
     fn SetScrollInfo(hwnd: Handle, bar: i32, info: *const ScrollInfo, redraw: Bool) -> i32;
     fn GetScrollInfo(hwnd: Handle, bar: i32, info: *mut ScrollInfo) -> Bool;
+    fn RedrawWindow(hwnd: Handle, rect: *const Rect, region: Handle, flags: u32) -> Bool;
+}
+#[repr(C)]
+struct MinMaxInfo {
+    reserved: [i32; 2],
+    max_size: [i32; 2],
+    max_position: [i32; 2],
+    min_track: [i32; 2],
+    max_track: [i32; 2],
 }
 #[repr(C)]
 #[derive(Default)]
@@ -197,6 +206,8 @@ pub struct View {
     pub gif_message: String,
     /// Where the window was last left (screen pixels, top left).
     pub position: Option<(i32, i32)>,
+    /// Its height when last left (screen pixels, frame included).
+    pub height: Option<i32>,
     /// Index in i18n::SETTINGS.
     pub language: usize,
 }
@@ -232,6 +243,8 @@ pub enum Change {
     PrefetchPages(usize),
     /// The window was moved or closed here (screen pixels, top left).
     Position(i32, i32),
+    /// Its height then (screen pixels, frame included).
+    Height(i32),
     /// Index in i18n::SETTINGS.
     Language(usize),
     /// Open the AI window (the AI mode and the folder prebuild).
@@ -268,6 +281,10 @@ struct Ui {
     tip: Handle,
     /// How far the tab's content is scrolled (window units).
     offset: i32,
+    /// The bottom of the scrolling view (window units): follows the window's height.
+    bottom: i32,
+    /// The window's width and least height (screen pixels): only the height changes.
+    frame: (i32, i32),
 }
 
 thread_local! {
@@ -301,10 +318,13 @@ const TABS: [&str; 5] = ["この作品", "動き", "着色", "セットアップ
 const CLIENT_W: i32 = 400;
 /// The tabs' content is laid out for this width; the scroll bar sits beside it.
 const WINDOW_W: i32 = CLIENT_W + 16;
+/// The client height of a new window (window units); it can be made taller or shorter.
 const CLIENT_H: i32 = 420;
+/// The least client height (window units).
+const MIN_CLIENT_H: i32 = 220;
 /// The area under the tab headers where the content scrolls.
 const VIEW_TOP: i32 = TOP + 32;
-const VIEW_BOTTOM: i32 = CLIENT_H - 14;
+const VIEW_MARGIN: i32 = 14;
 const ID_SCROLL: usize = 12;
 const ID_AI_WINDOW: usize = 207;
 /// Room above the tabs for the summary line.
@@ -439,12 +459,16 @@ pub fn open(view: View) {
             ui.scale = scale;
             ui.view = None;
             ui.tab = 1;
+            ui.bottom = CLIENT_H - VIEW_MARGIN;
         });
-        let style = 0x00C00000 | 0x00080000; // WS_CAPTION | WS_SYSMENU
+        let style = 0x00C00000 | 0x00080000 | 0x00040000; // WS_CAPTION | WS_SYSMENU | WS_THICKFRAME
         let ex = 0x8 | 0x80; // WS_EX_TOPMOST | WS_EX_TOOLWINDOW
         let mut r = Rect { left: 0, top: 0, right: (WINDOW_W as f32 * scale) as i32, bottom: (CLIENT_H as f32 * scale) as i32 };
         AdjustWindowRectEx(&mut r, style, 0, ex);
-        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        let (w, frame_h) = (r.right - r.left, r.bottom - r.top - (CLIENT_H as f32 * scale) as i32);
+        let least = frame_h + (MIN_CLIENT_H as f32 * scale) as i32;
+        UI.with(|ui| ui.borrow_mut().frame = (w, least));
+        let h = view.height.map_or(r.bottom - r.top, |h| h.max(least));
         // Bottom right of the work area, beside the tray.
         let mut work = Rect::default();
         SystemParametersInfoW(0x30, 0, (&mut work as *mut Rect).cast(), 0);
@@ -459,6 +483,8 @@ pub fn open(view: View) {
         }
         HWND.store(hwnd, Ordering::Relaxed);
         build(hwnd);
+        // Made for CLIENT_H: the remembered height may differ.
+        resized(h - frame_h);
         refresh(&view);
         show_tab(1);
         ShowWindow(hwnd, 5);
@@ -496,6 +522,7 @@ fn remember_position(hwnd: Handle) {
     let mut r = Rect::default();
     if unsafe { GetWindowRect(hwnd, &mut r) } != 0 {
         push(Change::Position(r.left, r.top));
+        push(Change::Height(r.bottom - r.top));
     }
 }
 
@@ -646,7 +673,7 @@ fn build(hwnd: Handle) {
     UI.with(|ui| ui.borrow_mut().font = font);
     create(hwnd, "STATIC", "", 0, 12, 8, CLIENT_W - 24, 18, ID_SUMMARY, usize::MAX);
     let tab = create(hwnd, "SysTabControl32", "", 0x04000000, 6, 6, WINDOW_W - 12, CLIENT_H - 12 - TOP, ID_TAB, usize::MAX);
-    create(hwnd, "SCROLLBAR", "", 0x1, CLIENT_W - 8, VIEW_TOP, 14, VIEW_BOTTOM - VIEW_TOP, ID_SCROLL, usize::MAX); // SBS_VERT
+    create(hwnd, "SCROLLBAR", "", 0x1, CLIENT_W - 8, VIEW_TOP, 14, CLIENT_H - VIEW_MARGIN - VIEW_TOP, ID_SCROLL, usize::MAX); // SBS_VERT
     for (i, name) in TABS.iter().enumerate() {
         let text = wide(tr(name));
         let item = TcItem { mask: 1, state: 0, state_mask: 0, text: text.as_ptr(), text_max: 0, image: 0, param: 0 };
@@ -835,7 +862,7 @@ fn show(id: usize, on: bool) {
 /// How far the current tab can scroll: its lowest shown control below the view.
 fn scroll_room(ui: &Ui) -> i32 {
     let bottom = ui.controls.iter().filter(|c| c.tab == ui.tab && !ui.hidden.contains(&c.id)).map(|c| c.y + c.h).max().unwrap_or(0);
-    (bottom + 8 - VIEW_BOTTOM).max(0)
+    (bottom + 8 - ui.bottom).max(0)
 }
 
 /// Puts the current tab's controls at the scroll offset. Controls not wholly
@@ -847,7 +874,7 @@ fn layout(ui: &mut Ui) {
     let px = |v: i32| (v as f32 * ui.scale) as i32;
     for c in ui.controls.iter().filter(|c| c.tab != usize::MAX) {
         let y = c.y - ui.offset;
-        let on = c.tab == ui.tab && !ui.hidden.contains(&c.id) && y >= VIEW_TOP && y + c.h <= VIEW_BOTTOM;
+        let on = c.tab == ui.tab && !ui.hidden.contains(&c.id) && y >= VIEW_TOP && y + c.h <= ui.bottom;
         unsafe {
             if on {
                 SetWindowPos(c.hwnd, 0, px(c.x), px(y), 0, 0, 0x0001 | 0x0004 | 0x0010); // NOSIZE | NOZORDER | NOACTIVATE
@@ -856,13 +883,33 @@ fn layout(ui: &mut Ui) {
         }
     }
     if let Some(bar) = ui.controls.iter().find(|c| c.id == ID_SCROLL) {
-        let page = VIEW_BOTTOM - VIEW_TOP;
+        let page = ui.bottom - VIEW_TOP;
         let info = ScrollInfo { size: std::mem::size_of::<ScrollInfo>() as u32, mask: 0x1 | 0x2 | 0x4, min: 0, max: room + page - 1, page: page as u32, pos: ui.offset, track: 0 };
         unsafe {
             SetScrollInfo(bar.hwnd, 2, &info, 1); // SB_CTL
             ShowWindow(bar.hwnd, if room > 0 { 5 } else { 0 });
         }
     }
+    // Moved and hidden controls left their old text behind (overlapping labels,
+    // half a button): the whole window paints again.
+    unsafe { RedrawWindow(hwnd(), std::ptr::null(), 0, 0x1 | 0x4 | 0x80); } // INVALIDATE | ERASE | ALLCHILDREN
+}
+
+/// The window's new client height (screen pixels): the tab, its scroll bar and the
+/// view follow it.
+fn resized(client_h: i32) {
+    UI.with(|ui| {
+        let Ok(mut ui) = ui.try_borrow_mut() else { return };
+        let s = ui.scale;
+        let units = ((client_h as f32 / s) as i32).max(MIN_CLIENT_H);
+        ui.bottom = units - VIEW_MARGIN;
+        let px = |v: i32| (v as f32 * s) as i32;
+        for c in ui.controls.iter().filter(|c| c.id == ID_TAB || c.id == ID_SCROLL) {
+            let (w, h) = if c.id == ID_TAB { (WINDOW_W - 12, units - 12 - TOP) } else { (14, ui.bottom - VIEW_TOP) };
+            unsafe { SetWindowPos(c.hwnd, 0, 0, 0, px(w), px(h), 0x0002 | 0x0004 | 0x0010); } // NOMOVE | NOZORDER | NOACTIVATE
+        }
+        layout(&mut ui);
+    });
 }
 
 /// Scrolls the tab by `by` window units, or to `to`.
@@ -1389,7 +1436,7 @@ unsafe extern "system" fn proc_(hwnd: Handle, msg: u32, wp: usize, lp: isize) ->
             }
             0x0115 => {
                 // WM_VSCROLL from the tab's scroll bar
-                let page = VIEW_BOTTOM - VIEW_TOP;
+                let page = UI.with(|ui| ui.try_borrow().map_or(VIEW_TOP + 100, |u| u.bottom)) - VIEW_TOP;
                 match wp & 0xffff {
                     0 => scroll_tab(-24, None),
                     1 => scroll_tab(24, None),
@@ -1437,6 +1484,20 @@ unsafe extern "system" fn proc_(hwnd: Handle, msg: u32, wp: usize, lp: isize) ->
             0x0232 => {
                 // WM_EXITSIZEMOVE
                 remember_position(hwnd);
+                0
+            }
+            0x0005 => {
+                // WM_SIZE
+                resized(((lp as usize >> 16) & 0xffff) as i32);
+                0
+            }
+            0x0024 => {
+                // WM_GETMINMAXINFO: only the height changes
+                let (w, least) = UI.with(|ui| ui.try_borrow().map_or((0, 0), |u| u.frame));
+                if let Some(m) = (lp as *mut MinMaxInfo).as_mut().filter(|_| w > 0) {
+                    m.min_track = [w, least];
+                    m.max_track[0] = w;
+                }
                 0
             }
             0x0002 => {
