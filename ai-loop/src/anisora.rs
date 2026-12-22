@@ -514,7 +514,7 @@ pub fn run_batch(a: &Args, jobs: &[Job], done: &mut dyn FnMut(usize, Result<(), 
     run_batch_warm(a, jobs, &mut None, done)
 }
 
-// VRAM ceiling for the resident face path only (approved by the owner, NOTES 2026-12-22).
+// VRAM ceiling for the quick AniSora path on the measured card (approved by the owner, NOTES 2026-12-22).
 const RESIDENT_VRAM_LIMIT_GB: f64 = 13.5;
 // Room a kept face stack must leave: the encoder and decoder sessions and the decode (2.9 GB measured).
 const RESIDENT_ROOM_GB: f64 = 3.1;
@@ -609,12 +609,14 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
     put(&mut brec, "gpu", json_str(&gp.name));
     put(&mut brec, "ort", json_str(&api.version));
 
-    // Faces only, on the measured card (NOTES 2026-12-22): the app's warm worker keeps the face stack
-    // between batches, CLIP runs on the CPU, the VAE sessions load beside other work, no step rest.
-    let resident = a.serve && model == Model::AniSora && overlay.is_none() && tuned_face && !a.fast17
-        && std::env::var_os("CCM_FFN_REUSE").is_some() && a.stop_file.is_some() && reuse.is_none()
-        && m.frames == 29 && m.calls_per_step == 40 && gp.name.eq_ignore_ascii_case("AMD Radeon RX 6950 XT");
-    if resident {
+    // On the measured card (NOTES 2026-12-22) the VAE sessions load beside other work and the
+    // 1 s step rest is skipped. Faces only, for the app's warm worker, the face stack also stays
+    // between batches and CLIP runs on the CPU.
+    let quick = a.serve && model == Model::AniSora && overlay.is_none() && !a.fast17
+        && a.stop_file.is_some() && reuse.is_none() && m.frames == 29 && m.calls_per_step == 40
+        && gp.name.eq_ignore_ascii_case("AMD Radeon RX 6950 XT");
+    let resident = quick && tuned_face && std::env::var_os("CCM_FFN_REUSE").is_some();
+    if quick {
         duty.vram_limit = RESIDENT_VRAM_LIMIT_GB;
     }
     {
@@ -644,15 +646,18 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
         }
     }
     let resident = resident && !parts.is_empty() && parts.iter().all(|p| m.grids[p.gi].l == 960);
+    if !quick {
+        duty.vram_limit = duty.vram_limit.min(crate::VRAM_LIMIT_GB);
+    }
     if !resident {
         carried = None;
-        duty.vram_limit = duty.vram_limit.min(crate::VRAM_LIMIT_GB);
     } else if carried.is_some() {
         let (ded, shared) = gp.usage();
         if ded + RESIDENT_ROOM_GB > duty.vram_limit || shared > crate::SHARED_LIMIT_GB {
             carried = None;
         }
     }
+    put(&mut brec, "quick", quick.to_string());
     put(&mut brec, "resident", resident.to_string());
     put(&mut brec, "resident_hit", carried.is_some().to_string());
     let (it, tt, dim) = (m.img_tokens, m.txt_tokens, m.dim);
@@ -720,7 +725,7 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
     let decoder = || load_pair("vdec_g0a.onnx", "vdec_g2.onnx");
     let transformer = |name: &str| api.session(&env, &pack_dir.join(name), device, false, 4);
     std::thread::scope(|scope| -> Result<(), String> {
-        let mut loading_enc = (overlap || resident).then(|| scope.spawn(encoder));
+        let mut loading_enc = (overlap || quick).then(|| scope.spawn(encoder));
         let mut loading_stack = None;
         let mut loading_dec = None;
         if !parts.is_empty() {
@@ -899,7 +904,7 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
                 stacks.push(s);
             }
         }
-        if resident && loading_dec.is_none() {
+        if quick && loading_dec.is_none() {
             loading_dec = Some(scope.spawn(decoder));
         }
         for sname in stacks {
@@ -1143,7 +1148,7 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
                                 save_ckpt(model, c, l, nlat, m.steps, a.seed, &basis)?;
                             }
                             println!("   step {}/{} ({:.1} s)", k + 1, m.steps, t0.elapsed().as_secs_f64());
-                            if let Some(step_cpu) = step_cpu.filter(|_| !resident) {
+                            if let Some(step_cpu) = step_cpu.filter(|_| !quick) {
                                 let remaining = step_rest(step_cpu.elapsed());
                                 step_rest_cpu_s += 1.0 - remaining.as_secs_f64();
                                 step_rest_s += remaining.as_secs_f64();
