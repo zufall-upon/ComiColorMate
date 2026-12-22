@@ -533,8 +533,6 @@ struct Reader {
     replay_cache: ReplayCache,
     ai_rerun: Option<u64>,
     ai_rerun_expression: u8,
-    /// Which of ai_loop::KEYS the next rerun uses (not kept after the app ends).
-    ai_rerun_keys: usize,
     ai_saved_preview: Option<u64>,
     ai_save_task: Option<PagePreviewTask>,
     ai_save_status: Option<&'static str>,
@@ -947,7 +945,7 @@ impl Reader {
         if fresh || exe.is_none() {
             self.ai_hold = None;
         }
-        let job = Some(crate::ai_loop::start(data.clone(), model, exe, self.platform.ai_drafts(&cues, whole, faces, data, screen.clone()), model.gpu_duty(self.motion_profile.ai_gentle), screen, fast17, fresh, expression, crate::ai_loop::KEYS[if fresh { self.ai_rerun_keys } else { 0 }], prompt.clone(), if fresh { None } else { self.ai_saved_preview }));
+        let job = Some(crate::ai_loop::start(data.clone(), model, exe, self.platform.ai_drafts(&cues, whole, faces, data, screen.clone()), model.gpu_duty(self.motion_profile.ai_gentle), screen, fast17, fresh, expression, prompt.clone(), if fresh { None } else { self.ai_saved_preview }));
         let preview_choice = fresh.then_some((expression, prompt.map(|p| p.id)));
         self.ai_loop = Some(AiLoopRun { job, draft_only, faces, fresh, preview_choice, replay_base, ..AiLoopRun::idle(self.generation, play.cues.len()) });
     }
@@ -1316,7 +1314,6 @@ impl Reader {
                 self.ai_tuning.expression = percent;
                 self.remember_free_tuning();
             }
-            Change::RerunKeys(choice) => self.ai_rerun_keys = choice,
             Change::ResetTuning => {
                 self.ai_tuning = crate::ai_window::Tuning::default();
                 crate::window::set_ai_blend(self.ai_tuning.blend);
@@ -1584,7 +1581,6 @@ impl Reader {
             gentle: p.ai_gentle,
             fast: p.ai_fast,
             tuning: self.ai_tuning,
-            rerun_keys: self.ai_rerun_keys,
             binding_mode: self.ai_binding_mode,
             binding_generation: (self.view.is_some() && self.current_tuning_key(0).is_some())
                 .then_some(self.generation),
@@ -4444,7 +4440,6 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         replay_cache: ReplayCache::default(),
         ai_rerun: None,
         ai_rerun_expression: 0,
-        ai_rerun_keys: 0,
         ai_saved_preview: None,
         ai_save_task: None,
         ai_save_status: None,

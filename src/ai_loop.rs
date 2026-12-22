@@ -1614,10 +1614,6 @@ fn overlap(a: &[f64; 4], b: &[f64; 4]) -> f64 {
     i / (a[2] * a[3] + b[2] * b[3] - i)
 }
 
-/// Draft frames given to AniSora per loop: the usual five, then the choices to try with a
-/// rerun. With five, a sway of two cycles per loop falls on its rest at every one of them.
-pub const KEYS: [usize; 3] = [5, 8, 15];
-
 /// Raw AI frames of a part at `from` on the screen redrawn for the draft at `to`
 /// (x, y, w, h in screen pixels; bilinear, edges held): moved, and scaled when the
 /// page is shown at another size.
@@ -1660,15 +1656,15 @@ pub fn fit_raw(raw: &[u8], from: [f64; 4], to: [f64; 4]) -> Option<Vec<u8>> {
 /// `util`: model-specific GPU duty, with 1.0 denoting unpaced Wan inference.
 /// `screen`: the page files on screen, to file and find parts by page.
 /// Without a reliable page match the draft's own key still identifies the part.
-pub fn start(data: PathBuf, model: Model, exe: Option<PathBuf>, drafts: mpsc::Receiver<Drafting>, util: f32, screen: Option<ScreenFiles>, fast17: bool, fresh: bool, expression: u8, keys: usize, prompt: Option<crate::ai_prompt::Context>, saved: Option<u64>) -> Job {
-    launch(data, model, exe, util, screen, false, fast17, fresh, expression.min(100), keys, prompt, saved, false, Box::new(move |_| Ok((drafts, None))))
+pub fn start(data: PathBuf, model: Model, exe: Option<PathBuf>, drafts: mpsc::Receiver<Drafting>, util: f32, screen: Option<ScreenFiles>, fast17: bool, fresh: bool, expression: u8, prompt: Option<crate::ai_prompt::Context>, saved: Option<u64>) -> Job {
+    launch(data, model, exe, util, screen, false, fast17, fresh, expression.min(100), prompt, saved, false, Box::new(move |_| Ok((drafts, None))))
 }
 
 /// Makes the AI parts of a screen not shown yet and saves them (filed by page):
 /// nothing goes on screen; the log and Finished come back.
 pub fn prebuild(data: PathBuf, model: Model, exe: PathBuf, util: f32, job: Prebuild) -> Job {
     let screen = ScreenFiles { check: None, capture: None, ..job.screen.clone() };
-    launch(data, model, Some(exe), util, Some(screen), true, job.screen.fast17, false, 0, KEYS[0], None, None, false, Box::new(move |data| prebuild_drafts(job, data).map(|(rx, p)| (rx, Some(p)))))
+    launch(data, model, Some(exe), util, Some(screen), true, job.screen.fast17, false, 0, None, None, false, Box::new(move |data| prebuild_drafts(job, data).map(|(rx, p)| (rx, Some(p)))))
 }
 
 /// The next screen's saved AI parts, finished off screen from its page files, so the
@@ -1677,14 +1673,14 @@ pub fn prebuild(data: PathBuf, model: Model, exe: PathBuf, util: f32, job: Prebu
 pub fn ahead(data: PathBuf, model: Model, exe: PathBuf, job: Prebuild, expression: u8, prompt: Option<crate::ai_prompt::Context>) -> Job {
     let screen = ScreenFiles { check: None, capture: None, ..job.screen.clone() };
     let fast17 = job.screen.fast17;
-    launch(data, model, Some(exe), 0.5, Some(screen), false, fast17, false, expression.min(100), KEYS[0], prompt, None, true, Box::new(move |data| prebuild_drafts(job, data).map(|(rx, p)| (rx, Some(p)))))
+    launch(data, model, Some(exe), 0.5, Some(screen), false, fast17, false, expression.min(100), prompt, None, true, Box::new(move |data| prebuild_drafts(job, data).map(|(rx, p)| (rx, Some(p)))))
 }
 
 type Drafts = Box<dyn FnOnce(PathBuf) -> Result<(mpsc::Receiver<Drafting>, Option<Placed>), String> + Send>;
 
 /// `hidden`: a prebuild (no previews or parts sent). `ahead`: only saved parts,
 /// finished and sent, nothing filed or generated (see `ahead`).
-fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: Option<ScreenFiles>, hidden: bool, fast17: bool, fresh: bool, expression: u8, keys: usize, prompt: Option<crate::ai_prompt::Context>, saved: Option<u64>, ahead: bool, drafts: Drafts) -> Job {
+fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: Option<ScreenFiles>, hidden: bool, fast17: bool, fresh: bool, expression: u8, prompt: Option<crate::ai_prompt::Context>, saved: Option<u64>, ahead: bool, drafts: Drafts) -> Job {
     let cancel = Arc::new(AtomicBool::new(false));
     let gpu_free = Arc::new(AtomicBool::new(false));
     let (tx, events) = mpsc::channel();
@@ -1731,7 +1727,7 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
         // Parts go to the AI cache (files + index); the main database is only
         // read for parts saved there before it.
         if fresh {
-            say(format!("AIループ: この画面だけ再生成（DB・AVI・途中保存は参照しません） 下絵{keys}枚"));
+            say("AIループ: この画面だけ再生成（DB・AVI・途中保存は参照しません）".to_string());
         }
         let store = (!fresh).then(|| crate::store::Store::open(&data.join("ComiColorMate.sqlite3")).ok()).flatten();
         let cache = if fresh { None } else { match crate::ai_cache::Cache::open(&data) {
@@ -1967,7 +1963,7 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
         // Dropped in order: the tool, the turn, then the GPU back to the app.
         let warm = (model == Model::AniSora && faces && !fast17 && prompt.is_none())
             .then(|| WarmKey { exe: exe.clone(), pack: pack.clone(), stop: stop_file.clone(),
-                util: util.to_bits(), expression, keys });
+                util: util.to_bits(), expression });
         let mut server: Option<WorkerTurn> = if todo.is_empty() { None }
             else { take_warm_worker(warm.as_ref()) };
         while !todo.is_empty() {
@@ -1987,7 +1983,7 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
                 }
                 let _ = std::fs::create_dir_all(&dir);
                 let _ = std::fs::remove_file(&stop_file);
-                match Server::spawn(&exe, model, &pack, &stop_file, faces, fast17, util, expression, keys, prompt.as_ref(), warm.is_some()) {
+                match Server::spawn(&exe, model, &pack, &stop_file, faces, fast17, util, expression, prompt.as_ref(), warm.is_some()) {
                     Ok(s) => server = Some((s, turn, lease)),
                     Err(e) => {
                         say(format!("AIループ: ツールを起動できません {e}"));
@@ -2203,7 +2199,6 @@ struct WarmKey {
     stop: PathBuf,
     util: u32,
     expression: u8,
-    keys: usize,
 }
 struct WarmWorker {
     key: WarmKey,
@@ -2265,7 +2260,7 @@ fn note_gpu_crash(pack: &Path, code: Option<i32>) {
 }
 
 impl Server {
-    fn spawn(exe: &Path, model: Model, pack: &Path, stop_file: &Path, faces: bool, fast17: bool, util: f32, expression: u8, keys: usize, prompt: Option<&crate::ai_prompt::Context>, warm: bool) -> Result<Self, String> {
+    fn spawn(exe: &Path, model: Model, pack: &Path, stop_file: &Path, faces: bool, fast17: bool, util: f32, expression: u8, prompt: Option<&crate::ai_prompt::Context>, warm: bool) -> Result<Self, String> {
         use std::io::BufRead;
         use std::os::windows::process::CommandExt;
         use std::process::Stdio;
@@ -2285,7 +2280,6 @@ impl Server {
             .args(if faces { &["--face"][..] } else { &[] })
             .args(if fast17 { &["--fast17"][..] } else { &[] })
             .args(if expression > 0 { vec!["--ani-expression".to_string(), expression.to_string()] } else { Vec::new() })
-            .args(if keys != KEYS[0] { vec!["--ani-keys".to_string(), keys.to_string()] } else { Vec::new() })
             .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -2446,7 +2440,7 @@ mod tests {
     fn warm_worker_reuses_matching_jobs_and_releases_gpu_on_expiry_or_demand() {
         use std::os::windows::process::CommandExt;
         let key = |expression| WarmKey { exe: "worker".into(), pack: "pack".into(),
-            stop: "stop".into(), util: 0.75f32.to_bits(), expression, keys: KEYS[0] };
+            stop: "stop".into(), util: 0.75f32.to_bits(), expression };
         let start = || {
             let child = std::process::Command::new("cmd.exe")
                 .args(["/d", "/c", "exit", "0"]).creation_flags(0x0800_0000).spawn().unwrap();
@@ -2526,7 +2520,7 @@ mod tests {
         tx.send(Drafting::Count(1, false, String::new(), 0)).unwrap();
         tx.send(Drafting::Part(d)).unwrap();
         drop(tx);
-        let job = start(dir.clone(), model, Some(dir.join("worker-does-not-exist.exe")), rx, 0.75, None, false, false, 0, KEYS[0], None, None);
+        let job = start(dir.clone(), model, Some(dir.join("worker-does-not-exist.exe")), rx, 0.75, None, false, false, 0, None, None);
         let mut cache_parts = 0;
         loop {
             match job.events.recv_timeout(std::time::Duration::from_secs(5)).unwrap() {
@@ -2568,7 +2562,7 @@ mod tests {
         tx.send(Drafting::Part(saved)).unwrap();
         tx.send(Drafting::Part(missing)).unwrap();
         drop(tx);
-        let job = launch(dir.clone(), model, Some(dir.join("worker-does-not-exist.exe")), 0.5, None, false, false, false, 0, KEYS[0], None, None, true,
+        let job = launch(dir.clone(), model, Some(dir.join("worker-does-not-exist.exe")), 0.5, None, false, false, false, 0, None, None, true,
             Box::new(move |_| Ok((rx, None))));
         let mut cache_parts = 0;
         loop {
