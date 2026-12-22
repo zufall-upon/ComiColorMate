@@ -1145,15 +1145,22 @@ impl Reader {
         crate::window::set_ai_blend(self.ai_tuning.blend);
     }
 
-    /// The tray's "AI生成補完・作り置き…".
+    /// The tray's "AI生成補完・作り置き…": the settings window on its AI tab.
     fn open_ai_window(&mut self) {
-        let mut view = self.ai_view();
-        view.position = self.settings.setting("ai_window_pos").ok().flatten().and_then(|v| {
-            let (x, y) = v.split_once(',')?;
-            Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
-        });
-        crate::ai_window::open(view);
-        self.ai_view_at = Instant::now();
+        let view = self.settings_view();
+        crate::settings_window::open(view);
+        crate::settings_window::select_tab(2);
+        self.settings_view_at = Instant::now();
+        self.ai_pages_opened();
+    }
+
+    /// The AI pages were just made inside the settings window: filled at once.
+    fn ai_pages_opened(&mut self) {
+        if crate::ai_window::hwnd() != 0 {
+            let view = self.ai_view();
+            crate::ai_window::refresh(&view);
+            self.ai_view_at = Instant::now();
+        }
     }
 
     /// The AI window's changes, and its view refreshed twice a second.
@@ -1311,7 +1318,7 @@ impl Reader {
                 self.remember_free_tuning();
             }
             Change::ImportTuning => {
-                match crate::ai_preset_file::import_with_prompt(crate::ai_window::hwnd()) {
+                match crate::ai_preset_file::import_with_prompt(crate::ai_window::owner()) {
                     Some(Ok((value, prompt))) => {
                         if let Some(prompt) = prompt {
                             match crate::ai_prompt::stage_import(self.log.parent().unwrap(), &prompt) {
@@ -1334,14 +1341,14 @@ impl Reader {
                 }
             }
             Change::ExportTuning => {
-                if matches!(crate::ai_preset_file::export(crate::ai_window::hwnd(), self.ai_tuning), Some(Err(()))) {
+                if matches!(crate::ai_preset_file::export(crate::ai_window::owner(), self.ai_tuning), Some(Err(()))) {
                     self.platform.notify(crate::i18n::tr("設定ファイルを書き出せませんでした。"));
                 }
             }
             Change::ExportPromptTuning => {
                 let text = crate::ai_prompt::editor_text(self.log.parent().unwrap(), self.ai_prompt_import.as_deref());
                 match text {
-                    Ok(text) if matches!(crate::ai_preset_file::export_with_prompt(crate::ai_window::hwnd(), self.ai_tuning, &text), Some(Err(()))) =>
+                    Ok(text) if matches!(crate::ai_preset_file::export_with_prompt(crate::ai_window::owner(), self.ai_tuning, &text), Some(Err(()))) =>
                         self.platform.notify(crate::i18n::tr("設定ファイルを書き出せませんでした。")),
                     Ok(_) => {},
                     Err(()) => self.ai_prompt_status = Some("書き出す自由文がありません。「標準文を編集」で保存してください。"),
@@ -2123,6 +2130,7 @@ impl Reader {
             let view = self.settings_view();
             crate::settings_window::open(view);
             self.settings_view_at = Instant::now();
+            self.ai_pages_opened();
         }
     }
     fn settings_view(&mut self) -> crate::settings_window::View {
@@ -3659,6 +3667,7 @@ impl Reader {
                 let view = self.settings_view();
                 crate::settings_window::open(view);
                 self.settings_view_at = Instant::now();
+                self.ai_pages_opened();
             } else if crate::settings_window::hwnd() != 0
                 && Instant::now().duration_since(self.settings_view_at) > Duration::from_millis(200)
             {

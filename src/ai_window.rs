@@ -64,12 +64,8 @@ unsafe extern "system" {
     fn EnableWindow(hwnd: Handle, enable: Bool) -> Bool;
     fn SetWindowTextW(hwnd: Handle, text: *const u16) -> Bool;
     fn SetWindowPos(hwnd: Handle, after: Handle, x: i32, y: i32, w: i32, h: i32, flags: u32) -> Bool;
-    fn SetForegroundWindow(hwnd: Handle) -> Bool;
-    fn GetDpiForSystem() -> u32;
     fn GetSysColorBrush(index: i32) -> Handle;
     fn LoadCursorW(instance: Handle, name: *const u16) -> Handle;
-    fn AdjustWindowRectEx(rect: *mut Rect, style: u32, menu: Bool, ex: u32) -> Bool;
-    fn SystemParametersInfoW(action: u32, param: u32, value: *mut std::ffi::c_void, ini: u32) -> Bool;
     fn IsWindowVisible(hwnd: Handle) -> Bool;
     fn GetWindowRect(hwnd: Handle, rect: *mut Rect) -> Bool;
     fn GetParent(hwnd: Handle) -> Handle;
@@ -250,6 +246,8 @@ const ID_PROMPT_STATUS: usize = 48;
 const ID_SAVE_PAGE: usize = 49;
 const ID_TAB: usize = 50;
 const ID_LABEL: usize = 90;
+/// Made inside the settings window (embed): no caption, no tab strip of its own.
+static EMBEDDED: AtomicBool = AtomicBool::new(false);
 /// The tab shown last (0 generate, 1 make ahead), kept while the app runs.
 static TAB: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -308,6 +306,9 @@ fn push(change: Change) {
 
 /// Keeps the window above the color overlay when the overlay is raised.
 pub fn keep_on_top() {
+    if EMBEDDED.load(Ordering::Relaxed) {
+        return;
+    }
     let h = hwnd();
     if h != 0 && unsafe { IsWindowVisible(h) } != 0 {
         unsafe {
@@ -317,18 +318,15 @@ pub fn keep_on_top() {
 }
 
 /// Opens the window, or brings it forward when it is already open.
-pub fn open(view: View) {
-    let existing = hwnd();
-    if existing != 0 {
-        unsafe {
-            ShowWindow(existing, 9); // SW_RESTORE (it may be minimized)
-            SetForegroundWindow(existing);
-        }
-        refresh(&view);
+/// The AI pages made inside the settings window (its "AI生成" and "作り置き" tabs), at
+/// (x, y), w x h in its window units; hidden until `show_embedded`.
+pub fn embed(parent: Handle, x: i32, y: i32, w: i32, h: i32, scale: f32) {
+    if hwnd() != 0 {
         return;
     }
+    EMBEDDED.store(true, Ordering::Relaxed);
     unsafe {
-        let init = InitControls { size: 8, classes: 0x4 | 0x8 | 0x20 | 0x4000 }; // + ICC_TAB_CLASSES
+        let init = InitControls { size: 8, classes: 0x4 | 0x8 | 0x20 | 0x4000 };
         InitCommonControlsEx(&init);
         let instance = GetModuleHandleW(std::ptr::null());
         let name = wide(CLASS);
@@ -345,39 +343,38 @@ pub fn open(view: View) {
             name: name.as_ptr(),
         };
         RegisterClassW(&class);
-        let scale = GetDpiForSystem().max(96) as f32 / 96.;
         UI.with(|ui| {
             let mut ui = ui.borrow_mut();
             ui.scale = scale;
             ui.view = None;
         });
-        let style = 0x00C00000 | 0x00080000 | 0x00020000; // WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX
-        // WS_EX_TOPMOST | WS_EX_APPWINDOW: a taskbar button, so it can be minimized
-        // and brought back (a tool window has no minimize button).
-        let ex = 0x8 | 0x40000;
-        let mut r = Rect { left: 0, top: 0, right: (CLIENT_W as f32 * scale) as i32, bottom: (CLIENT_H as f32 * scale) as i32 };
-        AdjustWindowRectEx(&mut r, style, 0, ex);
-        let (w, h) = (r.right - r.left, r.bottom - r.top);
-        let mut work = Rect::default();
-        SystemParametersInfoW(0x30, 0, (&mut work as *mut Rect).cast(), 0);
-        let (x, y) = POSITION
-            .lock()
-            .ok()
-            .and_then(|p| *p)
-            .or(view.position)
-            .map(|(x, y)| (x.min(work.right - w).max(work.left), y.min(work.bottom - h).max(work.top)))
-            .unwrap_or((work.right - w - 12, work.bottom - h - 12));
-        let title = wide(tr("ComiColorMate AI生成補完"));
-        let hwnd = CreateWindowExW(ex, name.as_ptr(), title.as_ptr(), style, x, y, w, h, 0, 0, instance, std::ptr::null_mut());
+        let px = |v: i32| (v as f32 * scale) as i32;
+        // WS_CHILD | WS_CLIPSIBLINGS, WS_EX_CONTROLPARENT
+        let hwnd = CreateWindowExW(0x10000, name.as_ptr(), std::ptr::null(), 0x40000000 | 0x04000000, px(x), px(y), px(w), px(h), parent, 0, instance, std::ptr::null_mut());
         if hwnd == 0 {
             return;
         }
         HWND.store(hwnd, Ordering::Relaxed);
         build(hwnd);
-        refresh(&view);
-        ShowWindow(hwnd, 5);
-        SetForegroundWindow(hwnd);
     }
+}
+
+/// Shows the embedded pages on one page (0 generate, 1 make ahead), or hides them.
+pub fn show_embedded(page: Option<usize>) {
+    let h = hwnd();
+    if h == 0 {
+        return;
+    }
+    if let Some(page) = page {
+        show_tab(page);
+    }
+    unsafe { ShowWindow(h, if page.is_some() { 5 } else { 0 }); }
+}
+
+/// The window dialogs and file pickers belong to: the settings window when embedded.
+pub fn owner() -> Handle {
+    let h = hwnd();
+    if EMBEDDED.load(Ordering::Relaxed) && h != 0 { unsafe { GetParent(h) } } else { h }
 }
 
 fn create(parent: Handle, class: &str, text: &str, style: u32, ex: u32, x: i32, y: i32, w: i32, h: i32, id: usize) -> Handle {
@@ -435,16 +432,18 @@ fn build(hwnd: Handle) {
     combo(hwnd, 104, 10, full - 92, ID_MODE, &[tr("オフ"), tr("体と顔（VRAM13GB要）"), tr("顔のみ（VRAM13GB要）")]);
     // Paces generation on both tabs (reading and make ahead).
     check(hwnd, tr("GPU控えめ（50%）"), x0, 38, full, ID_GENTLE);
+    // Embedded, the settings window's own tabs choose the page.
+    let embedded = EMBEDDED.load(Ordering::Relaxed);
     // Only the tab strip; the pages' controls are the window's own children below it.
-    let tabs = create(hwnd, "SysTabControl32", "", 0x04000000, 0, x0 - 4, 64, full + 8, 26, ID_TAB);
-    for (i, name) in [tr("生成"), tr("作り置き")].into_iter().enumerate() {
+    let tabs = if embedded { 0 } else { create(hwnd, "SysTabControl32", "", 0x04000000, 0, x0 - 4, 64, full + 8, 26, ID_TAB) };
+    for (i, name) in (if embedded { vec![] } else { vec![tr("生成"), tr("作り置き")] }).into_iter().enumerate() {
         let text = wide(name);
         let item = TcItem { mask: 1, state: 0, state_mask: 0, text: text.as_ptr(), text_max: 0, image: 0, param: 0 };
         unsafe { SendMessageW(tabs, 0x133E, i, (&item as *const TcItem) as isize); } // TCM_INSERTITEMW
     }
 
     building(Some(0));
-    let y = 98;
+    let y = if embedded { 68 } else { 98 };
     check(hwnd, tr("2倍速で再生（アクション向け）"), x0, y, full, ID_FAST);
     label(hwnd, tr("AIアニメの重ね具合"), x0, y + 28, 138);
     trackbar(hwnd, 153, y + 25, 126, ID_BLEND);
@@ -485,9 +484,11 @@ fn build(hwnd: Handle) {
     create(hwnd, "STATIC", "", 0, 0, x0, y + 138, full, 36, ID_STATUS);
     building(None);
     // Rerun results and make-ahead hints alike: shown under both tabs.
-    create(hwnd, "STATIC", "", 0, 0, x0, CLIENT_H - 54, full, 48, ID_GUIDE);
+    create(hwnd, "STATIC", "", 0, 0, x0, if embedded { y + 230 } else { CLIENT_H - 54 }, full, 48, ID_GUIDE);
     let tab = TAB.load(Ordering::Relaxed).min(1);
-    unsafe { SendMessageW(tabs, 0x130C, tab, 0); } // TCM_SETCURSEL
+    if tabs != 0 {
+        unsafe { SendMessageW(tabs, 0x130C, tab, 0); } // TCM_SETCURSEL
+    }
     show_tab(tab);
 }
 
@@ -745,7 +746,7 @@ fn command(id: usize, code: u32) {
                 return;
             }
             let initial = UI.with(|ui| ui.borrow().view.as_ref().map(|v| v.folder.clone())).unwrap_or_default();
-            let owner = hwnd();
+            let owner = owner();
             // Its own thread: the dialog runs its own message loop and needs a
             // single-threaded COM apartment; the app's loop keeps going.
             std::thread::spawn(move || {

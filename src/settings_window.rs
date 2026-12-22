@@ -264,6 +264,8 @@ struct Ctl {
     x: i32,
     y: i32,
     h: i32,
+    /// The "詳細設定" part it is in (shown when that part is open).
+    more: Option<usize>,
 }
 
 #[derive(Default)]
@@ -285,6 +287,8 @@ struct Ui {
     bottom: i32,
     /// The window's width and least height (screen pixels): only the height changes.
     frame: (i32, i32),
+    /// Controls made from now on go in this "詳細設定" part.
+    building_more: Option<usize>,
 }
 
 thread_local! {
@@ -314,14 +318,18 @@ fn push(change: Change) {
 }
 
 const CLASS: &str = "ComiColorMate.Settings";
-const TABS: [&str; 5] = ["この作品", "動き", "着色", "セットアップ", "保存データ"];
+const TABS: [&str; 7] = ["この作品", "動き", "AI生成", "着色", "作り置き", "導入", "データ"];
+/// The tabs showing the AI window's pages (ai_window::embed): (tab, page).
+const AI_TABS: [(usize, usize); 2] = [(2, 0), (4, 1)];
+/// Whether each "詳細設定" part (0 motion, 1 coloring) is open; kept while the app runs.
+static MORE: [std::sync::atomic::AtomicBool; 2] = [std::sync::atomic::AtomicBool::new(false), std::sync::atomic::AtomicBool::new(false)];
 const CLIENT_W: i32 = 400;
 /// The tabs' content is laid out for this width; the scroll bar sits beside it.
 const WINDOW_W: i32 = CLIENT_W + 16;
 /// The client height of a new window (window units); it can be made taller or shorter.
 const CLIENT_H: i32 = 420;
-/// The least client height (window units).
-const MIN_CLIENT_H: i32 = 220;
+/// The least client height (window units): the AI pages fit (they do not scroll).
+const MIN_CLIENT_H: i32 = CLIENT_H;
 /// The area under the tab headers where the content scrolls.
 const VIEW_TOP: i32 = TOP + 32;
 const VIEW_MARGIN: i32 = 14;
@@ -391,6 +399,8 @@ const ID_LOG_NOTE: usize = 508;
 const ID_PREFETCH: usize = 509;
 const ID_PREFETCH_NOTE: usize = 510;
 const ID_PREFETCH_WARN: usize = 511;
+const ID_MORE: usize = 520;
+const ID_SANA_HEAD: usize = 522;
 const ID_LABEL: usize = 900;
 
 /// Detection sliders: label, range, and the profile field.
@@ -631,7 +641,8 @@ fn create(parent: Handle, class: &str, text: &str, style: u32, x: i32, y: i32, w
                 }
             }
             let h = if class_name == "COMBOBOX" { 24 } else { h };
-            ui.controls.push(Ctl { id, hwnd, tab, x, y, h });
+            let more = ui.building_more;
+            ui.controls.push(Ctl { id, hwnd, tab, x, y, h, more });
         }
         hwnd
     })
@@ -692,13 +703,10 @@ fn build(hwnd: Handle) {
     check(hwnd, tr("この作品だけの設定を使う（動きタブの内容）"), x0, 140, 340, ID_OWN, t);
     label(hwnd, tr("オフのときは、全体の設定を使います。"), x0 + 18, 162, 320, t);
     button(hwnd, tr("この作品の設定を全体の既定にする"), x0, 190, 260, ID_TO_GLOBAL, t);
-    label(hwnd, tr("作品ごとの設定がある作品"), x0, 230, 300, t);
-    create(hwnd, "LISTBOX", "", 0x00010000 | 0x00200000 | 0x00800000 | 1 | 0x100, x0, 252, CLIENT_W - 40, 126, ID_LIST, t);
-    button(hwnd, tr("選んだ作品の設定を削除"), x0, 382, 200, ID_DELETE_BOOK, t);
-    label(hwnd, tr("読んでいるページをGIFに保存（6秒・着色と動きごと）"), x0, 424, CLIENT_W - 40, t);
-    button(hwnd, tr("GIFに保存"), x0, 446, 150, ID_GIF, t);
-    button(hwnd, tr("保存先を開く"), x0 + 160, 446, 150, ID_GIF_OPEN, t);
-    create(hwnd, "STATIC", "", 0, x0, 478, CLIENT_W - 40, 40, ID_GIF_STATE, t);
+    label(hwnd, tr("読んでいるページをGIFに保存（6秒・着色と動きごと）"), x0, 232, CLIENT_W - 40, t);
+    button(hwnd, tr("GIFに保存"), x0, 254, 150, ID_GIF, t);
+    button(hwnd, tr("保存先を開く"), x0 + 160, 254, 150, ID_GIF_OPEN, t);
+    create(hwnd, "STATIC", "", 0, x0, 286, CLIENT_W - 40, 40, ID_GIF_STATE, t);
 
     // 動き
     let t = 1;
@@ -719,10 +727,12 @@ fn build(hwnd: Handle) {
     check(hwnd, tr("表情"), x0, y, 62, ID_EXPR, t);
     check(hwnd, tr("擬音"), x0 + 66, y, 62, ID_SFX, t);
     button(hwnd, tr("AI生成補完・作り置き…"), x0 + 132, y - 2, 150, ID_AI_WINDOW, t);
-    tooltip(hwnd, ctl(ID_AI_WINDOW), tr("AI生成補完の設定と、フォルダの本の作り置きを別の小さな画面で開きます"));
     check(hwnd, "60fps", x0 + 288, y, 72, ID_FPS60, t);
     tooltip(hwnd, ctl(ID_FPS60), tr("オフにすると30fpsで再生します（なめらかすぎて気になるとき）"));
-    y += 28;
+    y += 30;
+    button(hwnd, "", x0, y, 200, ID_MORE, t);
+    y += 34;
+    building_more(Some(0));
     for (i, name) in MODE_NAMES.iter().enumerate() {
         let what = tr(MODE_WHAT[i]);
         let l = create(hwnd, "STATIC", name, 0x100, x0, y + 3, lw + 10, 18, ID_LABEL, t); // SS_NOTIFY
@@ -751,9 +761,10 @@ fn build(hwnd: Handle) {
         y += 28;
     }
     button(hwnd, tr("検出の調整を既定に戻す"), x0, y + 2, 200, ID_DET_RESET, t);
+    building_more(None);
 
     // 着色
-    let t = 2;
+    let t = 3;
     let mut y = 40;
     label(hwnd, tr("モデル"), x0, y, lw, t);
     combo(hwnd, cx, y, cw, ID_MODEL, t);
@@ -763,12 +774,17 @@ fn build(hwnd: Handle) {
     y += 28;
     label(hwnd, tr("推論デバイス"), x0, y, lw, t);
     combo(hwnd, cx, y, cw, ID_DEVICE, t);
-    y += 30;
+    y += 32;
+    button(hwnd, "", x0, y, 200, ID_MORE + 1, t);
+    y += 34;
+    building_more(Some(1));
     check(hwnd, tr("ブラウザでも着色・アニメーション"), x0, y, 340, ID_WEB, t);
     y += 24;
     check(hwnd, tr("直前のウィンドウのアプリを対象にする"), x0, y, 340, ID_GENERIC, t);
     y += 32;
-    label(hwnd, tr("Sana Manga Coloring の設定"), x0, y, 300, t);
+    building_more(None);
+    // Shown only with Sana chosen as the model (refresh).
+    create(hwnd, "STATIC", tr("Sana Manga Coloring の設定"), 0, x0, y + 3, 300, 18, ID_SANA_HEAD, t);
     y += 22;
     for i in 0..5 {
         create(hwnd, "STATIC", "", 0, x0, y + 3, lw, 18, ID_LABEL + 10 + i, t);
@@ -776,8 +792,8 @@ fn build(hwnd: Handle) {
         y += 28;
     }
 
-    // セットアップ
-    let t = 3;
+    // 導入
+    let t = 5;
     create(hwnd, "STATIC", "", 0, x0, 46, CLIENT_W - 40, 36, ID_LITE_STATE, t);
     create(hwnd, "STATIC", "", 0, x0, 96, CLIENT_W - 150, 36, ID_GPU_STATE, t);
     button(hwnd, "", CLIENT_W - 124, 98, 100, ID_GPU_BTN, t);
@@ -804,8 +820,8 @@ fn build(hwnd: Handle) {
     create(hwnd, "STATIC", tr("NeeViewのページ送りスクリプトが古い版のため、次の2画面しか先読みできません。上の「NeeViewに登録…」をもう一度押してください。"),
            0, x0, 582, CLIENT_W - 40, 54, ID_PREFETCH_WARN, t);
 
-    // 保存データ
-    let t = 4;
+    // データ
+    let t = 6;
     create(hwnd, "STATIC", "", 0, x0, 46, CLIENT_W - 40, 40, ID_CACHE_STATE, t);
     button(hwnd, tr("この作品の保存データを消す"), x0, 96, 220, ID_CLEAR_BOOK, t);
     button(hwnd, tr("すべての保存データを消す"), x0, 130, 220, ID_CLEAR_ALL, t);
@@ -817,8 +833,15 @@ fn build(hwnd: Handle) {
     button(hwnd, tr("ログを開く"), x0, 280, 120, ID_OPEN_LOG, t);
     create(hwnd, "STATIC", tr("保存から表示したか、新しく作ったか（とその理由）が「着色:」「動き:」の行に出ます。"),
            0, x0, 314, CLIENT_W - 40, 54, ID_LOG_NOTE, t);
+    label(hwnd, tr("作品ごとの設定がある作品"), x0, 376, 300, t);
+    create(hwnd, "LISTBOX", "", 0x00010000 | 0x00200000 | 0x00800000 | 1 | 0x100, x0, 398, CLIENT_W - 40, 126, ID_LIST, t);
+    button(hwnd, tr("選んだ作品の設定を削除"), x0, 528, 200, ID_DELETE_BOOK, t);
     arm_clear_all(false);
+    set_more_labels();
 
+    // The AI window's pages, under the tab headers (shown on AI_TABS).
+    let scale = UI.with(|ui| ui.borrow().scale);
+    crate::ai_window::embed(hwnd, 8, VIEW_TOP, 352, CLIENT_H - VIEW_MARGIN - VIEW_TOP, scale);
     unsafe {
         // The tab draws below its sibling controls.
         SetWindowPos(tab, 1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);
@@ -840,6 +863,40 @@ fn show_tab(tab: usize) {
             SendMessageW(t, 0x130C, tab, 0); // TCM_SETCURSEL
         }
     });
+    crate::ai_window::show_embedded(AI_TABS.iter().find(|(t, _)| *t == tab).map(|(_, page)| *page));
+}
+
+/// Opens the window's tab (the tray's "AI生成補完・作り置き…": the AI tab).
+pub fn select_tab(tab: usize) {
+    if hwnd() != 0 && tab < TABS.len() {
+        show_tab(tab);
+    }
+}
+
+/// Controls made from now on go in this "詳細設定" part (None: always shown).
+fn building_more(part: Option<usize>) {
+    UI.with(|ui| ui.borrow_mut().building_more = part);
+}
+
+fn set_more_labels() {
+    for (i, more) in MORE.iter().enumerate() {
+        set_text(ID_MORE + i, tr(if more.load(Ordering::Relaxed) { "詳細設定を隠す ▲" } else { "詳細設定を表示 ▼" }));
+    }
+}
+
+/// Opens or closes a "詳細設定" part.
+fn toggle_more(part: usize) {
+    MORE[part].fetch_xor(true, Ordering::Relaxed);
+    set_more_labels();
+    UI.with(|ui| {
+        let Ok(mut ui) = ui.try_borrow_mut() else { return };
+        layout(&mut ui);
+    });
+}
+
+/// Shown on its tab: not hidden, and its "詳細設定" part (if any) open.
+fn shown(ui: &Ui, c: &Ctl) -> bool {
+    c.tab == ui.tab && !ui.hidden.contains(&c.id) && c.more.is_none_or(|k| MORE[k].load(Ordering::Relaxed))
 }
 
 /// Shows or hides a control on its tab.
@@ -861,7 +918,7 @@ fn show(id: usize, on: bool) {
 
 /// How far the current tab can scroll: its lowest shown control below the view.
 fn scroll_room(ui: &Ui) -> i32 {
-    let bottom = ui.controls.iter().filter(|c| c.tab == ui.tab && !ui.hidden.contains(&c.id)).map(|c| c.y + c.h).max().unwrap_or(0);
+    let bottom = ui.controls.iter().filter(|c| shown(ui, c)).map(|c| c.y + c.h).max().unwrap_or(0);
     (bottom + 8 - ui.bottom).max(0)
 }
 
@@ -874,7 +931,7 @@ fn layout(ui: &mut Ui) {
     let px = |v: i32| (v as f32 * ui.scale) as i32;
     for c in ui.controls.iter().filter(|c| c.tab != usize::MAX) {
         let y = c.y - ui.offset;
-        let on = c.tab == ui.tab && !ui.hidden.contains(&c.id) && y >= VIEW_TOP && y + c.h <= ui.bottom;
+        let on = shown(ui, c) && y >= VIEW_TOP && y + c.h <= ui.bottom;
         unsafe {
             if on {
                 SetWindowPos(c.hwnd, 0, px(c.x), px(y), 0, 0, 0x0001 | 0x0004 | 0x0010); // NOSIZE | NOZORDER | NOACTIVATE
@@ -1146,7 +1203,10 @@ pub fn refresh(view: &View) {
             }
         }
         enable(ID_SANA + i, view.sana_ready && view.sana_selected);
+        show(ID_SANA + i, view.sana_selected);
+        show(ID_LABEL + 10 + i, view.sana_selected);
     }
+    show(ID_SANA_HEAD, view.sana_selected);
 
     // セットアップ
     use crate::installer::Pack;
@@ -1307,6 +1367,7 @@ fn command(id: usize, code: u32) {
         ID_SFX if clicked => edit(|p| p.sfx = get_check(ID_SFX)),
         ID_AI_WINDOW if clicked => push(Change::OpenAiWindow),
         ID_FPS60 if clicked => edit(|p| p.fps60 = get_check(ID_FPS60)),
+        id if (ID_MORE..ID_MORE + 2).contains(&id) && clicked => toggle_more(id - ID_MORE),
         id if (ID_MODE..ID_MODE + 3).contains(&id) && selected => {
             let m = Mode::ALL[combo_selection(id).unwrap_or(2).min(2)];
             edit(|p| p.modes[id - ID_MODE] = m);
@@ -1524,7 +1585,7 @@ mod tests {
     fn control_ids_do_not_share_a_number() {
         // (first id, how many in a row). Two controls on one id lose their settings:
         // hip_bob_aggressive and the language list were left empty in v0.5.0.
-        let ids = [(ID_SCROLL, 1), (ID_AI_WINDOW, 1), (ID_SUMMARY, 1), (ID_TAB, 1), (ID_BOOK, 1), (ID_OWN, 1), (ID_COLOR_ON, 1), (ID_MOTION_ON, 1), (ID_TO_GLOBAL, 1), (ID_LIST, 1), (ID_DELETE_BOOK, 1), (ID_GIF, 1), (ID_GIF_OPEN, 1), (ID_GIF_STATE, 1), (ID_ENGINE, 1), (ID_FREQ, 1), (ID_SIZE, 1), (ID_SPEED, 1), (ID_SPEED_VALUE, 1), (ID_EXPR, 1), (ID_SFX, 1), (ID_FPS60, 1), (ID_MODE, 3), (ID_MODE_SIZE, 3), (ID_DET, 5), (ID_DET_VALUE, 5), (ID_DET_RESET, 1), (ID_DET_LABEL, 5), (ID_DET_HEAD, 1), (ID_LANG, 1), (ID_MODEL, 1), (ID_STRENGTH, 1), (ID_DEVICE, 1), (ID_WEB, 1), (ID_GENERIC, 1), (ID_SANA, 5), (ID_LITE_STATE, 1), (ID_GPU_STATE, 1), (ID_GPU_BTN, 1), (ID_SANA_STATE, 1), (ID_SANA_BTN, 1), (ID_NEEVIEW, 1), (ID_GPU_BAR, 1), (ID_GPU_DETAIL, 1), (ID_SANA_BAR, 1), (ID_SANA_DETAIL, 1), (ID_AI_STATE, 1), (ID_AI_BTN, 1), (ID_AI_BAR, 1), (ID_AI_DETAIL, 1), (ID_CACHE_STATE, 1), (ID_CLEAR_BOOK, 1), (ID_CLEAR_ALL, 1), (ID_CLEAR_ALL_YES, 1), (ID_CLEAR_ALL_NO, 1), (ID_CACHE_NOTE, 1), (ID_CACHE_RESULT, 1), (ID_OPEN_LOG, 1), (ID_LOG_NOTE, 1), (ID_PREFETCH, 1), (ID_PREFETCH_NOTE, 1), (ID_PREFETCH_WARN, 1)];
+        let ids = [(ID_SCROLL, 1), (ID_AI_WINDOW, 1), (ID_SUMMARY, 1), (ID_TAB, 1), (ID_BOOK, 1), (ID_OWN, 1), (ID_COLOR_ON, 1), (ID_MOTION_ON, 1), (ID_TO_GLOBAL, 1), (ID_LIST, 1), (ID_DELETE_BOOK, 1), (ID_GIF, 1), (ID_GIF_OPEN, 1), (ID_GIF_STATE, 1), (ID_ENGINE, 1), (ID_FREQ, 1), (ID_SIZE, 1), (ID_SPEED, 1), (ID_SPEED_VALUE, 1), (ID_EXPR, 1), (ID_SFX, 1), (ID_FPS60, 1), (ID_MODE, 3), (ID_MODE_SIZE, 3), (ID_DET, 5), (ID_DET_VALUE, 5), (ID_DET_RESET, 1), (ID_DET_LABEL, 5), (ID_DET_HEAD, 1), (ID_LANG, 1), (ID_MODEL, 1), (ID_STRENGTH, 1), (ID_DEVICE, 1), (ID_WEB, 1), (ID_GENERIC, 1), (ID_SANA, 5), (ID_LITE_STATE, 1), (ID_GPU_STATE, 1), (ID_GPU_BTN, 1), (ID_SANA_STATE, 1), (ID_SANA_BTN, 1), (ID_NEEVIEW, 1), (ID_GPU_BAR, 1), (ID_GPU_DETAIL, 1), (ID_SANA_BAR, 1), (ID_SANA_DETAIL, 1), (ID_AI_STATE, 1), (ID_AI_BTN, 1), (ID_AI_BAR, 1), (ID_AI_DETAIL, 1), (ID_CACHE_STATE, 1), (ID_CLEAR_BOOK, 1), (ID_CLEAR_ALL, 1), (ID_CLEAR_ALL_YES, 1), (ID_CLEAR_ALL_NO, 1), (ID_CACHE_NOTE, 1), (ID_CACHE_RESULT, 1), (ID_OPEN_LOG, 1), (ID_LOG_NOTE, 1), (ID_PREFETCH, 1), (ID_PREFETCH_NOTE, 1), (ID_PREFETCH_WARN, 1), (ID_MORE, 2), (ID_SANA_HEAD, 1)];
         let mut used = std::collections::HashSet::new();
         for (first, count) in ids {
             for id in first..first + count {
