@@ -164,6 +164,7 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("自由文（上級者向け）", "Custom prompt (advanced)", "自定义提示词（高级）"),
     ("ファイル・自由文…", "Files & custom prompt…", "文件・自定义提示词…"),
     ("AI生成", "AI", "AI生成"),
+    ("起動時に設定画面も開く", "Open settings at startup", "启动时同时打开设置"),
     ("導入", "Setup", "安装"),
     ("データ", "Data", "数据"),
     ("詳細設定を表示 ▼", "Show details ▼", "显示详细设置 ▼"),

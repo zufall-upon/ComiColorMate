@@ -3660,6 +3660,13 @@ impl Reader {
             if events.prebuild_folder {
                 self.open_ai_window();
             }
+            if events.toggle_settings_at_start {
+                let on = !self.platform.settings_at_start();
+                match self.settings.save_setting("settings_at_start", if on { "1" } else { "0" }) {
+                    Ok(()) => self.platform.set_settings_at_start(on),
+                    Err(e) => self.error(e, Instant::now()),
+                }
+            }
             if events.open_settings {
                 if self.cache_clear.is_none() {
                     self.cache_message.clear();
@@ -4068,6 +4075,7 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
     platform.set_hip_bob_aggressive(settings.setting("hip_bob_aggressive")?.as_deref() == Some("1"));
     platform.set_packs(crate::installer::Pack::Motion.ready(data),has_sana);
     platform.load_viewer_setting(&settings.setting("viewer_apps")?.unwrap_or_default());
+    platform.set_settings_at_start(settings.setting("settings_at_start")?.as_deref() == Some("1"));
     if let Some(only) = std::env::args().find_map(|a| a.strip_prefix("--only=").map(str::to_owned)) {
         // Started from another program's script (main.rs start_with); not saved.
         crate::record(&data.join("ComiColorMate.log"), &format!("{only} だけを対象に起動（--only）"));
@@ -4229,6 +4237,12 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         last_err: None,
     };
     app.load_motion_profile(true);
+    if app.platform.settings_at_start() {
+        let view = app.settings_view();
+        crate::settings_window::open(view);
+        app.settings_view_at = Instant::now();
+        app.ai_pages_opened();
+    }
     app.platform
         .notify(tr("NeeViewや対応ブラウザを前面にすると、作品ごとの設定で着色やアニメーションを表示します。"));
     app.run();

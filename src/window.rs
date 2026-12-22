@@ -337,6 +337,8 @@ const CLEAR_TITLE_CACHE: usize = 50;
 const CLEAR_ALL_CACHE: usize = 51;
 /// "AI generation": opens the AI window (its mode and the folder prebuild).
 const PREBUILD_FOLDER: usize = 52;
+/// "起動時に設定画面も開く" (a check in the tray menu).
+const SETTINGS_AT_START: usize = 53;
 const SANA_FIRST: usize = 1000;
 const OPTION_STRIDE: usize = 32;
 const DEVICE_FIRST: usize = 100;
@@ -576,6 +578,8 @@ pub struct Events {
     pub install: Option<crate::installer::Pack>,
     pub uninstall: Option<crate::installer::Pack>,
     pub open_settings: bool,
+    /// The tray's "起動時に設定画面も開く" was clicked.
+    pub toggle_settings_at_start: bool,
     /// The tray's AI window (the AI mode and the folder prebuild).
     pub prebuild_folder: bool,
     pub register_neeview: bool,
@@ -889,6 +893,8 @@ struct TrayState {
     language: usize,
     selected: usize,
     status: String,
+    /// The settings window opens with the app (for adjusting while reading, debugging).
+    settings_at_start: bool,
 }
 
 impl TrayState {
@@ -936,6 +942,7 @@ fn tray_menu(state: &TrayState) -> Handle {
             AppendMenuW(menu, 0x800, 0, null());
             AppendMenuW(menu, 0, SETTINGS, utf16(crate::i18n::tr("設定…")).as_ptr());
             AppendMenuW(menu, 0, PREBUILD_FOLDER, utf16(crate::i18n::tr("AI生成補完・作り置き…")).as_ptr());
+            AppendMenuW(menu, checked(state.settings_at_start), SETTINGS_AT_START, utf16(crate::i18n::tr("起動時に設定画面も開く")).as_ptr());
             // Named in all three languages, so anyone can find it.
             let languages = CreatePopupMenu();
             if languages != 0 {
@@ -1119,6 +1126,7 @@ impl Platform {
         let selected = devices.iter().position(|d| d.key == saved).unwrap_or(0);
         let mut platform = Self {
             menu: Box::new(TrayState {
+                settings_at_start: false,
                 language: 0,
                 has_motion: true,
                 motion_lite: true,
@@ -1198,6 +1206,12 @@ impl Platform {
     }
     pub fn set_web(&mut self, on: bool) {
         self.menu.web = on;
+    }
+    pub fn settings_at_start(&self) -> bool {
+        self.menu.settings_at_start
+    }
+    pub fn set_settings_at_start(&mut self, on: bool) {
+        self.menu.settings_at_start = on;
     }
     pub fn set_can_clear_title(&mut self, available: bool) {
         self.menu.can_clear_title = available;
@@ -1548,6 +1562,7 @@ impl Platform {
                     MENU_CLOSED => events.menu_closed = true,
                     SETTINGS => events.open_settings = true,
                     PREBUILD_FOLDER => events.prebuild_folder = true,
+                    SETTINGS_AT_START => events.toggle_settings_at_start = true,
                     id if (STRENGTH_FIRST..STRENGTH_FIRST + crate::app::STRENGTHS.len())
                         .contains(&id) =>
                     {
@@ -2104,6 +2119,7 @@ mod tests {
     #[test]
     fn tray_menu_keeps_only_the_switches_and_settings() {
         let mut state = TrayState {
+            settings_at_start: false,
             language: 0,
             has_motion: true,
             motion_lite: true,
