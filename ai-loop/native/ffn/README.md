@@ -23,6 +23,9 @@ shared buffers (first and last block) and compares a few rows with the CPU's
 answer (ffn-check.h; "FFN check: error ..." on stderr). A wrong answer or an
 error makes the worker use the DirectML stack instead, the slower way: at most
 12.5 GB, no decoder loaded beside it, and rests between GPU calls.
+The check also times the products. Weights that Windows put outside the card's
+own memory give right answers about 25 times slower: they are loaded once more,
+and if that does not help the worker uses the DirectML stack.
 
 ccm_ffn_times gives the time in each part of a block (block_parts_ms in the
 worker's log: attention and the first part, FFN up, GELU, FFN down, the rest).

@@ -434,14 +434,27 @@ struct Hybrid {
     gs[i]=ggml_new_graph(ctx.c);ggml_build_forward_expand(gs[i],y);
    }
   };
-  make(5120,13824,weights->up,vg0.b,vg1.b,gup,L"ffn-up.q4");
-  make(13824,5120,weights->down,vg2.b,vg3.b,gdown,L"ffn-down.q4");
+  auto load=[&]{
+   make(5120,13824,weights->up,vg0.b,vg1.b,gup,L"ffn-up.q4");
+   make(13824,5120,weights->down,vg2.b,vg3.b,gdown,L"ffn-down.q4");
+  };
+  load();
   fprintf(stderr,"FFN weights: %s %.3fs\n",cache_hit?"hit":"upload",
           std::chrono::duration<double>(std::chrono::steady_clock::now()-weight_start).count());
   const double weights_ms=since(open_start);
   if(graphs.valid())graphs.get();
   fprintf(stderr,"Stack open: graphs %.0f ms, FFN weights %.0f ms, both %.0f ms\n",graphs_ms,weights_ms,since(open_start));
-  if(!cache_hit)verify(pack,L);
+  if(!cache_hit){
+   verify(pack,L);
+   // Seen once: Windows had put the 1.6 GB for "down" outside the card's own memory. The answers were
+   // right, but each product took 1266 ms instead of 49, and no memory counter of ours showed it.
+   if(outside(L)){
+    fprintf(stderr,"FFN weights: a product takes %.0f ms, so they are not in VRAM; loading them again\n",product_ms);
+    for(auto w:{&weights->up,&weights->down}){ggml_backend_buffer_free(w->b);w->b=nullptr;}
+    ggml_reset(ctx.c);load();verify(pack,L);
+    if(outside(L))fail("FFN weights stay outside VRAM, ms",(long)product_ms);
+   }
+  }
   prefix->out("wide_x",px.v);prefix->out("residual",res.v);prefix->out("gate",gate.v);
   mid->in("wide_up",up.v);mid->out("wide_gelu",gelu.v);
   tail->in("wide_down",down.v);tail->in("_to_copy_11",res.v);tail->in("split_split_5",gate.v);
@@ -462,12 +475,16 @@ struct Hybrid {
  // Known numbers through D3D12 -> Vulkan -> D3D12 against the CPU's answer. A card whose shared
  // memory or matrix shaders go wrong gives ordinary looking numbers, so nothing else would tell.
  void verify(const wchar_t* pack,int L){
-  const auto start=Clock::now();
+  const auto start=Clock::now();product_ms=0;
   const double e=std::max({row_error(pack,L"ffn-up.q4",5120,13824,L,px,up,vg0,vg1,gup),
                            row_error(pack,L"ffn-down.q4",13824,5120,L,gelu,down,vg2,vg3,gdown)});
-  fprintf(stderr,"FFN check: error %.5f in %.0f ms\n",e,since(start));
+  fprintf(stderr,"FFN check: error %.5f in %.0f ms, slowest product %.0f ms\n",e,since(start),product_ms);
   if(!ffn_check::good(e))fail("FFN check: the GPU's answer differs from the CPU's");
  }
+ // The slowest of the products timed in the check. In VRAM: 35 to 50 ms for 3168 tokens on the RX 6950 XT.
+ double product_ms=0;
+ static double slow_ms(int L){return std::max(150.,400.*L/3168);}
+ bool outside(int L)const{return product_ms>slow_ms(L);}
  double row_error(const wchar_t* pack,const wchar_t* f,uint64_t k,uint64_t n,int L,Value& a,Value& y,Buf& va,Buf& vy,ggml_cgraph** gs){
   const uint64_t tokens[]={0,(uint64_t)L/2,(uint64_t)L-1},rows[]={0,1,n/3,n/2,n-2,n-1},in=k*4,out=n*4,row=k/32*18;
   const auto x=ffn_check::pattern(k*3);
@@ -480,6 +497,11 @@ struct Hybrid {
   for(int i:{0,39}){
    t.openDX();for(int c=0;c<3;c++)t.dc->CopyBufferRegion(a.dx.Get(),tokens[c]*in,put.Get(),c*in,in);t.doneDX();
    ffn(va,vy,gs[i]);
+   if(i==39){ // compiled by now; the least of three, as the encoder may be at work beside it
+    double least=1e9;
+    for(int n=0;n<3&&least>slow_ms(L);n++){const auto t0=Clock::now();ffn(va,vy,gs[i]);least=std::min(least,since(t0));}
+    product_ms=std::max(product_ms,least);
+   }
    t.openDX();for(int c=0;c<3;c++)t.dc->CopyBufferRegion(get.Get(),c*out,y.dx.Get(),tokens[c]*out,out);t.doneDX();
    ffn_check::Error e;
    hr(get->Map(0,&all,&p),"check output");
