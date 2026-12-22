@@ -215,7 +215,7 @@ static PICKING: AtomicBool = AtomicBool::new(false);
 
 const CLASS: &str = "ComiColorMate.AiWindow";
 const CLIENT_W: i32 = 340;
-const CLIENT_H: i32 = 595;
+const CLIENT_H: i32 = 336;
 const ID_MODE: usize = 10;
 const ID_GENTLE: usize = 11;
 const ID_WHILE: usize = 12;
@@ -248,7 +248,27 @@ const ID_BIND_MODE: usize = 44;
 const ID_PROMPT_ADVANCED: usize = 45;
 const ID_PROMPT_STATUS: usize = 48;
 const ID_SAVE_PAGE: usize = 49;
+const ID_TAB: usize = 50;
 const ID_LABEL: usize = 90;
+/// The tab shown last (0 generate, 1 make ahead), kept while the app runs.
+static TAB: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[repr(C)]
+struct TcItem {
+    mask: u32,
+    state: u32,
+    state_mask: u32,
+    text: *const u16,
+    text_max: i32,
+    image: i32,
+    param: isize,
+}
+#[repr(C)]
+struct NmHdr {
+    from: Handle,
+    id: usize,
+    code: u32,
+}
 
 #[derive(Default)]
 struct Ui {
@@ -257,6 +277,9 @@ struct Ui {
     font: Handle,
     scale: f32,
     updating: bool,
+    /// The tab page of each control made on one (see `building`).
+    pages: Vec<(Handle, usize)>,
+    building: Option<usize>,
 }
 
 thread_local! {
@@ -305,7 +328,7 @@ pub fn open(view: View) {
         return;
     }
     unsafe {
-        let init = InitControls { size: 8, classes: 0x4 | 0x20 | 0x4000 };
+        let init = InitControls { size: 8, classes: 0x4 | 0x8 | 0x20 | 0x4000 }; // + ICC_TAB_CLASSES
         InitCommonControlsEx(&init);
         let instance = GetModuleHandleW(std::ptr::null());
         let name = wide(CLASS);
@@ -371,6 +394,9 @@ fn create(parent: Handle, class: &str, text: &str, style: u32, ex: u32, x: i32, 
                 SendMessageW(hwnd, 0x0030, ui.font as usize, 1); // WM_SETFONT
             }
             ui.controls.push((id, hwnd));
+            if let Some(page) = ui.building {
+                ui.pages.push((hwnd, page));
+            }
         }
         hwnd
     })
@@ -407,46 +433,73 @@ fn build(hwnd: Handle) {
     let full = CLIENT_W - 2 * x0;
     label(hwnd, tr("AI生成補完"), x0, 10, 90);
     combo(hwnd, 104, 10, full - 92, ID_MODE, &[tr("オフ"), tr("体と顔（VRAM13GB要）"), tr("顔のみ（VRAM13GB要）")]);
-    check(hwnd, tr("GPU控えめ（50%）"), x0, 38, 150, ID_GENTLE);
-    check(hwnd, tr("読書中も作る"), 176, 38, 150, ID_WHILE);
-    check(hwnd, tr("2倍速で再生（アクション向け）"), x0, 62, full, ID_FAST);
-    label(hwnd, tr("AIアニメの重ね具合"), x0, 90, 138);
-    trackbar(hwnd, 153, 87, 126, ID_BLEND);
-    create(hwnd, "STATIC", "", 0, 0, 284, 90, 44, 20, ID_BLEND_PC);
-    label(hwnd, tr("まばたき・口の動き"), x0, 116, 138);
-    trackbar(hwnd, 153, 113, 126, ID_EXPRESSION);
-    create(hwnd, "STATIC", "", 0, 0, 284, 116, 44, 20, ID_EXPRESSION_PC);
-    combo(hwnd, x0, 142, 104, ID_TUNING_SLOT, &[tr("自分の設定 1"), tr("自分の設定 2"), tr("自分の設定 3")]);
-    button(hwnd, tr("保存"), 124, 140, 58, ID_TUNING_SAVE);
-    button(hwnd, tr("読み込み"), 188, 140, 67, ID_TUNING_LOAD);
-    button(hwnd, tr("初期値"), 263, 140, 65, ID_TUNING_RESET);
-    button(hwnd, tr("ファイルを読み込む"), x0, 174, 150, ID_TUNING_IMPORT);
-    button(hwnd, tr("ファイルに書き出す"), 171, 174, 157, ID_TUNING_EXPORT);
-    combo(hwnd, x0, 211, 104, ID_BIND_SCOPE, &[tr("このページ"), tr("この本")]);
-    button(hwnd, tr("割り当て"), 124, 209, 92, ID_BIND_SAVE);
-    button(hwnd, tr("解除"), 224, 209, 104, ID_BIND_CLEAR);
-    combo(hwnd, x0, 241, 130, ID_BIND_MODE, &[tr("既定の範囲"), tr("顔のみ"), tr("顔と体")]);
-    create(hwnd, "STATIC", "", 0, 0, 149, 242, full - 137, 20, ID_BIND_LABEL);
-    button(hwnd, tr("試しに再生成"), x0, 265, 152, ID_RERUN);
-    button(hwnd, tr("このページに保存"), 171, 265, 157, ID_SAVE_PAGE);
-    button(hwnd, tr("自由文（上級者向け）"), x0, 296, 152, ID_PROMPT_ADVANCED);
-    create(hwnd, "STATIC", "", 0, 0, 172, 297, full - 160, 30, ID_PROMPT_STATUS);
-    label(hwnd, tr("作り置き（フォルダの本を先に作っておく）"), x0, 338, full);
+    // Only the tab strip; the pages' controls are the window's own children below it.
+    let tabs = create(hwnd, "SysTabControl32", "", 0x04000000, 0, x0 - 4, 40, full + 8, 26, ID_TAB);
+    for (i, name) in [tr("生成"), tr("作り置き")].into_iter().enumerate() {
+        let text = wide(name);
+        let item = TcItem { mask: 1, state: 0, state_mask: 0, text: text.as_ptr(), text_max: 0, image: 0, param: 0 };
+        unsafe { SendMessageW(tabs, 0x133E, i, (&item as *const TcItem) as isize); } // TCM_INSERTITEMW
+    }
+
+    building(Some(0));
+    let y = 74;
+    check(hwnd, tr("GPU控えめ（50%）"), x0, y, full, ID_GENTLE);
+    check(hwnd, tr("2倍速で再生（アクション向け）"), x0, y + 24, full, ID_FAST);
+    label(hwnd, tr("AIアニメの重ね具合"), x0, y + 52, 138);
+    trackbar(hwnd, 153, y + 49, 126, ID_BLEND);
+    create(hwnd, "STATIC", "", 0, 0, 284, y + 52, 44, 20, ID_BLEND_PC);
+    label(hwnd, tr("まばたき・口の動き"), x0, y + 78, 138);
+    trackbar(hwnd, 153, y + 75, 126, ID_EXPRESSION);
+    create(hwnd, "STATIC", "", 0, 0, 284, y + 78, 44, 20, ID_EXPRESSION_PC);
+    combo(hwnd, x0, y + 106, 104, ID_TUNING_SLOT, &[tr("自分の設定 1"), tr("自分の設定 2"), tr("自分の設定 3")]);
+    button(hwnd, tr("保存"), 124, y + 104, 58, ID_TUNING_SAVE);
+    button(hwnd, tr("読み込み"), 188, y + 104, 67, ID_TUNING_LOAD);
+    button(hwnd, tr("初期値"), 263, y + 104, 65, ID_TUNING_RESET);
+    combo(hwnd, x0, y + 140, 84, ID_BIND_SCOPE, &[tr("このページ"), tr("この本")]);
+    combo(hwnd, 100, y + 140, 100, ID_BIND_MODE, &[tr("既定の範囲"), tr("顔のみ"), tr("顔と体")]);
+    button(hwnd, tr("割り当て"), 206, y + 138, 62, ID_BIND_SAVE);
+    button(hwnd, tr("解除"), 272, y + 138, 56, ID_BIND_CLEAR);
+    create(hwnd, "STATIC", "", 0, 0, x0, y + 168, full, 18, ID_BIND_LABEL);
+    button(hwnd, tr("試しに再生成"), x0, y + 190, 152, ID_RERUN);
+    button(hwnd, tr("このページに保存"), 171, y + 190, 157, ID_SAVE_PAGE);
+    button(hwnd, tr("ファイル・自由文…"), x0, y + 222, 152, ID_PROMPT_ADVANCED);
+    create(hwnd, "STATIC", "", 0, 0, 172, y + 223, full - 160, 30, ID_PROMPT_STATUS);
+
+    building(Some(1));
+    label(hwnd, tr("作り置き（フォルダの本を先に作っておく）"), x0, y, full);
     // ES_AUTOHSCROLL | ES_READONLY, WS_EX_CLIENTEDGE
-    create(hwnd, "EDIT", "", 0x80 | 0x800, 0x200, x0, 362, full - 72, 22, ID_FOLDER);
-    button(hwnd, tr("選ぶ…"), CLIENT_W - x0 - 66, 360, 66, ID_PICK);
-    label(hwnd, tr("サブフォルダ"), x0, 392, 74);
-    combo(hwnd, x0 + 76, 392, 84, ID_DEPTH, &[tr("なし"), tr("1階層"), tr("すべて")]);
+    create(hwnd, "EDIT", "", 0x80 | 0x800, 0x200, x0, y + 24, full - 72, 22, ID_FOLDER);
+    button(hwnd, tr("選ぶ…"), CLIENT_W - x0 - 66, y + 22, 66, ID_PICK);
+    label(hwnd, tr("サブフォルダ"), x0, y + 54, 74);
+    combo(hwnd, x0 + 76, y + 54, 84, ID_DEPTH, &[tr("なし"), tr("1階層"), tr("すべて")]);
+    check(hwnd, tr("読書中も作る"), 186, y + 54, full - 174, ID_WHILE);
     let bw = (full - 16) / 3;
-    button(hwnd, tr("開始"), x0, 426, bw, ID_START);
-    button(hwnd, tr("一時停止"), x0 + bw + 8, 426, bw, ID_PAUSE);
-    button(hwnd, tr("停止"), x0 + 2 * (bw + 8), 426, bw, ID_STOP);
-    let bar = create(hwnd, "msctls_progress32", "", 0, 0, x0, 462, full, 10, ID_BAR);
+    button(hwnd, tr("開始"), x0, y + 86, bw, ID_START);
+    button(hwnd, tr("一時停止"), x0 + bw + 8, y + 86, bw, ID_PAUSE);
+    button(hwnd, tr("停止"), x0 + 2 * (bw + 8), y + 86, bw, ID_STOP);
+    let bar = create(hwnd, "msctls_progress32", "", 0, 0, x0, y + 122, full, 10, ID_BAR);
     unsafe {
         SendMessageW(bar, 0x0406, 0, 1000); // PBM_SETRANGE32
     }
-    create(hwnd, "STATIC", "", 0, 0, x0, 478, full, 36, ID_STATUS);
-    create(hwnd, "STATIC", "", 0, 0, x0, 516, full, 50, ID_GUIDE);
+    create(hwnd, "STATIC", "", 0, 0, x0, y + 138, full, 36, ID_STATUS);
+    create(hwnd, "STATIC", "", 0, 0, x0, y + 176, full, 50, ID_GUIDE);
+    building(None);
+    let tab = TAB.load(Ordering::Relaxed).min(1);
+    unsafe { SendMessageW(tabs, 0x130C, tab, 0); } // TCM_SETCURSEL
+    show_tab(tab);
+}
+
+/// Controls made from now on belong to this tab page (None: always shown).
+fn building(page: Option<usize>) {
+    UI.with(|ui| ui.borrow_mut().building = page);
+}
+
+fn show_tab(tab: usize) {
+    TAB.store(tab, Ordering::Relaxed);
+    let pages = UI.with(|ui| ui.borrow().pages.clone());
+    for (h, page) in pages {
+        unsafe { ShowWindow(h, if page == tab { 5 } else { 0 }); }
+    }
 }
 
 fn trackbar(parent: Handle, x: i32, y: i32, w: i32, id: usize) {
@@ -581,7 +634,7 @@ pub fn refresh(view: &View) {
         enable(id, on);
     }
     enable(ID_TUNING_LOAD, on && view.tuning_saved);
-    for id in [ID_TUNING_IMPORT, ID_TUNING_EXPORT, ID_BIND_SCOPE, ID_BIND_MODE] {
+    for id in [ID_BIND_SCOPE, ID_BIND_MODE] {
         enable(id, on);
     }
     enable(ID_BIND_SAVE, on && view.binding_generation.is_some() && !view.prompt_busy);
@@ -618,8 +671,13 @@ fn prompt_menu() {
     let button = ctl(ID_PROMPT_ADVANCED);
     let mut rect = Rect::default();
     if owner == 0 || button == 0 || unsafe { GetWindowRect(button, &mut rect) } == 0 { return; }
-    let can_edit = view.ai_ready && view.mode != 0 && !view.prompt_busy;
+    let on = view.ai_ready && view.mode != 0;
+    let can_edit = on && !view.prompt_busy;
+    // An empty label is a separator.
     let options = [
+        ("ファイルを読み込む", Change::ImportTuning, on),
+        ("ファイルに書き出す", Change::ExportTuning, on),
+        ("", Change::OpenPromptSetup, false),
         ("自由文の準備ガイド", Change::OpenPromptSetup, true),
         ("標準文を編集", Change::EditPrompt, can_edit),
         ("変換して適用", Change::ApplyPrompt, can_edit),
@@ -629,6 +687,10 @@ fn prompt_menu() {
     let menu = unsafe { CreatePopupMenu() };
     if menu == 0 { return; }
     for (index, (label, _, enabled)) in options.iter().enumerate() {
+        if label.is_empty() {
+            unsafe { AppendMenuW(menu, 0x0800, 0, std::ptr::null()); } // MF_SEPARATOR
+            continue;
+        }
         unsafe { AppendMenuW(menu, if *enabled { 0 } else { 0x0001 }, index + 1, wide(tr(label)).as_ptr()); }
     }
     let chosen = unsafe {
@@ -750,6 +812,18 @@ fn remember_position(hwnd: Handle) {
 unsafe extern "system" fn proc_(hwnd: Handle, msg: u32, wp: usize, lp: isize) -> Lresult {
     unsafe {
         match msg {
+            0x004E => {
+                // WM_NOTIFY: TCN_SELCHANGE
+                if let Some(h) = (lp as *const NmHdr).as_ref() {
+                    if h.id == ID_TAB && h.code == (-551i32) as u32 {
+                        let tab = SendMessageW(h.from, 0x130B, 0, 0); // TCM_GETCURSEL
+                        if tab >= 0 {
+                            show_tab(tab as usize);
+                        }
+                    }
+                }
+                0
+            }
             0x0111 => {
                 // WM_COMMAND
                 if UI.with(|ui| ui.try_borrow().is_ok_and(|ui| !ui.updating)) && lp != 0 {
@@ -777,6 +851,8 @@ unsafe extern "system" fn proc_(hwnd: Handle, msg: u32, wp: usize, lp: isize) ->
                 UI.with(|ui| {
                     let mut ui = ui.borrow_mut();
                     ui.controls.clear();
+                    ui.pages.clear();
+                    ui.building = None;
                     ui.view = None;
                 });
                 0
