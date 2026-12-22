@@ -2845,6 +2845,9 @@ mod tests {
     /// `finish` on the saved run of a whole CG (draft GIF frames at 12.5 fps,
     /// the AI's raw output) with and without the detail test, frames to
     /// %TEMP%\opencode\ghost\{old,new}-K.png. Run by hand.
+    /// GHOST_DIRECT set: AniSora's way (`direct`, draft frames d001.. as many as
+    /// there are, at the AI's times), with detail, every frame to fin-K.png;
+    /// GHOST_WHOLE=0 finishes it as a part (face or body) instead of a whole CG.
     #[test]
     #[ignore]
     fn finish_on_a_saved_run() {
@@ -2852,14 +2855,20 @@ mod tests {
         let rgb = |p: std::path::PathBuf| image::open(p).unwrap().to_rgb8();
         let clean = rgb(dir.join("part0.png"));
         let (rw, rh) = (clean.width() as usize, clean.height() as usize);
-        let frames: Vec<Vec<u8>> = (1..=FRAMES).map(|k| rgb(dir.join(format!("d{k:03}.png"))).into_raw()).collect();
+        let direct = std::env::var_os("GHOST_DIRECT").is_some();
+        let whole = std::env::var("GHOST_WHOLE").map_or(true, |v| v != "0");
+        let frames: Vec<Vec<u8>> = (1..).map(|k| dir.join(format!("d{k:03}.png"))).take_while(|p| p.exists())
+            .map(|p| rgb(p).into_raw()).collect();
+        assert!(direct || frames.len() == FRAMES);
         let (w, h, _, ai) = decode(&std::fs::read(dir.join("part0-ai.rgb")).unwrap()).unwrap();
-        let d = Draft { cue: 0, area: Area { x: 0, y: 0, w: rw as u32, h: rh as u32 }, rect: (0, 0, rw, rh), clean: clean.into_raw(), frames, eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: true };
-        for (name, detail) in [("old", false), ("new", true)] {
+        let d = Draft { cue: 0, area: Area { x: 0, y: 0, w: rw as u32, h: rh as u32 }, rect: (0, 0, rw, rh), clean: clean.into_raw(), frames, eyes: 0, mouths: 0, eye_rects: Vec::new(), whole };
+        let runs: &[(&str, bool)] = if direct { &[("fin", true)] } else { &[("old", false), ("new", true)] };
+        for &(name, detail) in runs {
             let t = std::time::Instant::now();
-            let out = finish_with(&ai, w, h, &d, detail, false);
+            let out = finish_with(&ai, w, h, &d, detail, direct);
             eprintln!("{name}: {} frames in {} ms", out.len(), t.elapsed().as_millis());
-            for k in [0usize, 8, 16, 24] {
+            let keep: Vec<usize> = if direct { (0..out.len()).collect() } else { vec![0, 8, 16, 24] };
+            for k in keep {
                 let px: Vec<u8> = out[k].chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect();
                 image::RgbImage::from_raw(rw as u32, rh as u32, px).unwrap().save(dir.join(format!("{name}-{k}.png"))).unwrap();
             }
