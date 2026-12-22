@@ -435,6 +435,11 @@ fn full_pace(quick: bool, util: f64, limit_gb: f64, must_rest: bool) -> bool {
 /// The Vulkan FFN could not be used in this process: not tried again (each try costs seconds).
 static NO_VULKAN_FFN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// `n` frames spread evenly over the loop, the first and the last among them.
+fn key_frames(n: usize, frames: usize) -> Vec<usize> {
+    (0..n).map(|i| (i * (frames - 1) + (n - 1) / 2) / (n - 1)).collect()
+}
+
 fn can_overlap(model: Model, fast17: bool, limit: f64, ram: f64, uniform_fresh_batch: bool) -> bool {
     model == Model::Wan13B && fast17 && limit >= 12. && ram >= 14. && uniform_fresh_batch
 }
@@ -592,6 +597,13 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
             m.blobs.insert(name.into(),b);
         }
     }
+    if let Some(n) = a.ani_keys {
+        // Checkpoints do not record it: the app passes it only for its reruns, which have their own.
+        if model != Model::AniSora || n > m.frames {
+            return Err("--ani-keys is for AniSora, up to its frame count".into());
+        }
+        m.keys = key_frames(n, m.frames);
+    }
     if a.fast17 {
         if model != Model::Wan13B || m.lat_f != 8 {
             return Err("--fast17 requires the 29-frame Wan 1.3B pack".into());
@@ -645,6 +657,7 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
     let mut brec: Vec<(String, String)> = Vec::new();
     put(&mut brec, "stage", json_str(&format!("ccm_ai_loop_{}_batch", model.id())));
     put(&mut brec, "calls_per_step", m.calls_per_step.to_string());
+    put(&mut brec, "key_frames", format!("{:?}", m.keys));
     if a.ani_device_acts { put(&mut brec, "device_acts", "true".into()); }
     if let Some((start, end)) = reuse {
         put(&mut brec, "final_step_reuse", format!("[{start}, {end}]"));
@@ -1477,6 +1490,22 @@ mod tests {
         assert!(!full_pace(true, 0.75, 11.4, false));
         assert!(!full_pace(true, 0.75, 12.5, true));
         assert!(!full_pace(false, 0.75, 12.5, false));
+    }
+
+    #[test]
+    fn more_draft_frames_keep_a_faster_sway() {
+        assert_eq!(key_frames(5, 29), [0, 7, 14, 21, 28]); // the pack's own
+        assert_eq!(key_frames(8, 29), [0, 4, 8, 12, 16, 20, 24, 28]);
+        assert_eq!(key_frames(15, 29), (0..29).step_by(2).collect::<Vec<_>>());
+        for n in 3..=29 {
+            let k = key_frames(n, 29);
+            assert!(k[0] == 0 && k[n - 1] == 28 && k.windows(2).all(|w| w[0] < w[1]));
+        }
+        // How much of a sway of `cycles` per loop the frames show.
+        let seen = |n, cycles: f64| key_frames(n, 29).iter()
+            .map(|&k| (k as f64 / 28. * cycles * std::f64::consts::TAU).sin().abs()).fold(0., f64::max);
+        assert!(seen(5, 1.) > 0.99 && seen(5, 2.) < 1e-9);
+        assert!(seen(8, 2.) > 0.9 && seen(15, 4.) > 0.9);
     }
 
     #[test]

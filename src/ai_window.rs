@@ -142,6 +142,8 @@ pub struct View {
     /// The AI parts play at double speed.
     pub fast: bool,
     pub tuning: Tuning,
+    /// Which of ai_loop::KEYS a rerun uses.
+    pub rerun_keys: usize,
     pub binding_mode: usize,
     pub binding_generation: Option<u64>,
     pub binding_label: String,
@@ -172,6 +174,7 @@ pub enum Change {
     Fast(bool),
     Blend(u8),
     Expression(u8),
+    RerunKeys(usize),
     ResetTuning,
     ImportTuning,
     ExportTuning,
@@ -231,6 +234,7 @@ const ID_PROMPT_STATUS: usize = 48;
 const ID_SAVE_PAGE: usize = 49;
 const ID_SETUP: usize = 51;
 const ID_PAGE_GUIDE: usize = 52;
+const ID_KEYS: usize = 53;
 const ID_LABEL: usize = 90;
 #[derive(Default)]
 struct Ui {
@@ -412,34 +416,37 @@ fn build(hwnd: Handle) {
     button(hwnd, tr("パックを入れる…"), x0 + full - 150, 31, 150, ID_SETUP);
 
     building(Some(0));
-    heading(hwnd, tr("動きの見え方"), 62);
-    check(hwnd, tr("2倍速で再生（アクション向け）"), x0, 86, full - 92, ID_FAST);
-    button(hwnd, tr("初期値"), x0 + full - 86, 85, 86, ID_TUNING_RESET);
+    heading(hwnd, tr("動きの見え方"), 58);
+    check(hwnd, tr("2倍速で再生（アクション向け）"), x0, 80, full - 92, ID_FAST);
+    button(hwnd, tr("初期値"), x0 + full - 86, 79, 86, ID_TUNING_RESET);
     tip(ID_TUNING_RESET, tr("重ね具合を100%、まばたき・口の動きを0%に戻します"));
-    label(hwnd, tr("AIアニメの重ね具合"), x0, 114, 150);
-    trackbar(hwnd, x0 + 152, 111, full - 152 - 48, ID_BLEND);
+    label(hwnd, tr("AIアニメの重ね具合"), x0, 109, 150);
+    trackbar(hwnd, x0 + 152, 106, full - 152 - 48, ID_BLEND);
     tip(ID_BLEND, tr("100%でAIの動きだけ、下げるほど元の動きが混ざります。すぐ反映されます"));
-    create(hwnd, "STATIC", "", 0, 0, x0 + full - 42, 114, 42, 20, ID_BLEND_PC);
-    label(hwnd, tr("まばたき・口の動き"), x0, 140, 150);
-    trackbar(hwnd, x0 + 152, 137, full - 152 - 48, ID_EXPRESSION);
+    create(hwnd, "STATIC", "", 0, 0, x0 + full - 42, 109, 42, 20, ID_BLEND_PC);
+    label(hwnd, tr("まばたき・口の動き"), x0, 132, 150);
+    trackbar(hwnd, x0 + 152, 129, full - 152 - 48, ID_EXPRESSION);
     tip(ID_EXPRESSION, tr("上げるほど、まばたきや口の動きを意識して作ります。次に作る動きから効きます"));
-    create(hwnd, "STATIC", "", 0, 0, x0 + full - 42, 140, 42, 20, ID_EXPRESSION_PC);
+    create(hwnd, "STATIC", "", 0, 0, x0 + full - 42, 132, 42, 20, ID_EXPRESSION_PC);
     // A whole book uses a preset (the settings window's この作品 tab).
-    heading(hwnd, tr("このページだけ変える"), 168);
-    create(hwnd, "STATIC", tr("AIで作る範囲"), 0, 0, x0, 195, 100, 20, ID_BIND_SCOPE);
-    combo(hwnd, x0 + 102, 192, 116, ID_BIND_MODE, &[tr("既定の範囲"), tr("顔のみ"), tr("顔と体")]);
-    button(hwnd, tr("割り当て"), x0 + full - 128, 191, 62, ID_BIND_SAVE);
+    heading(hwnd, tr("このページだけ変える"), 154);
+    create(hwnd, "STATIC", tr("AIで作る範囲"), 0, 0, x0, 178, 100, 20, ID_BIND_SCOPE);
+    combo(hwnd, x0 + 102, 175, 116, ID_BIND_MODE, &[tr("既定の範囲"), tr("顔のみ"), tr("顔と体")]);
+    button(hwnd, tr("割り当て"), x0 + full - 128, 174, 62, ID_BIND_SAVE);
     tip(ID_BIND_SAVE, tr("この範囲と上の2つの値を、このページ専用の設定にします。ほかのページは変わりません"));
-    button(hwnd, tr("解除"), x0 + full - 62, 191, 62, ID_BIND_CLEAR);
+    button(hwnd, tr("解除"), x0 + full - 62, 174, 62, ID_BIND_CLEAR);
     tip(ID_BIND_CLEAR, tr("このページ専用の設定をやめます"));
-    create(hwnd, "STATIC", "", 0, 0, x0, 220, full, 18, ID_BIND_LABEL);
-    button(hwnd, tr("試しに再生成"), x0, 241, (full - 8) / 2, ID_RERUN);
+    create(hwnd, "STATIC", "", 0, 0, x0, 202, full, 18, ID_BIND_LABEL);
+    label(hwnd, tr("AIに見せる下絵（試し用）"), x0, 221, 180);
+    combo(hwnd, x0 + 184, 220, full - 184, ID_KEYS, &[tr("5枚（標準）"), tr("8枚"), tr("15枚")]);
+    tip(ID_KEYS, tr("増やすと下絵の速い動きが残りやすく、下絵のゆがみも残りやすくなります。「試しに再生成」だけに効きます"));
+    button(hwnd, tr("試しに再生成"), x0, 248, (full - 8) / 2, ID_RERUN);
     tip(ID_RERUN, tr("いまの設定で、このページの動きを作り直して見せます。保存するまで前の結果は残ります"));
-    button(hwnd, tr("このページに保存"), x0 + (full + 8) / 2, 241, (full - 8) / 2, ID_SAVE_PAGE);
+    button(hwnd, tr("このページに保存"), x0 + (full + 8) / 2, 248, (full - 8) / 2, ID_SAVE_PAGE);
     tip(ID_SAVE_PAGE, tr("試した動きを、このページの保存済みの動きと入れ替えます"));
-    button(hwnd, tr("ファイル・自由文…"), x0, 272, (full - 8) / 2, ID_PROMPT_ADVANCED);
-    create(hwnd, "STATIC", "", 0, 0, x0 + (full + 8) / 2, 270, (full - 8) / 2, 34, ID_PROMPT_STATUS);
-    create(hwnd, "STATIC", "", 0, 0, x0, 308, full, 48, ID_PAGE_GUIDE);
+    button(hwnd, tr("ファイル・自由文…"), x0, 278, (full - 8) / 2, ID_PROMPT_ADVANCED);
+    create(hwnd, "STATIC", "", 0, 0, x0 + (full + 8) / 2, 276, (full - 8) / 2, 34, ID_PROMPT_STATUS);
+    create(hwnd, "STATIC", "", 0, 0, x0, 310, full, 48, ID_PAGE_GUIDE);
 
     building(Some(1));
     heading(hwnd, tr("作り置き（フォルダの本を先に作っておく）"), 62);
@@ -554,6 +561,9 @@ pub fn refresh(view: &View) {
         set_text(ID_BLEND_PC, &format!("{}%", view.tuning.blend));
         set_text(ID_EXPRESSION_PC, &format!("{}%", view.tuning.expression));
     }
+    if first || old.as_ref().is_some_and(|o| o.rerun_keys != view.rerun_keys) {
+        set_combo(ID_KEYS, view.rerun_keys);
+    }
     if first || old.as_ref().is_some_and(|o| o.binding_mode != view.binding_mode) {
         set_combo(ID_BIND_MODE, view.binding_mode);
     }
@@ -602,6 +612,7 @@ pub fn refresh(view: &View) {
     enable(ID_MODE, view.ai_ready);
     enable(ID_GENTLE, on);
     enable(ID_FAST, on);
+    enable(ID_KEYS, on);
     enable(ID_RERUN, on && view.rerun_generation.is_some());
     enable(ID_SAVE_PAGE, on && view.save_page_generation.is_some());
     for id in [ID_BLEND, ID_EXPRESSION, ID_TUNING_RESET] {
@@ -695,6 +706,7 @@ fn command(id: usize, code: u32) {
                 push(Change::SavePagePreview(g));
             }
         }
+        ID_KEYS if selected => push(Change::RerunKeys(combo_selection(ID_KEYS).unwrap_or(0).min(crate::ai_loop::KEYS.len() - 1))),
         ID_BIND_MODE if selected => push(Change::BindingMode(combo_selection(ID_BIND_MODE).unwrap_or(0).min(2))),
         ID_BIND_SAVE | ID_BIND_CLEAR if clicked => {
             if let Some(g) = UI.with(|ui| ui.borrow().view.as_ref().and_then(|v| v.binding_generation)) {

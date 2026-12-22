@@ -59,13 +59,15 @@ struct Args {
     fast17: bool,
     ani_device_acts: bool,
     ani_expression: u8,
+    /// Draft frames shown to AniSora (None: the pack's own five).
+    ani_keys: Option<usize>,
     ani_custom_text: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<Args, String> {
     let mut a = Args {
         files: Vec::new(), serve: false, start: None, seed: 0, preset: "motion".into(), small: false, util: 0.95, fps: 12.0, xfade: 4,
-        out: None, pack: None, runtime: None, adapter: None, ffmpeg: None, dump: None, clip_raw: None, wait: None, core_fusion: false, reuse: None, reuse_set: false, raw: false, whole: false, engine: None, ckpt: None, stop_file: None, face: false, fast17: false, ani_device_acts: false, ani_expression: 0, ani_custom_text: None,
+        out: None, pack: None, runtime: None, adapter: None, ffmpeg: None, dump: None, clip_raw: None, wait: None, core_fusion: false, reuse: None, reuse_set: false, raw: false, whole: false, engine: None, ckpt: None, stop_file: None, face: false, fast17: false, ani_device_acts: false, ani_expression: 0, ani_keys: None, ani_custom_text: None,
     };
     let mut it = std::env::args_os().skip(1);
     while let Some(x) = it.next() {
@@ -108,6 +110,9 @@ fn parse_args() -> Result<Args, String> {
             "--ani-expression" => {
                 a.ani_expression = val()?.parse::<u8>().ok().filter(|n| *n <= 100)
                     .ok_or("--ani-expression expects 0..100")?;
+            }
+            "--ani-keys" => {
+                a.ani_keys = Some(val()?.parse().ok().filter(|n| (3..=29).contains(n)).ok_or("--ani-keys expects 3..29")?);
             }
             "--reuse-parts" => {
                 // after the first step, skip core parts A..=B and add their first-step residual ("none" = off)
