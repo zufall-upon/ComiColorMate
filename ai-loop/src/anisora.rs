@@ -685,6 +685,11 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
     let mut gp = gpu::pick(a.adapter)?;
     // ccm-ffn.dll opens the same adapter (by its DXGI index).
     std::env::set_var("CCM_FFN_ADAPTER", gp.index.to_string());
+    // Integer dot products in the FFN: 100 -> 70 ms a block on the RX 6950 XT, and nearer to the CPU's answer in
+    // its check. CCM_FFN_INTDOT=0: without. (A ggml from before the switch goes on without them.)
+    if std::env::var_os("CCM_FFN_INTDOT").is_none() {
+        std::env::set_var("CCM_FFN_INTDOT", "1");
+    }
     let dml = api.dml_memory(gp.index)?;
     let (util, unpaced) = gpu_policy(model, a.util);
     let mut duty = Duty { util, unpaced, vram_limit: crate::VRAM_LIMIT_GB, calls: Vec::new(), pause: 0.0, loading: None, upload_wait: 0.0 };
@@ -705,6 +710,7 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
     put(&mut brec, "frames", m.frames.to_string());
     put(&mut brec, "gpu", json_str(&gp.name));
     put(&mut brec, "ort", json_str(&api.version));
+    put(&mut brec, "ffn_intdot", (std::env::var_os("CCM_FFN_INTDOT").is_some_and(|v| v == "1")).to_string());
 
     // On the measured card (NOTES 2026-12-22) the VAE sessions load beside other work and the
     // 1 s step rest is skipped. Faces only, for the app's warm worker, the face stack also stays
