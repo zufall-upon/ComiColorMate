@@ -1713,6 +1713,8 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
         // Shared by every copy of the app for the lock; the files per process.
         let root = std::env::temp_dir().join("comicolormate-ai-loop");
         let normal_dir = root.join(std::process::id().to_string());
+        // One stop file per app, reruns too: a warm worker keeps the path it was started with.
+        let stop_file = normal_dir.join("stop");
         let mut scratch = if fresh {
             match RerunScratch::create(&normal_dir) {
                 Ok(s) => Some(s),
@@ -1725,7 +1727,6 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
         } else { None };
         let dir = scratch.as_ref().map_or(normal_dir, |s| s.0.clone());
         let mut staged_preview = Vec::new();
-        let stop_file = dir.join("stop");
         let pack = data.join(model.directory());
         let ckpt_dir = if fresh { dir.join("ckpt") } else {
             root.join(format!("{}-ckpt", if fast17 { variant } else { model.id() }))
@@ -1904,7 +1905,7 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
         // The tool stays up for the batch, holding the turn; it goes when the
         // app's own GPU work wants the GPU (the rest again from the checkpoints).
         // Dropped in order: the tool, the turn, then the GPU back to the app.
-        let warm = (!fresh && model == Model::AniSora && faces && !fast17 && prompt.is_none())
+        let warm = (model == Model::AniSora && faces && !fast17 && prompt.is_none())
             .then(|| WarmKey { exe: exe.clone(), pack: pack.clone(), stop: stop_file.clone(),
                 util: util.to_bits(), expression });
         let mut server: Option<WorkerTurn> = if todo.is_empty() { None }
