@@ -247,8 +247,6 @@ pub enum Change {
     Height(i32),
     /// Index in i18n::SETTINGS.
     Language(usize),
-    /// Open the AI window (the AI mode and the folder prebuild).
-    OpenAiWindow,
 }
 
 static HWND: AtomicIsize = AtomicIsize::new(0);
@@ -318,9 +316,9 @@ fn push(change: Change) {
 }
 
 const CLASS: &str = "ComiColorMate.Settings";
-const TABS: [&str; 7] = ["この作品", "動き", "AI生成", "着色", "作り置き", "導入", "データ"];
+const TABS: [&str; 7] = ["この作品", "動き", "着色", "AI生成", "作り置き", "導入", "データ"];
 /// The tabs showing the AI window's pages (ai_window::embed): (tab, page).
-const AI_TABS: [(usize, usize); 2] = [(2, 0), (4, 1)];
+pub const AI_TABS: [(usize, usize); 2] = [(3, 0), (4, 1)];
 /// Whether each "詳細設定" part (0 motion, 1 coloring) is open; kept while the app runs.
 static MORE: [std::sync::atomic::AtomicBool; 2] = [std::sync::atomic::AtomicBool::new(false), std::sync::atomic::AtomicBool::new(false)];
 const CLIENT_W: i32 = 400;
@@ -764,7 +762,7 @@ fn build(hwnd: Handle) {
     building_more(None);
 
     // 着色
-    let t = 3;
+    let t = 2;
     let mut y = 40;
     label(hwnd, tr("モデル"), x0, y, lw, t);
     combo(hwnd, cx, y, cw, ID_MODEL, t);
@@ -1365,7 +1363,7 @@ fn command(id: usize, code: u32) {
         ID_SIZE if selected => edit(|p| p.size = combo_selection(ID_SIZE).unwrap_or(1).min(2) as u8),
         ID_EXPR if clicked => edit(|p| p.expressions = get_check(ID_EXPR)),
         ID_SFX if clicked => edit(|p| p.sfx = get_check(ID_SFX)),
-        ID_AI_WINDOW if clicked => push(Change::OpenAiWindow),
+        ID_AI_WINDOW if clicked => show_tab(AI_TABS[0].0),
         ID_FPS60 if clicked => edit(|p| p.fps60 = get_check(ID_FPS60)),
         id if (ID_MORE..ID_MORE + 2).contains(&id) && clicked => toggle_more(id - ID_MORE),
         id if (ID_MODE..ID_MODE + 3).contains(&id) && selected => {

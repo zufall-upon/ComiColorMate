@@ -1632,7 +1632,6 @@ impl Platform {
                 Change::Install(pack) => events.install = Some(pack),
                 Change::Uninstall(pack) => events.uninstall = Some(pack),
                 Change::RegisterNeeView => events.register_neeview = true,
-                Change::OpenAiWindow => events.prebuild_folder = true,
                 Change::ClearCache(all) => {
                     if all || self.menu.can_clear_title {
                         events.clear_cache = Some(all);

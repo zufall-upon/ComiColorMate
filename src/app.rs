@@ -1149,7 +1149,7 @@ impl Reader {
     fn open_ai_window(&mut self) {
         let view = self.settings_view();
         crate::settings_window::open(view);
-        crate::settings_window::select_tab(2);
+        crate::settings_window::select_tab(crate::settings_window::AI_TABS[0].0);
         self.settings_view_at = Instant::now();
         self.ai_pages_opened();
     }
