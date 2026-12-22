@@ -435,6 +435,12 @@ fn full_pace(quick: bool, util: f64, limit_gb: f64, must_rest: bool) -> bool {
 /// The Vulkan FFN could not be used in this process: not tried again (each try costs seconds).
 static NO_VULKAN_FFN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Draft frames given by hand (--ani-key-list): rising, the first and the last frame among them.
+fn key_list_ok(keys: &[usize], frames: usize) -> bool {
+    keys.len() >= 3 && keys.first() == Some(&0) && keys.last() == Some(&(frames - 1))
+        && keys.windows(2).all(|w| w[0] < w[1])
+}
+
 /// `n` frames spread evenly over the loop, the first and the last among them.
 fn key_frames(n: usize, frames: usize) -> Vec<usize> {
     (0..n).map(|i| (i * (frames - 1) + (n - 1) / 2) / (n - 1)).collect()
@@ -603,6 +609,12 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
             return Err("--ani-keys is for AniSora, up to its frame count".into());
         }
         m.keys = key_frames(n, m.frames);
+    }
+    if let Some(keys) = &a.ani_key_list {
+        if model != Model::AniSora || a.ani_keys.is_some() || !key_list_ok(keys, m.frames) {
+            return Err(format!("--ani-key-list: rising frame numbers from 0 to {}, without --ani-keys", m.frames - 1));
+        }
+        m.keys = keys.clone();
     }
     if a.fast17 {
         if model != Model::Wan13B || m.lat_f != 8 {
@@ -1490,6 +1502,18 @@ mod tests {
         assert!(!full_pace(true, 0.75, 11.4, false));
         assert!(!full_pace(true, 0.75, 12.5, true));
         assert!(!full_pace(false, 0.75, 12.5, false));
+    }
+
+    #[test]
+    fn a_key_list_rises_from_the_first_to_the_last_frame() {
+        assert!(key_list_ok(&[0, 3, 6, 8, 11, 13, 18, 28], 29));
+        assert!(key_list_ok(&key_frames(5, 29), 29));
+        assert!(!key_list_ok(&[0, 3, 3, 28], 29));
+        assert!(!key_list_ok(&[0, 6, 3, 28], 29));
+        assert!(!key_list_ok(&[3, 6, 28], 29));
+        assert!(!key_list_ok(&[0, 6, 27], 29));
+        assert!(!key_list_ok(&[0, 6, 29], 29));
+        assert!(!key_list_ok(&[0, 28], 29));
     }
 
     #[test]

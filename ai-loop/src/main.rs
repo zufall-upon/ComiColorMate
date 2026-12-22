@@ -61,13 +61,15 @@ struct Args {
     ani_expression: u8,
     /// Draft frames shown to AniSora (None: the pack's own five).
     ani_keys: Option<usize>,
+    /// Test only: these draft frames, as given (checked against the pack's frame count).
+    ani_key_list: Option<Vec<usize>>,
     ani_custom_text: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<Args, String> {
     let mut a = Args {
         files: Vec::new(), serve: false, start: None, seed: 0, preset: "motion".into(), small: false, util: 0.95, fps: 12.0, xfade: 4,
-        out: None, pack: None, runtime: None, adapter: None, ffmpeg: None, dump: None, clip_raw: None, wait: None, core_fusion: false, reuse: None, reuse_set: false, raw: false, whole: false, engine: None, ckpt: None, stop_file: None, face: false, fast17: false, ani_device_acts: false, ani_expression: 0, ani_keys: None, ani_custom_text: None,
+        out: None, pack: None, runtime: None, adapter: None, ffmpeg: None, dump: None, clip_raw: None, wait: None, core_fusion: false, reuse: None, reuse_set: false, raw: false, whole: false, engine: None, ckpt: None, stop_file: None, face: false, fast17: false, ani_device_acts: false, ani_expression: 0, ani_keys: None, ani_key_list: None, ani_custom_text: None,
     };
     let mut it = std::env::args_os().skip(1);
     while let Some(x) = it.next() {
@@ -113,6 +115,11 @@ fn parse_args() -> Result<Args, String> {
             }
             "--ani-keys" => {
                 a.ani_keys = Some(val()?.parse().ok().filter(|n| (3..=29).contains(n)).ok_or("--ani-keys expects 3..29")?);
+            }
+            "--ani-key-list" => {
+                let v = val()?;
+                a.ani_key_list = Some(v.split(',').map(|k| k.trim().parse::<usize>())
+                    .collect::<Result<Vec<_>, _>>().map_err(|_| "--ani-key-list expects frame numbers like 0,3,6,28")?);
             }
             "--reuse-parts" => {
                 // after the first step, skip core parts A..=B and add their first-step residual ("none" = off)

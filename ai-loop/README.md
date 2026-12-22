@@ -24,7 +24,7 @@ Options: `--start N` (0-9, default 8 = 2 steps with a GIF, 0 for an image; 7 = 3
   core parts 2..5 and reuses their first-step residual; PSNR 32.1 dB vs the full step), `--raw` (write `<out>.rgb` for the app instead of a GIF: "CCMAL001", width, height, frames, frame ms as u32 LE,
   then RGB frames), `--seed N`, `--preset NAME`
 (`motion`, `sizzle`, `sizzle_free`), `--small` (320x320), `--out PATH` (no extension), `--pack DIR`,
-`--runtime DIR`, `--no-wait`, `--core-fusion` (DML graph fusion on the core: -5 % time, +2.7 GB VRAM). AniSora: `--ani-keys N` (3-29 draft frames shown to the model, evenly spread; the pack has 5). Test only: `--dump DIR`, `--clip-raw FILE`.
+`--runtime DIR`, `--no-wait`, `--core-fusion` (DML graph fusion on the core: -5 % time, +2.7 GB VRAM). AniSora: `--ani-keys N` (3-29 draft frames shown to the model, evenly spread; the pack has 5). Test only: `--ani-key-list 0,3,6,...,28` (those frames). Test only: `--dump DIR`, `--clip-raw FILE`.
 
 Shapes: square 384x384, portrait 320x448 (aspect < 0.85), landscape 448x320 (aspect > 1.18), chosen from
 the original image (or the artwork area of the GIF).
