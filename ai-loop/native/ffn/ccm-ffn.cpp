@@ -25,6 +25,7 @@
 #include "ggml-backend.h"
 #include "ggml-vulkan.h"
 #include "ffn-check.h"
+#include "blocks.h"
 extern "C" __declspec(dllimport) ggml_backend_buffer_t ccm_vk_import_d3d12(size_t,HANDLE,size_t,const uint8_t*);
 extern "C" __declspec(dllimport) int ccm_vk_share_barrier(ggml_backend_buffer_t,ggml_backend_buffer_t,bool);
 using Microsoft::WRL::ComPtr;
@@ -45,6 +46,22 @@ static std::string vk_name_for_luid(const uint8_t* uid){
   if(id.deviceLUIDValid&&std::memcmp(id.deviceLUID,uid,VK_LUID_SIZE)==0){name=pp.properties.deviceName;break;}
  }
  vkDestroyInstance(in,nullptr);return name;
+}
+// The worker's adapter (CCM_FFN_ADAPTER, its DXGI index), else the one with the most
+// dedicated VRAM, as the worker picks it.
+static ComPtr<IDXGIAdapter1> pick_adapter(DXGI_ADAPTER_DESC1& chosen){
+ ComPtr<IDXGIFactory6> f;ComPtr<IDXGIAdapter1> adapter;
+ hr(CreateDXGIFactory2(0,IID_PPV_ARGS(&f)),"DXGI");
+ int want=-1;if(const char* e=std::getenv("CCM_FFN_ADAPTER"))want=std::atoi(e);
+ SIZE_T most=0;
+ for(UINT i=0;;i++){
+  ComPtr<IDXGIAdapter1> a; auto er=f->EnumAdapters1(i,&a); if(er==DXGI_ERROR_NOT_FOUND)break; hr(er,"adapter");
+  DXGI_ADAPTER_DESC1 des{}; hr(a->GetDesc1(&des),"adapter desc");
+  if(des.Flags&DXGI_ADAPTER_FLAG_SOFTWARE)continue;
+  if(want>=0?(int)i==want:des.DedicatedVideoMemory>most){adapter=a;chosen=des;most=des.DedicatedVideoMemory;}
+ }
+ if(!adapter)fail("GPU adapter not found");
+ return adapter;
 }
 using Clock=std::chrono::steady_clock;
 double since(Clock::time_point p){return std::chrono::duration<double,std::milli>(Clock::now()-p).count();}
@@ -146,20 +163,8 @@ struct Test {
  PFN_vkGetMemoryWin32HandlePropertiesKHR memprop{};
  VkPhysicalDeviceMemoryProperties mp{};
  Test(){
-  ComPtr<IDXGIFactory6> f;
-  hr(CreateDXGIFactory2(0,IID_PPV_ARGS(&f)),"DXGI");
   DXGI_ADAPTER_DESC1 chosen{};
-  // The worker's adapter (CCM_FFN_ADAPTER, its DXGI index), else the one with the most
-  // dedicated VRAM, as the worker picks it.
-  int want=-1;if(const char* e=std::getenv("CCM_FFN_ADAPTER"))want=std::atoi(e);
-  SIZE_T most=0;
-  for(UINT i=0;;i++){
-   ComPtr<IDXGIAdapter1> a; auto er=f->EnumAdapters1(i,&a); if(er==DXGI_ERROR_NOT_FOUND)break; hr(er,"adapter");
-   DXGI_ADAPTER_DESC1 des{}; hr(a->GetDesc1(&des),"adapter desc");
-   if(des.Flags&DXGI_ADAPTER_FLAG_SOFTWARE)continue;
-   if(want>=0?(int)i==want:des.DedicatedVideoMemory>most){adapter=a;chosen=des;most=des.DedicatedVideoMemory;}
-  }
-  if(!adapter)fail("GPU adapter not found");
+  adapter=pick_adapter(chosen);
   printf("D3D12: %ls\n",chosen.Description);fflush(stdout);
   hr(D3D12CreateDevice(adapter.Get(),D3D_FEATURE_LEVEL_12_0,IID_PPV_ARGS(&d)),"D3D12");
   D3D12_COMMAND_QUEUE_DESC qd{};qd.Type=D3D12_COMMAND_LIST_TYPE_DIRECT;
@@ -347,7 +352,44 @@ struct CachedWeights {
  std::chrono::steady_clock::time_point released;
 };
 static std::unique_ptr<CachedWeights> pending_weights;
-struct Hybrid {
+// What the worker holds: one of the two ways to run the 40 blocks.
+struct Any {
+ // Seconds in attention and the first part, up, GELU, down, the last part (all in the first when
+ // ggml does the whole block); and the blocks run.
+ double spent[5]{};int ran=0;
+ virtual ~Any()=default;
+ virtual void calc(int i,OH x,OH ctx,OH tp,OH cos,OH sin,OH bi,OH out)=0;
+ virtual bool whole()const{return false;}
+ virtual bool grid(int){return false;} // gets ready for another number of tokens, if it can
+};
+// All of a block in ggml (blocks.h). Its inputs and outputs are plain memory: no D3D12, no DirectML.
+struct Whole:Any {
+ std::unique_ptr<blocks::Stack> s;
+ OH (WINAPI* tensor)(OH,void**){};
+ Whole(const wchar_t* pack,int L,const uint16_t* text,bool picture){
+  struct Base{const void* const* (WINAPI* get)(uint32_t);const char*(WINAPI* ver)();};
+  const HMODULE ort=GetModuleHandleW(L"onnxruntime.dll");
+  const auto base=ort?reinterpret_cast<const Base*(WINAPI*)()>(GetProcAddress(ort,"OrtGetApiBase")):nullptr;
+  const auto api=base?base()->get(22):nullptr;if(!api)fail("worker ORT was not loaded");
+  tensor=reinterpret_cast<decltype(tensor)>(const_cast<void*>(api[51])); // GetTensorMutableData
+  DXGI_ADAPTER_DESC1 d{};pick_adapter(d);
+  const std::string name=vk_name_for_luid(reinterpret_cast<const uint8_t*>(&d.AdapterLuid));
+  int idx=-1,same=0;
+  for(int i=0;i<ggml_backend_vk_get_device_count()&&!name.empty();i++){char n[512]{};ggml_backend_vk_get_device_description(i,n,sizeof n);if(name==n){idx=i;same++;}}
+  // ggml does not tell two cards of one name apart; the other way does, by the memory they share.
+  if(same!=1)fail(same?"two cards of the same name":"Vulkan device of the GPU not found");
+  s=std::make_unique<blocks::Stack>(idx,std::filesystem::path(pack)/L"stack_w_bs32_lx.bin",L,text?text+blocks::image_tokens*blocks::D:nullptr,picture,&cancelled);
+ }
+ template<class V> V* at(OH v)const{void* p{};if(tensor(v,&p)||!p)fail("tensor data");return static_cast<V*>(p);}
+ void calc(int i,OH x,OH ctx,OH tp,OH cos,OH sin,OH,OH out)override{
+  const auto t0=Clock::now();
+  s->run(i,at<uint16_t>(x),at<uint16_t>(ctx),at<uint16_t>(tp),at<float>(cos),at<float>(sin),at<uint16_t>(out));
+  spent[0]+=since(t0)/1000;ran++;
+ }
+ bool whole()const override{return true;}
+ bool grid(int L)override{s->grid(L);return true;}
+};
+struct Hybrid:Any {
  Test t;Runtime r;
  Value px,res,gate,up,gelu,down,act0,act1;
  std::unique_ptr<Keys> keys; // none: the first prefix graphs, which make them in every call
@@ -358,8 +400,6 @@ struct Hybrid {
  bool cache_on=false, cache_hit=false;
  ggml_cgraph* gup[40]{};ggml_cgraph* gdown[40]{};
  int expecting=0;
- // Seconds in attention and the first part, up, GELU, down, the last part; and the blocks run.
- double spent[5]{};int blocks=0;
  static std::wstring file(const wchar_t* pack,int l,const wchar_t* phase){return std::wstring(pack)+L"\\stack_"+std::to_wstring(l)+L"_"+phase+L".onnx";}
  static void bt(ggml_backend_buffer_t b,ggml_tensor* t,size_t offset=0){
   if(!b||ggml_backend_tensor_alloc(b,t,reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(ggml_backend_buffer_get_base(b))+offset))!=GGML_STATUS_SUCCESS)fail("ggml tensor binding");
@@ -515,7 +555,7 @@ struct Hybrid {
   }
   return worst;
  }
- void calc(int i,OH x,OH ctx,OH tp,OH cos,OH sin,OH bi,OH out){
+ void calc(int i,OH x,OH ctx,OH tp,OH cos,OH sin,OH bi,OH out)override{
   if(i<0||i>=40)fail("block index");
   if(i==0)expecting=0;
   if(i!=expecting)fail("block order");
@@ -530,32 +570,40 @@ struct Hybrid {
   mid->in("bi",bi);mid->run();lap();
   ffn(vg2,vg3,gdown[i]);lap();
   tail->in("bi",bi);tail->out("out",i==39?out:(i%2?act0.v:act1.v));tail->run();lap();
-  blocks++;expecting=i+1;
+  ran++;expecting=i+1;
  }
 };
-extern "C" __declspec(dllexport) void* ccm_ffn_open(const wchar_t* pack,int L) {
- try {if(L!=1568&&L!=2888&&L!=3168&&L!=1904&&L!=448&&L!=960)fail("unsupported grid");return new Hybrid(pack,L,false);}
- catch(const std::exception& e){fprintf(stderr,"FFN open: %s\n",e.what());return nullptr;}
+static void* open_stack(const wchar_t* pack,int L,bool cached,const uint16_t* text,bool picture){
+ try {
+  if((L!=1568&&L!=2888&&L!=3168&&L!=1904&&L!=448&&L!=960)||(cached&&L!=960))fail("unsupported grid");
+  const char* e=std::getenv("CCM_BLOCKS"); // 0: the FFN alone in ggml, the rest in DirectML, as before
+  if(!e||std::strcmp(e,"0")){
+   try{return static_cast<Any*>(new Whole(pack,L,text,picture));}
+   catch(const std::exception& e){going();fprintf(stderr,"Blocks: %s; DirectML does all but the FFN\n",e.what());}
+  }
+  return static_cast<Any*>(new Hybrid(pack,L,cached,text,picture));
+ }catch(const std::exception& e){fprintf(stderr,"FFN open: %s\n",e.what());return nullptr;}
 }
-extern "C" __declspec(dllexport) void* ccm_ffn_open_cached(const wchar_t* pack,int L) {
- try {if(L!=960)fail("unsupported cache grid");return new Hybrid(pack,L,true);}
- catch(const std::exception& e){fprintf(stderr,"FFN open: %s\n",e.what());return nullptr;}
-}
+extern "C" __declspec(dllexport) void* ccm_ffn_open(const wchar_t* pack,int L){return open_stack(pack,L,false,nullptr,false);}
+extern "C" __declspec(dllexport) void* ccm_ffn_open_cached(const wchar_t* pack,int L){return open_stack(pack,L,true,nullptr,false);}
 // Either of the above, with the first part's text (see Hybrid) to get ready for.
-extern "C" __declspec(dllexport) void* ccm_ffn_open_for(const wchar_t* pack,int L,int cached,const uint16_t* text,int picture) {
- try {if((L!=1568&&L!=2888&&L!=3168&&L!=1904&&L!=448&&L!=960)||(cached&&L!=960))fail("unsupported grid");return new Hybrid(pack,L,cached!=0,text,picture!=0);}
- catch(const std::exception& e){fprintf(stderr,"FFN open: %s\n",e.what());return nullptr;}
+extern "C" __declspec(dllexport) void* ccm_ffn_open_for(const wchar_t* pack,int L,int cached,const uint16_t* text,int picture){return open_stack(pack,L,cached!=0,text,picture!=0);}
+// 1: this one runs whole blocks in ggml and serves any number of tokens (ccm_ffn_grid).
+extern "C" __declspec(dllexport) int ccm_ffn_whole(void* h){return static_cast<Any*>(h)->whole();}
+extern "C" __declspec(dllexport) int ccm_ffn_grid(void* h,int L){
+ try {return static_cast<Any*>(h)->grid(L);}
+ catch(const std::exception& e){fprintf(stderr,"Blocks for %d tokens: %s\n",L,e.what());return 0;}
 }
 extern "C" __declspec(dllexport) void ccm_ffn_cancel_open(int on){cancelled=on;}
 extern "C" __declspec(dllexport) void ccm_ffn_clear_cache(){pending_weights.reset();}
 extern "C" __declspec(dllexport) int ccm_ffn_run(void* h,int i,OH x,OH ctx,OH tp,OH cos,OH sin,OH bi,OH out){
- try {static_cast<Hybrid*>(h)->calc(i,x,ctx,tp,cos,sin,bi,out);return 0;}
+ try {static_cast<Any*>(h)->calc(i,x,ctx,tp,cos,sin,bi,out);return 0;}
  catch(const std::exception& e){fprintf(stderr,"FFN block %d: %s\n",i,e.what());return 1;}
 }
 // Seconds since the last call in each of the five parts of a block; returns the blocks run.
 extern "C" __declspec(dllexport) int ccm_ffn_times(void* h,double* five){
- auto& x=*static_cast<Hybrid*>(h);const int n=x.blocks;
+ auto& x=*static_cast<Any*>(h);const int n=x.ran;
  for(int i=0;i<5;i++){five[i]=x.spent[i];x.spent[i]=0;}
- x.blocks=0;return n;
+ x.ran=0;return n;
 }
-extern "C" __declspec(dllexport) void ccm_ffn_close(void* h){delete static_cast<Hybrid*>(h);}
+extern "C" __declspec(dllexport) void ccm_ffn_close(void* h){delete static_cast<Any*>(h);}

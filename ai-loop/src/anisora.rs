@@ -1150,6 +1150,11 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
                             pre_post = Some((api.session(&env, &pack_dir.join(if a.fast17 { "pre17.onnx" } else { "pre.onnx" }), None, true, 6)?, api.session(&env, &pack_dir.join("post.onnx"), None, true, 6)?));
                         }
                         let (pre, post) = pre_post.as_ref().unwrap();
+                        // A stack from the last group or batch takes this part's number of tokens, or makes room.
+                        if let Some(e) = hybrid.as_ref().and_then(|h| h.grid(l).err()) {
+                            println!("{e}; opening it again");
+                            hybrid.take().unwrap().free();
+                        }
                         if stack.is_none() && hybrid.is_none() {
                             stop()?;
                             let (total, others) = vram_budget(&gp, model)?;
@@ -1160,7 +1165,7 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
                             let ahead = match loading_hybrid.take() {
                                 Some((of, h)) => {
                                     let opened = h.join().map_err(|_| "fast stack loader failed")?;
-                                    if of == l { Some(opened) } else { None }
+                                    if of == l || opened.as_ref().is_ok_and(|h| h.whole() && h.grid(l).is_ok()) { Some(opened) } else { None }
                                 }
                                 None => None,
                             };
@@ -1180,8 +1185,9 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
                                 None
                             };
                             if let Some(opened) = ffn {
-                                hybrid = Some(opened);
                                 put(&mut p.rec, "vulkan_ffn", "true".into());
+                                put(&mut p.rec, "ggml_blocks", opened.whole().to_string());
+                                hybrid = Some(opened);
                                 let (ded,shared)=gp.usage();
                                 put(&mut p.rec, "vram_after_stack_gb", format!("{ded:.2}"));
                                 if ded > duty.vram_limit || shared > crate::SHARED_LIMIT_GB {
@@ -1395,7 +1401,11 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
                 }
             }
             drop(stack);
-            if resident { carried = hybrid.take(); }
+            // Whole blocks in ggml: the same weights serve the next number of tokens.
+            if resident || hybrid.as_ref().is_some_and(|h| h.whole()) { carried = hybrid.take(); }
+        }
+        if !resident {
+            carried = None; // the decoder needs the room
         }
 
         phase(&mut gp, "denoise");

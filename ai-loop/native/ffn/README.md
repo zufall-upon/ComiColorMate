@@ -1,4 +1,4 @@
-# AniSora local Vulkan FFN bridge
+# AniSora local Vulkan bridge
 
 Build with build.cmd (MSVC /O2 /LD /MT /EHsc /std:c++17 and Vulkan SDK headers).
 It opens the worker's adapter (CCM_FFN_ADAPTER, the DXGI index; else the one with
@@ -17,6 +17,34 @@ seconds after a completed batch. Only the two immutable FFN GPU weight
 buffers persist, and are reused once under the existing GPU lease.
 Other settings, cancellation, timeout or local GPU demand discard the
 worker. Older DLLs keep the existing behavior.
+
+## Whole blocks in ggml (blocks.h)
+
+The bridge first tries to run each block in ggml alone: attention, cross
+attention and FFN in one graph per block, with no DirectML and no shared
+buffers. "Blocks open: ..." on stderr and "ggml_blocks": "true" in the worker's
+log say so. If that cannot open (no Vulkan device of the card's name or two of
+them, a wrong answer in the check, no memory, weights that stay outside VRAM)
+it says why and goes on as described in the next section. CCM_BLOCKS=0 always
+does that, to compare.
+
+It needs nothing new: the weights come from the pack's stack_w_bs32_lx.bin and
+are repacked into Q4_0 while they load. They do not depend on the number of
+tokens, so a face and a body share one stack (ccm_ffn_whole, ccm_ffn_grid).
+Attention makes a table of weights for some heads at a time, with its sums in
+32 bits; ggml's flash attention took 13 times as long for a body
+(block-bench.cpp). The whole block's time is the first number of block_parts_ms.
+
+To compare: CCM_BLOCK_HEADS (heads at a time in self attention), CCM_BLOCK_EXACT=0
+(its sums in 16 bits), CCM_BLOCK_FINE (matrices kept away from integer dot
+products: 63 the attention's, 192 the FFN's).
+
+make_blocks_test.py runs the pack's own graph on the CPU and writes its inputs
+and answers; blocks-test.cpp runs blocks.h on them and prints the difference
+after each block. Both are for development only and run on a Linux software
+Vulkan device too (GGML_VK_VISIBLE_DEVICES=0, CCM_BLOCK_SLOW_MS=9999999).
+
+## The FFN alone in ggml
 
 After its weights are loaded the bridge multiplies known numbers through the
 shared buffers (first and last block) and compares a few rows with the CPU's

@@ -371,6 +371,8 @@ pub struct Hybrid {
     call: unsafe extern "C" fn(Handle, i32, Handle, Handle, Handle, Handle, Handle, Handle, Handle) -> i32,
     close: unsafe extern "C" fn(Handle),
     times: Option<unsafe extern "C" fn(Handle, *mut f64) -> i32>,
+    /// ccm_ffn_grid, when ggml runs whole blocks: such a stack serves any number of tokens.
+    regrid: Option<unsafe extern "C" fn(Handle, i32) -> i32>,
 }
 // Opened on a loader thread, then used by one thread at a time.
 unsafe impl Send for Hybrid {}
@@ -380,6 +382,17 @@ impl Hybrid {
         let mut five = [0.; 5];
         let blocks = unsafe { self.times?(self.handle, five.as_mut_ptr()) };
         (blocks > 0).then_some((blocks, five))
+    }
+    /// ggml runs the whole blocks (else the FFN alone, between DirectML stages for one number of tokens).
+    pub fn whole(&self) -> bool {
+        self.regrid.is_some()
+    }
+    /// Before a part with `l` tokens. A stack that is not `whole` stays with those it was opened for.
+    pub fn grid(&self, l: usize) -> Result<(), String> {
+        match self.regrid {
+            Some(f) if unsafe { f(self.handle, l as i32) } == 0 => Err(format!("fast stack: not ready for {l} tokens")),
+            _ => Ok(()),
+        }
     }
     /// Closes it to make room: its weights leave the GPU too (a plain drop keeps them cached).
     pub fn free(self) {
@@ -430,8 +443,13 @@ impl Hybrid {
                 open(wide.as_ptr(), l as i32, cache_weights.into(), text.map_or(std::ptr::null(), |t| t.as_ptr()), picture.into())
             };
             if handle.is_null() { return Err("FFN bridge initialization failed".into()); }
+            let (whole, grid) = (GetProcAddress(dll, c"ccm_ffn_whole".as_ptr()), GetProcAddress(dll, c"ccm_ffn_grid".as_ptr()));
+            let whole = !whole.is_null() && !grid.is_null() && {
+                let whole: unsafe extern "C" fn(Handle) -> i32 = mem::transmute(whole);
+                whole(handle) != 0
+            };
             Ok(Self { handle, call: mem::transmute(run), close: mem::transmute(end),
-                times: (!times.is_null()).then(|| mem::transmute(times)) })
+                times: (!times.is_null()).then(|| mem::transmute(times)), regrid: whole.then(|| mem::transmute(grid)) })
         }
     }
     pub fn run(&self, i: usize, x: &Owned, aux: [(&CStr, &Owned);5], y: &Owned) -> Result<(), String> {
