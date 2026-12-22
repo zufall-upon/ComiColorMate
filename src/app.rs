@@ -2152,7 +2152,6 @@ impl Reader {
         let mut redo = ai_changed && self.candidate.is_some();
         if c.model != self.platform.model() {
             self.platform.select_model(c.model);
-            self.platform.suspend_capture();
             crate::record(&self.log, &format!("着色モデルを選択: {}", c.model.name()));
             redo = true;
         }
@@ -2163,6 +2162,7 @@ impl Reader {
         if redo {
             self.last_motion_scene = None;
             self.invalidate("preset");
+            self.platform.suspend_capture();
             self.next_capture = Instant::now();
         }
     }
@@ -2188,6 +2188,9 @@ impl Reader {
             self.last_motion_scene = None;
             if self.platform.motion_enabled() || was_on {
                 self.invalidate("motion settings");
+                // A still page sends no new frame by itself (the AI mode
+                // switched in the settings window waited for the reader to repaint).
+                self.platform.suspend_capture();
                 self.next_capture = Instant::now();
             }
         }
