@@ -2154,6 +2154,7 @@ static WARM_WORKER: std::sync::Mutex<Option<WarmWorker>> = std::sync::Mutex::new
 
 fn take_warm_worker(key: Option<&WarmKey>) -> Option<WorkerTurn> {
     let warm = WARM_WORKER.lock().ok()?.take()?;
+    crate::gpu::set_parked(false);
     (std::time::Instant::now() < warm.deadline && key == Some(&warm.key))
         .then_some(warm.turn)
 }
@@ -2163,19 +2164,24 @@ fn take_warm_worker(key: Option<&WarmKey>) -> Option<WorkerTurn> {
 pub(crate) fn clear_warm_worker() {
     let warm = WARM_WORKER.lock().ok().and_then(|mut slot| slot.take());
     drop(warm);
+    crate::gpu::set_parked(false);
 }
 
 fn park_warm_worker(key: WarmKey, turn: WorkerTurn, ttl: Duration) {
     let deadline = std::time::Instant::now() + ttl;
     let old = WARM_WORKER.lock().unwrap().replace(WarmWorker { key, turn, deadline });
     drop(old);
+    crate::gpu::set_parked(true);
     // Don't keep GPU allocations indefinitely while waiting for a page turn.
     if std::thread::Builder::new().spawn(move || {
         std::thread::sleep(ttl);
         let expired = WARM_WORKER.lock().ok().and_then(|mut slot| {
             if slot.as_ref().is_some_and(|entry| entry.deadline <= deadline) { slot.take() } else { None }
         });
-        drop(expired);
+        if expired.is_some() {
+            drop(expired);
+            crate::gpu::set_parked(false);
+        }
     }).is_err() {
         clear_warm_worker();
     }

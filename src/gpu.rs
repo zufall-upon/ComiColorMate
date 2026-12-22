@@ -191,6 +191,18 @@ pub fn lent() -> bool {
     *LENT.lock().unwrap()
 }
 
+/// A warm AniSora worker waits idle with the lease between batches (ai_loop::park_warm_worker).
+static PARKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_parked(on: bool) {
+    PARKED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Lent and generating: a parked, idle worker does not count (the page keeps moving).
+pub fn lent_busy() -> bool {
+    lent() && !PARKED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Blocks while the GPU is lent (call before the app's own GPU work).
 pub fn wait_returned() {
     loop {

@@ -2714,9 +2714,9 @@ impl Reader {
         }
         if let Some(play) = &mut self.playback {
             let now = Instant::now();
-            // While the AniSora tool has the GPU the page stays on its last frame;
-            // afterwards the motion goes on from there.
-            if crate::gpu::lent() {
+            // While the AniSora tool generates the page stays on its last frame;
+            // afterwards (also while its warm worker waits idle) the motion goes on from there.
+            if crate::gpu::lent_busy() {
                 if self.motion_frozen.is_none() {
                     self.motion_frozen = Some(now);
                     crate::record(&self.log, "AIループ: 生成中は動きを止めます");
