@@ -12,15 +12,19 @@ int main(int c,char** a){
   std::atomic<int> cancel{0};blocks::Stack::count=blocks_to_run;const auto t0=blocks::Clock::now();
   blocks::Stack s(dev,a[2],(int64_t)x.size()/blocks::D,ctx.data()+blocks::image_tokens*blocks::D,false,&cancel);
   std::vector<uint16_t> out(x.size());
-  for(int i=0;i<blocks_to_run;i++){
+  // The second time after a turn with another number of tokens, as when a face follows a body.
+  for(int turn=0;turn<2;turn++){
+  if(turn){const int64_t L=s.L;s.grid(L/2);s.grid(L);}
+  for(int i=0;i<(turn?1:blocks_to_run);i++){
    s.run(i,x.data(),ctx.data(),tp.data(),co.data(),si.data(),out.data());
    std::vector<float> got(x.size());ggml_backend_tensor_get(s.x,got.data(),0,got.size()*4);
    std::ifstream there(d+"out"+std::to_string(i)+".f16",std::ios::binary);if(!there){printf("block %d: no answer to compare\n",i);continue;}
    auto want=load<uint16_t>(d+"out"+std::to_string(i)+".f16");ffn_check::Error e;
    for(size_t j=0;j<got.size();j++)e.add(got[j],ffn_check::half(want[j]));
-   printf("block %d: difference %.5f\n",i,e.value());fflush(stdout);
+   printf("block %d: difference %.5f%s\n",i,e.value(),turn?" (again, after another size)":"");fflush(stdout);
   }
-  for(size_t j=0;j<out.size();j++)if(!std::isfinite(ffn_check::half(out[j])))blocks::fail("the fp16 output is not finite");
+  if(!turn)for(size_t j=0;j<out.size();j++)if(!std::isfinite(ffn_check::half(out[j])))blocks::fail("the fp16 output is not finite");
+  }
   printf("%.1f ms a block, %.1f s in all\n",s.spent*1000/s.ran,blocks::since(t0)/1000);return 0;
  }catch(const std::exception& e){fprintf(stderr,"FAILED: %s\n",e.what());return 1;}
 }
