@@ -455,6 +455,8 @@ struct Ctx {
 fn serve(a: &Args) -> i32 {
     use std::io::{BufRead, Write};
     let mut ctx = None;
+    // AniSora face stack kept between batches (see anisora::run_batch_warm)
+    let mut warm = None;
     let stdin = std::io::stdin();
     let mut lines = stdin.lock().lines();
     while let Some(Ok(line)) = lines.next() {
@@ -480,7 +482,7 @@ fn serve(a: &Args) -> i32 {
             }
             match bad {
                 Some(e) => Err(e),
-                None => anisora::run_batch(a, &jobs, &mut |i, r| {
+                None => anisora::run_batch_warm(a, &jobs, &mut warm, &mut |i, r| {
                     match r {
                         Ok(()) => println!("PART {i} ok"),
                         Err(e) => println!("PART {i} error {}", e.replace('\n', " ")),
@@ -489,6 +491,7 @@ fn serve(a: &Args) -> i32 {
                 }),
             }
         } else if f.len() == 3 || (f.len() == 4 && a.engine.is_some()) {
+            warm = None;
             let mut job = a.clone();
             job.files = vec![f[0].into(), f[1].into()];
             job.out = Some(f[2].into());
@@ -506,6 +509,7 @@ fn serve(a: &Args) -> i32 {
             Err(e) => {
                 // Start clean after a failure (GPU memory released).
                 ctx = None;
+                warm = None;
                 println!("JOB error {}", e.replace('\n', " "));
             }
         }

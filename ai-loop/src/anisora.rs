@@ -511,6 +511,25 @@ fn expression_knob_has_exact_endpoints_and_a_midpoint() {
 /// Inference is sequential. With headroom, prepare the next session during this phase.
 /// `done(i, result)` as each part is written, or fails on its own.
 pub fn run_batch(a: &Args, jobs: &[Job], done: &mut dyn FnMut(usize, Result<(), String>)) -> Result<(), String> {
+    run_batch_warm(a, jobs, &mut None, done)
+}
+
+// VRAM ceiling for the resident face path only (approved by the owner, NOTES 2026-12-22).
+const RESIDENT_VRAM_LIMIT_GB: f64 = 13.5;
+// Room a kept face stack must leave: the encoder and decoder sessions and the decode (2.9 GB measured).
+const RESIDENT_ROOM_GB: f64 = 3.1;
+// Room for the decode alone once the decoder sessions are loaded (2.3 GB measured).
+const DECODE_ROOM_GB: f64 = 2.5;
+
+thread_local! {
+    // CLIP on the CPU for the resident face path: kept in RAM with its own ORT env between batches.
+    static CPU_CLIP: std::cell::RefCell<Option<(crate::ort::Api, Owned, Owned)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// `saved`: the face stack (Vulkan FFN and its DirectML stages) a resident tool keeps between batches.
+pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hybrid>,
+    done: &mut dyn FnMut(usize, Result<(), String>)) -> Result<(), String> {
+    let mut carried = saved.take();
     let t_all = Instant::now();
     let model = a.engine.ok_or("missing AI loop model")?;
     let pack_dir = a.pack.clone()
@@ -590,6 +609,14 @@ pub fn run_batch(a: &Args, jobs: &[Job], done: &mut dyn FnMut(usize, Result<(), 
     put(&mut brec, "gpu", json_str(&gp.name));
     put(&mut brec, "ort", json_str(&api.version));
 
+    // Faces only, on the measured card (NOTES 2026-12-22): the app's warm worker keeps the face stack
+    // between batches, CLIP runs on the CPU, the VAE sessions load beside other work, no step rest.
+    let resident = a.serve && model == Model::AniSora && overlay.is_none() && tuned_face && !a.fast17
+        && std::env::var_os("CCM_FFN_REUSE").is_some() && a.stop_file.is_some() && reuse.is_none()
+        && m.frames == 29 && m.calls_per_step == 40 && gp.name.eq_ignore_ascii_case("AMD Radeon RX 6950 XT");
+    if resident {
+        duty.vram_limit = RESIDENT_VRAM_LIMIT_GB;
+    }
     {
         let (total, others) = vram_budget(&gp, model)?;
         // The guard follows the card: never past what the other processes leave (less a margin).
@@ -616,6 +643,18 @@ pub fn run_batch(a: &Args, jobs: &[Job], done: &mut dyn FnMut(usize, Result<(), 
             Err(e) => done(i, Err(e)),
         }
     }
+    let resident = resident && !parts.is_empty() && parts.iter().all(|p| m.grids[p.gi].l == 960);
+    if !resident {
+        carried = None;
+        duty.vram_limit = duty.vram_limit.min(crate::VRAM_LIMIT_GB);
+    } else if carried.is_some() {
+        let (ded, shared) = gp.usage();
+        if ded + RESIDENT_ROOM_GB > duty.vram_limit || shared > crate::SHARED_LIMIT_GB {
+            carried = None;
+        }
+    }
+    put(&mut brec, "resident", resident.to_string());
+    put(&mut brec, "resident_hit", carried.is_some().to_string());
     let (it, tt, dim) = (m.img_tokens, m.txt_tokens, m.dim);
     let custom_text = if let Some(path) = &a.ani_custom_text {
         use std::io::Read;
@@ -681,13 +720,27 @@ pub fn run_batch(a: &Args, jobs: &[Job], done: &mut dyn FnMut(usize, Result<(), 
     let decoder = || load_pair("vdec_g0a.onnx", "vdec_g2.onnx");
     let transformer = |name: &str| api.session(&env, &pack_dir.join(name), device, false, 4);
     std::thread::scope(|scope| -> Result<(), String> {
-        let mut loading_enc = overlap.then(|| scope.spawn(encoder));
+        let mut loading_enc = (overlap || resident).then(|| scope.spawn(encoder));
         let mut loading_stack = None;
         let mut loading_dec = None;
         if !parts.is_empty() {
             println!("CLIP ({} parts)", parts.len());
             let tl = Instant::now();
-            let s = api.session(&env, &pack_dir.join("clip.onnx"), Some(gp.index), true, 4)?;
+            let gpu_clip = if resident {
+                CPU_CLIP.with(|c| -> Result<(), String> {
+                    if c.borrow().is_none() {
+                        let capi = crate::ort::Api::load(&runtime)?;
+                        let cenv = capi.env()?;
+                        let cs = capi.session(&cenv, &pack_dir.join("clip.onnx"), None, true, 8)?;
+                        *c.borrow_mut() = Some((capi, cenv, cs));
+                    }
+                    Ok(())
+                })?;
+                put(&mut brec, "cpu_clip", "true".into());
+                None
+            } else {
+                Some(api.session(&env, &pack_dir.join("clip.onnx"), Some(gp.index), true, 4)?)
+            };
             load[0] += tl.elapsed().as_secs_f64();
             let text = m.u16s("text_ctx")?;
             for p in &mut parts {
@@ -698,7 +751,14 @@ pub fn run_batch(a: &Args, jobs: &[Job], done: &mut dyn FnMut(usize, Result<(), 
                 {
                     let pt = api.tensor(&cpu, pix.as_ptr().cast(), pix.len() * 4, &[1, 3, 224, 224], F32)?;
                     let ot = api.tensor(&cpu, ctx.as_mut_ptr().cast(), it * dim * 2, &[1, it as i64, dim as i64], F16)?;
-                    duty.call(&mut gp, || api.run(&s, &[(c"pix", &pt)], &[(c"ctx", &ot)]))?;
+                    match &gpu_clip {
+                        Some(s) => duty.call(&mut gp, || api.run(s, &[(c"pix", &pt)], &[(c"ctx", &ot)]))?,
+                        None => CPU_CLIP.with(|c| {
+                            let c = c.borrow();
+                            let (_, _, s) = c.as_ref().ok_or("CPU CLIP missing")?;
+                            api.run(s, &[(c"pix", &pt)], &[(c"ctx", &ot)])
+                        })?,
+                    }
                     advance(1);
                 }
                 let selected = if p.liquid_receiver.is_some() {liquid_text.as_deref()} else {None};
@@ -839,10 +899,13 @@ pub fn run_batch(a: &Args, jobs: &[Job], done: &mut dyn FnMut(usize, Result<(), 
                 stacks.push(s);
             }
         }
+        if resident && loading_dec.is_none() {
+            loading_dec = Some(scope.spawn(decoder));
+        }
         for sname in stacks {
             // loaded for the first part with steps left, dropped before the next stack and the decoder
             let mut stack: Option<Owned> = None;
-            let mut hybrid: Option<crate::ort::Hybrid> = None;
+            let mut hybrid: Option<crate::ort::Hybrid> = carried.take();
             for &gi in grids.iter().filter(|&&gi| m.grids[gi].stack == sname) {
                 let g = &m.grids[gi];
                 let gname = g.name.as_str();
@@ -1080,7 +1143,7 @@ pub fn run_batch(a: &Args, jobs: &[Job], done: &mut dyn FnMut(usize, Result<(), 
                                 save_ckpt(model, c, l, nlat, m.steps, a.seed, &basis)?;
                             }
                             println!("   step {}/{} ({:.1} s)", k + 1, m.steps, t0.elapsed().as_secs_f64());
-                            if let Some(step_cpu) = step_cpu {
+                            if let Some(step_cpu) = step_cpu.filter(|_| !resident) {
                                 let remaining = step_rest(step_cpu.elapsed());
                                 step_rest_cpu_s += 1.0 - remaining.as_secs_f64();
                                 step_rest_s += remaining.as_secs_f64();
@@ -1116,6 +1179,7 @@ pub fn run_batch(a: &Args, jobs: &[Job], done: &mut dyn FnMut(usize, Result<(), 
                 }
             }
             drop(stack);
+            if resident { carried = hybrid.take(); }
         }
 
         for &gi in &grids {
@@ -1137,6 +1201,10 @@ pub fn run_batch(a: &Args, jobs: &[Job], done: &mut dyn FnMut(usize, Result<(), 
                 None => decoder()?,
             };
             load[3] += tl.elapsed().as_secs_f64();
+            if carried.is_some() && gp.usage().0 + DECODE_ROOM_GB > duty.vram_limit {
+                carried = None;
+                put(&mut brec, "resident_dropped", "true".into());
+            }
             for &k in &todo {
                 let p = &mut parts[k];
                 let t0 = Instant::now();
@@ -1263,6 +1331,14 @@ pub fn run_batch(a: &Args, jobs: &[Job], done: &mut dyn FnMut(usize, Result<(), 
         }
         Ok(())
     })?;
+    if resident && stop().is_ok() {
+        if let Some(h) = carried.take() {
+            *saved = Some(h);
+            // The app parks a warm worker only after this line.
+            println!("FFN cached");
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+        }
+    }
     // Load timings are exposed wait times, excluding work hidden by inference.
     put(&mut brec, "clip_load_s", format!("{:.1}", load[0]));
     put(&mut brec, "enc_load_s", format!("{:.1}", load[1]));
