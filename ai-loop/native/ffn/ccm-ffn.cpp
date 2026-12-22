@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstring>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <stdexcept>
 #include <cmath>
@@ -248,9 +249,13 @@ struct Value {
  }
  ~Value(){r.o.rel(96,v);if(token)r.o.dm<OH(WINAPI*)(OH)>(3)(token);}
 };
+// Set while nobody waits for an open any more: it ends at its next step instead of loading it all.
+static std::atomic<int> cancelled{0};
+static void going(){if(cancelled)fail("no longer wanted");}
 struct Stage {
  Runtime& r;OH s{},b{};
  Stage(Runtime& rt,const std::wstring& path):r(rt){
+  going();
   auto& o=r.o;OH opts{};o.ok(o.fn<OH(WINAPI*)(OH*)>(10)(&opts));
   try {
    o.ok(o.fn<OH(WINAPI*)(OH)>(17)(opts));o.ok(o.fn<OH(WINAPI*)(OH,int)>(13)(opts,0));
@@ -391,6 +396,7 @@ struct Hybrid {
     block.resize(len);
    }
    for(int i=0;i<40;i++){
+    going();
     if(!cache_hit && !data.read(block.data(),len))fail("FFN weights length");
     auto wt=ggml_new_tensor_2d(ctx.c,GGML_TYPE_Q4_0,k,n);
     auto a=ggml_new_tensor_2d(ctx.c,GGML_TYPE_F32,k,L);
@@ -483,6 +489,7 @@ extern "C" __declspec(dllexport) void* ccm_ffn_open_cached(const wchar_t* pack,i
  try {if(L!=960)fail("unsupported cache grid");return new Hybrid(pack,L,true);}
  catch(const std::exception& e){fprintf(stderr,"FFN open: %s\n",e.what());return nullptr;}
 }
+extern "C" __declspec(dllexport) void ccm_ffn_cancel_open(int on){cancelled=on;}
 extern "C" __declspec(dllexport) void ccm_ffn_clear_cache(){pending_weights.reset();}
 extern "C" __declspec(dllexport) int ccm_ffn_run(void* h,int i,OH x,OH ctx,OH tp,OH cos,OH sin,OH bi,OH out){
  try {static_cast<Hybrid*>(h)->calc(i,x,ctx,tp,cos,sin,bi,out);return 0;}

@@ -354,12 +354,26 @@ pub fn clear_ffn_cache() {
     }
 }
 
+/// `ccm_ffn_cancel_open` of the loaded bridge, and what was asked of it last.
+static CANCEL_OPEN: std::sync::OnceLock<unsafe extern "C" fn(i32)> = std::sync::OnceLock::new();
+static CANCELLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `true` makes a `Hybrid::open` on another thread end early, with an error; `false` allows them again.
+pub fn cancel_open(on: bool) {
+    CANCELLED.store(on, std::sync::atomic::Ordering::SeqCst);
+    if let Some(cancel) = CANCEL_OPEN.get() {
+        unsafe { cancel(on.into()) }
+    }
+}
+
 pub struct Hybrid {
     handle: Handle,
     call: unsafe extern "C" fn(Handle, i32, Handle, Handle, Handle, Handle, Handle, Handle, Handle) -> i32,
     close: unsafe extern "C" fn(Handle),
     times: Option<unsafe extern "C" fn(Handle, *mut f64) -> i32>,
 }
+// Opened on a loader thread, then used by one thread at a time.
+unsafe impl Send for Hybrid {}
 impl Hybrid {
     /// Blocks run since the last call and the seconds in their five parts (None: an older bridge).
     pub fn times(&self) -> Option<(i32, [f64; 5])> {
@@ -384,6 +398,14 @@ impl Hybrid {
             if !clear.is_null() {
                 let clear: unsafe extern "C" fn() = mem::transmute(clear);
                 let _ = CLEAR_FFN_CACHE.set(clear);
+            }
+            let cancel = GetProcAddress(dll, c"ccm_ffn_cancel_open".as_ptr());
+            if !cancel.is_null() {
+                let cancel: unsafe extern "C" fn(i32) = mem::transmute(cancel);
+                let _ = CANCEL_OPEN.set(cancel);
+            }
+            if CANCELLED.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("no longer wanted".into());
             }
             if !cache_weights {
                 clear_ffn_cache();

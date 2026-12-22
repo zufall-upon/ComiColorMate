@@ -33,3 +33,9 @@ the text or the picture changes ("Attention keys: ..." on stderr) instead of in
 every call. Prefix alone, RX 6950 XT, median per block: 239 to 202 ms at L=3168,
 93 to 70 ms at L=960. Without those files, or with CCM_FFN_CTX=1, it runs the
 first prefix graphs as before.
+
+With those files and the fast VAE the worker opens the bridge on another thread
+while CLIP and the VAE encoder run ("prefetch_fast_stack" in its log), if its
+VRAM limit is 12.8 GB or more; stack_load_s is then only the time still waited
+for. ccm_ffn_cancel_open(1) ends such an open early when the run is left.
+CCM_FFN_SERIAL=1 opens it after the encoder as before, to compare.

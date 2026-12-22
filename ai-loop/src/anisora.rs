@@ -383,6 +383,20 @@ fn prep(a: &Args, m: &Man, i: usize, job: &Job) -> Result<Part, String> {
     Ok(Part { i, gi, gif_s, clip_src, face_guide, liquid_receiver: None, vid, cond: Vec::new(), ctx: Vec::new(), fin: Vec::new(), rec, base, ckpt: job.ckpt.clone() })
 }
 
+/// The fast stack can take its attention keys ready made: 1.7 GB less to load (native/ffn/README.md).
+fn ready_keys(hybrid: &Path, l: usize) -> bool {
+    std::env::var_os("CCM_FFN_CTX").is_none()
+        && ["keys_text.onnx", "keys_image.onnx", &format!("stack_{l}_prefix-kv.onnx")].iter().all(|f| hybrid.join(f).is_file())
+}
+
+/// Ends a stack still being opened on another thread when the run is left early.
+struct CancelOpen;
+impl Drop for CancelOpen {
+    fn drop(&mut self) {
+        crate::ort::cancel_open(true);
+    }
+}
+
 fn vram_budget(gp: &gpu::Gpu, model: Model) -> Result<(f64, f64), String> {
     let (total, others) = gp.vram().ok_or("VRAM不足を確かめられません（GPUのパフォーマンスカウンタが読めない）")?;
     let free = total - others;
@@ -539,6 +553,9 @@ fn fast_card(gp: &gpu::Gpu) -> bool {
 }
 // Room a kept face stack must leave: the encoder and decoder sessions and the decode (2.9 GB measured).
 const RESIDENT_ROOM_GB: f64 = 3.1;
+// The whole fast stack (8.0 GB) loading while CLIP and the encoder (4.4 GB) run: calculated for the
+// largest grid with ready made attention keys and the fast VAE, not measured yet.
+const PRELOAD_GB: f64 = 12.8;
 // Room for the decode alone once the decoder sessions are loaded (2.3 GB measured).
 const DECODE_ROOM_GB: f64 = 2.5;
 
@@ -811,6 +828,16 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
     let encoder = || load_pair("venc_e0a.onnx", "venc_e2.onnx");
     let decoder = || load_pair("vdec_g0a.onnx", "vdec_g2.onnx");
     let transformer = |name: &str| api.session(&env, &pack_dir.join(name), device, false, 4);
+    // The fast stack: DirectML with the Vulkan FFN.
+    let hybrid_dir = pack_dir.join("hybrid");
+    let fast_stack = model == Model::AniSora && fast_card(&gp) && m.frames == 29 && m.calls_per_step == 40 && reuse.is_none()
+        && hybrid_dir.join("ffn-up.q4").is_file() && hybrid_dir.join("ffn-down.q4").is_file();
+    let open_hybrid = |l: usize, limit: f64| {
+        let cache_weights = a.serve && tuned_face && limit >= 12.0 && a.stop_file.is_some() && l == 960
+            && std::env::var_os("CCM_FFN_REUSE").is_some();
+        crate::ort::Hybrid::open(&hybrid_dir, l, cache_weights)
+    };
+    crate::ort::cancel_open(false);
     // Highest dedicated VRAM of our own in each phase, in GB.
     let mut phases: Vec<(&str, f64)> = Vec::new();
     let mut phase = |gp: &mut gpu::Gpu, name: &'static str| {
@@ -820,6 +847,19 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
     std::thread::scope(|scope| -> Result<(), String> {
         let mut loading_enc = (overlap || quick).then(|| scope.spawn(encoder));
         let mut loading_stack = None;
+        // The first part's fast stack loads while CLIP and the encoder run, where all of them fit.
+        // However this ends, an open nobody took yet stops early.
+        let _cancel = CancelOpen;
+        let first = parts.first().map(|p| &m.grids[p.gi]);
+        let mut loading_hybrid = first.filter(|g| quick && fast_stack && carried.is_none() && fast_vae
+            && duty.vram_limit >= PRELOAD_GB && crate::free_ram_gb() >= 12.
+            && std::env::var_os("CCM_FFN_SERIAL").is_none() && ready_keys(&hybrid_dir, g.l)
+            && parts.iter().any(|p| m.grids[p.gi].stack == g.stack && !p.ckpt.as_ref().is_some_and(|f| f.exists())))
+            .map(|g| {
+                let (l, limit, open) = (g.l, duty.vram_limit, &open_hybrid);
+                (l, scope.spawn(move || open(l, limit)))
+            });
+        put(&mut brec, "prefetch_fast_stack", loading_hybrid.is_some().to_string());
         let mut loading_dec = None;
         // Image tokens, then the text tokens (the part's own, or the pack's).
         let text = m.u16s("text_ctx")?;
@@ -895,6 +935,16 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
                 };
                 load[1] += tl.elapsed().as_secs_f64();
                 put(&mut brec, "fast_vae_encoder", half.to_string());
+                if !half {
+                    // The pack's own encoder needs the room.
+                    if let Some((_, h)) = loading_hybrid.take() {
+                        crate::ort::cancel_open(true);
+                        if let Ok(opened) = h.join().map_err(|_| "fast stack loader failed")? {
+                            opened.free();
+                        }
+                        crate::ort::cancel_open(false);
+                    }
+                }
                 if overlap {
                     stop()?;
                     let (total, others) = vram_budget(&gp, model)?;
@@ -1078,15 +1128,17 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
                             duty.vram_limit = duty.vram_limit.min(total - others - VRAM_MARGIN_GB);
                             put(&mut p.rec, "vram_others_before_stack_gb", format!("{others:.2}"));
                             let tl = Instant::now();
-                            let h = pack_dir.join("hybrid");
-                            let ffn = if model == Model::AniSora && fast_card(&gp)
-                                && !NO_VULKAN_FFN.load(std::sync::atomic::Ordering::Relaxed)
-                                && m.frames == 29 && m.calls_per_step == 40 && reuse.is_none() && duty.vram_limit >= 11.5
-                                && h.join("ffn-up.q4").is_file() && h.join("ffn-down.q4").is_file() {
-                                let cache_weights = a.serve && tuned_face && duty.vram_limit >= 12.0
-                                    && a.stop_file.is_some() && l == 960
-                                    && std::env::var_os("CCM_FFN_REUSE").is_some();
-                                match crate::ort::Hybrid::open(&h, l, cache_weights) {
+                            // What loaded beside the encoder, unless the first stack turned out to be another.
+                            let ahead = match loading_hybrid.take() {
+                                Some((of, h)) => {
+                                    let opened = h.join().map_err(|_| "fast stack loader failed")?;
+                                    if of == l { Some(opened) } else { None }
+                                }
+                                None => None,
+                            };
+                            let ffn = if fast_stack && !NO_VULKAN_FFN.load(std::sync::atomic::Ordering::Relaxed)
+                                && (ahead.is_some() || duty.vram_limit >= 11.5) {
+                                match ahead.unwrap_or_else(|| open_hybrid(l, duty.vram_limit)) {
                                     Ok(opened) => Some(opened),
                                     Err(e) => {
                                         // Not every card shares its memory with Vulkan: this job keeps DirectML.
