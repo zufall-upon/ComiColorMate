@@ -36,7 +36,7 @@ first prefix graphs as before.
 
 With those files and the fast VAE the worker opens the bridge on another thread
 while CLIP and the VAE encoder run ("prefetch_fast_stack" in its log), if its
-VRAM limit is 12.8 GB or more; stack_load_s is then only the time still waited
+VRAM limit is 13.2 GB or more (a face: 11.5); stack_load_s is then only the time still waited
 for. ccm_ffn_cancel_open(1) ends such an open early when the run is left.
 CCM_FFN_SERIAL=1 opens it after the encoder as before, to compare.
 
@@ -45,4 +45,5 @@ and makes the first part's text keys while it opens ("Attention keys: text … m
 ahead", then "Stack open: …" with the time of each side). It also loads the
 graph for the pictures' keys (1.1 GB) unless a body's encoder is still running.
 vram_after_stack_gb in the log is our own VRAM right after it.
-CCM_FFN_SERIAL=1 also puts these loads one after the other again.
+CCM_FFN_SERIAL=1 also puts these loads one after the other again; 2 does only
+that and still opens beside the encoder.

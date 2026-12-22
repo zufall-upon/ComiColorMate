@@ -290,6 +290,32 @@ struct Duty {
     vram_limit: f64,
     calls: Vec<f64>,
     pause: f64,
+    /// A stack loading on another thread (AniSora), and the seconds waited for its uploads.
+    loading: Option<Loading>,
+    upload_wait: f64,
+}
+/// Uploads pass through shared memory. While they do, our own calls wait instead of the guard ending the run.
+struct Loading {
+    busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    stop_file: Option<PathBuf>,
+}
+/// What the memory guard does after a GPU call.
+#[derive(Debug, PartialEq)]
+enum Guard {
+    Go,
+    Wait,
+    End,
+}
+fn guard(local: f64, shared: f64, limit: f64, loading: bool) -> Guard {
+    if local > limit {
+        Guard::End
+    } else if shared <= SHARED_LIMIT_GB {
+        Guard::Go
+    } else if loading {
+        Guard::Wait
+    } else {
+        Guard::End
+    }
 }
 impl Duty {
     /// time one GPU call, check the VRAM guard, then rest so the GPU stays near `util` busy
@@ -298,8 +324,21 @@ impl Duty {
         let r = f()?;
         let d = t.elapsed().as_secs_f64();
         self.calls.push(d);
-        let (l, s) = g.usage();
-        if l > self.vram_limit || s > SHARED_LIMIT_GB {
+        let (l, s) = loop {
+            // Asked before the memory is read: once it is over, the limits hold as ever.
+            let loading = self.loading.as_ref().is_some_and(|x| x.busy.load(std::sync::atomic::Ordering::SeqCst));
+            let (l, s) = g.usage();
+            if guard(l, s, self.vram_limit, loading) != Guard::Wait {
+                break (l, s);
+            }
+            if self.loading.as_ref().and_then(|x| x.stop_file.as_ref()).is_some_and(|f| f.exists()) {
+                return Err("stopped (GPU wanted)".into());
+            }
+            let waiting = Instant::now();
+            std::thread::sleep(Duration::from_millis(30));
+            self.upload_wait += waiting.elapsed().as_secs_f64();
+        };
+        if guard(l, s, self.vram_limit, false) == Guard::End {
             eprintln!("SAFETY: GPU memory {l:.2} GB dedicated / {s:.2} GB shared over the limit ({:.2} / {SHARED_LIMIT_GB})", self.vram_limit);
             std::process::exit(91);
         }
@@ -636,7 +675,7 @@ fn run(a: &Args, ctx: &mut Option<Ctx>) -> Result<(), String> {
     put("gpu", json_str(&gp.name));
     put("ort", json_str(&api.version));
     put("core_fusion", a.core_fusion.to_string());
-    let mut duty = Duty { util: a.util, unpaced: false, vram_limit: VRAM_LIMIT_GB, calls: Vec::new(), pause: 0.0 };
+    let mut duty = Duty { util: a.util, unpaced: false, vram_limit: VRAM_LIMIT_GB, calls: Vec::new(), pause: 0.0, loading: None, upload_wait: 0.0 };
     let tpad = (t - 1) * 4;
     let plane = ih * iw;
     let lat_plane = lh * lw;
@@ -936,4 +975,19 @@ fn run(a: &Args, ctx: &mut Option<Ctx>) -> Result<(), String> {
     }
     println!("done: {} ({loop_s:.2} s loop) in {:.1} s", gif_out.display(), t_all.elapsed().as_secs_f64());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_uploads_of_a_running_load_are_waited_for() {
+        assert_eq!(guard(5.6, 1.4, 13.5, false), Guard::Go);
+        assert_eq!(guard(5.63, 2.11, 13.5, true), Guard::Wait);
+        // Loaded, and still over: the run ends. So does one over its own VRAM limit at any time.
+        assert_eq!(guard(5.63, 2.11, 13.5, false), Guard::End);
+        assert_eq!(guard(13.6, 0.5, 13.5, true), Guard::End);
+        assert_eq!(guard(13.6, 2.0, 13.5, true), Guard::End);
+    }
 }

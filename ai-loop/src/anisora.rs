@@ -397,6 +397,14 @@ impl Drop for CancelOpen {
     }
 }
 
+/// Clears the flag however the loader thread ends.
+struct NotBusy(std::sync::Arc<std::sync::atomic::AtomicBool>);
+impl Drop for NotBusy {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 fn vram_budget(gp: &gpu::Gpu, model: Model) -> Result<(f64, f64), String> {
     let (total, others) = gp.vram().ok_or("VRAM不足を確かめられません（GPUのパフォーマンスカウンタが読めない）")?;
     let free = total - others;
@@ -553,9 +561,10 @@ fn fast_card(gp: &gpu::Gpu) -> bool {
 }
 // Room a kept face stack must leave: the encoder and decoder sessions and the decode (2.9 GB measured).
 const RESIDENT_ROOM_GB: f64 = 3.1;
-// The whole fast stack (8.0 GB) loading while CLIP and the encoder (4.4 GB) run: calculated for the
-// largest grid with ready made attention keys and the fast VAE, not measured yet.
-const PRELOAD_GB: f64 = 12.8;
+// The fast stack loading while CLIP and the encoder run, with ready made attention keys and the fast
+// VAE: 12.87 GB measured for a body. A face's encoder is 2.9 GB smaller.
+const PRELOAD_GB: f64 = 13.2;
+const PRELOAD_FACE_GB: f64 = 11.5;
 // Room for the decode alone once the decoder sessions are loaded (2.3 GB measured).
 const DECODE_ROOM_GB: f64 = 2.5;
 
@@ -678,7 +687,7 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
     std::env::set_var("CCM_FFN_ADAPTER", gp.index.to_string());
     let dml = api.dml_memory(gp.index)?;
     let (util, unpaced) = gpu_policy(model, a.util);
-    let mut duty = Duty { util, unpaced, vram_limit: crate::VRAM_LIMIT_GB, calls: Vec::new(), pause: 0.0 };
+    let mut duty = Duty { util, unpaced, vram_limit: crate::VRAM_LIMIT_GB, calls: Vec::new(), pause: 0.0, loading: None, upload_wait: 0.0 };
     // the app wants the GPU: stop before the next call (the checkpoint keeps the steps done)
     let stop = || -> Result<(), String> {
         if a.stop_file.as_ref().is_some_and(|p| p.exists()) { Err("stopped (GPU wanted)".into()) } else { Ok(()) }
@@ -863,14 +872,19 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
         let _cancel = CancelOpen;
         let first = parts.first().map(|p| &m.grids[p.gi]);
         let mut loading_hybrid = first.filter(|g| quick && fast_stack && carried.is_none() && fast_vae
-            && duty.vram_limit >= PRELOAD_GB && crate::free_ram_gb() >= 12.
-            && std::env::var_os("CCM_FFN_SERIAL").is_none() && ready_keys(&hybrid_dir, g.l)
+            && duty.vram_limit >= if g.l == 960 { PRELOAD_FACE_GB } else { PRELOAD_GB } && crate::free_ram_gb() >= 12.
+            && std::env::var_os("CCM_FFN_SERIAL").is_none_or(|v| v == "2") && ready_keys(&hybrid_dir, g.l)
             && parts.iter().any(|p| m.grids[p.gi].stack == g.stack && !p.ckpt.as_ref().is_some_and(|f| f.exists())))
             .map(|g| {
                 let (l, limit, open) = (g.l, duty.vram_limit, &open_hybrid);
                 let text = text_of(&parts[0]);
                 // Beside a face's encoder (1.5 GB) there is room for the pictures' graph too.
-                (l, scope.spawn(move || open(l, limit, &text, l == 960)))
+                let busy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+                duty.loading = Some(crate::Loading { busy: busy.clone(), stop_file: a.stop_file.clone() });
+                (l, scope.spawn(move || {
+                    let _done = NotBusy(busy);
+                    open(l, limit, &text, l == 960)
+                }))
             });
         put(&mut brec, "prefetch_fast_stack", loading_hybrid.is_some().to_string());
         let mut loading_dec = None;
@@ -1551,6 +1565,7 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
     put(&mut brec, "calls", duty.calls.len().to_string());
     put(&mut brec, "call_max_s", format!("{:.2}", duty.calls.iter().cloned().fold(0.0, f64::max)));
     put(&mut brec, "vram_gb", format!("{:.3}", gp.peak_local));
+    put(&mut brec, "upload_wait_s", format!("{:.2}", duty.upload_wait));
     put(&mut brec, "shared_gb", format!("{:.3}", gp.peak_shared));
     log_line(&json_line(&brec));
     Ok(())
