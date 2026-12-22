@@ -39,3 +39,10 @@ while CLIP and the VAE encoder run ("prefetch_fast_stack" in its log), if its
 VRAM limit is 12.8 GB or more; stack_load_s is then only the time still waited
 for. ccm_ffn_cancel_open(1) ends such an open early when the run is left.
 CCM_FFN_SERIAL=1 opens it after the encoder as before, to compare.
+
+ccm_ffn_open_for loads the DirectML graphs and the FFN's weights side by side
+and makes the first part's text keys while it opens ("Attention keys: text … ms
+ahead", then "Stack open: …" with the time of each side). It also loads the
+graph for the pictures' keys (1.1 GB) unless a body's encoder is still running.
+vram_after_stack_gb in the log is our own VRAM right after it.
+CCM_FFN_SERIAL=1 also puts these loads one after the other again.

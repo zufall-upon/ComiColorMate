@@ -386,7 +386,12 @@ impl Hybrid {
         drop(self);
         clear_ffn_cache();
     }
-    pub fn open(pack: &Path, l: usize, cache_weights: bool) -> Result<Self, String> {
+    /// `text`: the first part's 769 context tokens (the picture's are not read); its attention keys are
+    /// made here then. `picture`: also load the graph (1.1 GB) for the pictures' keys.
+    pub fn open(pack: &Path, l: usize, cache_weights: bool, text: Option<&[u16]>, picture: bool) -> Result<Self, String> {
+        if text.is_some_and(|t| t.len() != 769 * 5120) {
+            return Err("attention context size".into());
+        }
         use std::os::windows::ffi::OsStrExt;
         let dir = std::env::current_exe().map_err(|e| e.to_string())?;
         let path = dir.parent().ok_or("worker directory")?.join("ccm-ffn.dll");
@@ -416,8 +421,14 @@ impl Hybrid {
             let end = GetProcAddress(dll, c"ccm_ffn_close".as_ptr());
             let times = GetProcAddress(dll, c"ccm_ffn_times".as_ptr());
             if op.is_null() || run.is_null() || end.is_null() { return Err("FFN bridge entry points missing".into()); }
-            let open: unsafe extern "C" fn(*const u16, i32) -> Handle = mem::transmute(op);
-            let handle = open(wide.as_ptr(), l as i32);
+            let open_for = GetProcAddress(dll, c"ccm_ffn_open_for".as_ptr());
+            let handle = if open_for.is_null() {
+                let open: unsafe extern "C" fn(*const u16, i32) -> Handle = mem::transmute(op);
+                open(wide.as_ptr(), l as i32)
+            } else {
+                let open: unsafe extern "C" fn(*const u16, i32, i32, *const u16, i32) -> Handle = mem::transmute(open_for);
+                open(wide.as_ptr(), l as i32, cache_weights.into(), text.map_or(std::ptr::null(), |t| t.as_ptr()), picture.into())
+            };
             if handle.is_null() { return Err("FFN bridge initialization failed".into()); }
             Ok(Self { handle, call: mem::transmute(run), close: mem::transmute(end),
                 times: (!times.is_null()).then(|| mem::transmute(times)) })

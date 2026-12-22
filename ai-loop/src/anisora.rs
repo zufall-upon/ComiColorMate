@@ -832,10 +832,10 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
     let hybrid_dir = pack_dir.join("hybrid");
     let fast_stack = model == Model::AniSora && fast_card(&gp) && m.frames == 29 && m.calls_per_step == 40 && reuse.is_none()
         && hybrid_dir.join("ffn-up.q4").is_file() && hybrid_dir.join("ffn-down.q4").is_file();
-    let open_hybrid = |l: usize, limit: f64| {
+    let open_hybrid = |l: usize, limit: f64, text: &[u16], picture: bool| {
         let cache_weights = a.serve && tuned_face && limit >= 12.0 && a.stop_file.is_some() && l == 960
             && std::env::var_os("CCM_FFN_REUSE").is_some();
-        crate::ort::Hybrid::open(&hybrid_dir, l, cache_weights)
+        crate::ort::Hybrid::open(&hybrid_dir, l, cache_weights, (text.len() == 769 * 5120).then_some(text), picture)
     };
     crate::ort::cancel_open(false);
     // Highest dedicated VRAM of our own in each phase, in GB.
@@ -847,6 +847,17 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
     std::thread::scope(|scope| -> Result<(), String> {
         let mut loading_enc = (overlap || quick).then(|| scope.spawn(encoder));
         let mut loading_stack = None;
+        // Room for the image tokens, then the text tokens (the part's own, or the pack's).
+        let text = m.u16s("text_ctx")?;
+        let text_of = |p: &Part| {
+            let mut ctx = vec![0u16; (it + tt) * dim];
+            let selected = if p.liquid_receiver.is_some() {liquid_text.as_deref()} else {None};
+            ctx[it * dim..].copy_from_slice(custom_text.as_deref().or(selected).unwrap_or(&text));
+            if let Some(cue) = &expression_text {
+                mix_expression(&mut ctx[it * dim..], cue, a.ani_expression);
+            }
+            ctx
+        };
         // The first part's fast stack loads while CLIP and the encoder run, where all of them fit.
         // However this ends, an open nobody took yet stops early.
         let _cancel = CancelOpen;
@@ -857,23 +868,20 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
             && parts.iter().any(|p| m.grids[p.gi].stack == g.stack && !p.ckpt.as_ref().is_some_and(|f| f.exists())))
             .map(|g| {
                 let (l, limit, open) = (g.l, duty.vram_limit, &open_hybrid);
-                (l, scope.spawn(move || open(l, limit)))
+                let text = text_of(&parts[0]);
+                // Beside a face's encoder (1.5 GB) there is room for the pictures' graph too.
+                (l, scope.spawn(move || open(l, limit, &text, l == 960)))
             });
         put(&mut brec, "prefetch_fast_stack", loading_hybrid.is_some().to_string());
         let mut loading_dec = None;
-        // Image tokens, then the text tokens (the part's own, or the pack's).
-        let text = m.u16s("text_ctx")?;
         let context = |p: &mut Part, image: Vec<u16>| {
-            let mut ctx = image;
-            ctx.resize((it + tt) * dim, 0);
-            let selected = if p.liquid_receiver.is_some() {liquid_text.as_deref()} else {None};
-            ctx[it * dim..].copy_from_slice(custom_text.as_deref().or(selected).unwrap_or(&text));
+            let mut ctx = text_of(p);
+            ctx[..it * dim].copy_from_slice(&image);
             if custom_text.is_some() { put(&mut p.rec, "text_profile", json_str("custom")); }
-            if let Some(cue) = &expression_text {
-                mix_expression(&mut ctx[it * dim..], cue, a.ani_expression);
+            if expression_text.is_some() {
                 put(&mut p.rec, "expression_strength", a.ani_expression.to_string());
             }
-            if selected.is_some(){put(&mut p.rec,"text_profile",json_str("viscous-face"));}
+            if p.liquid_receiver.is_some() && liquid_text.is_some(){put(&mut p.rec,"text_profile",json_str("viscous-face"));}
 
             if a.dump.is_some() {
                 dump_bytes(&a.dump, "ani_ctx_f16.bin", &ctx.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
@@ -1138,7 +1146,7 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
                             };
                             let ffn = if fast_stack && !NO_VULKAN_FFN.load(std::sync::atomic::Ordering::Relaxed)
                                 && (ahead.is_some() || duty.vram_limit >= 11.5) {
-                                match ahead.unwrap_or_else(|| open_hybrid(l, duty.vram_limit)) {
+                                match ahead.unwrap_or_else(|| open_hybrid(l, duty.vram_limit, &p.ctx, true)) {
                                     Ok(opened) => Some(opened),
                                     Err(e) => {
                                         // Not every card shares its memory with Vulkan: this job keeps DirectML.
@@ -1155,6 +1163,7 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
                                 hybrid = Some(opened);
                                 put(&mut p.rec, "vulkan_ffn", "true".into());
                                 let (ded,shared)=gp.usage();
+                                put(&mut p.rec, "vram_after_stack_gb", format!("{ded:.2}"));
                                 if ded > duty.vram_limit || shared > crate::SHARED_LIMIT_GB {
                                     return Err(format!("FFN pack exceeded GPU budget on load: {ded:.2}/{shared:.2} GB"));
                                 }

@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstdint>
 #include <fstream>
+#include <future>
 #include <memory>
 #include "ggml.h"
 #include "ggml-backend.h"
@@ -301,6 +302,7 @@ struct Keys {
   h.made_from.clear(); // nothing valid until all 40 are done
   s.in("ctx",ctx);
   for(int64_t i=0;i<40;i++){
+   going();
    OH bi{};r.o.ok(r.o.fn<OH(WINAPI*)(OH,void*,size_t,const int64_t*,size_t,int,OH*)>(49)(cpu,&i,sizeof i,nullptr,0,7,&bi));
    try{s.in("bi",bi);s.out(h.k.c_str(),h.kv[2*i]->v);s.out(h.v.c_str(),h.kv[2*i+1]->v);s.run();}catch(...){r.o.rel(96,bi);throw;}
    r.o.rel(96,bi);
@@ -318,11 +320,23 @@ struct Keys {
   if(new_text){image_stage.reset();Stage s(r,dir+L"\\"+text.file);make(text,s,ctx,p+pictures,texts);}
   const double ms=since(t0);
   if(new_image){
-   if(!image_stage)image_stage=std::make_unique<Stage>(r,dir+L"\\"+image.file);
+   load_picture();
    make(image,*image_stage,ctx,p,pictures);
   }
   fprintf(stderr,"Attention keys: text %.0f ms, picture %.0f ms\n",ms,since(t0)-ms);
  }
+ // The text's keys ahead of the first block. all: 769 tokens like ready's, only the text ones read.
+ void prepare(const uint16_t* all){
+  constexpr size_t token=5120*2,pictures=image_tokens*token,texts=text_tokens*token;
+  const int64_t shape[]={1,image_tokens+text_tokens,5120};const auto t0=Clock::now();
+  {
+   OH ctx{};r.o.ok(r.o.fn<OH(WINAPI*)(OH,void*,size_t,const int64_t*,size_t,int,OH*)>(49)(cpu,(void*)all,pictures+texts,shape,3,10,&ctx));
+   try{Stage s(r,dir+L"\\"+text.file);make(text,s,ctx,(const char*)all+pictures,texts);}catch(...){r.o.rel(96,ctx);throw;}
+   r.o.rel(96,ctx);
+  }
+  fprintf(stderr,"Attention keys: text %.0f ms ahead\n",since(t0));
+ }
+ void load_picture(){if(!image_stage)image_stage=std::make_unique<Stage>(r,dir+L"\\"+image.file);}
  void give(Stage& s,int i){for(Half* h:{&text,&image}){s.in(h->k.c_str(),h->kv[2*i]->v);s.in(h->v.c_str(),h->kv[2*i+1]->v);}}
 };
 // Experimental single-worker, one-shot cache: no sessions or work buffers.
@@ -337,7 +351,7 @@ struct Hybrid {
  Test t;Runtime r;
  Value px,res,gate,up,gelu,down,act0,act1;
  std::unique_ptr<Keys> keys; // none: the first prefix graphs, which make them in every call
- Stage prefix,mid,tail;
+ std::unique_ptr<Stage> prefix,mid,tail;
  BG gg;CG ctx;
  Buf vg0,vg1,vg2,vg3;
  std::unique_ptr<CachedWeights> weights;
@@ -350,13 +364,26 @@ struct Hybrid {
  static void bt(ggml_backend_buffer_t b,ggml_tensor* t,size_t offset=0){
   if(!b||ggml_backend_tensor_alloc(b,t,reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(ggml_backend_buffer_get_base(b))+offset))!=GGML_STATUS_SUCCESS)fail("ggml tensor binding");
  }
- Hybrid(const wchar_t* pack,int L,bool allow_cache):
+ // text: 257 unused tokens, then the first part's text tokens (or null), to make its keys here.
+ // picture: load the graph for the pictures' keys too.
+ Hybrid(const wchar_t* pack,int L,bool allow_cache,const uint16_t* text=nullptr,bool picture=false):
   r(t),px(r,{1,L,5120},1,true),res(r,{1,L,5120},1,false),gate(r,{1,1,5120},1,false),
   up(r,{1,L,13824},1,true),gelu(r,{1,L,13824},1,true),down(r,{1,L,5120},1,true),act0(r,{1,L,5120},10,false),act1(r,{1,L,5120},10,false),
   // CCM_FFN_CTX=1: the first prefix graphs, to compare with.
-  keys(Keys::usable(pack,L)&&!std::getenv("CCM_FFN_CTX")?std::make_unique<Keys>(r,pack):nullptr),
-  prefix(r,keys?Keys::prefix(pack,L):file(pack,L,L"prefix")),mid(r,file(pack,L,L"middle")),tail(r,file(pack,L,L"suffix")){
+  keys(Keys::usable(pack,L)&&!std::getenv("CCM_FFN_CTX")?std::make_unique<Keys>(r,pack):nullptr){
   _putenv_s("GGML_VK_DISABLE_INTEGER_DOT_PRODUCT","1");_putenv_s("GGML_VK_DISABLE_DOT2","1");
+  const auto open_start=Clock::now();double graphs_ms=0;
+  // The DirectML graphs load beside the FFN's weights. Text keys first: their weights are gone again
+  // before the rest is in. (A local: when this constructor fails, it waits here before the members go.)
+  const bool serial=std::getenv("CCM_FFN_SERIAL")!=nullptr;
+  std::future<void> graphs=std::async(serial?std::launch::deferred:std::launch::async,[&]{
+   if(keys&&text)keys->prepare(text);
+   prefix=std::make_unique<Stage>(r,keys?Keys::prefix(pack,L):file(pack,L,L"prefix"));
+   mid=std::make_unique<Stage>(r,file(pack,L,L"middle"));tail=std::make_unique<Stage>(r,file(pack,L,L"suffix"));
+   if(keys&&text&&picture)keys->load_picture();
+   graphs_ms=since(open_start);
+  });
+  if(serial)graphs.get();
   DXGI_ADAPTER_DESC1 d{};hr(t.adapter->GetDesc1(&d),"adapter LUID");
   auto uid=reinterpret_cast<const uint8_t*>(&d.AdapterLuid);
   // The Vulkan device of the same adapter (the shared buffers check the LUID again).
@@ -411,10 +438,13 @@ struct Hybrid {
   make(13824,5120,weights->down,vg2.b,vg3.b,gdown,L"ffn-down.q4");
   fprintf(stderr,"FFN weights: %s %.3fs\n",cache_hit?"hit":"upload",
           std::chrono::duration<double>(std::chrono::steady_clock::now()-weight_start).count());
+  const double weights_ms=since(open_start);
+  if(graphs.valid())graphs.get();
+  fprintf(stderr,"Stack open: graphs %.0f ms, FFN weights %.0f ms, both %.0f ms\n",graphs_ms,weights_ms,since(open_start));
   if(!cache_hit)verify(pack,L);
-  prefix.out("wide_x",px.v);prefix.out("residual",res.v);prefix.out("gate",gate.v);
-  mid.in("wide_up",up.v);mid.out("wide_gelu",gelu.v);
-  tail.in("wide_down",down.v);tail.in("_to_copy_11",res.v);tail.in("split_split_5",gate.v);
+  prefix->out("wide_x",px.v);prefix->out("residual",res.v);prefix->out("gate",gate.v);
+  mid->in("wide_up",up.v);mid->out("wide_gelu",gelu.v);
+  tail->in("wide_down",down.v);tail->in("_to_copy_11",res.v);tail->in("split_split_5",gate.v);
  }
  ~Hybrid(){
   if(cache_on && !cache_hit && expecting==40){
@@ -467,17 +497,17 @@ struct Hybrid {
   if(i<0||i>=40)fail("block index");
   if(i==0)expecting=0;
   if(i!=expecting)fail("block order");
-  prefix.in("x",i==0?x:(i%2?act1.v:act0.v));prefix.in("tproj",tp);
-  prefix.in("cos",cos);prefix.in("sin",sin);prefix.in("bi",bi);
+  prefix->in("x",i==0?x:(i%2?act1.v:act0.v));prefix->in("tproj",tp);
+  prefix->in("cos",cos);prefix->in("sin",sin);prefix->in("bi",bi);
   auto from=Clock::now();int part=0;
   auto lap=[&]{const auto now=Clock::now();spent[part++]+=std::chrono::duration<double>(now-from).count();from=now;};
-  if(!keys)prefix.in("ctx",ctx);
-  else{if(i==0)keys->ready(ctx);keys->give(prefix,i);}
-  prefix.run();lap();
+  if(!keys)prefix->in("ctx",ctx);
+  else{if(i==0)keys->ready(ctx);keys->give(*prefix,i);}
+  prefix->run();lap();
   ffn(vg0,vg1,gup[i]);lap();
-  mid.in("bi",bi);mid.run();lap();
+  mid->in("bi",bi);mid->run();lap();
   ffn(vg2,vg3,gdown[i]);lap();
-  tail.in("bi",bi);tail.out("out",i==39?out:(i%2?act0.v:act1.v));tail.run();lap();
+  tail->in("bi",bi);tail->out("out",i==39?out:(i%2?act0.v:act1.v));tail->run();lap();
   blocks++;expecting=i+1;
  }
 };
@@ -487,6 +517,11 @@ extern "C" __declspec(dllexport) void* ccm_ffn_open(const wchar_t* pack,int L) {
 }
 extern "C" __declspec(dllexport) void* ccm_ffn_open_cached(const wchar_t* pack,int L) {
  try {if(L!=960)fail("unsupported cache grid");return new Hybrid(pack,L,true);}
+ catch(const std::exception& e){fprintf(stderr,"FFN open: %s\n",e.what());return nullptr;}
+}
+// Either of the above, with the first part's text (see Hybrid) to get ready for.
+extern "C" __declspec(dllexport) void* ccm_ffn_open_for(const wchar_t* pack,int L,int cached,const uint16_t* text,int picture) {
+ try {if((L!=1568&&L!=2888&&L!=3168&&L!=1904&&L!=448&&L!=960)||(cached&&L!=960))fail("unsupported grid");return new Hybrid(pack,L,cached!=0,text,picture!=0);}
  catch(const std::exception& e){fprintf(stderr,"FFN open: %s\n",e.what());return nullptr;}
 }
 extern "C" __declspec(dllexport) void ccm_ffn_cancel_open(int on){cancelled=on;}
