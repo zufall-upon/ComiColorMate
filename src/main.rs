@@ -18,6 +18,7 @@ mod cover;
 mod effects;
 mod engine;
 mod fast_pack;
+mod follow;
 #[cfg(any(windows, test))]
 mod frame_pool;
 #[cfg(windows)]

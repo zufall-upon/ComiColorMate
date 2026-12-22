@@ -1020,7 +1020,7 @@ fn direct_frame(o: usize, n: usize, drafts: usize) -> usize {
 /// `direct`: the AI's frame o is the draft frame at its time (AniSora), else the
 /// Kandinsky tool's clip timing with its cross-faded seam.
 pub fn finish(ai: &[Vec<u8>], w: usize, h: usize, d: &Draft, direct: bool) -> Vec<Vec<u8>> {
-    finish_with(ai, w, h, d, true, direct)
+    finish_with(ai, w, h, d, true, direct, true)
 }
 
 /// `finish`; `detail`: a line is put back only where the AI drew one there
@@ -1051,7 +1051,7 @@ fn match_tone(ai: &[u8], target: &[u8]) -> Vec<u8> {
         .collect()
 }
 
-fn finish_with(ai: &[Vec<u8>], w: usize, h: usize, d: &Draft, detail: bool, direct: bool) -> Vec<Vec<u8>> {
+fn finish_with(ai: &[Vec<u8>], w: usize, h: usize, d: &Draft, detail: bool, direct: bool, follow: bool) -> Vec<Vec<u8>> {
     let (rw, rh) = (d.rect.2, d.rect.3);
     let (same, fade) = if d.whole { (48., 24.) } else { (28., 20.) };
     let gray = is_gray(&d.clean);
@@ -1068,6 +1068,11 @@ fn finish_with(ai: &[Vec<u8>], w: usize, h: usize, d: &Draft, detail: bool, dire
     let (xt, yt) = (taps(rw, w), taps(rh, h));
     let threads = std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(1, 8));
     let rows_per = rh.div_ceil(threads).max(1);
+    let frame = |i: usize| -> &[u8] { d.frames.get(i).or(d.frames.last()).unwrap_or(&d.clean) };
+    // AniSora's frames onto the draft's pose first: of a quick sway it sees too little.
+    let lows: Vec<Vec<u8>> = if direct { (0..ai.len()).map(|o| shrink(frame(direct_frame(o, ai.len(), d.frames.len())), rw, rh, w, h)).collect() } else { Vec::new() };
+    let followed = (direct && follow).then(|| crate::follow::follow(ai, &lows, &shrink(&d.clean, rw, rh, w, h), w, h));
+    let ai = followed.as_deref().unwrap_or(ai);
     ai.iter()
         .enumerate()
         .map(|(o, a)| {
@@ -1077,11 +1082,10 @@ fn finish_with(ai: &[Vec<u8>], w: usize, h: usize, d: &Draft, detail: bool, dire
             } else {
                 draft_sources(o, ai.len())
             };
-            let frame = |i: usize| -> &[u8] { d.frames.get(i).or(d.frames.last()).unwrap_or(&d.clean) };
             let (da, db) = (frame(ia), frame(ib));
             // Direct timing uses a single source frame. Avoid downsampling the
             // same page-sized buffer twice and blending it with itself.
-            let mut low = shrink(da, rw, rh, w, h);
+            let mut low = lows.get(o).cloned().unwrap_or_else(|| shrink(da, rw, rh, w, h));
             if mix != 0. && ia != ib {
                 for (p, q) in low.iter_mut().zip(shrink(db, rw, rh, w, h)) {
                     *p = (f32::from(*p) + mix * (f32::from(q) - f32::from(*p))).round() as u8;
@@ -2846,7 +2850,8 @@ mod tests {
     /// the AI's raw output) with and without the detail test, frames to
     /// %TEMP%\opencode\ghost\{old,new}-K.png. Run by hand.
     /// GHOST_DIRECT set: AniSora's way (`direct`, draft frames d001.. as many as
-    /// there are, at the AI's times), with detail, every frame to fin-K.png;
+    /// there are, at the AI's times), with detail, every frame to fin-K.png,
+    /// and without moving them onto the draft (src/follow.rs) to nofollow-K.png;
     /// GHOST_WHOLE=0 finishes it as a part (face or body) instead of a whole CG.
     #[test]
     #[ignore]
@@ -2862,10 +2867,10 @@ mod tests {
         assert!(direct || frames.len() == FRAMES);
         let (w, h, _, ai) = decode(&std::fs::read(dir.join("part0-ai.rgb")).unwrap()).unwrap();
         let d = Draft { cue: 0, area: Area { x: 0, y: 0, w: rw as u32, h: rh as u32 }, rect: (0, 0, rw, rh), clean: clean.into_raw(), frames, eyes: 0, mouths: 0, eye_rects: Vec::new(), whole };
-        let runs: &[(&str, bool)] = if direct { &[("fin", true)] } else { &[("old", false), ("new", true)] };
-        for &(name, detail) in runs {
+        let runs: &[(&str, bool, bool)] = if direct { &[("nofollow", true, false), ("fin", true, true)] } else { &[("old", false, false), ("new", true, false)] };
+        for &(name, detail, follow) in runs {
             let t = std::time::Instant::now();
-            let out = finish_with(&ai, w, h, &d, detail, direct);
+            let out = finish_with(&ai, w, h, &d, detail, direct, follow);
             eprintln!("{name}: {} frames in {} ms", out.len(), t.elapsed().as_millis());
             let keep: Vec<usize> = if direct { (0..out.len()).collect() } else { vec![0, 8, 16, 24] };
             for k in keep {
