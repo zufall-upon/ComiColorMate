@@ -508,6 +508,8 @@ struct Reader {
     ai_save_task: Option<PagePreviewTask>,
     ai_save_status: Option<&'static str>,
     ai_tuning: crate::ai_window::Tuning,
+    /// The values last set on a page without an assignment; such pages use them.
+    ai_tuning_free: crate::ai_window::Tuning,
     ai_tuning_slot: usize,
     ai_tuning_saved: [Option<crate::ai_window::Tuning>; 3],
     ai_binding_salt: u64,
@@ -930,6 +932,16 @@ impl Reader {
         Some(tuning_key(self.ai_binding_salt, &self.book, (scope == 0).then_some(c.exact.as_str())))
     }
 
+    /// On a page without an assignment the sliders set what such pages use, now and after a restart.
+    fn remember_free_tuning(&mut self) {
+        if self.ai_binding_source.is_some() || self.ai_tuning_free == self.ai_tuning {
+            return;
+        }
+        self.ai_tuning_free = self.ai_tuning;
+        let value = self.ai_tuning.encode();
+        self.save_pref("ai_tuning_free", &value);
+    }
+
     fn restore_tuning_binding(&mut self) {
         let found = [0, 1].into_iter().find_map(|scope| {
             let key = self.current_tuning_key(scope)?;
@@ -937,7 +949,7 @@ impl Reader {
             decode_tuning_binding(&value).map(|(tuning, mode, prompt, saved)| (scope, tuning, mode, prompt, saved))
         });
         self.ai_binding_source = found.map(|(scope, _, _, _, _)| scope);
-        self.ai_tuning = found.map_or_else(crate::ai_window::Tuning::default, |(_, values, _, _, _)| values);
+        self.ai_tuning = found.map_or(self.ai_tuning_free, |(_, values, _, _, _)| values);
         self.ai_bound_mode = found.map_or(0, |(_, _, mode, _, _)| mode);
         self.ai_prompt_bound = found.and_then(|(_, _, _, prompt, _)| prompt);
         self.ai_saved_preview = found.and_then(|(scope, _, _, _, saved)| if scope == 0 { saved } else { None });
@@ -1087,8 +1099,12 @@ impl Reader {
             Change::Blend(percent) => {
                 self.ai_tuning.blend = percent;
                 crate::window::set_ai_blend(percent);
+                self.remember_free_tuning();
             }
-            Change::Expression(percent) => self.ai_tuning.expression = percent,
+            Change::Expression(percent) => {
+                self.ai_tuning.expression = percent;
+                self.remember_free_tuning();
+            }
             Change::TuningSlot(slot) => self.ai_tuning_slot = slot.min(2),
             Change::SaveTuning => {
                 let slot = self.ai_tuning_slot;
@@ -1100,11 +1116,13 @@ impl Reader {
                 if let Some(saved) = self.ai_tuning_saved[self.ai_tuning_slot] {
                     self.ai_tuning = saved;
                     crate::window::set_ai_blend(saved.blend);
+                    self.remember_free_tuning();
                 }
             }
             Change::ResetTuning => {
                 self.ai_tuning = crate::ai_window::Tuning::default();
                 crate::window::set_ai_blend(self.ai_tuning.blend);
+                self.remember_free_tuning();
             }
             Change::ImportTuning => {
                 match crate::ai_preset_file::import_with_prompt(crate::ai_window::hwnd()) {
@@ -1123,6 +1141,7 @@ impl Reader {
                         }
                         self.ai_tuning = value;
                         crate::window::set_ai_blend(value.blend);
+                        self.remember_free_tuning();
                     }
                     Some(Err(())) => self.platform.notify(crate::i18n::tr("設定ファイルを読み込めませんでした。")),
                     None => {}
@@ -2273,7 +2292,7 @@ impl Reader {
         self.ai_saved_preview = None;
         self.ai_save_status = None;
         self.ai_binding_source = None;
-        self.ai_bound_expression = 0;
+        self.ai_bound_expression = self.ai_tuning_free.expression;
         self.ai_bound_mode = 0;
         self.ai_binding_mode = 0;
         self.ai_prompt_bound = None;
@@ -3871,6 +3890,8 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
     };
     let ai_prompt_active = settings.setting("ai_prompt_default_v1")?.as_deref()
         .and_then(|id| u64::from_str_radix(id, 16).ok());
+    let ai_tuning_free = settings.setting("ai_tuning_free").ok().flatten().as_deref()
+        .and_then(crate::ai_window::Tuning::decode).unwrap_or_default();
     let ai_tuning_saved = std::array::from_fn(|i| settings.setting(&format!("ai_tuning_preset_{}", i + 1))
         .ok().flatten().as_deref().and_then(crate::ai_window::Tuning::decode));
     apply_profile_to(&mut platform, &qwen, &motion_profile, crate::lite::installed(data));
@@ -3932,13 +3953,14 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         ai_saved_preview: None,
         ai_save_task: None,
         ai_save_status: None,
-        ai_tuning: crate::ai_window::Tuning::default(),
+        ai_tuning: ai_tuning_free,
+        ai_tuning_free,
         ai_tuning_slot: 0,
         ai_tuning_saved,
         ai_binding_salt,
         ai_binding_scope: 0,
         ai_binding_source: None,
-        ai_bound_expression: 0,
+        ai_bound_expression: ai_tuning_free.expression,
         ai_bound_mode: 0,
         ai_binding_mode: 0,
         ai_prompt_active,
