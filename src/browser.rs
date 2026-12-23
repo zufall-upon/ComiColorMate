@@ -53,7 +53,7 @@ extern "system" {
     fn MonitorFromWindow(hwnd: isize, flags: u32) -> isize;
     fn GetMonitorInfoW(monitor: isize, info: *mut MonitorInfo) -> i32;
 }
-fn viewport(v: &View) -> Area {
+pub fn viewport(v: &View) -> Area {
     if matches!(v.kind, ReaderKind::Chrome | ReaderKind::Edge) {
         let class: Vec<u16> = "Chrome_RenderWidgetHostHWND"
             .encode_utf16()

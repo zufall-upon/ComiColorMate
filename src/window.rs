@@ -175,6 +175,7 @@ unsafe extern "system" {
     fn GetWindowThreadProcessId(hwnd: Handle, pid: *mut u32) -> u32;
     fn GetGUIThreadInfo(thread: u32, info: *mut GuiThreadInfo) -> Bool;
     fn IsWindowVisible(hwnd: Handle) -> Bool;
+    fn GetWindowRect(hwnd: Handle, rect: *mut Rect) -> Bool;
     fn IsIconic(hwnd: Handle) -> Bool;
     fn IsHungAppWindow(hwnd: Handle) -> Bool;
     fn GetWindow(hwnd: Handle, command: u32) -> Handle;
@@ -623,6 +624,8 @@ pub struct Events {
 
 enum PageLayer<'a> {
     Color(Option<&'a Frame>),
+    /// Colors that take over from a scrolled page: there at once, without the fade.
+    Kept(&'a Frame),
     Original,
 }
 
@@ -685,7 +688,21 @@ impl Surface {
     }
 }
 
-fn strength_alpha(strength: u8) -> u8 {
+/// Now, in the clock the captured frames are stamped with.
+pub fn clock_100ns() -> i64 {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn QueryPerformanceCounter(count: *mut i64) -> i32;
+        fn QueryPerformanceFrequency(count: *mut i64) -> i32;
+    }
+    let (mut count, mut frequency) = (0i64, 0i64);
+    unsafe {
+        QueryPerformanceCounter(&mut count);
+        QueryPerformanceFrequency(&mut frequency);
+    }
+    (i128::from(count) * 10_000_000 / i128::from(frequency.max(1))) as i64
+}
+pub fn strength_alpha(strength: u8) -> u8 {
     ((u16::from(strength) * 255 + 50) / 100) as u8
 }
 struct CaptureBitmap {
@@ -1070,6 +1087,8 @@ pub struct Platform {
     surface: Box<Surface>,
     taskbar_created: u32,
     capture: RefCell<capture::Capture>,
+    /// The overlay shows a scrolled page here (window position, its part of the window).
+    scrolled: Option<(i32, i32, crate::layout::Area)>,
     generic: Option<(Handle, u32)>,
     last_external: Handle,
     identity: RefCell<Option<(u32, ReaderKind, String)>>,
@@ -1158,6 +1177,7 @@ impl Platform {
             overlay,
             excluded: !compare_display,
             color_owner: 0,
+            scrolled: None,
             surface: Box::new(Surface::new()),
             taskbar_created: unsafe { RegisterWindowMessageW(utf16("TaskbarCreated").as_ptr()) },
             capture: RefCell::new(capture),
@@ -1872,6 +1892,22 @@ impl Platform {
     pub fn capture_name(&self) -> String {
         self.capture.borrow().name.clone()
     }
+    /// How the next frames are asked for (see capture::Pacing).
+    pub fn set_capture_pacing(&self, wait: std::time::Duration, fast: bool, scrolling: bool) {
+        self.capture.borrow_mut().pacing = capture::Pacing { wait, fast, scrolling };
+    }
+    /// When the frame poll_frame gave last was drawn, in the clock of `clock_100ns`.
+    pub fn capture_stamp(&self) -> i64 {
+        self.capture.borrow().stamp
+    }
+    pub fn request_frame(&self, view: &View) {
+        // A capture thread that ended is reported by the next poll_frame.
+        let _ = self.capture.borrow_mut().request(view, false);
+    }
+    /// Sleeps for `limit`, or until the frame asked for is there.
+    pub fn wait_frame(&self, limit: std::time::Duration) {
+        self.capture.borrow_mut().wait(limit);
+    }
     pub fn capture_pending(&self) -> bool {
         self.capture.borrow().pending()
     }
@@ -1894,6 +1930,12 @@ impl Platform {
     ) -> Result<(), String> {
         self.present_page(view, left, top, frame, PageLayer::Color(paper))
     }
+    /// present_region for a page whose colors partly show already: no fade.
+    pub fn present_kept_region(
+        &mut self, view: &View, left: u32, top: u32, frame: &Frame, paper: &Frame,
+    ) -> Result<(), String> {
+        self.present_page(view, left, top, frame, PageLayer::Kept(paper))
+    }
     pub fn present_original_region(
         &mut self, view: &View, left: u32, top: u32, frame: &Frame,
     ) -> Result<(), String> {
@@ -1915,6 +1957,7 @@ impl Platform {
             return Err(crate::i18n::tr("対象画面が変わりました").into());
         }
         self.clear_reference_shape()?;
+        let scrolled = self.scrolled.take().is_some();
         // Never show the whole window before its new content is painted: a
         // cleared shape exposed the unpainted area outside the old patches as
         // black for a moment (or for good if a step failed) on every page.
@@ -1925,6 +1968,17 @@ impl Platform {
                 let alpha = strength_alpha(self.strength());
                 self.surface.load_color(frame, paper.filter(|_| self.menu.motion_enabled), alpha);
                 0
+            }
+            PageLayer::Kept(paper) => {
+                let same = scrolled && self.overlay_is_near(view.x + left as i32, view.y + top as i32, frame.width, frame.height);
+                if !same {
+                    self.set_opacity(0)?;
+                }
+                self.clear_original_shape()?;
+                let alpha = strength_alpha(self.strength());
+                self.surface.load_color(frame, Some(paper), alpha);
+                self.surface.gauge = None;
+                if same { self.color_fade_target() } else { 0 }
             }
             PageLayer::Original => {
                 // Straight to the new (empty) shape; no full-window moment.
@@ -1964,7 +2018,73 @@ impl Platform {
             UpdateWindow(self.overlay);
         }
         self.color_owner = view.hwnd;
+        if matches!(layer, PageLayer::Kept(_)) {
+            self.set_opacity(self.color_fade_target())?;
+        }
         Ok(())
+    }
+    /// The overlay shows there already, give or take a few rows. It is then painted over
+    /// where it stands: taking it away for the change would blink.
+    fn overlay_is_near(&self, x: i32, y: i32, width: u32, height: u32) -> bool {
+        let mut rect = Rect::default();
+        let known = unsafe { IsWindowVisible(self.overlay) != 0 && GetWindowRect(self.overlay, &mut rect) != 0 };
+        known
+            && (rect.left, rect.right) == (x, x + width as i32)
+            && (rect.top - y).abs() <= 8
+            && (rect.bottom - y - height as i32).abs() <= 8
+    }
+    /// Shows one picture of a scrolled page over `strip` of the window: `draw` fills its
+    /// 32-bit pixels. The motion and the AI pictures of the page are gone from here on.
+    pub fn show_scrolled(
+        &mut self, view: &View, strip: crate::layout::Area, draw: impl FnOnce(&mut Vec<u8>),
+    ) -> Result<(), String> {
+        let place = Some((view.x, view.y, strip));
+        let entering = self.scrolled != place;
+        if entering {
+            self.clear_reference_shape()?;
+            if self.surface.original_only
+                || !self.overlay_is_near(view.x + strip.x as i32, view.y + strip.y as i32, strip.w, strip.h)
+            {
+                self.set_opacity(0)?;
+            }
+            self.clear_original_shape()?;
+        }
+        self.surface.info = BitmapInfo::rgb32(strip.w, strip.h);
+        self.surface.motion = Default::default();
+        self.surface.gauge = None;
+        self.surface.precomposed = true;
+        draw(&mut self.surface.bgra);
+        unsafe {
+            if !is_front(view.hwnd) {
+                self.hide();
+                return Err(crate::i18n::tr("対象画面が変わりました").into());
+            }
+            if entering {
+                let caller_mode = self.only_exe.is_some();
+                if SetWindowPos(self.overlay, HWND_TOPMOST, view.x + strip.x as i32, view.y + strip.y as i32,
+                    strip.w as i32, strip.h as i32, 0x0010 | 0x0040 | 0x0200 | if caller_mode { 0x0004 } else { 0 }) == 0
+                {
+                    return Err(std::io::Error::last_os_error().to_string());
+                }
+                if caller_mode {
+                    self.place_above(view.hwnd);
+                } else {
+                    crate::settings_window::keep_on_top();
+                }
+            }
+            InvalidateRect(self.overlay, null(), 0);
+            UpdateWindow(self.overlay);
+        }
+        self.color_owner = view.hwnd;
+        self.scrolled = place;
+        self.set_opacity(255)
+    }
+    /// Takes the picture of a scrolled page away until the next show_scrolled.
+    pub fn clear_scrolled(&mut self) {
+        let _ = self.set_opacity(0);
+        self.scrolled = None;
+        self.surface.motion = Default::default();
+        self.surface.gauge = None;
     }
     pub fn set_opacity(&self, alpha: u8) -> Result<(), String> {
         if unsafe { SetLayeredWindowAttributes(self.overlay, 0, alpha, 2) } == 0 {
@@ -2025,6 +2145,7 @@ impl Platform {
         self.surface.gauge = None;
         self.color_owner = 0;
         self.surface.precomposed = false;
+        self.scrolled = None;
     }
 }
 impl Drop for Platform {

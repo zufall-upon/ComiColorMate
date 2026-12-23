@@ -4,7 +4,7 @@ use super::{Frame, View};
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
 use windows::core::{factory, Error, Interface, Result as WinResult, HRESULT};
-use windows::Foundation::TimeSpan;
+use windows::Foundation::{EventRegistrationToken, TimeSpan, TypedEventHandler};
 use windows::Graphics::Capture::{
     Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
 };
@@ -152,6 +152,30 @@ impl Source {
         }
         true
     }
+    /// How often Windows hands over a changed window: as fast as it is drawn (`fast`),
+    /// otherwise ten times a second at most.
+    pub(super) fn set_pacing(&mut self, fast: bool, scrolling: bool) {
+        if let Mode::Live(stream) = &mut self.mode {
+            stream.scrolling = scrolling;
+            if stream.fast != fast {
+                stream.fast = fast;
+                let _ = stream.session.SetMinUpdateInterval(interval(fast));
+            }
+        }
+    }
+    /// Sleeps until the window changes, for `limit` at most. Nothing is read meanwhile.
+    pub(super) fn wait(&self, limit: Duration) {
+        if let Mode::Live(stream) = &self.mode {
+            let _ = stream.arrived.recv_timeout(limit);
+        }
+    }
+    /// When the frame read last was drawn (100 ns, the clock of `clock_100ns`); 0 if unknown.
+    pub(super) fn stamp(&self) -> i64 {
+        match &self.mode {
+            Mode::Live(stream) => stream.stamp,
+            _ => 0,
+        }
+    }
     pub(super) fn next(&mut self, view: &View) -> Option<Result<Option<Frame>, String>> {
         match &mut self.mode {
             Mode::Denied => Some(Err(crate::i18n::tr("対象ウィンドウのキャプチャが許可されていません").into())),
@@ -228,6 +252,10 @@ mod fault_tests {
     }
 }
 
+fn interval(fast: bool) -> TimeSpan {
+    TimeSpan { Duration: if fast { 10_000 } else { 1_000_000 } }
+}
+
 struct Stream {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -237,6 +265,12 @@ struct Stream {
     capture_size: SizeInt32,
     since: Instant,
     delivered: bool,
+    fast: bool,
+    scrolling: bool,
+    stamp: i64,
+    /// Told by Windows that a frame is ready (at most one message waits).
+    arrived: std::sync::mpsc::Receiver<()>,
+    arrival: EventRegistrationToken,
 }
 impl Stream {
     fn start(view: &View) -> WinResult<Self> {
@@ -314,9 +348,20 @@ impl Stream {
         let _ = session.SetIsCursorCaptureEnabled(false);
         let _ = session.SetIncludeSecondaryWindows(false);
         // Newer Windows can reduce the capture work at the source, too.
-        let _ = session.SetMinUpdateInterval(TimeSpan {
-            Duration: 1_000_000,
-        });
+        let _ = session.SetMinUpdateInterval(interval(false));
+        let (ready, arrived) = std::sync::mpsc::sync_channel(1);
+        let arrival = pool.FrameArrived(&TypedEventHandler::new(move |_, _| {
+            let _ = ready.try_send(());
+            Ok(())
+        }));
+        let arrival = match arrival {
+            Ok(arrival) => arrival,
+            Err(error) => {
+                let _ = session.Close();
+                let _ = pool.Close();
+                return Err(error);
+            }
+        };
         let stream = Self {
             device,
             context,
@@ -326,6 +371,11 @@ impl Stream {
             capture_size,
             since: Instant::now(),
             delivered: false,
+            fast: false,
+            scrolling: false,
+            stamp: 0,
+            arrived,
+            arrival,
         };
         // StartCapture can fail after creating native resources. Route that
         // path through the same explicit Close calls as a running stream.
@@ -354,6 +404,7 @@ impl Stream {
             let _ = frame.Close();
             frame = newest;
         }
+        self.stamp = frame.SystemRelativeTime().map_or(0, |t| t.Duration);
         let result = self.copy_client(&frame, view);
         let _ = frame.Close();
         let pixels = result?;
@@ -420,14 +471,25 @@ impl Stream {
             }
             return Err(Error::from(E_FAIL));
         }
-        let mut rgb = Vec::with_capacity(view.width as usize * view.height as usize * 3);
-        for y in 0..view.height as usize {
-            let row = unsafe {
-                std::slice::from_raw_parts((mapped.pData as *const u8).add(y * stride), row_len)
-            };
-            for px in row.chunks_exact(4) {
-                rgb.extend_from_slice(&[px[2], px[1], px[0]]);
+        let (width, height) = (view.width as usize, view.height as usize);
+        // The last row may end before its padding does.
+        let bgra = unsafe {
+            std::slice::from_raw_parts(mapped.pData as *const u8, (height - 1) * stride + row_len)
+        };
+        let mut rgb = vec![0u8; width * height * 3];
+        let convert = |first: usize, part: &mut [u8]| {
+            for (k, out) in part.chunks_mut(width * 3).enumerate() {
+                let row = &bgra[(first + k) * stride..][..row_len];
+                for (o, px) in out.chunks_exact_mut(3).zip(row.chunks_exact(4)) {
+                    o.copy_from_slice(&[px[2], px[1], px[0]]);
+                }
             }
+        };
+        // Several threads are done sooner but cost more: only for a page being scrolled.
+        if self.scrolling {
+            crate::par::rows(&mut rgb, width * 3, convert);
+        } else {
+            convert(0, &mut rgb);
         }
         unsafe {
             self.context.Unmap(staging, 0);
@@ -441,6 +503,7 @@ impl Stream {
 }
 impl Drop for Stream {
     fn drop(&mut self) {
+        let _ = self.pool.RemoveFrameArrived(self.arrival);
         let _ = self.session.Close();
         let _ = self.pool.Close();
     }

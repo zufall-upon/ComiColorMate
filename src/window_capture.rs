@@ -10,14 +10,24 @@ struct Epoch {
     page: u64,
 }
 enum Command {
-    Frame(Epoch, View, bool),
+    Frame(Epoch, View, bool, Pacing),
     Reset,
+}
+/// How a frame is asked for: `wait` until the window changes, for so long at most
+/// (0: only what is there already), `fast` for the first change at once, and
+/// `scrolling` while a page is being followed.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Pacing {
+    pub wait: Duration,
+    pub fast: bool,
+    pub scrolling: bool,
 }
 struct Reply {
     epoch: Epoch,
     view: View,
     name: String,
     result: Result<Option<Frame>, String>,
+    stamp: i64,
 }
 pub(super) struct Capture {
     commands: Sender<Command>,
@@ -27,6 +37,11 @@ pub(super) struct Capture {
     pending: bool,
     active: bool,
     pub name: String,
+    pub pacing: Pacing,
+    /// When the frame `poll` gave last was drawn (100 ns); 0 if unknown.
+    pub stamp: i64,
+    /// A reply `wait` took, for the next `poll`.
+    early: Option<Reply>,
 }
 
 impl Capture {
@@ -45,7 +60,7 @@ impl Capture {
                     Some(exe.parent()?.join("ComiColorMate-data/ComiColorMate.log"))
                 });
                 while let Ok(command) = requests.recv() {
-                    let Command::Frame(next, view, force) = command else {
+                    let Command::Frame(next, view, force, pacing) = command else {
                         source = None;
                         bitmap = None;
                         continue;
@@ -67,6 +82,10 @@ impl Capture {
                             timing.page_changed(started);
                         }
                         epoch = next;
+                        source.as_mut().unwrap().set_pacing(pacing.fast, pacing.scrolling);
+                        if !pacing.wait.is_zero() {
+                            source.as_ref().unwrap().wait(pacing.wait);
+                        }
                         read(
                             source.as_mut().unwrap(),
                             &mut bitmap,
@@ -98,6 +117,7 @@ impl Capture {
                             view,
                             name,
                             result,
+                            stamp: source.as_ref().map_or(0, wgc::Source::stamp),
                         })
                         .is_err()
                     {
@@ -114,6 +134,9 @@ impl Capture {
             pending: false,
             active: false,
             name: "none".into(),
+            pacing: Pacing::default(),
+            stamp: 0,
+            early: None,
         })
     }
     pub fn pending(&self) -> bool {
@@ -135,27 +158,41 @@ impl Capture {
         self.epoch.page = self.epoch.page.wrapping_add(1);
     }
     pub fn poll(&mut self, view: &View, force: bool) -> Result<Option<Frame>, String> {
-        match self.replies.try_recv() {
+        match self.early.take().map_or_else(|| self.replies.try_recv(), Ok) {
             Ok(reply) => {
                 self.pending = false;
                 if reply.epoch == self.epoch && reply.view == *view && foreground(view) {
                     self.name = reply.name;
+                    self.stamp = reply.stamp;
                     return reply.result;
                 }
             }
             Err(TryRecvError::Empty) => {}
             Err(TryRecvError::Disconnected) => return Err(crate::i18n::tr("画面取得スレッドが終了しました").into()),
         }
+        self.request(view, force)?;
+        Ok(None)
+    }
+    /// Asks for a frame unless one is asked for already.
+    pub fn request(&mut self, view: &View, force: bool) -> Result<(), String> {
         if !self.pending {
             // Only one frame can be outstanding, and reset enqueues at
             // most one release between frames. No unbounded page queue.
             self.commands
-                .send(Command::Frame(self.epoch, view.clone(), force))
+                .send(Command::Frame(self.epoch, view.clone(), force, self.pacing))
                 .map_err(|_| crate::i18n::tr("画面取得スレッドが終了しました").to_owned())?;
             self.pending = true;
             self.active = true;
         }
-        Ok(None)
+        Ok(())
+    }
+    /// Sleeps for `limit`, or until the frame asked for is there.
+    pub fn wait(&mut self, limit: Duration) {
+        if !self.pending || self.early.is_some() {
+            std::thread::sleep(if self.early.is_some() { Duration::ZERO } else { limit });
+        } else if let Ok(reply) = self.replies.recv_timeout(limit) {
+            self.early = Some(reply);
+        }
     }
 }
 
@@ -301,6 +338,9 @@ mod capture_turn_tests {
             pending: false,
             active: false,
             name: String::new(),
+            pacing: Pacing::default(),
+            stamp: 0,
+            early: None,
         };
         let mut view = View {
             hwnd: 0,
@@ -313,7 +353,7 @@ mod capture_turn_tests {
             kind: ReaderKind::NeeView,
         };
         assert!(capture.poll(&view, true).unwrap().is_none());
-        let Command::Frame(old, _, _) = requests.recv().unwrap() else {
+        let Command::Frame(old, _, _, _) = requests.recv().unwrap() else {
             panic!("expected frame request");
         };
         for page in 1..=100 {
@@ -327,6 +367,7 @@ mod capture_turn_tests {
                 view: view.clone(),
                 name: "previous".into(),
                 result: Err("obsolete capture".into()),
+                stamp: 0,
             })
             .unwrap();
         assert!(capture.poll(&view, true).unwrap().is_none());
@@ -338,7 +379,7 @@ mod capture_turn_tests {
             capture.reset();
         }
         assert_ne!(capture.epoch.window, new.window);
-        assert!(matches!(requests.recv(), Ok(Command::Frame(epoch, _, _)) if epoch == new));
+        assert!(matches!(requests.recv(), Ok(Command::Frame(epoch, _, _, _)) if epoch == new));
         assert!(matches!(requests.recv(), Ok(Command::Reset)));
         assert!(matches!(requests.try_recv(), Err(TryRecvError::Empty)));
     }

@@ -30,6 +30,8 @@ const REPAINT_REDO: Duration = Duration::from_millis(1500);
 /// color, motion and lettering processes on the GPU without a pause.
 const CHURN_SETTLE: Duration = Duration::from_millis(800);
 const CHURN_WINDOW: Duration = Duration::from_secs(3);
+/// How long the capture sleeps at a time until a browser page changes.
+const WATCH: Duration = Duration::from_millis(200);
 
 #[derive(Debug, PartialEq, Eq)]
 enum PageWork { Wait, StartPage, StartMotion }
@@ -530,6 +532,12 @@ struct Reader {
     /// Why the last choice of a color page did not work, until the next page.
     pick_message: String,
     candidate: Option<Candidate>,
+    /// The browser page colored last, to be followed when it is scrolled.
+    tint: Option<Arc<crate::scroll::Base>>,
+    scroll: Option<Scroll>,
+    /// When a watched page changed without being scrolled: the last three times, if
+    /// they were within a second.
+    other_changes: std::collections::VecDeque<Instant>,
     generation: u64,
     fade_started: Option<Instant>,
     reference_fade: Option<Instant>,
@@ -2814,7 +2822,20 @@ impl Reader {
             Err(e) => self.error(trf("{}（ComiColorMateを終了してからフォルダーを消してください）", &[&e]), Instant::now()),
         }
     }
+    /// The page on screen is no longer the one worked on: nothing of it stays.
     fn invalidate(&mut self, reason: &str) {
+        self.leave_page(reason);
+        self.tint = None;
+        self.end_scroll();
+        self.platform.hide();
+    }
+    fn end_scroll(&mut self) {
+        if let Some(s) = self.scroll.take() {
+            crate::record(&self.log, &s.report("終わり"));
+        }
+    }
+    /// As invalidate, but its colors stay on the screen: they go along with the scroll.
+    fn leave_page(&mut self, reason: &str) {
         if matches!(reason, "clear cache" | "motion pack installed" | "model" | "device" | "colors") {
             self.replay_cache.0.clear();
             self.ai_ahead = None;
@@ -2840,7 +2861,6 @@ impl Reader {
         self.ai_hold = (self.motion_profile.ai_loop && !self.motion_profile.ai_draft_only).then_some(self.generation);
         // A stop begun on the last page must not push the next page's motion back (log: "8秒止めました").
         self.motion_frozen = None;
-        self.platform.hide();
         self.fade_started = None;
         self.reference_fade = None;
         self.playback = None;
@@ -2908,6 +2928,109 @@ impl Reader {
             self.next_capture = now;
         }
         self.identity_check = now;
+    }
+    /// A new capture of a page whose colors are known: moves them along if it was
+    /// scrolled. Gives the capture back if this is another change.
+    fn follow_scroll(&mut self, v: &View, frame: crate::window::Frame, now: Instant) -> Option<crate::window::Frame> {
+        use crate::scroll::{Gate, Pace};
+        let stamp = self.platform.capture_stamp();
+        let Some(base) = self.scroll.as_ref().map(|s| &s.base).or(self.tint.as_ref()).map(Arc::clone) else {
+            return Some(frame);
+        };
+        let strip = base.strip(crate::browser::viewport(v));
+        let (resting, before) = self.scroll.as_ref().map_or((true, base.area.y as i32 - strip.y as i32), |s| (!s.moving, s.found.at));
+        if stamp == 0 || resting && base.still(&frame, strip, before) {
+            return Some(frame);
+        }
+        let found = base.locate(&frame, strip).filter(|_| self.scroll.as_ref().is_none_or(|s| s.strip == strip));
+        let Some(found) = found.filter(|f| !resting || f.at != before) else {
+            if self.scroll.as_ref().is_some_and(|s| s.moving) {
+                self.invalidate("scrolled away");
+            }
+            return Some(frame);
+        };
+        if resting {
+            self.leave_page("scroll");
+            self.tint = None;
+        }
+        if self.scroll.is_none() {
+            // How long ago this began is not known: taken as one refresh.
+            let mut pace = Pace::default();
+            pace.seen(stamp - 166_667, before);
+            crate::record(&self.log, &format!("スクロール 始まり {}px 画面から{}ms", found.at - before,
+                (crate::window::clock_100ns() - stamp) / 10_000));
+            self.scroll = Some(Scroll {
+                base, strip, found: found.clone(), pace, gate: Gate::new(true), draw_ms: 3.,
+                moving: true, moved: now, last: None, drawn: true, began: now, hidden: 0, delays: Vec::new(), rested: None,
+            });
+        }
+        let s = self.scroll.as_mut().unwrap();
+        if !s.moving {
+            crate::record(&self.log, &format!("スクロール 再開 {}px 画面から{}ms ほかの変化{}", found.at - before,
+                (crate::window::clock_100ns() - stamp) / 10_000, self.other_changes.len()));
+        }
+        s.moving = true;
+        s.rested = None;
+        if s.found.at != found.at {
+            s.moved = now;
+        }
+        s.pace.seen(stamp, found.at);
+        s.found = found;
+        s.last = Some(frame);
+        // Hidden colors are not drawn: how late they would be is known all the same.
+        if !s.drawn {
+            s.pace.drawn(late(stamp) + s.draw_ms);
+        }
+        let lag = s.pace.lag();
+        let shown = s.gate.step(lag, now);
+        self.draw_scroll(v, shown, Some(stamp));
+        None
+    }
+    /// Lays the moved colors over the last capture, or takes them away.
+    fn draw_scroll(&mut self, v: &View, shown: bool, stamp: Option<i64>) {
+        let alpha = crate::window::strength_alpha(self.platform.strength());
+        let Some(s) = &mut self.scroll else { return };
+        if !shown {
+            s.hidden += u32::from(s.drawn);
+            if s.drawn {
+                self.platform.clear_scrolled();
+            }
+            s.drawn = false;
+            return;
+        }
+        let Some(frame) = &s.last else { return };
+        let started = Instant::now();
+        let result = self.platform.show_scrolled(v, s.strip, |out| s.base.compose(frame, s.strip, &s.found, alpha, out));
+        s.drawn = true;
+        if let Some(stamp) = stamp {
+            let delay = late(stamp);
+            s.draw_ms = started.elapsed().as_secs_f32() * 1000.;
+            s.pace.drawn(delay);
+            if s.delays.len() < 4096 {
+                s.delays.push(delay);
+            }
+        }
+        if let Err(e) = result {
+            self.invalidate("scroll error");
+            self.error(e, Instant::now());
+        }
+    }
+    /// Between captures: colors taken away come back once the page is calm, and a page
+    /// at rest is given out once, to be painted where the scroll brought in something new.
+    fn poll_scroll(&mut self, v: &View, now: Instant) -> Option<crate::window::Frame> {
+        let s = self.scroll.as_mut()?;
+        let still = now.duration_since(s.moved);
+        if !s.gate.shown() && still >= Duration::from_millis(40) && s.gate.step(0., now) {
+            self.draw_scroll(v, true, None);
+        }
+        let s = self.scroll.as_mut()?;
+        if s.moving && still >= crate::scroll::REST {
+            s.moving = false;
+            s.rested = Some(now);
+            crate::record(&self.log, &s.report("止まる"));
+            return s.last.clone();
+        }
+        None
     }
     fn track(&mut self, now: Instant) {
         let target = self.platform.view().filter(|v| self.select_profile(v, now));
@@ -2982,7 +3105,20 @@ impl Reader {
         if self.platform.probing(&v) && self.platform.probe_pending(v.hwnd) {
             return; // The manga detector is looking at this window.
         }
-        if now >= self.next_capture {
+        // A page whose colors are known is watched for a scroll. Windows wakes the capture
+        // when the page changes; while it does not, nothing is read.
+        let watched = v.kind.is_browser() && (self.tint.is_some() || self.scroll.is_some())
+            && self.platform.capture_name() == "WGC";
+        let rested = self.poll_scroll(&v, now);
+        let moving = self.scroll.as_ref().is_some_and(|s| s.moving);
+        // A page at rest costs nothing however often it may be handed over, so the first
+        // step of a scroll arrives at once. One that keeps changing (an advertisement)
+        // is taken at the ordinary pace.
+        let calm = self.other_changes.len() < 3
+            || self.other_changes.back().is_some_and(|t| now.duration_since(*t) >= CHURN_WINDOW);
+        self.platform.set_capture_pacing(if watched { WATCH } else { Duration::ZERO }, moving || watched && calm, moving);
+        let came_to_rest = rested.is_some();
+        if came_to_rest || moving || now >= self.next_capture {
             self.next_capture = now
                 + Duration::from_millis(
                     if self.candidate.as_ref().is_some_and(|c| c.frame.is_none() && now >= c.inference_after) {
@@ -2991,7 +3127,38 @@ impl Reader {
                         55
                     },
                 );
-            let capture = self.platform.poll_frame(&v, self.candidate.is_none());
+            let capture = match rested {
+                Some(frame) => Ok(Some(frame)),
+                None => self.platform.poll_frame(&v, self.candidate.is_none() && self.scroll.is_none()),
+            };
+            if watched && matches!(capture, Ok(None)) {
+                self.next_capture = now;
+            }
+            let capture = match capture {
+                Ok(Some(frame)) if watched && !came_to_rest => match self.follow_scroll(&v, frame, now) {
+                    Some(frame) => {
+                        // A few are the end of the scroll itself (its bar fades out).
+                        self.other_changes.push_back(now);
+                        while self.other_changes.len() > 3 {
+                            self.other_changes.pop_front();
+                        }
+                        if now.duration_since(self.other_changes[0]) > ONE && self.other_changes.len() == 3 {
+                            self.other_changes.pop_front();
+                        }
+                        if calm {
+                            self.next_capture = now;
+                        }
+                        Ok(Some(frame))
+                    }
+                    None => {
+                        self.next_capture = now;
+                        self.platform.set_capture_pacing(WATCH, true, true);
+                        self.platform.request_frame(&v);
+                        Ok(None)
+                    }
+                },
+                other => other,
+            };
             if let Some(reason) = self.platform.take_capture_fault() {
                 self.worker.stop_color_jobs();
                 self.invalidate("capture fault");
@@ -3072,7 +3239,11 @@ impl Reader {
                                 self.recent_pages.back().map(|t| now.saturating_duration_since(*t))) {
                                 self.recent_pages.push_back(now);
                             }
-                            self.invalidate(if redone { "repaint" } else { "frame" });
+                            if came_to_rest {
+                                self.leave_page("scroll at rest");
+                            } else {
+                                self.invalidate(if redone { "repaint" } else { "frame" });
+                            }
                             if info.blank {
                                 self.platform.status(tr("待機中（白紙）"));
                             }
@@ -3125,6 +3296,14 @@ impl Reader {
             self.next_capture = self.next_capture.min(now + Duration::from_millis(poll_ms));
         }
         self.platform.keep_above(&v);
+        if self.scroll.as_ref().is_some_and(|s| s.moving) {
+            self.poll_ai_loop(); // ends the one of the page as it was
+            return; // The motion and the AI pictures wait until the page rests.
+        }
+        if came_to_rest && self.candidate.as_ref().is_none_or(|c| c.scene.blank) {
+            self.end_scroll();
+            self.platform.hide();
+        }
         while self.recent_pages.front().is_some_and(|t| now.duration_since(*t) > CHURN_WINDOW) {
             self.recent_pages.pop_front();
         }
@@ -3202,10 +3381,16 @@ impl Reader {
                                     .unwrap_or_default(),
                                 memory_only,
                             });
-                        } else if motion_enabled {
-                            c.motion_paper = Some(frame);
                         } else {
-                            self.platform.status(tr("原稿の色を表示中"));
+                            if motion_enabled {
+                                c.motion_paper = Some(frame);
+                            } else {
+                                self.platform.status(tr("原稿の色を表示中"));
+                            }
+                            if let Some(s) = self.scroll.take() {
+                                crate::record(&self.log, &s.report("原稿の色"));
+                                self.platform.hide();
+                            }
                         }
                     }
                 }
@@ -3379,19 +3564,23 @@ impl Reader {
                 continue;
             }
             match done.image {
-                Ok(Some(image)) => {
+                Ok(Some(mut image)) => {
                     if let Some(c) = &mut self.candidate {
-                        match self.platform.present_region(
-                            &v,
-                            c.area.x,
-                            c.area.y,
-                            &image,
-                            done.original.as_deref(),
-                        ) {
+                        let kept = self.scroll.take();
+                        let shown = if let Some(s) = &kept {
+                            crate::record(&self.log, &s.report("塗り足し"));
+                            s.base.keep(s.strip, &s.found, c.area, &mut image);
+                            self.platform.present_kept_region(&v, c.area.x, c.area.y, &image, &done.page)
+                        } else {
+                            self.platform.present_region(&v, c.area.x, c.area.y, &image, done.original.as_deref())
+                        };
+                        match shown {
                             Ok(()) => {
                                 self.reference_fade = None;
                                 let presented = Instant::now();
-                                self.fade_started = Some(presented);
+                                self.fade_started = kept.is_none().then_some(presented);
+                                self.tint = v.kind.is_browser()
+                                    .then(|| crate::scroll::Base::new(c.area, Arc::clone(&done.page), image)).flatten().map(Arc::new);
                                 // Motion runs while the color fades in.
                                 c.motion_after = Some(presented);
                                 motion_surface_ready = true;
@@ -3430,6 +3619,9 @@ impl Reader {
                     }
                 }
                 Ok(None) => {
+                    if self.scroll.take().is_some() {
+                        self.platform.hide();
+                    }
                     if let Some(c) = &mut self.candidate {
                         c.motion_paper = done.original;
                     }
@@ -3438,6 +3630,7 @@ impl Reader {
                 Err(e) => {
                     self.reference_fade = None;
                     self.playback = None;
+                    self.scroll = None;
                     self.platform.hide();
                     if let Some(c) = &mut self.candidate {
                         c.motion_paper = done.original;
@@ -4315,8 +4508,11 @@ impl Reader {
             self.poll_batch();
             self.poll_ai_window();
             self.feed_prefetch(Instant::now());
-            std::thread::sleep(Duration::from_millis(
-                if self.candidate.as_ref().is_some_and(|c| c.preview.is_some()) {
+            let moving = self.scroll.as_ref().is_some_and(|s| s.moving);
+            let pause = Duration::from_millis(
+                if moving || self.scroll.as_ref().is_some_and(|s| !s.gate.shown()) {
+                    15
+                } else if self.candidate.as_ref().is_some_and(|c| c.preview.is_some()) {
                     24
                 } else if self.fade_started.is_some() || self.reference_fade.is_some() {
                     15
@@ -4337,7 +4533,12 @@ impl Reader {
                 } else {
                     180
                 },
-            ));
+            );
+            if self.tint.is_some() || self.scroll.is_some() {
+                self.platform.wait_frame(pause);
+            } else {
+                std::thread::sleep(pause);
+            }
             tick = Instant::now();
         }
         self.platform.hide();
@@ -4490,6 +4691,9 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         scope_title: String::new(),
         cache_target: None,
         color_page: None,
+        tint: None,
+        scroll: None,
+        other_changes: std::collections::VecDeque::new(),
         pick_message: String::new(),
         pages: None,
         pages_tried: None,
@@ -4594,6 +4798,41 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
     app.run();
     crate::record(&app.log, "終了");
     Ok(())
+}
+
+/// A colored browser page being scrolled, or at rest until its new part is painted.
+struct Scroll {
+    base: Arc<crate::scroll::Base>,
+    strip: Area,
+    found: crate::scroll::Found,
+    pace: crate::scroll::Pace,
+    gate: crate::scroll::Gate,
+    moving: bool,
+    moved: Instant,
+    last: Option<crate::window::Frame>,
+    drawn: bool,
+    began: Instant,
+    rested: Option<Instant>,
+    /// What laying the colors over a capture took last.
+    draw_ms: f32,
+    /// Times the colors were taken away, and how late each picture was (ms), for the log.
+    hidden: u32,
+    delays: Vec<f32>,
+}
+/// How long after its capture (100 ns) a picture finished now is on the screen, in ms:
+/// the compositor shows it with the next refresh (measured: about 17 ms in all where
+/// the picture itself is ready at once).
+fn late(stamp: i64) -> f32 {
+    (crate::window::clock_100ns() - stamp) as f32 / 10_000. + 20.
+}
+impl Scroll {
+    fn report(&self, what: &str) -> String {
+        let mut delays = self.delays.clone();
+        delays.sort_by(f32::total_cmp);
+        let at = |part: usize| delays.get(delays.len() * part / 10).copied().unwrap_or(0.);
+        format!("スクロール {what} {}ms 位置{} 描画{}回 遅れ中央{:.0} 9割{:.0}ms 消した回数{} 色{}", self.began.elapsed().as_millis(),
+            self.found.at, delays.len(), at(5), at(9), self.hidden, if self.drawn { "あり" } else { "なし" })
+    }
 }
 
 /// The recent cost of a frame: a slower one counts at once, faster ones little by little.

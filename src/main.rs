@@ -65,6 +65,7 @@ mod settings;
 #[cfg(windows)]
 mod settings_window;
 mod scene;
+mod scroll;
 mod store;
 #[cfg(windows)]
 mod tar_archive;

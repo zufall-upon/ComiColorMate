@@ -48,6 +48,8 @@ pub struct Finished {
     pub generation: u64,
     pub image: Result<Option<Frame>, String>,
     pub original: Option<Arc<Frame>>,
+    /// The page the image was made from.
+    pub page: Arc<Frame>,
 }
 pub enum WorkerEvent {
     Reference { generation: u64, active: bool },
@@ -284,13 +286,15 @@ impl Worker {
                     if let Err(ref e) = image {
                         crate::record(&log, &format!("処理エラー: {e}"));
                     }
-                    let original = job.motion_enabled.then_some(job.frame);
+                    let page = job.frame;
+                    let original = job.motion_enabled.then(|| Arc::clone(&page));
                     if tx
                         .send(WorkerEvent::Finished(Finished {
                             status: processor.status.clone(),
                             generation: gen,
                             image,
                             original,
+                            page,
                         }))
                         .is_err()
                     {
