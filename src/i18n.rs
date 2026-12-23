@@ -238,7 +238,7 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("表示中のページのAIが終わるのを待っています。", "Waiting for the AI of the page on screen to finish.", "正在等待显示中页面的AI完成。"),
     ("AIで作っています。作っている間は、表示中のページの動きが止まります。", "Making with the AI. The motion of the page on screen stops meanwhile.", "AI生成中。生成期间显示中页面的动作会停止。"),
     ("次の画面を準備しています（着色と動きの解析）。", "Preparing the next screen (coloring and motion analysis).", "正在准备下一个画面（上色和动作分析）。"),
-    ("本が見つかりませんでした（jpg・png・webpの入ったフォルダか、zip・cbz）。", "No books found (folders with jpg, png or webp, or zip and cbz files).", "未找到书（含jpg、png、webp的文件夹，或zip、cbz）。"),
+    ("本が見つかりませんでした（jpg・png・webp・avifの入ったフォルダか、zip・cbz）。", "No books found (folders with jpg, png, webp or avif, or zip and cbz files).", "未找到书（含jpg、png、webp、avif的文件夹，或zip、cbz）。"),
     ("停止しました（{}画面を作り置き）", "Stopped ({} screens made ahead)", "已停止（已预先生成{}个画面）"),
     ("本 {}/{} ・ 画面 {}/{} ・ 残り約{}分（目安）", "Book {}/{} · screen {}/{} · about {} min left (estimate)", "书 {}/{} · 画面 {}/{} · 约剩{}分钟（估计）"),
     ("本 {}/{} を読み込んでいます", "Reading book {}/{}", "正在读取书 {}/{}"),

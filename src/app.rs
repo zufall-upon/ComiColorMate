@@ -1633,7 +1633,7 @@ impl Reader {
                     let pages: usize = books.iter().map(|b| b.pages.len()).sum();
                     crate::record(&self.log, &format!("AI一括: 開始 {} サブフォルダ{} 本{}冊 {}ページ", root.display(), depth.label(), books.len(), pages));
                     if books.is_empty() {
-                        self.batch_message = crate::i18n::tr("本が見つかりませんでした（jpg・png・webpの入ったフォルダか、zip・cbz）。").to_owned();
+                        self.batch_message = crate::i18n::tr("本が見つかりませんでした（jpg・png・webp・avifの入ったフォルダか、zip・cbz）。").to_owned();
                     } else {
                         self.batch_message.clear();
                         self.batch = Some(BatchRun { root, books, book: 0, plan: None, screen: 0, stage: BatchStage::Next, started: Instant::now(), made: 0, done: 0, told: false, paused: false, gpu_error: false, busy: Duration::ZERO, screen_started: None });
