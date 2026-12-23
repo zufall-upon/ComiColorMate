@@ -12,6 +12,8 @@
 - [変更点・前の版 / What's new and older versions / 更新内容与旧版本](https://github.com/zufall-upon/ComiColorMate/releases)
 - [Android版（ComittoNxX-CCMver） / Android version / Android 版](https://github.com/zufall-upon/ComittoNxX-CCMver-oss)
 
+AI生成補完は Radeon（RX 6950 XT）で動作確認済み / AI animation tested on Radeon (RX 6950 XT) / AI 动画补全已在 Radeon（RX 6950 XT）上确认可用 · [測定条件 / Measurements / 测定条件](docs/benchmarks.md)
+
 ## 日本語
 
 NeeView・Chrome・Edge・Firefoxで開いた白黒漫画に、元の線と明るさを生かした淡い色をつけ、コマの人物や擬音を動かすWindows x64用のポータブルアプリです。処理はすべて手元のPCで行い、原本は書き換えません。
