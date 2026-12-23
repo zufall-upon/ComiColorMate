@@ -524,6 +524,11 @@ struct Reader {
     scope_title: String,
     /// Last confirmed reader, separate from windows inspected by auto-detection.
     cache_target: Option<(String, String)>,
+    /// The page read last, when it was in color from the start (one of a mixed
+    /// spread): its book and that page. What "このページの色で読む" takes.
+    color_page: Option<(String, Arc<Frame>)>,
+    /// Why the last choice of a color page did not work, until the next page.
+    pick_message: String,
     candidate: Option<Candidate>,
     generation: u64,
     fade_started: Option<Instant>,
@@ -2317,6 +2322,7 @@ impl Reader {
                     self.load_motion_profile(true);
                 }
             }
+            Change::PickColors(on) => self.pick_colors(on),
             Change::RecordGif => self.start_gif(),
             Change::RevealWanPack => {
                 let dir = self.log.parent().unwrap().join(crate::ai_loop::Model::Wan13B.directory());
@@ -2476,9 +2482,56 @@ impl Reader {
             }),
             height: self.settings.setting("settings_window_h").ok().flatten().and_then(|v| v.trim().parse().ok()),
             cache_message: self.cache_message.clone(),
+            colors: self.colors_view(),
             gif_busy: self.gif.is_some(),
             gif_message: self.gif_message.clone(),
         }
+    }
+    /// Whether the open book's colors can be taken from the page on screen, and
+    /// whether they already come from a chosen page.
+    fn colors_view(&self) -> crate::settings_window::Colors {
+        let Some((book, _)) = self.cache_target.as_ref().filter(|(book, _)| !book.starts_with("web:")) else {
+            return Default::default();
+        };
+        crate::settings_window::Colors {
+            can_pick: self.color_page.as_ref().is_some_and(|(b, _)| b == book),
+            picked: self.settings.setting(&crate::jobs::picked_palette(book)).ok().flatten().is_some(),
+            message: self.pick_message.clone(),
+        }
+    }
+    /// "このページの色で読む": the open book follows the color page on screen from
+    /// here on (true), or its cover and first color page again (false).
+    fn pick_colors(&mut self, on: bool) {
+        let Some((book, _)) = self.cache_target.clone() else { return };
+        let name = crate::jobs::picked_palette(&book);
+        let page = if on {
+            let Some((_, page)) = self.color_page.as_ref().filter(|(b, _)| *b == book) else { return };
+            let Some(palette) = crate::palette::Palette::learn(page) else {
+                self.pick_message = tr("このページは色が少なく、基準にできません。別のカラーページで押してください。").into();
+                return;
+            };
+            let text = format!("{}\n{}", scene::pixel_key(page.width, page.height, &page.rgb), palette.to_text());
+            if let Err(e) = self.settings.save_setting(&name, &text) {
+                self.error(e, Instant::now());
+                return;
+            }
+            Some(Arc::clone(page))
+        } else {
+            if let Err(e) = self.settings.delete_setting(&name) {
+                self.error(e, Instant::now());
+                return;
+            }
+            None
+        };
+        crate::record(&self.log, if on { "このページの色を作品の基準にしました" } else { "選んだ色の基準をやめました" });
+        self.pick_message.clear();
+        self.worker.stop_color_jobs();
+        self.worker.pick_colors(&book, page);
+        // Show the page again in the new colors; ready-made animations hold the old ones.
+        self.invalidate("colors");
+        self.prefetch_queue.clear();
+        self.platform.suspend_capture();
+        self.next_capture = Instant::now();
     }
     /// Records the page on screen (colors and motion included) for a few
     /// seconds and saves a GIF. The colors are normally hidden from screen
@@ -2743,7 +2796,7 @@ impl Reader {
         }
     }
     fn invalidate(&mut self, reason: &str) {
-        if matches!(reason, "clear cache" | "motion pack installed" | "model" | "device") {
+        if matches!(reason, "clear cache" | "motion pack installed" | "model" | "device" | "colors") {
             self.replay_cache.0.clear();
             self.ai_ahead = None;
             self.ai_ahead_wait = None;
@@ -3100,6 +3153,8 @@ impl Reader {
                         let motion_enabled = motion_allowed
                             && (self.platform.motion_repeat() || self.last_motion_scene.is_none());
                         let frame = Arc::new(frame);
+                        self.color_page = color_original(&self.book, &c.scene, &frame).map(|page| (self.book.clone(), page));
+                        self.pick_message.clear();
                         if motion_enabled {
                             c.pending_motion = Some(Arc::clone(&frame));
                         }
@@ -4419,6 +4474,8 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         session_tag,
         scope_title: String::new(),
         cache_target: None,
+        color_page: None,
+        pick_message: String::new(),
         pages: None,
         pages_tried: None,
         prefetch_queue: Default::default(),
@@ -4523,6 +4580,19 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
     Ok(())
 }
 
+/// The page itself when it is in color from the start: the colored half of a
+/// spread with one color page. None for black and white, blank and web pages.
+fn color_original(book: &str, info: &scene::Scene, frame: &Arc<Frame>) -> Option<Arc<Frame>> {
+    if book.starts_with("web:") || info.blank {
+        return None;
+    }
+    let wide = frame.width as f64 / frame.height as f64 >= 1.14;
+    if wide && info.left_color != info.right_color {
+        let half = crate::layout::halves(frame)[usize::from(!info.left_color)].extract(frame);
+        return scene::inspect(half.width, half.height, &half.rgb).is_some_and(|s| s.is_color).then(|| Arc::new(half));
+    }
+    info.is_color.then(|| Arc::clone(frame))
+}
 fn next_preset_id(presets: &[u32], named: &[u32]) -> u32 {
     presets.iter().chain(named).max().map_or(1, |id| id.saturating_add(1))
 }
@@ -4548,6 +4618,30 @@ mod scheduling_tests {
         assert_eq!(super::next_preset_id(&[1, 2], &[1, 2, 2]), 3);
         // Preset 3 was deleted; a book on it goes on with the global settings.
         assert_eq!(super::next_preset_id(&[1, 2], &[3]), 4);
+    }
+
+    #[test]
+    fn only_pages_in_color_from_the_start_can_be_chosen_for_the_colors() {
+        use std::sync::Arc;
+        let page = |w: u32, h: u32, color: &dyn Fn(u32) -> [u8; 3]| {
+            Arc::new(crate::window::Frame { width: w, height: h, rgb: (0..w * h).flat_map(|i| color(i % w)).collect() })
+        };
+        let pick = |book: &str, f: &Arc<crate::window::Frame>| {
+            super::color_original(book, &crate::scene::inspect(f.width, f.height, &f.rgb).unwrap(), f)
+        };
+        let (pink, gray) = ([235u8, 110, 160], [120u8; 3]);
+        let stripes = |x: u32, c: [u8; 3]| if x / 10 % 2 == 0 { c } else { [250; 3] };
+        let color = page(120, 160, &|x| stripes(x, pink));
+        assert!(Arc::ptr_eq(&pick("book:a", &color).unwrap(), &color));
+        assert!(pick("web:a", &color).is_none());
+        assert!(pick("book:a", &page(120, 160, &|x| stripes(x, gray))).is_none());
+        // A spread with one color page gives that page only.
+        for left in [true, false] {
+            let spread = page(240, 160, &|x| stripes(x, if (x < 120) == left { pink } else { gray }));
+            let half = pick("book:a", &spread).unwrap();
+            assert!(half.width <= 125 && half.height == 160, "{}", half.width);
+            assert!(crate::palette::Palette::learn(&half).is_some());
+        }
     }
 
     #[test]

@@ -58,9 +58,24 @@ struct Queue {
     clear: Option<CacheRequest>,
     /// Runs only when no page on screen is waiting.
     prefetch: VecDeque<Prefetch>,
+    /// Books whose colors the reader chose from a page (Some) or gave back (None).
+    picks: VecDeque<(String, Option<Arc<Frame>>)>,
     /// Drop the model from the GPU (for the AniSora AI loop); answered when done.
     release: Option<mpsc::Sender<()>>,
     closed: bool,
+}
+/// The setting that holds the colors read from a page the reader chose, in the
+/// same form as "cover-palette:{book}". It has a name of its own, so giving the
+/// choice back shows the cover's (or first color page's) colors again.
+pub fn picked_palette(book: &str) -> String {
+    format!("picked-palette:{book}")
+}
+/// The name of the ColorUNet reference made from the chosen page.
+fn picked_reference(book: &str) -> String {
+    format!("picked:{book}")
+}
+fn picked_key(page: &Frame) -> String {
+    format!("{MODEL_ID}:picked:{}", scene::pixel_key(page.width, page.height, &page.rgb))
 }
 pub type CacheResponse = Result<Option<String>, String>;
 struct CacheRequest {
@@ -147,6 +162,7 @@ impl Worker {
                 pending: VecDeque::new(),
                 clear: None,
                 prefetch: VecDeque::new(),
+                picks: VecDeque::new(),
                 release: None,
                 closed: false,
             }),
@@ -185,7 +201,7 @@ impl Worker {
                 loop {
                     let (lock, signal) = &*input;
                     let mut q = lock.lock().unwrap();
-                    while q.pending.is_empty() && q.prefetch.is_empty() && q.clear.is_none() && q.release.is_none() && !q.closed {
+                    while q.pending.is_empty() && q.prefetch.is_empty() && q.picks.is_empty() && q.clear.is_none() && q.release.is_none() && !q.closed {
                         q = signal.wait(q).unwrap();
                     }
                     if let Some(done) = q.release.take() {
@@ -208,6 +224,13 @@ impl Worker {
                     }
                     if q.closed {
                         break;
+                    }
+                    if let Some((book, page)) = q.picks.pop_front() {
+                        state.store(true, Ordering::Release);
+                        drop(q);
+                        processor.pick(&book, page);
+                        state.store(false, Ordering::Release);
+                        continue;
                     }
                     if q.pending.is_empty() {
                         let item = q.prefetch.pop_front().unwrap();
@@ -312,7 +335,7 @@ impl Worker {
     /// No queued or in-flight inference. A CPU-only cache write may remain.
     pub fn idle(&self) -> bool {
         let q = self.queue.0.lock().unwrap();
-        q.pending.is_empty() && q.prefetch.is_empty() && q.clear.is_none() && q.release.is_none() && !self.running.load(Ordering::Acquire)
+        q.pending.is_empty() && q.prefetch.is_empty() && q.picks.is_empty() && q.clear.is_none() && q.release.is_none() && !self.running.load(Ordering::Acquire)
     }
     /// Drops the coloring model from the GPU; the receiver gets () when it is gone.
     /// The next page loads it again.
@@ -344,6 +367,16 @@ impl Worker {
             let _ = done.send(Err(crate::i18n::tr("キャッシュ処理中です。").into()));
         }
         rx
+    }
+    /// The book's colors now come from a page the reader chose, or no longer do
+    /// (None). The caller has saved or deleted the palette itself.
+    pub fn pick_colors(&self, book: &str, page: Option<Arc<Frame>>) {
+        let (lock, signal) = &*self.queue;
+        let mut q = lock.lock().unwrap();
+        if !q.closed {
+            q.picks.push_back((book.to_owned(), page));
+            signal.notify_one();
+        }
     }
     /// A colored copy of exactly these screen pixels is in memory.
     pub fn remembers(&self, model: Model, book: &str, page: &str) -> bool {
@@ -415,6 +448,9 @@ struct Processor {
     last_cover_probe: Option<String>,
     /// The book's cover colors as read last: (book, stored text, palette).
     palette: Option<(String, String, Option<crate::palette::Palette>)>,
+    /// The page the reader chose for a book's colors, until ColorUNet's reference
+    /// is made from it (with the next page of that book, when the GPU is free).
+    picked_page: Option<(String, Arc<Frame>)>,
     recent: Arc<Mutex<Recent>>,
     loader: crate::prefetch::Loader,
     /// Pages colored ahead, keyed by model id and page path; oldest first.
@@ -453,6 +489,7 @@ impl Processor {
             log,
             last_cover_probe: None,
             palette: None,
+            picked_page: None,
             recent,
             loader: Default::default(),
             prepared,
@@ -526,8 +563,64 @@ impl Processor {
         }
         Ok(())
     }
+    /// The reader chose a page for the book's colors, or gave the choice back.
+    fn pick(&mut self, book: &str, page: Option<Arc<Frame>>) {
+        self.palette = None;
+        self.last_cover_probe = None;
+        let name = picked_reference(book);
+        let key = page.as_ref().map(|p| picked_key(p));
+        if key.is_none() || self.store.reference_key(&name).ok().flatten() != key {
+            if let Err(e) = self.store.delete_reference(&name) {
+                crate::record(&self.log, &format!("選んだページの参照を消せません: {e}"));
+            }
+        }
+        self.picked_page = page.map(|p| (book.to_owned(), p));
+        self.forget_colored(book);
+    }
+    /// ColorUNet pages in memory were painted with another reference.
+    fn forget_colored(&mut self, book: &str) {
+        self.recent.lock().unwrap().forget(&Recent::key(MODEL_ID, book, ""));
+        self.prepared.lock().unwrap().clear();
+    }
+    /// Makes ColorUNet's reference from the page the reader chose. It is kept
+    /// beside the book's own reference, which returns when the choice is given back.
+    fn learn_picked(&mut self, book: &str, active: &dyn Fn() -> bool, learning: &dyn Fn(bool)) -> Result<(), String> {
+        let Some(frame) = self.picked_page.as_ref().filter(|(b, _)| b == book).map(|(_, f)| Arc::clone(f)) else {
+            return Ok(());
+        };
+        let (name, key) = (picked_reference(book), picked_key(&frame));
+        if self.store.reference_key(&name)?.as_deref() != Some(&key) {
+            learning(true);
+            let made = self
+                .model(active)
+                .and_then(|engine| engine.reference(&frame))
+                .and_then(|data| {
+                    ensure_wanted(active)?;
+                    self.store.put_reference(&name, &key, &data)
+                });
+            learning(false);
+            match made {
+                Ok(()) => crate::record(&self.log, "選んだページの参照を保存"),
+                Err(e) if e == crate::engine::sana::CANCELLED => return Err(e),
+                // The palette still applies; do not try again for every page.
+                Err(e) => crate::record(&self.log, &format!("選んだページの参照を作れません: {e}")),
+            }
+            self.forget_colored(book);
+        }
+        self.picked_page = None;
+        Ok(())
+    }
+    /// The key of ColorUNet's reference from the chosen page, if there is one.
+    fn picked_reference_key(&self, book: &str) -> Option<String> {
+        self.store
+            .reference_key(&picked_reference(book))
+            .ok()
+            .flatten()
+            .filter(|key| key.starts_with(&format!("{MODEL_ID}:")))
+    }
     /// Saves the book's cover colors for the color matching every model uses.
-    /// As with the ColorUNet reference, the cover file wins over color pages.
+    /// As with the ColorUNet reference, the cover file wins over color pages, and
+    /// without one the first color page stays: later ones do not replace it.
     fn learn_palette(&mut self, book: &str, frame: &Frame, from_cover: bool) -> Result<(), String> {
         let name = format!("cover-palette:{book}");
         let source = format!(
@@ -537,9 +630,12 @@ impl Processor {
         );
         let current = self.store.setting(&name)?;
         let current_source = current.as_deref().and_then(|v| v.split_once('\n')).map(|(s, _)| s);
-        if current_source == Some(source.as_str())
-            || (!from_cover && current_source.is_some_and(|s| s.starts_with("cover:")))
-        {
+        // A stored palette this version cannot read does not count.
+        let readable = current
+            .as_deref()
+            .and_then(|v| v.split_once('\n'))
+            .is_some_and(|(_, text)| crate::palette::Palette::from_text(text).is_some());
+        if readable && (!from_cover || current_source == Some(source.as_str())) {
             return Ok(());
         }
         let Some(palette) = crate::palette::Palette::learn(frame) else {
@@ -557,8 +653,12 @@ impl Processor {
             .flatten()
             .is_some_and(|v| v.starts_with("cover:"))
     }
+    /// The colors this book follows: the page the reader chose, else the cover
+    /// file, else the first color page.
     fn book_palette(&mut self, book: &str) -> Option<crate::palette::Palette> {
-        let value = self.store.setting(&format!("cover-palette:{book}")).ok().flatten()?;
+        let value = [picked_palette(book), format!("cover-palette:{book}")]
+            .iter()
+            .find_map(|name| self.store.setting(name).ok().flatten())?;
         if let Some((b, v, p)) = &self.palette {
             if b == book && *v == value {
                 return p.clone();
@@ -685,7 +785,12 @@ impl Processor {
         }
         let book = item.book.as_str();
         let reference = if item.model == Model::ColorUnet && !book.starts_with("web:") {
+            if self.learn_picked(book, wanted, &|_| {}).is_err() {
+                return;
+            }
             let prefix = format!("{MODEL_ID}:");
+            let picked = picked_reference(book);
+            let book = if self.picked_reference_key(book).is_some() { picked.as_str() } else { book };
             match self.store.reference_key(book) {
                 Ok(Some(key)) if key.starts_with(&prefix) => self.store.reference(book).ok().flatten(),
                 _ => None,
@@ -784,8 +889,12 @@ impl Processor {
             } else {
                 layout::Area::full(source)
             };
-            // ColorUNet already painted with the cover in mind: nudge it less.
-            let strength = if self.selected == Model::ColorUnet { 0.6 } else { 1.0 };
+            // ColorUNet already painted with the cover in mind: nudge it less. Not
+            // so when its reference is still another page than the one chosen.
+            let picked = self.store.setting(&picked_palette(&job.book)).ok().flatten().is_some();
+            let painted = self.selected == Model::ColorUnet
+                && (!picked || self.picked_reference_key(&job.book).is_some());
+            let strength = if painted { 0.6 } else { 1.0 };
             let start = std::time::Instant::now();
             if palette.apply(&mut result, area, strength) {
                 crate::record(
@@ -828,13 +937,19 @@ impl Processor {
         let use_reference = self.selected == Model::ColorUnet && !web;
         let wide = frame.width as f64 / frame.height as f64 >= 1.14;
         let mixed = wide && (info.left_color != info.right_color);
+        if use_reference && !job.memory_only {
+            self.learn_picked(book, &reference_active, learning)?;
+        }
+        let picked = if use_reference { self.picked_reference_key(book) } else { None };
+        // While a chosen page's reference is in use, the book's own one waits.
+        let learn_reference = use_reference && picked.is_none();
         if info.is_color && !mixed {
             if !web && info.reference_eligible {
                 if let Err(e) = self.learn_palette(book, frame, false) {
                     crate::record(&self.log, &format!("配色を保存できません: {e}"));
                 }
             }
-            if use_reference && info.reference_eligible {
+            if learn_reference && info.reference_eligible {
                 self.learn(book, frame, &reference_active, learning, false)?;
             }
             return Ok(None);
@@ -848,7 +963,7 @@ impl Processor {
                 if let Err(e) = self.learn_palette(book, &original, false) {
                     crate::record(&self.log, &format!("配色を保存できません: {e}"));
                 }
-                if use_reference && !job.memory_only {
+                if learn_reference && !job.memory_only {
                     self.learn(book, &original, &reference_active, learning, false)?;
                 }
             }
@@ -859,7 +974,7 @@ impl Processor {
         let mut current_reference = reference_key.as_ref().is_some_and(|key| key.starts_with(&model_prefix));
         // Look for the cover file even after a color page was learned: the cover wins.
         let from_cover = reference_key.is_some_and(|key| key.starts_with(&format!("{model_prefix}cover:")));
-        let needs_reference = use_reference && !from_cover;
+        let needs_reference = learn_reference && !from_cover;
         if (needs_reference || !self.palette_from_cover(book))
             && !job.memory_only
             && book.starts_with("book:")
@@ -891,6 +1006,11 @@ impl Processor {
         ensure_wanted(&wanted)?;
         if self.selected == Model::Sana {
             page.push_str(&format!("-{}", job.sana.key()));
+        }
+        if let Some(key) = &picked {
+            // Pages painted after the chosen page are saved beside the others, so
+            // giving the choice back shows those again at once.
+            page.push_str(&format!("-p{}", key.rsplit('-').next().unwrap_or_default()));
         }
         let suffix = page[job.exact.len()..].to_owned();
         let memory_key = Recent::key(self.selected.id(), book, &page);
@@ -958,7 +1078,9 @@ impl Processor {
             &self.log,
             &format!("着色: 新しく生成（{reason}） gen={} page={page} model={}", job.generation, self.selected.id()),
         );
-        let ref_data = if current_reference {
+        let ref_data = if picked.is_some() {
+            self.store.reference(&picked_reference(book))?
+        } else if current_reference {
             self.store.reference(book)?
         } else {
             None
@@ -1085,7 +1207,7 @@ mod recent_tests {
             color_epoch: Default::default(),
             prefetch_epoch: Default::default(),
             queue: Arc::new((Mutex::new(Queue {
-                pending: VecDeque::new(), prefetch: VecDeque::new(), clear: None, release: None, closed: false,
+                pending: VecDeque::new(), prefetch: VecDeque::new(), picks: VecDeque::new(), clear: None, release: None, closed: false,
             }), Condvar::new())),
             running: Default::default(),
             prefetching: Default::default(),
@@ -1139,6 +1261,129 @@ mod recent_tests {
         assert!(!needs_color(Model::Int8, "book:a", &s, &frame));
         s.left_color = false;
         assert!(needs_color(Model::Int8, "book:a", &s, &frame));
+    }
+
+    fn bands(colors: &[[u8; 3]]) -> Frame {
+        let (width, height) = (120u32, 160u32);
+        let rgb = (0..height as usize)
+            .flat_map(|y| std::iter::repeat_n(colors[y * colors.len() / height as usize], width as usize).flatten())
+            .collect();
+        Frame { width, height, rgb }
+    }
+    fn processor(name: &str) -> (Processor, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("ccm-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = Processor::open(dir.clone(), dir.join("test.sqlite3"), dir.join("test.log"), Default::default(), Default::default());
+        (p.unwrap(), dir)
+    }
+    const PINK: [u8; 3] = [235, 110, 160];
+    const BLUE: [u8; 3] = [60, 90, 200];
+    const GREEN: [u8; 3] = [70, 170, 80];
+    const PAPER: [u8; 3] = [250, 250, 250];
+
+    #[test]
+    fn the_first_color_page_keeps_the_books_colors_until_a_cover_is_read() {
+        let (mut p, dir) = processor("first-color");
+        let saved = |p: &Processor| p.store.setting("cover-palette:book:a").unwrap().unwrap();
+        p.learn_palette("book:a", &bands(&[PAPER, PAPER]), false).unwrap();
+        assert!(p.store.setting("cover-palette:book:a").unwrap().is_none(), "a page without color teaches nothing");
+        p.learn_palette("book:a", &bands(&[PINK, PAPER]), false).unwrap();
+        let first = saved(&p);
+        p.learn_palette("book:a", &bands(&[GREEN, PAPER]), false).unwrap();
+        assert_eq!(saved(&p), first, "a later color page does not replace the first");
+        p.learn_palette("book:b", &bands(&[GREEN, PAPER]), false).unwrap();
+        assert_ne!(p.store.setting("cover-palette:book:b").unwrap().unwrap(), first);
+        p.learn_palette("book:a", &bands(&[BLUE, PAPER]), true).unwrap();
+        let cover = saved(&p);
+        assert!(cover.starts_with("cover:"));
+        p.learn_palette("book:a", &bands(&[GREEN, PAPER]), false).unwrap();
+        assert_eq!(saved(&p), cover);
+        // One this version cannot read is replaced.
+        p.store.save_setting("cover-palette:book:a", "old\nv0;1").unwrap();
+        p.learn_palette("book:a", &bands(&[PINK, PAPER]), false).unwrap();
+        assert_eq!(saved(&p), first);
+        drop(p);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A page saved by any model is shown in the chosen colors, and in the
+    /// cover's again once the choice is given back. No model runs here.
+    #[test]
+    fn a_chosen_page_wins_over_the_cover_and_reaches_saved_pages() {
+        let (mut p, dir) = processor("picked-saved");
+        let original = Arc::new(bands(&[[90; 3], [250; 3]]));
+        let info = scene::inspect(original.width, original.height, &original.rgb).unwrap();
+        assert!(!info.is_color);
+        let exact = scene::pixel_key(original.width, original.height, &original.rgb);
+        let painted = bands(&[[200, 120, 190], PAPER]);
+        p.store.put_cached("book:a", &exact, Model::Int8.id(), &painted.rgb).unwrap();
+        p.learn_palette("book:a", &bands(&[BLUE, PAPER]), true).unwrap();
+        let job = Job {
+            model: Model::Int8, motion_enabled: false, sana: Default::default(), device: String::new(),
+            generation: 0, book: "book:a".into(), exact, frame: Arc::clone(&original), scene: info,
+            view: Vec::new(), upcoming: Vec::new(), memory_only: false,
+        };
+        let show = |p: &mut Processor| p.process(&job, &|| false, &|| true, &|_| {}).unwrap().unwrap().rgb;
+        let cover = show(&mut p);
+        assert_ne!(cover, painted.rgb);
+
+        let chosen = Arc::new(bands(&[PINK, PAPER]));
+        let text = crate::palette::Palette::learn(&chosen).unwrap().to_text();
+        p.store.save_setting(&picked_palette("book:a"), &format!("x\n{text}")).unwrap();
+        p.pick("book:a", Some(chosen));
+        let picked = show(&mut p);
+        let gap = |rgb: &[u8]| {
+            let (a, b) = (crate::palette::lab([rgb[0], rgb[1], rgb[2]]), crate::palette::lab(PINK));
+            (a[1] - b[1]).hypot(a[2] - b[2])
+        };
+        assert!(gap(&picked) < gap(&cover), "{} {}", gap(&picked), gap(&cover));
+        // Another color page, and the cover read again, change nothing now.
+        p.learn_palette("book:a", &bands(&[GREEN, PAPER]), true).unwrap();
+        assert_eq!(show(&mut p), picked);
+        p.learn_palette("book:a", &bands(&[BLUE, PAPER]), true).unwrap();
+
+        p.store.delete_setting(&picked_palette("book:a")).unwrap();
+        p.pick("book:a", None);
+        assert_eq!(show(&mut p), cover);
+        drop(p);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn color_unet_keeps_pages_of_both_references_apart() {
+        let (mut p, dir) = processor("picked-unet");
+        let original = Arc::new(bands(&[[90; 3], [250; 3]]));
+        let info = scene::inspect(original.width, original.height, &original.rgb).unwrap();
+        let exact = scene::pixel_key(original.width, original.height, &original.rgb);
+        let chosen = Arc::new(bands(&[PINK, PAPER]));
+        let key = picked_key(&chosen);
+        p.store.put_reference("book:a", &format!("{MODEL_ID}:cover:c"), b"cover").unwrap();
+        p.store.put_cached("book:a", &exact, MODEL_ID, &bands(&[BLUE, PAPER]).rgb).unwrap();
+        // As learn_picked saves it, without running the model.
+        p.store.put_reference(&picked_reference("book:a"), &key, b"chosen").unwrap();
+        let with_pick = format!("{exact}-p{}", key.rsplit('-').next().unwrap());
+        p.store.put_cached("book:a", &with_pick, MODEL_ID, &bands(&[PINK, PAPER]).rgb).unwrap();
+        let job = Job {
+            model: Model::ColorUnet, motion_enabled: false, sana: Default::default(), device: String::new(),
+            generation: 0, book: "book:a".into(), exact, frame: Arc::clone(&original), scene: info,
+            view: Vec::new(), upcoming: Vec::new(), memory_only: false,
+        };
+        let top = |p: &mut Processor| {
+            let rgb = p.process(&job, &|| false, &|| true, &|_| {}).unwrap().unwrap().rgb;
+            [rgb[0], rgb[1], rgb[2]]
+        };
+        let near = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 6);
+        // The same page chosen again keeps its reference; no model is loaded for it.
+        p.pick("book:a", Some(chosen));
+        assert!(near(top(&mut p), PINK));
+        assert!(p.engine.is_none() && p.picked_page.is_none());
+        p.pick("book:a", None);
+        assert!(near(top(&mut p), BLUE), "the pages made before the choice return");
+        assert_eq!(p.store.reference("book:a").unwrap().unwrap(), b"cover");
+        assert!(p.picked_reference_key("book:a").is_none());
+        drop(p);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

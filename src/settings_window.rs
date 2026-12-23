@@ -208,6 +208,7 @@ pub struct View {
     pub cache_busy: bool,
     /// What the last deletion did, shown under the buttons.
     pub cache_message: String,
+    pub colors: Colors,
     /// A GIF of the page is being recorded or made.
     pub gif_busy: bool,
     /// The recording's progress or result, shown under its buttons.
@@ -220,8 +221,21 @@ pub struct View {
     pub language: usize,
 }
 
+/// Where the open book's colors come from.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Colors {
+    /// The page on screen was in color from the start.
+    pub can_pick: bool,
+    /// They follow a page the reader chose.
+    pub picked: bool,
+    /// Why the last choice did not work.
+    pub message: String,
+}
+
 #[derive(Clone, Debug)]
 pub enum Change {
+    /// The open book's colors follow the page on screen (true) or its cover again.
+    PickColors(bool),
     BookColor(bool),
     BookMotion(bool),
     /// The open book uses this preset (None: the global settings).
@@ -388,6 +402,9 @@ const ID_DELETE_BOOK: usize = 108;
 const ID_GIF: usize = 109;
 const ID_GIF_OPEN: usize = 110;
 const ID_GIF_STATE: usize = 111;
+const ID_PICK: usize = 118;
+const ID_PICK_UNDO: usize = 119;
+const ID_PICK_STATE: usize = 120;
 const ID_ENGINE: usize = 200;
 const ID_FREQ: usize = 201;
 const ID_SIZE: usize = 202;
@@ -771,24 +788,29 @@ fn build(hwnd: Handle) {
     create(hwnd, "STATIC", "", 0, x0, 38, full, 34, ID_BOOK, t);
     check(hwnd, tr("この作品では着色しない"), x0, 74, 174, ID_COLOR_ON, t);
     check(hwnd, tr("この作品ではアニメしない"), x0 + 180, 74, 180, ID_MOTION_ON, t);
-    heading(hwnd, tr("プリセット（作品ごとに使い分ける設定）"), 108, t);
-    combo(hwnd, x0, 134, full, ID_PRESET, t);
-    create(hwnd, "STATIC", "", 0, x0, 163, full, 36, ID_PRESET_STATE, t);
-    button(hwnd, tr("変更を保存"), x0, 202, 114, ID_PRESET_SAVE, t);
-    button(hwnd, tr("変更を取り消す"), x0 + 123, 202, 114, ID_PRESET_REVERT, t);
-    button(hwnd, tr("プリセットを削除"), x0 + 246, 202, 114, ID_PRESET_DELETE, t);
-    label(hwnd, tr("名前"), x0, 238, 40, t);
-    create(hwnd, "EDIT", "", 0x00800000 | 0x80, x0 + 42, 237, 126, 24, ID_PRESET_NAME, t); // WS_BORDER | ES_AUTOHSCROLL
-    button(hwnd, tr("新しく保存"), x0 + 176, 236, 90, ID_PRESET_NEW, t);
-    button(hwnd, tr("名前を変更"), x0 + 270, 236, 90, ID_PRESET_RENAME, t);
+    heading(hwnd, tr("この作品の色の基準"), 108, t);
+    button(hwnd, tr("このページの色で読む"), x0, 134, 176, ID_PICK, t);
+    button(hwnd, tr("選んだ色をやめる"), x0 + 184, 134, 176, ID_PICK_UNDO, t);
+    tooltip(hwnd, ctl(ID_PICK), tr("いま表示しているカラーページの配色に、この作品の着色を寄せます。元からカラーのページで使えます"));
+    create(hwnd, "STATIC", "", 0, x0, 165, full, 36, ID_PICK_STATE, t);
+    heading(hwnd, tr("プリセット（作品ごとに使い分ける設定）"), 206, t);
+    combo(hwnd, x0, 232, full, ID_PRESET, t);
+    create(hwnd, "STATIC", "", 0, x0, 261, full, 36, ID_PRESET_STATE, t);
+    button(hwnd, tr("変更を保存"), x0, 300, 114, ID_PRESET_SAVE, t);
+    button(hwnd, tr("変更を取り消す"), x0 + 123, 300, 114, ID_PRESET_REVERT, t);
+    button(hwnd, tr("プリセットを削除"), x0 + 246, 300, 114, ID_PRESET_DELETE, t);
+    label(hwnd, tr("名前"), x0, 336, 40, t);
+    create(hwnd, "EDIT", "", 0x00800000 | 0x80, x0 + 42, 335, 126, 24, ID_PRESET_NAME, t); // WS_BORDER | ES_AUTOHSCROLL
+    button(hwnd, tr("新しく保存"), x0 + 176, 334, 90, ID_PRESET_NEW, t);
+    button(hwnd, tr("名前を変更"), x0 + 270, 334, 90, ID_PRESET_RENAME, t);
     tooltip(hwnd, ctl(ID_PRESET_NEW), tr("いまの設定に名前を付けて新しいプリセットを作り、この作品で使います"));
-    heading(hwnd, tr("読んでいるページをGIFに保存（6秒・着色と動きごと）"), 276, t);
-    button(hwnd, tr("GIFに保存"), x0, 302, 150, ID_GIF, t);
-    button(hwnd, tr("保存先を開く"), x0 + 160, 302, 150, ID_GIF_OPEN, t);
-    create(hwnd, "STATIC", "", 0, x0, 333, full, 36, ID_GIF_STATE, t);
-    heading(hwnd, tr("プリセットを使っている作品"), 374, t);
-    create(hwnd, "LISTBOX", "", 0x00010000 | 0x00200000 | 0x00800000 | 1 | 0x100, x0, 400, full, 92, ID_LIST, t);
-    button(hwnd, tr("選んだ作品を全体の設定に戻す"), x0, 498, 220, ID_DELETE_BOOK, t);
+    heading(hwnd, tr("読んでいるページをGIFに保存（6秒・着色と動きごと）"), 374, t);
+    button(hwnd, tr("GIFに保存"), x0, 400, 150, ID_GIF, t);
+    button(hwnd, tr("保存先を開く"), x0 + 160, 400, 150, ID_GIF_OPEN, t);
+    create(hwnd, "STATIC", "", 0, x0, 431, full, 36, ID_GIF_STATE, t);
+    heading(hwnd, tr("プリセットを使っている作品"), 472, t);
+    create(hwnd, "LISTBOX", "", 0x00010000 | 0x00200000 | 0x00800000 | 1 | 0x100, x0, 498, full, 92, ID_LIST, t);
+    button(hwnd, tr("選んだ作品を全体の設定に戻す"), x0, 596, 220, ID_DELETE_BOOK, t);
 
     // 動き
     let t = TAB_MOTION;
@@ -1415,6 +1437,19 @@ pub fn refresh(view: &View) {
         fill_combo(ID_LANG, &names, view.language);
     }
 
+    // この作品の色の基準
+    enable(ID_PICK, view.colors.can_pick);
+    enable(ID_PICK_UNDO, view.colors.picked);
+    set_text(ID_PICK_STATE, if !view.colors.message.is_empty() {
+        &view.colors.message
+    } else if view.colors.picked {
+        tr("選んだページの色で読んでいます。保存済みのページにも使います。")
+    } else if view.colors.can_pick {
+        tr("表紙か最初のカラーページの色で読んでいます。このページに変えられます。")
+    } else {
+        tr("カラーページを開くと選べます（ブラウザを除く）。")
+    });
+
     // GIF
     enable(ID_GIF, !view.gif_busy);
     set_text(ID_GIF_STATE, &view.gif_message);
@@ -1635,6 +1670,8 @@ fn command(id: usize, code: u32) {
             }
         }
         ID_NEEVIEW if clicked => push(Change::RegisterNeeView),
+        ID_PICK if clicked => push(Change::PickColors(true)),
+        ID_PICK_UNDO if clicked => push(Change::PickColors(false)),
         ID_GIF if clicked => push(Change::RecordGif),
         ID_GIF_OPEN if clicked => push(Change::RevealGif),
         ID_OPEN_LOG if clicked => push(Change::OpenLog),
@@ -1796,7 +1833,7 @@ mod tests {
     fn control_ids_do_not_share_a_number() {
         // (first id, how many in a row). Two controls on one id lose their settings:
         // hip_bob_aggressive and the language list were left empty in v0.5.0.
-        let ids = [(ID_SCROLL, 1), (ID_TARGET, 2), (ID_AI_WINDOW, 1), (ID_SUMMARY, 1), (ID_TAB, 1), (ID_BOOK, 1), (ID_PRESET, 1), (ID_COLOR_ON, 1), (ID_MOTION_ON, 1), (ID_PRESET_STATE, 1), (ID_PRESET_SAVE, 6), (ID_LIST, 1), (ID_DELETE_BOOK, 1), (ID_GIF, 1), (ID_GIF_OPEN, 1), (ID_GIF_STATE, 1), (ID_ENGINE, 1), (ID_FREQ, 1), (ID_SIZE, 1), (ID_SPEED, 1), (ID_SPEED_VALUE, 1), (ID_EXPR, 1), (ID_SFX, 1), (ID_FPS60, 1), (ID_MODE, 3), (ID_MODE_SIZE, 3), (ID_DET, 5), (ID_DET_VALUE, 5), (ID_DET_RESET, 1), (ID_DET_LABEL, 5), (ID_LANG, 1), (ID_MODEL, 1), (ID_STRENGTH, 1), (ID_DEVICE, 1), (ID_WEB, 1), (ID_GENERIC, 1), (ID_SANA, 5), (ID_LITE_STATE, 1), (ID_GPU_STATE, 1), (ID_GPU_BTN, 1), (ID_SANA_STATE, 1), (ID_SANA_BTN, 1), (ID_NEEVIEW, 1), (ID_GPU_BAR, 1), (ID_GPU_DETAIL, 1), (ID_SANA_BAR, 1), (ID_SANA_DETAIL, 1), (ID_AI_STATE, 1), (ID_AI_BTN, 1), (ID_AI_BAR, 1), (ID_AI_DETAIL, 1), (ID_FAST_STATE, 2), (ID_CACHE_STATE, 1), (ID_CLEAR_BOOK, 1), (ID_CLEAR_ALL, 1), (ID_CLEAR_ALL_YES, 1), (ID_CLEAR_ALL_NO, 1), (ID_CACHE_NOTE, 1), (ID_CACHE_RESULT, 1), (ID_OPEN_LOG, 1), (ID_LOG_NOTE, 1), (ID_PREFETCH, 1), (ID_PREFETCH_NOTE, 1), (ID_PREFETCH_WARN, 1), (ID_NEEVIEW_NOTE, 1), (ID_MORE, 2), (ID_SANA_HEAD, 1)];
+        let ids = [(ID_SCROLL, 1), (ID_TARGET, 2), (ID_AI_WINDOW, 1), (ID_SUMMARY, 1), (ID_TAB, 1), (ID_BOOK, 1), (ID_PRESET, 1), (ID_COLOR_ON, 1), (ID_MOTION_ON, 1), (ID_PRESET_STATE, 1), (ID_PRESET_SAVE, 6), (ID_LIST, 1), (ID_DELETE_BOOK, 1), (ID_PICK, 1), (ID_PICK_UNDO, 1), (ID_PICK_STATE, 1), (ID_GIF, 1), (ID_GIF_OPEN, 1), (ID_GIF_STATE, 1), (ID_ENGINE, 1), (ID_FREQ, 1), (ID_SIZE, 1), (ID_SPEED, 1), (ID_SPEED_VALUE, 1), (ID_EXPR, 1), (ID_SFX, 1), (ID_FPS60, 1), (ID_MODE, 3), (ID_MODE_SIZE, 3), (ID_DET, 5), (ID_DET_VALUE, 5), (ID_DET_RESET, 1), (ID_DET_LABEL, 5), (ID_LANG, 1), (ID_MODEL, 1), (ID_STRENGTH, 1), (ID_DEVICE, 1), (ID_WEB, 1), (ID_GENERIC, 1), (ID_SANA, 5), (ID_LITE_STATE, 1), (ID_GPU_STATE, 1), (ID_GPU_BTN, 1), (ID_SANA_STATE, 1), (ID_SANA_BTN, 1), (ID_NEEVIEW, 1), (ID_GPU_BAR, 1), (ID_GPU_DETAIL, 1), (ID_SANA_BAR, 1), (ID_SANA_DETAIL, 1), (ID_AI_STATE, 1), (ID_AI_BTN, 1), (ID_AI_BAR, 1), (ID_AI_DETAIL, 1), (ID_FAST_STATE, 2), (ID_CACHE_STATE, 1), (ID_CLEAR_BOOK, 1), (ID_CLEAR_ALL, 1), (ID_CLEAR_ALL_YES, 1), (ID_CLEAR_ALL_NO, 1), (ID_CACHE_NOTE, 1), (ID_CACHE_RESULT, 1), (ID_OPEN_LOG, 1), (ID_LOG_NOTE, 1), (ID_PREFETCH, 1), (ID_PREFETCH_NOTE, 1), (ID_PREFETCH_WARN, 1), (ID_NEEVIEW_NOTE, 1), (ID_MORE, 2), (ID_SANA_HEAD, 1)];
         let mut used = std::collections::HashSet::new();
         for (first, count) in ids {
             for id in first..first + count {
@@ -1841,6 +1878,7 @@ mod tests {
             can_clear_book: true,
             cache_busy: false,
             cache_message: String::new(),
+            colors: Colors { can_pick: true, ..Default::default() },
             gif_busy: false,
             gif_message: String::new(),
             position: Some((40, 40)),

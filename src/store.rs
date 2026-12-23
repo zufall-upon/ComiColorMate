@@ -292,6 +292,10 @@ impl Store {
         })
     }
 
+    pub fn delete_reference(&self, book: &str) -> Result<(), String> {
+        self.stmt("DELETE FROM book_references WHERE book=?1", &[book])?.step().map(|_| ())
+    }
+
     /// Motion plans are shared by pixel key across books and devices.
     /// Call after a successful save or hit. A racing eviction must not leave
     /// a permanent reference to a screen with no plan.
