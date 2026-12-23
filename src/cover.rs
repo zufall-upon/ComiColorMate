@@ -91,16 +91,14 @@ fn packed(path: &Path, wanted: &dyn Fn() -> bool) -> Result<Option<Frame>, Strin
     }
     let pages = names
         .iter()
-        .enumerate()
         .filter_map(|(at, name)| {
             let name = crate::prefetch::local_name(name);
-            image_name(name.trim_start_matches("./")).map(|is_cover| (name, is_cover, at))
+            image_name(name.trim_start_matches("./")).map(|is_cover| (name, is_cover, *at))
         })
         .collect();
     let chosen = prioritized(pages);
     let mut files: Vec<Option<Vec<u8>>> = vec![None; chosen.len()];
-    let mut at = 0;
-    let end = crate::tar_archive::each(path, TAR_LIMIT, wanted, &mut |_, size, data| {
+    let end = crate::tar_archive::each(path, TAR_LIMIT, wanted, &mut |at, _, size, data| {
         if size <= MAX_ENCODED && chosen.contains(&at) {
             let mut bytes = Vec::new();
             data.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
@@ -108,8 +106,7 @@ fn packed(path: &Path, wanted: &dyn Fn() -> bool) -> Result<Option<Frame>, Strin
                 *file = Some(bytes.clone());
             }
         }
-        at += 1;
-        Ok(chosen.iter().any(|&i| i >= at))
+        Ok(chosen.iter().any(|&i| i > at))
     });
     let cover = files.into_iter().flatten().find_map(|bytes| decode_source(bytes.as_slice()));
     if cover.is_none() {
@@ -261,6 +258,69 @@ mod tests {
             assert!(candidate(&format!("book:{}", book.display()), &|| false).is_err());
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+    /// A RAR5 book of stored files; a name without bytes is a folder, which RAR lists
+    /// without a slash.
+    fn stored_rar(entries: &[(&str, Option<&[u8]>)]) -> Vec<u8> {
+        fn number(mut n: usize) -> Vec<u8> {
+            let mut out = Vec::new();
+            while n >= 128 {
+                out.push(n as u8 | 128);
+                n >>= 7;
+            }
+            out.push(n as u8);
+            out
+        }
+        fn crc(bytes: &[u8]) -> [u8; 4] {
+            let sum = bytes.iter().fold(u32::MAX, |sum, &b| {
+                (0..8).fold(sum ^ u32::from(b), |s, _| if s & 1 == 1 { s >> 1 ^ 0xEDB8_8320 } else { s >> 1 })
+            });
+            (!sum).to_le_bytes()
+        }
+        let block = |fields: &[u8]| {
+            let head = [number(fields.len()), fields.to_vec()].concat();
+            [crc(&head).to_vec(), head].concat()
+        };
+        let mut book = b"Rar!\x1a\x07\x01\x00".to_vec();
+        book.extend(block(&[1, 0, 0]));
+        for (name, bytes) in entries {
+            let name = [number(name.len()), name.as_bytes().to_vec()].concat();
+            if let Some(bytes) = bytes {
+                let size = number(bytes.len());
+                let fields = [vec![2, 2], size.clone(), vec![4], size, vec![0x20], crc(bytes).to_vec(), vec![0, 0], name].concat();
+                book.extend(block(&fields));
+                book.extend(*bytes);
+            } else {
+                book.extend(block(&[vec![2, 0, 1, 0, 0x10, 0, 0], name].concat()));
+            }
+        }
+        book.extend(block(&[5, 0, 0]));
+        book
+    }
+    #[test]
+    fn folders_listed_in_a_rar_book_do_not_shift_its_cover() {
+        let page = |rgb: [u8; 3]| {
+            let mut out = Vec::new();
+            let image = image::RgbImage::from_fn(300, 420, |x, y| {
+                image::Rgb(if (x / 30 + y / 30) % 2 == 0 { rgb } else { [(x / 2) as u8, 90, (y / 2) as u8] })
+            });
+            image::DynamicImage::ImageRgb8(image).write_to(&mut Cursor::new(&mut out), image::ImageOutputFormat::Png).unwrap();
+            out
+        };
+        let (cover, other) = (page([230, 40, 40]), page([40, 60, 230]));
+        let book = stored_rar(&[("book", None), ("book/a", None), ("book/a/cover.png", Some(&cover)), ("book/a/p1.png", Some(&other)),
+            ("book/a/p2.png", Some(&other)), ("book/a/p3.png", Some(&other)), ("book/a/p4.png", Some(&other))]);
+        let path = std::env::temp_dir().join(format!("ccm-cover-rar-{}.rar", std::process::id()));
+        std::fs::write(&path, book).unwrap();
+        let limit = std::time::Duration::from_secs(20);
+        let known = crate::tar_archive::listing(&path, limit, &|| true).is_ok_and(|names| !names.is_empty());
+        let found = candidate(&format!("book:{}", path.display()), &|| true);
+        std::fs::remove_file(path).unwrap();
+        if !known {
+            return eprintln!("this Windows's tar reads no rar: not tested");
+        }
+        let expected = decode_source(cover.as_slice()).unwrap();
+        assert!(found.unwrap().is_some_and(|f| f.rgb == expected.rgb), "another page was taken for the cover");
     }
     #[test]
     fn ordered_candidates_prefer_named_front_cover_and_limit_reads() {

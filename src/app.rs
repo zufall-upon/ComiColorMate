@@ -105,6 +105,10 @@ fn restore_pages(log: &std::path::Path, book: &str, view: &View, frame: &crate::
     }
     *tried = Some(book.to_owned());
     let mut pages = crate::prefetch::remembered(&log.parent()?.join("neeview-pages.txt")).into_iter().find(|p| reader_pages(p, view, book))?;
+    // This is the main loop: a rar or 7z book may take many seconds to get to a page.
+    if pages.view.iter().any(|p| crate::prefetch::packed(p)) {
+        return None;
+    }
     let names: Vec<_> = pages.view.iter().map(|p| p.rsplit(['\\', '/']).next().unwrap_or_default().to_owned()).collect();
     let mut loader = crate::prefetch::Loader::default();
     let files = match pages.view.iter().map(|p| loader.load(p)).collect::<Result<Vec<_>, _>>() {
@@ -4536,7 +4540,7 @@ impl Reader {
                     180
                 },
             );
-            if self.tint.is_some() || self.scroll.is_some() {
+            if (self.tint.is_some() || self.scroll.is_some()) && self.platform.capture_name() == "WGC" {
                 self.platform.wait_frame(pause);
             } else {
                 std::thread::sleep(pause);
@@ -5088,6 +5092,28 @@ mod scheduling_tests {
         assert_eq!(page_work(true, false, false, true, true), PageWork::Wait);
         assert_eq!(page_work(false, false, true, false, true), PageWork::Wait);
         assert_eq!(page_work(false, true, true, false, true), PageWork::Wait);
+    }
+
+    /// Finding a page in a rar or 7z book can take many seconds, and this runs where
+    /// the overlay, the tray and the keys are served.
+    #[test]
+    fn remembered_pages_of_a_packed_book_are_not_read_on_the_main_loop() {
+        let page = image::RgbImage::from_fn(160, 100, |x, y| image::Rgb([(x * 7) as u8, (y * 9) as u8, (x + y) as u8]));
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgb8(page.clone())
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageOutputFormat::Png).unwrap();
+        let Some((dir, packed)) = crate::tar_archive::tests::make_7z("restore-pages", &[("1.png", &png)]) else { return };
+        let shown = crate::prefetch::render(200, 100, [0; 3], &[&crate::window::Frame { width: 160, height: 100, rgb: page.into_raw() }]);
+        let view = View { hwnd: 1, pid: 123, x: 0, y: 0, width: 200, height: 100,
+            title: String::new(), kind: crate::browser::ReaderKind::NeeView };
+        for (book, read) in [(dir.join("src"), true), (packed, false)] {
+            let pages = crate::prefetch::Pages { book: book.display().to_string(),
+                view: vec![book.join("1.png").display().to_string()], ..Default::default() };
+            crate::prefetch::remember(&dir.join("neeview-pages.txt"), &pages).unwrap();
+            let found = super::restore_pages(&dir.join("test.log"), &format!("book:{}", book.display()), &view, &shown, &mut None);
+            assert_eq!(found.is_some(), read, "{}", book.display());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

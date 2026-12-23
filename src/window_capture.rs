@@ -1,7 +1,7 @@
 //! Windows can block in PrintWindow or a graphics driver. Keep the native
 //! handles on one capture thread and never wait for it from the tray thread.
 use super::*;
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -189,9 +189,14 @@ impl Capture {
     /// Sleeps for `limit`, or until the frame asked for is there.
     pub fn wait(&mut self, limit: Duration) {
         if !self.pending || self.early.is_some() {
-            std::thread::sleep(if self.early.is_some() { Duration::ZERO } else { limit });
-        } else if let Ok(reply) = self.replies.recv_timeout(limit) {
-            self.early = Some(reply);
+            std::thread::sleep(limit);
+            return;
+        }
+        match self.replies.recv_timeout(limit) {
+            Ok(reply) => self.early = Some(reply),
+            Err(RecvTimeoutError::Timeout) => {}
+            // The next poll reports it.
+            Err(RecvTimeoutError::Disconnected) => std::thread::sleep(limit),
         }
     }
 }
@@ -382,6 +387,35 @@ mod capture_turn_tests {
         assert!(matches!(requests.recv(), Ok(Command::Frame(epoch, _, _, _)) if epoch == new));
         assert!(matches!(requests.recv(), Ok(Command::Reset)));
         assert!(matches!(requests.try_recv(), Err(TryRecvError::Empty)));
+    }
+
+    #[test]
+    fn waiting_ends_early_only_once_for_each_reply() {
+        let (commands, _requests) = mpsc::channel();
+        let (results, replies) = mpsc::channel();
+        let view = View { hwnd: 0, pid: 0, x: 0, y: 0, width: 640, height: 480, title: String::new(), kind: ReaderKind::NeeView };
+        let mut capture = Capture {
+            commands,
+            replies,
+            faults: mpsc::channel().1,
+            epoch: Epoch::default(),
+            pending: false,
+            active: false,
+            name: String::new(),
+            pacing: Pacing::default(),
+            stamp: 0,
+            early: None,
+        };
+        capture.request(&view, false).unwrap();
+        results.send(Reply { epoch: capture.epoch, view, name: String::new(), result: Ok(None), stamp: 0 }).unwrap();
+        let started = Instant::now();
+        capture.wait(Duration::from_secs(20));
+        assert!(started.elapsed() < Duration::from_secs(10));
+        // Not polled yet: the main loop must not run without a pause until it is.
+        let started = Instant::now();
+        capture.wait(Duration::from_millis(30));
+        assert!(started.elapsed() >= Duration::from_millis(30));
+        assert!(capture.early.is_some());
     }
 
     #[test]

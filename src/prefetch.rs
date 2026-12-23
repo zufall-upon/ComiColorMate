@@ -173,7 +173,7 @@ impl Loader {
         if self.read_ahead.as_ref().is_none_or(|(p, files)| p != archive || files.iter().all(|(n, _)| n != member)) {
             self.read_ahead = None;
             let (mut files, mut found, mut bytes, mut count) = (Vec::new(), false, 0, 0);
-            let end = crate::tar_archive::each(archive, TAR_LIMIT, wanted, &mut |name, size, data| {
+            let end = crate::tar_archive::each(archive, TAR_LIMIT, wanted, &mut |_, name, size, data| {
                 count += 1;
                 if count > MAX_ENTRIES {
                     return Err("書庫のファイル数が多すぎます".into());
@@ -282,6 +282,11 @@ impl Loader {
         }
         read(&mut entry)
     }
+}
+
+/// Whether the page is in a rar or 7z book, which is read from its start each time.
+pub fn packed(page: &str) -> bool {
+    Path::new(page).ancestors().skip(1).any(|a| crate::tar_archive::reads(a) && a.is_file())
 }
 
 /// A page image name (jpg, png, webp, avif; GIF pages are not read ahead).

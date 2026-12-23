@@ -13,6 +13,7 @@ mod animeface;
 mod app;
 #[cfg(windows)]
 mod avif;
+#[cfg(windows)]
 mod browser;
 #[cfg(any(windows, test))]
 mod cover;
@@ -69,6 +70,7 @@ mod scroll;
 mod store;
 #[cfg(windows)]
 mod tar_archive;
+#[cfg(windows)]
 mod window;
 
 #[cfg(not(windows))]

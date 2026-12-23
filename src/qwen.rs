@@ -114,6 +114,9 @@ fn moved_cues(plan: &Plan, at: (u32, u32)) -> Vec<Cue> {
     ahead_cues(plan).into_iter().map(|c| c.moved(at.0, at.1)).collect()
 }
 
+/// The longest the page on screen waits for its files in a rar or 7z book.
+const CUT_LIMIT: Duration = Duration::from_secs(2);
+
 /// Where NeeView's page files sit on a screen: laid out as NeeView does
 /// (prefetch::page_union) and checked by drawing them against the screen (either
 /// order, on the pages only). None keeps the whole screen: no margin, or files that
@@ -121,11 +124,12 @@ fn moved_cues(plan: &Plan, at: (u32, u32)) -> Vec<Cue> {
 /// the margins (the desktop behind a see-through background) then no longer changes
 /// the analysis, and the screens drawn off screen (read-ahead, folder prebuild) are
 /// analysed on the same cut (NOTES P3b hits).
-fn page_cut(frame: &Frame, views: &[String], loader: &mut crate::prefetch::Loader) -> Result<Option<((u32, u32, u32, u32), Vec<String>)>, f64> {
+/// Reading the files ends when `wanted` says no.
+fn page_cut(frame: &Frame, views: &[String], loader: &mut crate::prefetch::Loader, wanted: &dyn Fn() -> bool) -> Result<Option<((u32, u32, u32, u32), Vec<String>)>, f64> {
     if views.is_empty() || views.len() > 2 {
         return Ok(None);
     }
-    let Ok(files) = views.iter().map(|p| loader.load(p)).collect::<Result<Vec<Frame>, _>>() else {
+    let Ok(files) = views.iter().map(|p| loader.load_while(p, wanted)).collect::<Result<Vec<Frame>, _>>() else {
         return Ok(None);
     };
     let refs: Vec<&Frame> = files.iter().collect();
@@ -276,6 +280,11 @@ impl Control {
     fn stale(&self, revision: u64, generation: u64) -> bool {
         let state = self.state.lock().unwrap();
         state.closed || state.revision != revision || state.generation != generation
+    }
+    /// Reading page files for this page or screen still has a use.
+    fn wanted(&self, revision: u64, generation: u64) -> bool {
+        let state = self.state.lock().unwrap();
+        !state.closed && !state.forget && state.revision == revision && state.generation == generation && state.pending.is_none()
     }
     fn begin_panel(&self, revision: u64, generation: u64) -> bool {
         let state = self.state.lock().unwrap();
@@ -1310,7 +1319,11 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
         let mut alias: Option<(Vec<String>, u32)> = None;
         if let Some(p) = page.as_mut() {
             let started = Instant::now();
-            match page_cut(&p.frame, &p.views, &mut loader) {
+            // The page on screen waits for this: with a rar or 7z book that takes
+            // longer, the whole screen is analysed.
+            let cut = page_cut(&p.frame, &p.views, &mut loader,
+                &|| started.elapsed() < CUT_LIMIT && control.wanted(revision, p.generation));
+            match cut {
                 Ok(Some((cut, files))) => {
                     if cut.2 + 4 < p.frame.width {
                         page_height = Some(cut.3);
@@ -1372,6 +1385,8 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                 if let Some(h) = page_height.filter(|&h| ahead.batch && h <= ahead.height) {
                     ahead.height = h;
                 }
+                let generation = ahead.generation;
+                let wanted = || control.wanted(revision, generation);
                 let lite = lite_options;
                 let base = motion_variant(head_bob_aggressive, shaft_bob_aggressive, hip_bob_aggressive);
                 let variant = format!("{base}{}{}", lite.tag(), if hip_bob_aggressive { "-hb2" } else { "" });
@@ -1392,7 +1407,7 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                         };
                         let mut files = Vec::new();
                         for p in &ahead.shown {
-                            match loader.load(p) {
+                            match loader.load_while(p, &wanted) {
                                 Ok(frame) => files.push(frame),
                                 Err(_) => return Ok(()),
                             }
@@ -1447,8 +1462,9 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                     _ => {
                         let mut files = Vec::new();
                         for p in &ahead.pages {
-                            match loader.load(p) {
+                            match loader.load_while(p, &wanted) {
                                 Ok(frame) => files.push(frame),
+                                Err(_) if !wanted() => return Ok(()),
                                 Err(e) => {
                                     crate::record(&log, &format!("動き: 先読みしない {names:?}: {e}"));
                                     let _ = out.send(Event::AheadSkipped(ahead.batch));
@@ -2145,6 +2161,35 @@ mod tests {
     }
 
     #[test]
+    fn reading_a_packed_book_for_motion_ends_with_the_page() {
+        let page = image::RgbImage::from_fn(160, 100, |x, y| image::Rgb([(x * 7) as u8, (y * 9) as u8, (x + y) as u8]));
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgb8(page.clone())
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageOutputFormat::Png).unwrap();
+        let Some((dir, book)) = crate::tar_archive::tests::make_7z("motion-cut", &[("1.png", &png)]) else { return };
+        let files = vec![book.join("1.png").display().to_string()];
+        let shown = crate::prefetch::render(200, 100, [0; 3], &[&Frame { width: 160, height: 100, rgb: page.into_raw() }]);
+        let cut = |wanted: &dyn Fn() -> bool| page_cut(&shown, &files, &mut crate::prefetch::Loader::default(), wanted).unwrap();
+        assert_eq!(cut(&|| true).unwrap().0, (20, 0, 160, 100));
+        assert!(cut(&|| false).is_none());
+        fs::remove_dir_all(dir).unwrap();
+
+        let event = unsafe { CreateEventW(None, true, false, None) }.unwrap();
+        let control = Arc::new(Control {
+            state: Mutex::new(State::default()),
+            changed: Condvar::new(),
+            cancel_name: String::new(),
+            cancel: unsafe { OwnedHandle::from_raw_handle(event.0) },
+        });
+        let worker = Worker { control: Arc::clone(&control), thread: None, events: mpsc::channel().1 };
+        assert!(control.wanted(0, 0) && !control.wanted(1, 0));
+        worker.invalidate(1);
+        assert!(!control.wanted(0, 0) && control.wanted(0, 1), "a page turn ends the reading");
+        drop(worker);
+        assert!(!control.wanted(0, 1), "so does closing");
+    }
+
+    #[test]
     fn a_spread_replays_the_screen_and_repairs_an_empty_page_record() {
         let dir = std::env::temp_dir().join(format!("ccm-spread-{}-{}", std::process::id(),
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
@@ -2156,7 +2201,7 @@ mod tests {
         let files = vec![path.to_string_lossy().into_owned()];
         let frame = Frame { width: 160, height: 100, rgb: page.into_raw() };
         let shown = Arc::new(crate::prefetch::render(200, 100, [0; 3], &[&frame]));
-        let (cut, _) = page_cut(&shown, &files, &mut crate::prefetch::Loader::default()).unwrap().unwrap();
+        let (cut, _) = page_cut(&shown, &files, &mut crate::prefetch::Loader::default(), &|| true).unwrap().unwrap();
         assert_eq!(cut, (20, 0, 160, 100));
         let exact = scene::pixel_key(160, 100, &crate::prefetch::crop(&shown, cut).rgb);
         let alias = cut_key(&files, 100);

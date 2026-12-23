@@ -113,17 +113,19 @@ fn pax_value(mut records: &[u8], key: &str) -> Option<String> {
     None
 }
 
-/// Calls `visit` with the name, size and bytes of every file of a tar stream until
-/// it returns false. What it leaves unread is skipped.
+/// Calls `visit` with the entry number (folders and links count too), name, size and
+/// bytes of every file of a tar stream until it returns false. What it leaves unread
+/// is skipped.
 fn members(
     stream: &mut dyn Read,
-    visit: &mut dyn FnMut(&str, u64, &mut dyn Read) -> Result<bool, String>,
+    visit: &mut dyn FnMut(usize, &str, u64, &mut dyn Read) -> Result<bool, String>,
 ) -> Result<(), String> {
     let text = |field: &[u8]| {
         let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
         String::from_utf8_lossy(&field[..end]).into_owned()
     };
     let mut pax: Option<Vec<u8>> = None;
+    let mut entries = 0;
     loop {
         let mut head = [0u8; 512];
         stream.read_exact(&mut head).map_err(|e| {
@@ -145,6 +147,8 @@ fn members(
             pax = Some(records);
             continue;
         }
+        let at = entries;
+        entries += 1;
         let long = pax.take().unwrap_or_default();
         if let Some(real) = pax_value(&long, "size") {
             size = real.parse().map_err(|_| "書庫を読めません")?;
@@ -156,7 +160,7 @@ fn members(
                 let (dir, name) = (text(&head[345..500]), text(&head[..100]));
                 if dir.is_empty() { name } else { format!("{dir}/{name}") }
             });
-            go_on = visit(&name, size, &mut data)?;
+            go_on = visit(at, &name, size, &mut data)?;
         }
         if !go_on {
             return Ok(());
@@ -177,7 +181,7 @@ pub fn each(
     archive: &Path,
     limit: Duration,
     wanted: &dyn Fn() -> bool,
-    visit: &mut dyn FnMut(&str, u64, &mut dyn Read) -> Result<bool, String>,
+    visit: &mut dyn FnMut(usize, &str, u64, &mut dyn Read) -> Result<bool, String>,
 ) -> Result<(), String> {
     let mut source = std::ffi::OsString::from("@");
     source.push(archive);
@@ -185,17 +189,20 @@ pub fn each(
     members(&mut Output::start(&args, limit, wanted)?, visit)
 }
 
-/// The names in the book in stored order, from its headers only (quick). They are
-/// in the system code page, so they are good for sorting, not for paths.
-pub fn listing(archive: &Path, limit: Duration, wanted: &dyn Fn() -> bool) -> Result<Vec<Vec<u8>>, String> {
+/// The names in the book in stored order, from its headers only (quick), with their
+/// entry numbers as in `each`. They are in the system code page, so they are good for
+/// sorting, not for paths. A folder of a rar book looks like a file here.
+pub fn listing(archive: &Path, limit: Duration, wanted: &dyn Fn() -> bool) -> Result<Vec<(usize, Vec<u8>)>, String> {
     let args = ["-tf".into(), archive.as_os_str().to_owned()];
     let mut text = Vec::new();
     Output::start(&args, limit, wanted)?.take(8 * MAX_HEADER).read_to_end(&mut text).map_err(|e| e.to_string())?;
     Ok(text
         .split(|&b| b == b'\n')
         .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
-        .filter(|line| !line.is_empty() && !line.ends_with(b"/"))
-        .map(<[u8]>::to_vec)
+        .filter(|line| !line.is_empty())
+        .enumerate()
+        .filter(|(_, line)| !line.ends_with(b"/"))
+        .map(|(at, line)| (at, line.to_vec()))
         .collect())
 }
 
@@ -214,7 +221,7 @@ pub(crate) mod tests {
         }
         let book = dir.join("本 [1] あ.7z");
         let made = Command::new(tar()?).arg("-cf").arg(&book).arg("--format=7zip").arg("-C").arg(dir.join("src")).arg(".").status();
-        if made.is_ok_and(|s| s.success()) && each(&book, Duration::from_secs(20), &|| true, &mut |_, _, _| Ok(true)).is_ok() {
+        if made.is_ok_and(|s| s.success()) && each(&book, Duration::from_secs(20), &|| true, &mut |_, _, _, _| Ok(true)).is_ok() {
             return Some((dir, book));
         }
         eprintln!("this Windows's tar makes no 7z: not tested");
@@ -246,7 +253,7 @@ pub(crate) mod tests {
         let mut stream = [entry(b'5', "dir/", b""), entry(b'x', "p", record.as_bytes()), entry(b'0', "short", &[7; 700]), entry(b'0', "b.png", b"xy")].concat();
         let read = |bytes: &[u8]| {
             let mut seen = Vec::new();
-            let end = members(&mut &bytes[..], &mut |name, size, data| {
+            let end = members(&mut &bytes[..], &mut |_, name, size, data| {
                 let mut body = Vec::new();
                 if name == "b.png" { data.read_to_end(&mut body).unwrap(); }
                 seen.push((name.to_owned(), size, body.len()));
@@ -269,7 +276,7 @@ pub(crate) mod tests {
     fn a_book_is_read_by_name_and_stops_when_unwanted() {
         let Some((dir, book)) = make_7z("tar-book", &[("第1話 [a]/頁1.jpg", b"one"), ("第1話 [a]/한글😀.jpg", b"two"), ("z.txt", b"three")]) else { return };
         let mut seen = std::collections::BTreeMap::new();
-        each(&book, Duration::from_secs(20), &|| true, &mut |name, _, data| {
+        each(&book, Duration::from_secs(20), &|| true, &mut |_, name, _, data| {
             let mut body = String::new();
             data.read_to_string(&mut body).unwrap();
             seen.insert(name.trim_start_matches("./").to_owned(), body);
@@ -278,10 +285,10 @@ pub(crate) mod tests {
         assert_eq!(seen.get("第1話 [a]/한글😀.jpg").map(String::as_str), Some("two"));
         assert_eq!(seen.len(), 3);
         assert_eq!(listing(&book, Duration::from_secs(20), &|| true).unwrap().len(), 3);
-        let stopped = each(&book, Duration::from_secs(20), &|| false, &mut |_, _, _| Ok(true));
+        let stopped = each(&book, Duration::from_secs(20), &|| false, &mut |_, _, _, _| Ok(true));
         assert_eq!(stopped.unwrap_err(), CANCELLED);
         std::fs::write(&book, b"7z\xbc\xaf\x27\x1c no book").unwrap();
-        assert!(each(&book, Duration::from_secs(20), &|| true, &mut |_, _, _| Ok(true)).is_err());
+        assert!(each(&book, Duration::from_secs(20), &|| true, &mut |_, _, _, _| Ok(true)).is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
