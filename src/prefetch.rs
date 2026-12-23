@@ -132,28 +132,81 @@ pub fn remembered(file: &Path) -> Vec<Pages> {
     out
 }
 
-/// Reads page images from folders and zip/cbz archives, keeping the last archive open.
+/// Pages of a rar or 7z book read past the one asked for: the next ones are asked
+/// for next, and each read starts from the front of the book again.
+const AHEAD_FILES: usize = 8;
+const AHEAD_BYTES: usize = 48 * 1024 * 1024;
+/// The longest a rar or 7z book is read for one page.
+const TAR_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Reads page images from folders and archives, keeping the last zip open.
 #[derive(Default)]
 pub struct Loader {
     archive: Option<(PathBuf, ZipArchive<File>)>,
     /// Member names read with the system code page (NeeView's reading of
     /// archives whose names are not marked UTF-8, e.g. Shift_JIS), lowercase.
     local_names: Option<Vec<(String, usize)>>,
+    /// The last rar or 7z book, and the files read from it (normalized name, bytes).
+    read_ahead: Option<(PathBuf, Vec<(String, Vec<u8>)>)>,
 }
 
 impl Loader {
     /// `page` is NeeView's page path: a file, or an archive path followed by the member
     /// name ("D:\\books\\a.zip\\001.jpg"). Large pages are reduced to EDGE.
     pub fn load(&mut self, page: &str) -> Result<Frame, String> {
-        self.open(page, |r| decode(r))
+        self.load_while(page, &|| true)
+    }
+
+    /// `load`, given up as soon as `wanted` says no: finding a page in a solid
+    /// book can take seconds.
+    pub fn load_while(&mut self, page: &str, wanted: &dyn Fn() -> bool) -> Result<Frame, String> {
+        self.open(page, wanted, |r| decode(r))
     }
 
     /// The page's size from its image header, without decoding it.
     pub fn dimensions(&mut self, page: &str) -> Result<(u32, u32), String> {
-        self.open(page, header_size)
+        self.open(page, &|| true, header_size)
     }
 
-    fn open<T>(&mut self, page: &str, read: impl FnOnce(&mut dyn Read) -> Result<T, String>) -> Result<T, String> {
+    /// A file of a rar or 7z book, by its normalized name.
+    fn unpacked(&mut self, archive: &Path, member: &str, wanted: &dyn Fn() -> bool) -> Result<&[u8], String> {
+        if self.read_ahead.as_ref().is_none_or(|(p, files)| p != archive || files.iter().all(|(n, _)| n != member)) {
+            self.read_ahead = None;
+            let (mut files, mut found, mut bytes, mut count) = (Vec::new(), false, 0, 0);
+            let end = crate::tar_archive::each(archive, TAR_LIMIT, wanted, &mut |name, size, data| {
+                count += 1;
+                if count > MAX_ENTRIES {
+                    return Err("書庫のファイル数が多すぎます".into());
+                }
+                let name = normalized(name.trim_start_matches("./"));
+                let this = name == member;
+                if this && size > MAX_ENCODED {
+                    return Err("ページの画像が大きすぎます".into());
+                }
+                if this || (found && size <= MAX_ENCODED && is_page_name(&name)) {
+                    let mut file = Vec::new();
+                    data.read_to_end(&mut file).map_err(|e| e.to_string())?;
+                    if file.len() as u64 != size {
+                        return Err("書庫を読めません".into());
+                    }
+                    found = true;
+                    bytes += file.len();
+                    files.push((name, file));
+                }
+                Ok(files.len() < AHEAD_FILES && bytes < AHEAD_BYTES)
+            });
+            // Trouble after the page does not matter to it.
+            if !found {
+                end?;
+                return Err("書庫の中にページが見つかりません".into());
+            }
+            self.read_ahead = Some((archive.to_owned(), files));
+        }
+        let files = &self.read_ahead.as_ref().unwrap().1;
+        Ok(files.iter().find(|(n, _)| n == member).map(|(_, b)| b.as_slice()).unwrap_or_default())
+    }
+
+    fn open<T>(&mut self, page: &str, wanted: &dyn Fn() -> bool, read: impl FnOnce(&mut dyn Read) -> Result<T, String>) -> Result<T, String> {
         let path = Path::new(page);
         if !path.is_absolute() {
             return Err("ページのパスが絶対パスではありません".into());
@@ -166,12 +219,13 @@ impl Loader {
             .skip(1)
             .find(|a| a.is_file())
             .ok_or("ページのファイルが見つかりません")?;
-        if !archive
+        let packed = crate::tar_archive::reads(archive);
+        if !packed && !archive
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|s| s.eq_ignore_ascii_case("zip") || s.eq_ignore_ascii_case("cbz"))
         {
-            return Err("zip・cbz以外の書庫は先読みしません".into());
+            return Err("zip・cbz・rar・cbr・7z・cb7以外の書庫は先読みしません".into());
         }
         let member: Vec<String> = path
             .strip_prefix(archive)
@@ -180,6 +234,10 @@ impl Loader {
             .map(|c| c.as_os_str().to_string_lossy().into_owned())
             .collect();
         let member = member.join("/");
+        if packed {
+            return read(&mut self.unpacked(archive, &normalized(&member), wanted)?);
+        }
+        self.read_ahead = None;
         if self.archive.as_ref().is_none_or(|(p, _)| p != archive) {
             self.archive = None;
             let file = File::open(archive).map_err(|e| e.to_string())?;
@@ -226,10 +284,10 @@ impl Loader {
     }
 }
 
-/// A page image name (jpg, png, webp; GIF pages are not read ahead).
+/// A page image name (jpg, png, webp, avif; GIF pages are not read ahead).
 pub fn is_page_name(name: &str) -> bool {
     let lower = name.to_lowercase();
-    [".jpg", ".jpeg", ".png", ".webp"].iter().any(|e| lower.ends_with(e))
+    [".jpg", ".jpeg", ".png", ".webp", ".avif"].iter().any(|e| lower.ends_with(e))
 }
 
 /// The page images of a zip/cbz as NeeView names its pages ("archive\\member").
@@ -258,7 +316,7 @@ fn normalized(name: &str) -> String {
 }
 
 /// A member name as NeeView shows it: UTF-8 when valid, else the system code page.
-fn local_name(raw: &[u8]) -> String {
+pub(crate) fn local_name(raw: &[u8]) -> String {
     if let Ok(name) = std::str::from_utf8(raw) {
         return name.to_owned();
     }
@@ -297,9 +355,14 @@ fn header_size(reader: &mut dyn Read) -> Result<(u32, u32), String> {
         let want = limit - bytes.len() as u64;
         (&mut *reader).take(want).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
         let ended = (bytes.len() as u64) < limit;
+        if crate::avif::is_avif(&bytes) {
+            // Windows wants the whole picture for its size too.
+            reader.take(MAX_ENCODED).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+            return crate::avif::dimensions(&bytes);
+        }
         let format = image::guess_format(&bytes).map_err(|e| e.to_string())?;
         if !matches!(format, ImageFormat::Jpeg | ImageFormat::Png | ImageFormat::WebP) {
-            return Err("JPEG・PNG・WebP以外の画像は先読みしません".into());
+            return Err("JPEG・PNG・WebP・AVIF以外の画像は先読みしません".into());
         }
         if let Ok(size) = ImageReader::with_format(Cursor::new(bytes.as_slice()), format).into_dimensions() {
             return Ok(size);
@@ -320,9 +383,12 @@ fn decode(reader: impl Read) -> Result<Frame, String> {
     if bytes.len() as u64 > MAX_ENCODED {
         return Err("ページの画像が大きすぎます".into());
     }
+    if crate::avif::is_avif(&bytes) {
+        return crate::avif::decode(&bytes, EDGE, MAX_PIXELS)?.ok_or_else(|| "ページの画像の大きさに対応していません".into());
+    }
     let format = image::guess_format(&bytes).map_err(|e| e.to_string())?;
     if !matches!(format, ImageFormat::Jpeg | ImageFormat::Png | ImageFormat::WebP) {
-        return Err("JPEG・PNG・WebP以外の画像は先読みしません".into());
+        return Err("JPEG・PNG・WebP・AVIF以外の画像は先読みしません".into());
     }
     let open = || ImageReader::with_format(Cursor::new(bytes.as_slice()), format);
     let (width, height) = open().into_dimensions().map_err(|e| e.to_string())?;
@@ -1131,6 +1197,45 @@ mod tests {
     }
 
     /// Manual check against a real archive (read only):
+    #[test]
+    fn pages_of_a_7z_book_are_read_with_the_ones_after_them() {
+        let png = |shade: u8| {
+            let mut out = Vec::new();
+            image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(40, 60, image::Rgb([shade; 3])))
+                .write_to(&mut Cursor::new(&mut out), image::ImageOutputFormat::Png)
+                .unwrap();
+            out
+        };
+        let pages: Vec<(String, Vec<u8>)> = (0..12u8).map(|i| (format!("第1話 [a]/頁{i:02}.png"), png(i * 20))).collect();
+        let mut files: Vec<(&str, &[u8])> = pages.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+        files.push(("z/small.avif", crate::avif::tests::SMALL));
+        files.push(("第1話 [a]/readme.txt", b"no page"));
+        let Some((dir, book)) = crate::tar_archive::tests::make_7z("prefetch-7z", &files) else { return };
+        let path = |member: &str| format!("{}\\{}", book.display(), member.replace('/', "\\"));
+        let mut loader = Loader::default();
+        let first = loader.load(&path(&pages[2].0)).unwrap();
+        assert_eq!((first.width, first.height, first.rgb[0]), (40, 60, 40));
+        assert!(loader.read_ahead.as_ref().unwrap().1.len() > 1);
+        // The next pages come from what was read with the first, without the book.
+        let held = loader.read_ahead.as_ref().unwrap().1[1].0.clone();
+        std::fs::rename(&book, dir.join("away")).unwrap();
+        std::fs::write(&book, b"gone").unwrap();
+        assert!(loader.load(&path(&held)).is_ok());
+        std::fs::rename(dir.join("away"), &book).unwrap();
+        for (i, (name, _)) in pages.iter().enumerate() {
+            assert_eq!(loader.load(&path(name)).unwrap().rgb[0], i as u8 * 20);
+            assert_eq!(loader.dimensions(&path(name)), Ok((40, 60)));
+        }
+        assert!(loader.load(&path("第1話 [a]/none.png")).is_err());
+        assert!(Loader::default().load_while(&path(&pages[11].0), &|| false).is_err());
+        if crate::avif::dimensions(crate::avif::tests::SMALL).is_ok() {
+            let page = loader.load(&path("z/small.avif")).unwrap();
+            assert_eq!((page.width, page.height), (160, 120));
+            assert_eq!(loader.dimensions(&path("z/small.avif")), Ok((160, 120)));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// COMICOLORMATE_PAGE="D:\books\a.zip\001.jpg" cargo test --release real_archive_page -- --ignored --nocapture
     #[test]
     #[ignore]

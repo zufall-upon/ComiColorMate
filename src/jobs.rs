@@ -769,7 +769,7 @@ impl Processor {
         }
         let name = item.page.rsplit(['\\', '/']).next().unwrap_or_default().to_owned();
         let start = std::time::Instant::now();
-        let source = match self.loader.load(&item.page) {
+        let source = match self.loader.load_while(&item.page, wanted) {
             Ok(frame) => frame,
             Err(e) => {
                 crate::record(&self.log, &format!("prefetch skip {name}: {e}"));
@@ -981,7 +981,7 @@ impl Processor {
             && self.last_cover_probe.as_deref() != Some(book.as_str())
         {
             self.last_cover_probe = Some(book.clone());
-            match crate::cover::candidate(book) {
+            match crate::cover::candidate(book, &wanted) {
                 Ok(Some(original)) => {
                     if let Err(e) = self.learn_palette(book, &original, true) {
                         crate::record(&self.log, &format!("表紙の配色を保存できません: {e}"));

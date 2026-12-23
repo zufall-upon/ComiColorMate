@@ -12,7 +12,11 @@ const MAX_PIXELS: u64 = 24_000_000;
 const MAX_ENTRIES: usize = 6000;
 const COVER_EDGE: u32 = 384;
 
-pub fn candidate(book_key: &str) -> Result<Option<Frame>, String> {
+/// The longest the names, then the pages, of a rar or 7z book are read for its
+/// cover: the page on screen waits for it.
+const TAR_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+pub fn candidate(book_key: &str, wanted: &dyn Fn() -> bool) -> Result<Option<Frame>, String> {
     let Some(path) = book_key.strip_prefix("book:").map(Path::new) else {
         return Ok(None);
     };
@@ -40,6 +44,9 @@ pub fn candidate(book_key: &str) -> Result<Option<Frame>, String> {
             }
         }
         return Ok(None);
+    }
+    if crate::tar_archive::reads(path) {
+        return packed(path, wanted);
     }
     if !path
         .extension()
@@ -75,6 +82,42 @@ pub fn candidate(book_key: &str) -> Result<Option<Frame>, String> {
     Ok(None)
 }
 
+/// The cover of a rar or 7z book. Its names come first, so only the few files that
+/// may be the cover are kept while the book is read once.
+fn packed(path: &Path, wanted: &dyn Fn() -> bool) -> Result<Option<Frame>, String> {
+    let names = crate::tar_archive::listing(path, TAR_LIMIT, wanted)?;
+    if names.len() > MAX_ENTRIES {
+        return Ok(None);
+    }
+    let pages = names
+        .iter()
+        .enumerate()
+        .filter_map(|(at, name)| {
+            let name = crate::prefetch::local_name(name);
+            image_name(name.trim_start_matches("./")).map(|is_cover| (name, is_cover, at))
+        })
+        .collect();
+    let chosen = prioritized(pages);
+    let mut files: Vec<Option<Vec<u8>>> = vec![None; chosen.len()];
+    let mut at = 0;
+    let end = crate::tar_archive::each(path, TAR_LIMIT, wanted, &mut |_, size, data| {
+        if size <= MAX_ENCODED && chosen.contains(&at) {
+            let mut bytes = Vec::new();
+            data.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+            for (file, _) in files.iter_mut().zip(&chosen).filter(|(_, &i)| i == at) {
+                *file = Some(bytes.clone());
+            }
+        }
+        at += 1;
+        Ok(chosen.iter().any(|&i| i >= at))
+    });
+    let cover = files.into_iter().flatten().find_map(|bytes| decode_source(bytes.as_slice()));
+    if cover.is_none() {
+        end?;
+    }
+    Ok(cover)
+}
+
 fn image_name(name: &str) -> Option<bool> {
     let pieces = name.split(['/', '\\']);
     if pieces
@@ -85,7 +128,7 @@ fn image_name(name: &str) -> Option<bool> {
     }
     let base = pieces.last()?.to_lowercase();
     let (stem, ext) = base.rsplit_once('.')?;
-    if !matches!(ext, "jpg" | "jpeg" | "png" | "webp") {
+    if !matches!(ext, "jpg" | "jpeg" | "png" | "webp" | "avif") {
         return None;
     }
     let cover = (!stem.contains("back") && !stem.contains("裏"))
@@ -152,6 +195,10 @@ fn decode_source(reader: impl Read) -> Option<Frame> {
     if bytes.len() as u64 > MAX_ENCODED {
         return None;
     }
+    if crate::avif::is_avif(&bytes) {
+        let page = crate::avif::decode(&bytes, COVER_EDGE, MAX_PIXELS).ok()??;
+        return scene::inspect(page.width, page.height, &page.rgb)?.reference_eligible.then_some(page);
+    }
     let format = image::guess_format(&bytes).ok()?;
     if !matches!(
         format,
@@ -190,6 +237,31 @@ fn decode_source(reader: impl Read) -> Option<Frame> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_cover_of_a_7z_book_is_found_by_name_or_order() {
+        let page = |color: bool| {
+            let mut out = Vec::new();
+            let image = image::RgbImage::from_fn(300, 420, |x, y| {
+                let v = (x * 7 + y * 3) as u8;
+                image::Rgb(if color { [v, (x / 2) as u8, 255 - (y / 2) as u8] } else { [v; 3] })
+            });
+            image::DynamicImage::ImageRgb8(image).write_to(&mut Cursor::new(&mut out), image::ImageOutputFormat::Png).unwrap();
+            out
+        };
+        let (color, gray) = (page(true), page(false));
+        assert!(decode_source(color.as_slice()).is_some() && decode_source(gray.as_slice()).is_none());
+        for (files, found) in [
+            (vec![("a/1.png", &gray), ("a/2.png", &gray), ("a/3.png", &gray), ("a/4.png", &gray), ("z/表紙.png", &color)], true),
+            (vec![("a/1.png", &gray), ("a/2.png", &color), ("a/3.png", &gray)], true),
+            (vec![("a/1.png", &gray), ("a/2.png", &gray), ("a/3.png", &gray), ("a/4.png", &color)], false),
+        ] {
+            let files: Vec<(&str, &[u8])> = files.into_iter().map(|(n, b)| (n, b.as_slice())).collect();
+            let Some((dir, book)) = crate::tar_archive::tests::make_7z("cover-7z", &files) else { return };
+            assert_eq!(candidate(&format!("book:{}", book.display()), &|| true).unwrap().is_some(), found);
+            assert!(candidate(&format!("book:{}", book.display()), &|| false).is_err());
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
     #[test]
     fn ordered_candidates_prefer_named_front_cover_and_limit_reads() {
         let files = [
