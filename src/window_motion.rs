@@ -675,6 +675,28 @@ fn rows_in_parallel2(a: &mut [f32], b: &mut [f32], stride: usize, y0: usize, y1:
     });
 }
 
+/// `v.round()` for a value of at least 0, and 0 below it. Without SSE4.1 the
+/// plain `round` is a library call for every color of every pixel.
+#[inline(always)]
+fn nearest(v: f32) -> usize {
+    let whole = v as i32;
+    (whole + i32::from(v - whole as f32 >= 0.5)).max(0) as usize
+}
+
+/// One pixel of the AI loop over the live scene: `p0` and `p1` mixed by `t`, at
+/// strength `a`.
+#[inline(always)]
+fn lay(live: &mut [u8], p0: &[u8], p1: &[u8], t: f32, a: f32) {
+    if a <= 0. {
+        return;
+    }
+    for c in 0..3 {
+        let ai = f32::from(p0[c]) * (1. - t) + f32::from(p1[c]) * t;
+        let under = f32::from(live[c]);
+        live[c] = nearest(under + a * (ai - under)) as u8;
+    }
+}
+
 /// Lettering lifted off the page: the page with the lettering filled in from
 /// its surroundings, and the lettering's coverage per pixel.
 struct Sticker {
@@ -1201,39 +1223,36 @@ impl Patch {
             let flow = part.flows.get(i0 % n).filter(|_| part.flows.len() == n);
             let feather = (w.min(h) / 8).max(4) as f32;
             let edge = |i: usize, len: usize| smooth((i.min(len - 1 - i) as f32 + 0.5) / feather);
-            for yy in 0..h {
+            let across: Vec<f32> = (0..w).map(|xx| edge(xx, w)).collect();
+            // The rows are independent, so they are split like the warp's.
+            rows_in_parallel(&mut self.pixels, width * 4, y, y + h, |row, line| {
+                let yy = row - y;
                 let ey = env * edge(yy, h);
-                let row = ((y + yy) * width + x) * 4;
+                let line = &mut line[x * 4..(x + w) * 4];
+                let Some(flow) = flow else {
+                    let at = yy * w * 4..(yy + 1) * w * 4;
+                    let ai = f0[at.clone()].chunks_exact(4).zip(f1[at].chunks_exact(4));
+                    for ((live, (p0, p1)), e) in line.chunks_exact_mut(4).zip(ai).zip(&across) {
+                        lay(live, p0, p1, t, ey * e);
+                    }
+                    return;
+                };
+                let (last_x, last_y) = (w - 1, h - 1);
                 let mut step = [0f32; 2];
-                for xx in 0..w {
-                    let a = ey * edge(xx, w);
-                    if a <= 0. {
-                        continue;
+                for (xx, (live, e)) in line.chunks_exact_mut(4).zip(&across).enumerate() {
+                    // The motion is smooth: looked up every 4 pixels of a row.
+                    if xx % 4 == 0 {
+                        step = flow.at(xx as f32 + 2., yy as f32 + 0.5);
                     }
-                    let o = row + xx * 4;
-                    let (k0, k1) = match flow {
-                        Some(fl) => {
-                            // The motion is smooth: looked up every 4 pixels of a row.
-                            if xx % 4 == 0 || xx == 0 {
-                                step = fl.at(xx as f32 + 2., yy as f32 + 0.5);
-                            }
-                            let d = step;
-                            let at = |s: f32| {
-                                let (sx, sy) = (xx as f32 + s * d[0], yy as f32 + s * d[1]);
-                                let (sx, sy) = (sx.round().clamp(0., (w - 1) as f32) as usize, sy.round().clamp(0., (h - 1) as f32) as usize);
-                                (sy * w + sx) * 4
-                            };
-                            (at(-t), at(1. - t))
-                        }
-                        None => ((yy * w + xx) * 4, (yy * w + xx) * 4),
+                    let at = |s: f32| {
+                        let sx = nearest(xx as f32 + s * step[0]).min(last_x);
+                        let sy = nearest(yy as f32 + s * step[1]).min(last_y);
+                        (sy * w + sx) * 4
                     };
-                    for c in 0..3 {
-                        let ai = f32::from(f0[k0 + c]) * (1. - t) + f32::from(f1[k1 + c]) * t;
-                        let live = f32::from(self.pixels[o + c]);
-                        self.pixels[o + c] = (live + a * (ai - live)).round() as u8;
-                    }
+                    let (k0, k1) = (at(-t), at(1. - t));
+                    lay(live, &f0[k0..k0 + 4], &f1[k1..k1 + 4], t, ey * e);
                 }
-            }
+            });
         }
         union
     }
@@ -1915,6 +1934,137 @@ mod tests {
         assert_ne!(plain, 230);
         assert_eq!(warm.motion.regions[0].pixels[pixel], 230);
         assert!(normal.motion.regions[0].ai.is_empty());
+    }
+
+    /// The single-threaded loop blend_ai replaced, kept to compare the picture.
+    fn blend_plain(pixels: &mut [u8], width: usize, part: &crate::ai_loop::Part, phase: f32) {
+        let (x, y, w, h) = part.rect;
+        let n = part.frames.len();
+        let pos = phase * n as f32;
+        let (i0, t) = (pos as usize % n, pos.fract());
+        let (f0, f1) = (&part.frames[i0], &part.frames[(i0 + 1) % n]);
+        let flow = part.flows.get(i0 % n).filter(|_| part.flows.len() == n);
+        let feather = (w.min(h) / 8).max(4) as f32;
+        let edge = |i: usize, len: usize| smooth((i.min(len - 1 - i) as f32 + 0.5) / feather);
+        for yy in 0..h {
+            let ey = edge(yy, h);
+            let row = ((y + yy) * width + x) * 4;
+            let mut step = [0f32; 2];
+            for xx in 0..w {
+                let a = ey * edge(xx, w);
+                if a <= 0. {
+                    continue;
+                }
+                let o = row + xx * 4;
+                let (k0, k1) = match flow {
+                    Some(fl) => {
+                        if xx % 4 == 0 {
+                            step = fl.at(xx as f32 + 2., yy as f32 + 0.5);
+                        }
+                        let at = |s: f32| {
+                            let (sx, sy) = (xx as f32 + s * step[0], yy as f32 + s * step[1]);
+                            let (sx, sy) = (sx.round().clamp(0., (w - 1) as f32) as usize, sy.round().clamp(0., (h - 1) as f32) as usize);
+                            (sy * w + sx) * 4
+                        };
+                        (at(-t), at(1. - t))
+                    }
+                    None => ((yy * w + xx) * 4, (yy * w + xx) * 4),
+                };
+                for c in 0..3 {
+                    let ai = f32::from(f0[k0 + c]) * (1. - t) + f32::from(f1[k1 + c]) * t;
+                    let live = f32::from(pixels[o + c]);
+                    pixels[o + c] = (live + a * (ai - live)).round() as u8;
+                }
+            }
+        }
+    }
+
+    /// A noisy patch of w x h with an AI part over most of it, fully faded in.
+    fn ai_patch(w: usize, h: usize, frames: usize, moving: bool) -> (Patch, Cue) {
+        let mut seed = 7u32;
+        let mut noise = |len: usize| -> Vec<u8> {
+            (0..len).map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 24) as u8
+            }).collect()
+        };
+        let page = noise(w * h * 4);
+        let area = Area { x: 0, y: 0, w: w as u32, h: h as u32 };
+        let spec = format!("P calm 0 0 {w} {h} 1 1 ff ff {} {} 100 0", w / 2, h / 2);
+        let scene = Scene::parse(&spec, area.w, area.h).unwrap();
+        let cue = Cue::grounded(area, area, "sway").unwrap().with_scene(Some(std::sync::Arc::new(scene)));
+        let mut surface = Surface::new();
+        surface.info = BitmapInfo::rgb32(area.w, area.h);
+        surface.bgra = page;
+        surface.update_patches(std::slice::from_ref(&cue), &[]).unwrap();
+        let rect = (w / 16, h / 16, w - w / 8, h - h / 8);
+        let frames: Vec<Vec<u8>> = (0..frames).map(|_| noise(rect.2 * rect.3 * 4)).collect();
+        let flows = if moving { crate::interp::flows(&frames, rect.2, rect.3) } else { Vec::new() };
+        assert_eq!(flows.is_empty(), !moving);
+        let part = crate::ai_loop::Part {
+            cue: 0, area, rect, frame_ms: 80, frames: frames.into(), shown: std::time::Instant::now(),
+            eyes: Vec::new(), flows: flows.into(),
+        };
+        assert!(surface.replace_ai_parts(vec![part], Some(1), true));
+        (surface.motion.regions.remove(0), cue)
+    }
+
+    #[test]
+    fn the_parallel_ai_blend_draws_the_same_picture() {
+        for v in [0., 0.25, 0.499_999_97, 0.5, 1.5, 2.499_999_8, 2.5, 126.499_99, 126.5, 254.5, 255.] {
+            assert_eq!(nearest(v), v.round() as usize, "{v}");
+        }
+        assert_eq!((nearest(-0.4), nearest(-7.6)), (0, 0));
+        for (w, h) in [(96, 80), (211, 333)] {
+            for moving in [false, true] {
+                let (mut patch, _) = ai_patch(w, h, 3, moving);
+                for phase in [0., 0.1, 0.34, 0.5, 0.83, 0.999] {
+                    patch.pixels.copy_from_slice(&patch.clean);
+                    let mut plain = patch.pixels.clone();
+                    blend_plain(&mut plain, w, &patch.ai[0], phase);
+                    patch.blend_ai(phase);
+                    assert_ne!(patch.pixels, patch.clean);
+                    assert!(patch.pixels == plain, "{w}x{h} moving={moving} phase={phase}");
+                }
+            }
+        }
+    }
+
+    /// cargo test --release frame_time_of_ai_parts -- --ignored --nocapture: how one
+    /// frame of a big picture splits up, the old single-threaded blend beside it.
+    #[test]
+    #[ignore]
+    fn frame_time_of_ai_parts() {
+        let median = |mut v: Vec<f32>| { v.sort_by(f32::total_cmp); v[v.len() / 2] };
+        for (w, h) in [(1604, 1672), (2560, 1440), (3840, 2160)] {
+            for moving in [false, true] {
+                let (mut patch, cue) = ai_patch(w, h, 3, moving);
+                let mut times = [const { Vec::new() }; 4];
+                for i in 0..31 {
+                    let at = i as f32 / 31.;
+                    let mut mark = std::time::Instant::now();
+                    let mut lap = |k: usize, times: &mut [Vec<f32>; 4]| {
+                        times[k].push(mark.elapsed().as_secs_f32() * 1000.);
+                        mark = std::time::Instant::now();
+                    };
+                    patch.clear_ai_rects();
+                    lap(0, &mut times);
+                    let scene = patch.scene.as_mut().unwrap();
+                    scene.draw(&patch.clean, &mut patch.pixels, w, h, at * cue.effect.duration().as_secs_f32(), 1.);
+                    lap(1, &mut times);
+                    let mut plain = patch.pixels.clone();
+                    let started = std::time::Instant::now();
+                    blend_plain(&mut plain, w, &patch.ai[0], at);
+                    times[2].push(started.elapsed().as_secs_f32() * 1000.);
+                    let started = std::time::Instant::now();
+                    patch.blend_ai(at);
+                    times[3].push(started.elapsed().as_secs_f32() * 1000.);
+                    assert!(plain == patch.pixels);
+                }
+                let [clear, warp, plain, blend] = times.map(median);
+                println!("{w}x{h} moving={moving}: clear {clear:.1} warp {warp:.1} blend before {plain:.1} now {blend:.1} ms");
+            }
+        }
     }
 
     #[test]
