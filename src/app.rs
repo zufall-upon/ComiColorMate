@@ -4325,7 +4325,7 @@ impl Reader {
                     .as_ref()
                     .is_some_and(|p| Instant::now() >= p.start)
                 {
-                    let large = self.view.as_ref().is_some_and(|v| u64::from(v.width) * u64::from(v.height) > 2_000_000);
+                    let large = self.view.as_ref().is_some_and(|v| big_view(v.width, v.height));
                     let period = motion_period(self.motion_profile.fps60, large, self.motion_cost);
                     let spent = u64::try_from(tick.elapsed().as_millis()).unwrap_or(u64::MAX);
                     period.saturating_sub(spent).max(4)
@@ -4600,10 +4600,14 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
 fn motion_cost(before: f32, now: f32) -> f32 {
     if before.is_finite() && now < before { before + (now - before) * 0.1 } else { now }
 }
+/// Whether a view is big enough for its frames to take long (1920x1080 is).
+pub(crate) fn big_view(width: u32, height: u32) -> bool {
+    u64::from(width) * u64::from(height) > 2_000_000
+}
 /// Milliseconds from one motion frame to the next. A big view keeps the smaller
 /// ones' pace while drawing takes at most 60 % of it, and falls back to the
 /// slower pace big views always had when it takes longer.
-fn motion_period(fps60: bool, large: bool, cost: f32) -> u64 {
+pub(crate) fn motion_period(fps60: bool, large: bool, cost: f32) -> u64 {
     let (pace, slow) = if fps60 { (16, 24) } else { (33, 40) };
     if large { ((cost / 0.6).ceil() as u64).clamp(pace, slow) } else { pace }
 }
@@ -4649,7 +4653,13 @@ mod scheduling_tests {
 
     #[test]
     fn a_big_view_moves_as_smoothly_as_drawing_allows() {
-        use super::{motion_cost, motion_period};
+        use super::{big_view, motion_cost, motion_period};
+        // Numbers only; sizes above 1920x1080 are drawn by big_view_motion_pace_with_permission.
+        assert!(!big_view(1000, 2000) && big_view(1920, 1080) && big_view(3840, 2160));
+        for cost in 0..200 {
+            // However long a frame takes, a big view never gets fewer than before.
+            assert!(motion_period(false, true, cost as f32) <= 40 && motion_period(true, true, cost as f32) <= 24);
+        }
         for cost in [0., 30., f32::INFINITY] {
             assert_eq!((motion_period(false, false, cost), motion_period(true, false, cost)), (33, 16));
         }

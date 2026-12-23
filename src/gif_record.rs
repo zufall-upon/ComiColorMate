@@ -442,11 +442,11 @@ mod tests {
 
     #[test]
     fn shrinks_to_the_longest_side() {
-        let (w, h) = (2400, 1500);
+        let (w, h) = (1920, 1080);
         let bgra = vec![200u8; w * h * 4];
         let (ow, oh, rgb) = shrink(&bgra, w, h);
-        assert_eq!((ow, oh), (1200, 750));
-        assert_eq!(rgb.len(), 1200 * 750 * 3);
+        assert_eq!((ow, oh), (1200, 675));
+        assert_eq!(rgb.len(), 1200 * 675 * 3);
         assert!(rgb.iter().all(|&v| v == 200));
         let (sw, sh, _) = shrink(&vec![0u8; 100 * 50 * 4], 100, 50);
         assert_eq!((sw, sh), (100, 50));
@@ -457,7 +457,7 @@ mod tests {
     #[test]
     #[ignore]
     fn mp4_pace_of_a_big_area() {
-        for (w, h) in [(1200, 1600), (2560, 1440)] {
+        for (w, h) in [(810, 1080), (1920, 1080)] {
             let (tx, rx) = std::sync::mpsc::channel();
             let part = std::env::temp_dir().join(format!("ccm-pace-{}.mp4", std::process::id()));
             let start = std::time::Instant::now();

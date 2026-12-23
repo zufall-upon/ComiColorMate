@@ -2030,39 +2030,73 @@ mod tests {
         }
     }
 
+    /// Median ms of one frame of a w x h picture, nothing shown: clearing, warping, the
+    /// old single-threaded blend and the present one.
+    fn ai_frame_times(w: usize, h: usize, moving: bool) -> [f32; 4] {
+        let median = |mut v: Vec<f32>| { v.sort_by(f32::total_cmp); v[v.len() / 2] };
+        let (mut patch, cue) = ai_patch(w, h, 3, moving);
+        let mut times = [const { Vec::new() }; 4];
+        for i in 0..31 {
+            let at = i as f32 / 31.;
+            let mut mark = std::time::Instant::now();
+            let mut lap = |k: usize, times: &mut [Vec<f32>; 4]| {
+                times[k].push(mark.elapsed().as_secs_f32() * 1000.);
+                mark = std::time::Instant::now();
+            };
+            patch.clear_ai_rects();
+            lap(0, &mut times);
+            let scene = patch.scene.as_mut().unwrap();
+            scene.draw(&patch.clean, &mut patch.pixels, w, h, at * cue.effect.duration().as_secs_f32(), 1.);
+            lap(1, &mut times);
+            let mut plain = patch.pixels.clone();
+            let started = std::time::Instant::now();
+            blend_plain(&mut plain, w, &patch.ai[0], at);
+            times[2].push(started.elapsed().as_secs_f32() * 1000.);
+            let started = std::time::Instant::now();
+            patch.blend_ai(at);
+            times[3].push(started.elapsed().as_secs_f32() * 1000.);
+            assert!(plain == patch.pixels);
+        }
+        times.map(median)
+    }
+
     /// cargo test --release frame_time_of_ai_parts -- --ignored --nocapture: how one
     /// frame of a big picture splits up, the old single-threaded blend beside it.
     #[test]
     #[ignore]
     fn frame_time_of_ai_parts() {
-        let median = |mut v: Vec<f32>| { v.sort_by(f32::total_cmp); v[v.len() / 2] };
-        for (w, h) in [(1604, 1672), (2560, 1440), (3840, 2160)] {
+        for (w, h) in [(1040, 1080), (1920, 1080)] {
             for moving in [false, true] {
-                let (mut patch, cue) = ai_patch(w, h, 3, moving);
-                let mut times = [const { Vec::new() }; 4];
-                for i in 0..31 {
-                    let at = i as f32 / 31.;
-                    let mut mark = std::time::Instant::now();
-                    let mut lap = |k: usize, times: &mut [Vec<f32>; 4]| {
-                        times[k].push(mark.elapsed().as_secs_f32() * 1000.);
-                        mark = std::time::Instant::now();
-                    };
-                    patch.clear_ai_rects();
-                    lap(0, &mut times);
-                    let scene = patch.scene.as_mut().unwrap();
-                    scene.draw(&patch.clean, &mut patch.pixels, w, h, at * cue.effect.duration().as_secs_f32(), 1.);
-                    lap(1, &mut times);
-                    let mut plain = patch.pixels.clone();
-                    let started = std::time::Instant::now();
-                    blend_plain(&mut plain, w, &patch.ai[0], at);
-                    times[2].push(started.elapsed().as_secs_f32() * 1000.);
-                    let started = std::time::Instant::now();
-                    patch.blend_ai(at);
-                    times[3].push(started.elapsed().as_secs_f32() * 1000.);
-                    assert!(plain == patch.pixels);
-                }
-                let [clear, warp, plain, blend] = times.map(median);
+                let [clear, warp, plain, blend] = ai_frame_times(w, h, moving);
                 println!("{w}x{h} moving={moving}: clear {clear:.1} warp {warp:.1} blend before {plain:.1} now {blend:.1} ms");
+            }
+        }
+    }
+
+    /// Sizes above 1920x1080 are tested only when the person at the PC allows that run.
+    /// Computes only: no window is shown.
+    /// Without the variable it says so and ends, also in a plain `--ignored` run:
+    /// $env:CCM_ALLOW_BIG_VIEW_TEST='1'; cargo test --release big_view_motion_pace_with_permission -- --ignored --nocapture; Remove-Item Env:CCM_ALLOW_BIG_VIEW_TEST
+    #[test]
+    #[ignore = "needs permission: CCM_ALLOW_BIG_VIEW_TEST=1 (above 1920x1080)"]
+    fn big_view_motion_pace_with_permission() {
+        if std::env::var("CCM_ALLOW_BIG_VIEW_TEST").as_deref() != Ok("1") {
+            // Not println!: the test runner hides that unless --nocapture is given.
+            let _ = std::io::Write::write_all(&mut std::io::stderr(), concat!(
+                "\nSKIPPED big_view_motion_pace_with_permission: nothing above 1920x1080 was measured.\n",
+                "To allow one run: $env:CCM_ALLOW_BIG_VIEW_TEST='1'; cargo test --release ",
+                "big_view_motion_pace_with_permission -- --ignored --nocapture; ",
+                "Remove-Item Env:CCM_ALLOW_BIG_VIEW_TEST\n").as_bytes());
+            return;
+        }
+        for (w, h) in [(2560, 1440), (3840, 2160)] {
+            for moving in [false, true] {
+                let [clear, warp, _, blend] = ai_frame_times(w, h, moving);
+                let cost = clear + warp + blend;
+                let period = |fps60| crate::app::motion_period(fps60, crate::app::big_view(w as u32, h as u32), cost);
+                println!("{w}x{h} moving={moving}: {cost:.1} ms a frame, one every {} ms (before 40), 60fps {} ms (before 24)",
+                    period(false), period(true));
+                assert!(period(false) <= 40 && period(true) <= 24);
             }
         }
     }
