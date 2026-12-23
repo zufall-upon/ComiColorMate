@@ -782,6 +782,16 @@ impl Plan {
         !self.finished() || self.faces.iter().chain(&self.finals).chain(&self.answers).any(|hits| !hits.is_empty())
     }
 
+    /// Takes away the motion of a subject no detector found.
+    fn drop_idle(&mut self) {
+        let reply = self.replies.iter_mut().find(|r| r.strip_prefix("F 0 ").is_some_and(crate::illustration::is_idle));
+        if let (Some(reply), Some(faces)) = (reply, self.faces.first_mut()) {
+            *reply = "F 0 NONE".into();
+            faces.clear();
+            self.persisted = false;
+        }
+    }
+
     fn visible_scene(&self, index: usize) -> &[Hit] {
         self.finals.get(index).filter(|hits| !hits.is_empty())
             .unwrap_or(&self.faces[index])
@@ -1713,6 +1723,10 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                     lite: adapter == LITE,
                 }
             };
+            // Saved while a form or the whole page was still taken for a picture.
+            if page.book.starts_with("web:") && !page.illustration {
+                plan.drop_idle();
+            }
             // A negative plan from an earlier version (or another reader) may
             // have missed a non-human subject. Keep one record per raster.
             if page.illustration && plan.finished()
@@ -1870,6 +1884,22 @@ mod tests {
     use super::*;
     use crate::scene;
     use std::fs;
+
+    #[test]
+    fn a_saved_motion_without_a_detected_subject_can_be_dropped() {
+        let read = |reply: &str| {
+            let text = format!("PANELS 0 0 64 64\nF 0 {reply}\nL 0 NONE\nA 0 NONE\n");
+            Plan::decode(&text, "k".into(), 1, 64, 64).unwrap()
+        };
+        let mut idle = read("SCENE 0 0 64 64 | P calm 0 0 64 64 2 1 ffff ff00 32 32 100 0");
+        assert!(!idle.faces[0].is_empty());
+        idle.drop_idle();
+        assert!(idle.faces[0].is_empty() && idle.finished() && !idle.persisted);
+        assert!(Plan::decode(&idle.encode(), "k".into(), 1, 64, 64).unwrap().faces[0].is_empty());
+        let mut person = read("SCENE 0 0 64 64 | P calm 0 0 64 64 2 1 ffff ff80 30 58 100 0");
+        person.drop_idle();
+        assert!(!person.faces[0].is_empty() && person.persisted);
+    }
 
     #[test]
     fn overlapping_halves_of_one_picture_become_one_panel() {

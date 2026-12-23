@@ -924,7 +924,9 @@ impl Reader {
         // split a wide CG into two panels that overlap or touch.
         let whole = {
             let panels: Vec<_> = play.cues.iter().filter(|c| c.effect.scene.is_some()).map(|c| c.panel).collect();
-            (c.illustration || c.scene.is_color) && one_picture(&panels, c.area.w, c.area.h)
+            // A browser page in colour is a picture only where one was found: the rest may be a form.
+            let browser = self.view.as_ref().is_some_and(|v| v.kind.is_browser());
+            (c.illustration || c.scene.is_color && !browser) && one_picture(&panels, c.area.w, c.area.h)
         };
         let draft_only = self.motion_profile.ai_draft_only;
         let fresh = self.ai_rerun.take() == Some(self.generation);

@@ -129,13 +129,10 @@ pub fn paper(v: &View, f: Frame, motion: bool) -> (Area, Frame, bool) {
     } else {
         viewport.extract(&f)
     };
-    let illustration = (motion && v.kind.is_browser()).then(|| crate::illustration::locate(&clipped)).flatten();
-    let local = if let Some(area) = illustration {
-        area
-    } else if v.kind.is_browser() {
-        layout::embedded_paper(&clipped).unwrap_or_else(|| layout::paper(&clipped, false))
+    let (local, illustration) = if v.kind.is_browser() {
+        shown(&clipped, motion)
     } else {
-        layout::paper(&clipped, v.kind == ReaderKind::NeeView)
+        (layout::paper(&clipped, v.kind == ReaderKind::NeeView), false)
     };
     let page = if local == Area::full(&clipped) {
         clipped
@@ -149,11 +146,56 @@ pub fn paper(v: &View, f: Frame, motion: bool) -> (Area, Frame, bool) {
             ..local
         },
         page,
-        illustration.is_some(),
+        illustration,
     )
+}
+/// What a browser page is there for: the larger of its white sheet and its colour
+/// picture, and whether it is the picture.
+fn shown(f: &Frame, motion: bool) -> (Area, bool) {
+    let size = |a: &Area| u64::from(a.w) * u64::from(a.h);
+    let sheet = layout::embedded_paper(f);
+    let picture = if motion { crate::illustration::locate(f) } else { None };
+    match picture {
+        Some(a) if sheet.is_none_or(|s| size(&s) < size(&a)) => (a, true),
+        _ => (sheet.unwrap_or_else(|| layout::paper(f, false)), false),
+    }
 }
 pub fn cache_scope(title: &str) -> String {
     let mut hasher = DefaultHasher::new();
     title.hash(&mut hasher);
     format!("web:{:016x}", hasher.finish())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_browser_page_is_there_for_its_largest_sheet_or_picture() {
+        let paint = |f: &mut Frame, a: Area, color: &dyn Fn(u32, u32) -> [u8; 3]| {
+            for y in 0..a.h {
+                for x in 0..a.w {
+                    let i = 3 * ((a.y + y) * f.width + a.x + x) as usize;
+                    f.rgb[i..i + 3].copy_from_slice(&color(x, y));
+                }
+            }
+        };
+        // Text in white boxes of a picture looks like paper, a colour picture below a comic does not.
+        let comic = |x: u32, y: u32| -> [u8; 3] { if x % 47 / 3 == 7 || y % 95 / 3 == 12 { [25; 3] } else { [246; 3] } };
+        let art = |x: u32, y: u32| -> [u8; 3] { match (x / 50 + y / 70) % 4 {
+            0 => [84, 184, 40 + (y % 200) as u8],
+            1 => [240, 146, 112],
+            2 => [250; 3],
+            _ => [70, 40, 150],
+        } };
+        let large = Area { x: 40, y: 60, w: 420, h: 560 };
+        let small = Area { x: 60, y: 680, w: 380, h: 290 };
+        let empty = |_: u32, _: u32| -> [u8; 3] { [12, 14, 16] };
+        for (top, below, picture) in [(&comic as &dyn Fn(u32, u32) -> [u8; 3], &art as &dyn Fn(u32, u32) -> [u8; 3], false), (&art, &empty, true)] {
+            let mut f = Frame { width: 500, height: 1000, rgb: [38, 27, 12].repeat(500 * 1000) };
+            paint(&mut f, large, top);
+            paint(&mut f, small, below);
+            assert_eq!(shown(&f, true), (large, picture));
+        }
+    }
 }

@@ -265,7 +265,20 @@ pub fn embedded_paper(f: &Frame) -> Option<Area> {
     {
         return None;
     }
-    Some(Area { x: x0, y: y0, w, h })
+    // Small light pictures of the page beneath can look out on a side and widen the sheet.
+    let column = |x| (0..SAMPLES).filter(|&i| light_paper(x, y0 + (2 * i + 1) * h / (2 * SAMPLES))).count();
+    let left = overhang(w / 32, |i| column(x0 + i));
+    let right = overhang(w / 32, |i| column(x1 - 1 - i));
+    Some(Area { x: x0 + left, y: y0, w: w - left - right, h })
+}
+
+/// How far to go in from a side until its lines, of 96 samples, turn to paper at once.
+/// 0 if it is paper already, or if dark art reaches the side.
+fn overhang(limit: u32, light: impl Fn(u32) -> usize) -> u32 {
+    if light(0) >= 58 {
+        return 0;
+    }
+    (1..=limit).find(|&i| light(i) >= 86).filter(|&i| light(i.saturating_sub(3)) < 58).unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -312,6 +325,23 @@ mod embedded_tests {
             }
         }
         assert_eq!(embedded_paper(&frame), Some(art));
+        // A light picture of the page beneath looks out on the left.
+        let mut wide = frame.clone();
+        for y in 120..200 {
+            for x in 17..26 {
+                let i = 3 * (y * w + x) as usize;
+                wide.rgb[i..i + 3].fill(240);
+            }
+        }
+        assert_eq!(embedded_paper(&wide), Some(art));
+        // Dark art up to the side of the sheet is part of it.
+        for y in 82..230 {
+            for x in 26..60 {
+                let i = 3 * (y * w + x) as usize;
+                frame.rgb[i..i + 3].fill(if x % 3 == 0 { 120 } else { 60 });
+            }
+        }
+        assert_eq!(embedded_paper(&frame).map(|a| a.x), Some(27));
         frame.rgb.fill(255);
         assert_eq!(embedded_paper(&frame), None);
     }
