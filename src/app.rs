@@ -2325,7 +2325,18 @@ impl Reader {
                 }
             }
             Change::PickColors(on) => self.pick_colors(on),
-            Change::RecordGif => self.start_gif(),
+            Change::RecordGif => self.start_gif(None),
+            Change::RecordMp4(i) => {
+                if let Some(&seconds) = crate::gif_record::MP4_SECONDS.get(i) {
+                    self.start_gif(Some(seconds));
+                }
+            }
+            Change::Mp4Length(i) => {
+                let Some(seconds) = crate::gif_record::MP4_SECONDS.get(i) else { return };
+                if let Err(e) = self.settings.save_setting("mp4_seconds", &seconds.to_string()) {
+                    self.error(e, Instant::now());
+                }
+            }
             Change::RevealWanPack => {
                 let dir = self.log.parent().unwrap().join(crate::ai_loop::Model::Wan13B.directory());
                 if dir.is_dir() {
@@ -2485,6 +2496,8 @@ impl Reader {
             height: self.settings.setting("settings_window_h").ok().flatten().and_then(|v| v.trim().parse().ok()),
             cache_message: self.cache_message.clone(),
             colors: self.colors_view(),
+            mp4_length: self.settings.setting("mp4_seconds").ok().flatten()
+                .and_then(|v| crate::gif_record::MP4_SECONDS.iter().position(|s| s.to_string() == v)).unwrap_or(0),
             gif_busy: self.gif.is_some(),
             gif_message: self.gif_message.clone(),
         }
@@ -2536,10 +2549,10 @@ impl Reader {
         self.next_capture = Instant::now();
     }
     /// Records the page on screen (colors and motion included) for a few
-    /// seconds and saves a GIF. The colors are normally hidden from screen
+    /// seconds and saves a GIF, or an MP4 of this many seconds. The colors are normally hidden from screen
     /// capture; they are shown to it only while this records, and the settings
     /// window is hidden from it instead.
-    fn start_gif(&mut self) {
+    fn start_gif(&mut self, mp4: Option<u32>) {
         if self.gif.is_some() {
             return;
         }
@@ -2553,10 +2566,14 @@ impl Reader {
         self.platform.set_recordable(true);
         crate::gif_record::exclude_from_capture(crate::settings_window::hwnd(), true);
             crate::gif_record::exclude_from_capture(crate::ai_window::hwnd(), true);
-        crate::gif_record::start(area, stop.clone(), tx);
-        self.gif = Some(GifJob { rx, stop, area, capturing: true });
-        self.gif_message = trf("録画中… {}/{}秒", &[&0, &crate::gif_record::SECONDS]);
-        crate::record(&self.log, &format!("GIF録画開始 {}x{}", area.2, area.3));
+        match mp4 {
+            Some(seconds) => crate::gif_record::start_mp4(area, seconds, stop.clone(), tx),
+            None => crate::gif_record::start(area, stop.clone(), tx),
+        }
+        let job = GifJob { rx, stop, area, capturing: true, mp4 };
+        self.gif_message = trf("録画中… {}/{}秒", &[&0, &job.seconds()]);
+        crate::record(&self.log, &format!("{}録画開始 {}x{} {}秒", job.name(), area.2, area.3, job.seconds()));
+        self.gif = Some(job);
     }
     fn end_gif_capture(&mut self) {
         if let Some(job) = self.gif.as_mut().filter(|j| j.capturing) {
@@ -2576,28 +2593,28 @@ impl Reader {
         while let Ok(p) = self.gif.as_ref().unwrap().rx.try_recv() {
             match p {
                 Progress::Recording(s) => {
-                    self.gif_message = trf("録画中… {}/{}秒", &[&s, &crate::gif_record::SECONDS]);
+                    self.gif_message = trf("録画中… {}/{}秒", &[&s, &self.gif.as_ref().unwrap().seconds()]);
                 }
                 Progress::Encoding => {
                     self.end_gif_capture();
-                    self.gif_message = tr("GIFを作成中…").into();
+                    self.gif_message = trf("{}を作成中…", &[&self.gif.as_ref().unwrap().name()]);
                 }
                 Progress::Done(result) => done = Some(result),
             }
         }
         if let Some(result) = done {
             self.end_gif_capture();
-            self.gif = None;
+            let kind = self.gif.take().map_or("GIF", |job| job.name());
             match result {
                 Ok(path) => {
                     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                     self.gif_message = trf("保存しました: {}", &[&name]);
-                    crate::record(&self.log, &format!("GIF保存 {}", path.display()));
+                    crate::record(&self.log, &format!("{kind}保存 {}", path.display()));
                     self.gif_path = Some(path);
                 }
                 Err(e) => {
-                    self.gif_message = trf("GIFを保存できませんでした: {}", &[&e]);
-                    crate::record(&self.log, &format!("GIF保存失敗 {e}"));
+                    self.gif_message = trf("{}を保存できませんでした: {}", &[&kind, &e]);
+                    crate::record(&self.log, &format!("{kind}保存失敗 {e}"));
                 }
             }
         }
@@ -4847,4 +4864,14 @@ struct GifJob {
     area: (i32, i32, u32, u32),
     /// Still taking pictures (the colors are visible to capture meanwhile).
     capturing: bool,
+    /// An MP4 of this many seconds; None: a GIF.
+    mp4: Option<u32>,
+}
+impl GifJob {
+    fn seconds(&self) -> u32 {
+        self.mp4.unwrap_or(crate::gif_record::SECONDS)
+    }
+    fn name(&self) -> &'static str {
+        if self.mp4.is_some() { "MP4" } else { "GIF" }
+    }
 }

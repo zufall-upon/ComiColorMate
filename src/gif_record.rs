@@ -8,6 +8,9 @@ pub const SECONDS: u32 = 6;
 pub const FPS: u32 = 12;
 /// Longest side of the GIF.
 pub const MAX_SIDE: usize = 1200;
+/// Lengths an MP4 can have, in seconds, and its frames per second.
+pub const MP4_SECONDS: [u32; 3] = [6, 15, 30];
+pub const MP4_FPS: u32 = 30;
 
 /// Frames of one recording, RGB, all the same size.
 pub struct Clip {
@@ -257,11 +260,11 @@ mod platform {
             .join("ComiColorMate")
     }
 
-    fn file_name() -> String {
+    fn file_name(extension: &str) -> String {
         let mut t = SystemTime::default();
         unsafe { GetLocalTime(&mut t) };
         format!(
-            "ComiColorMate-{:04}{:02}{:02}-{:02}{:02}{:02}.gif",
+            "ComiColorMate-{:04}{:02}{:02}-{:02}{:02}{:02}.{extension}",
             t.year, t.month, t.day, t.hour, t.minute, t.second
         )
     }
@@ -282,6 +285,63 @@ mod platform {
         Done(Result<PathBuf, String>),
     }
 
+    /// A name in the folder that is not taken yet.
+    fn free_path(extension: &str) -> Result<PathBuf, String> {
+        let dir = folder();
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let name = file_name(extension);
+        let mut path = dir.join(&name);
+        let mut n = 2;
+        while path.exists() {
+            path = dir.join(name.replace(&format!(".{extension}"), &format!("-{n}.{extension}")));
+            n += 1;
+        }
+        Ok(path)
+    }
+
+    fn still() -> String {
+        crate::i18n::tr("録画中に絵の変化がありませんでした。動きが見えるページで試してください。").into()
+    }
+
+    /// Records screen pixels (x, y, w, h) as an MP4 of `seconds`, encoded while it
+    /// is captured. `stop` ends it early with an error, and no file stays.
+    pub fn start_mp4(area: (i32, i32, u32, u32), seconds: u32, stop: Arc<AtomicBool>, tx: Sender<Progress>) {
+        std::thread::spawn(move || {
+            let result = free_path("mp4").and_then(|path| {
+                let part = path.with_extension("part.mp4");
+                let made = record_mp4(&part, area, seconds, &stop, &tx)
+                    .and_then(|()| std::fs::rename(&part, &path).map_err(|e| e.to_string()));
+                if made.is_err() {
+                    let _ = std::fs::remove_file(&part);
+                }
+                made.map(|()| path)
+            });
+            let _ = tx.send(Progress::Done(result));
+        });
+    }
+
+    pub(super) fn record_mp4(part: &std::path::Path, area: (i32, i32, u32, u32), seconds: u32, stop: &AtomicBool,
+                  tx: &Sender<Progress>) -> Result<(), String> {
+        let (w, h) = (area.2 as usize, area.3 as usize);
+        let (ow, oh) = crate::mp4::fitted(w, h);
+        let mut writer = None;
+        let mut first: Vec<u8> = Vec::new();
+        let mut moved = false;
+        grab(area, MP4_FPS, seconds, true, stop, tx, &mut |i, pixels| {
+            let frame = crate::mp4::nv12(pixels, w, h, ow, oh);
+            if writer.is_none() {
+                writer = Some(crate::mp4::Writer::create(part, ow, oh, MP4_FPS)?);
+                first = frame[..ow * oh].to_vec();
+            } else if !moved {
+                moved = first.iter().zip(&frame).filter(|(a, b)| a.abs_diff(**b) > 24).count() > 30;
+            }
+            writer.as_mut().unwrap().write(i, &frame)
+        })?;
+        let _ = tx.send(Progress::Encoding);
+        writer.ok_or("empty recording")?.finish()?;
+        if moved { Ok(()) } else { Err(still()) }
+    }
+
     /// Records screen pixels (x, y, w, h) for `SECONDS`, then writes the GIF.
     /// `stop` ends the capture early with an error (the page changed).
     pub fn start(area: (i32, i32, u32, u32), stop: Arc<AtomicBool>, tx: Sender<Progress>) {
@@ -289,17 +349,10 @@ mod platform {
             let result = record(area, &stop, &tx).and_then(|clip| {
                 let _ = tx.send(Progress::Encoding);
                 if !moves(&clip) {
-                    return Err(crate::i18n::tr("録画中に絵の変化がありませんでした。動きが見えるページで試してください。").into());
+                    return Err(still());
                 }
                 let data = encode(&clip)?;
-                let dir = folder();
-                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-                let mut path = dir.join(file_name());
-                let mut n = 2;
-                while path.exists() {
-                    path = dir.join(file_name().replace(".gif", &format!("-{n}.gif")));
-                    n += 1;
-                }
+                let path = free_path("gif")?;
                 std::fs::write(&path, data).map_err(|e| e.to_string())?;
                 Ok(path)
             });
@@ -308,11 +361,28 @@ mod platform {
     }
 
     fn record(area: (i32, i32, u32, u32), stop: &AtomicBool, tx: &Sender<Progress>) -> Result<Clip, String> {
+        let mut clip = Clip { width: 0, height: 0, frames: Vec::new() };
+        grab(area, FPS, SECONDS, false, stop, tx, &mut |_, pixels| {
+            let (ow, oh, rgb) = shrink(pixels, area.2 as usize, area.3 as usize);
+            clip.width = ow;
+            clip.height = oh;
+            clip.frames.push(rgb);
+            Ok(())
+        })?;
+        Ok(clip)
+    }
+
+    #[cfg(test)]
+    pub(super) static GRABBED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+    /// Calls `each` with the frame number and the area's BGRA pixels, `fps` times a
+    /// second. When that takes too long, `skip` leaves numbers out to stay on time.
+    fn grab(area: (i32, i32, u32, u32), fps: u32, seconds: u32, skip: bool, stop: &AtomicBool, tx: &Sender<Progress>,
+            each: &mut dyn FnMut(u32, &[u8]) -> Result<(), String>) -> Result<(), String> {
         let (x, y, w, h) = (area.0, area.1, area.2 as usize, area.3 as usize);
         if w < 32 || h < 32 {
             return Err(crate::i18n::tr("録画する範囲が小さすぎます。").into());
         }
-        let mut clip = Clip { width: 0, height: 0, frames: Vec::new() };
         unsafe {
             let screen = GetDC(0);
             let mem = CreateCompatibleDC(screen);
@@ -327,9 +397,10 @@ mod platform {
             } else {
                 let old = SelectObject(mem, bitmap);
                 let start = Instant::now();
-                let frame = Duration::from_secs(1) / FPS;
+                let frame = Duration::from_secs(1) / fps;
                 let mut result = Ok(());
-                for i in 0..SECONDS * FPS {
+                let mut i = 0;
+                while i < seconds * fps {
                     if stop.load(Ordering::Acquire) {
                         result = Err(crate::i18n::tr("録画中に表示が変わったため、中断しました。").to_owned());
                         break;
@@ -341,13 +412,18 @@ mod platform {
                     // SRCCOPY | CAPTUREBLT: layered windows (the colors) included.
                     BitBlt(mem, 0, 0, w as i32, h as i32, screen, x, y, 0x00CC_0020 | 0x4000_0000);
                     let pixels = std::slice::from_raw_parts(bits, w * h * 4);
-                    let (ow, oh, rgb) = shrink(pixels, w, h);
-                    clip.width = ow;
-                    clip.height = oh;
-                    clip.frames.push(rgb);
-                    if i % FPS == FPS - 1 {
-                        let _ = tx.send(Progress::Recording((i + 1) / FPS));
+                    #[cfg(test)]
+                    GRABBED.fetch_add(1, Ordering::Relaxed);
+                    result = each(i, pixels);
+                    if result.is_err() {
+                        break;
                     }
+                    let late = if skip { (start.elapsed().as_secs_f64() * f64::from(fps)) as u32 } else { 0 };
+                    let next = late.clamp(i + 1, seconds * fps);
+                    if next / fps > i / fps {
+                        let _ = tx.send(Progress::Recording(next / fps));
+                    }
+                    i = next;
                 }
                 SelectObject(mem, old);
                 DeleteObject(bitmap);
@@ -355,9 +431,8 @@ mod platform {
             };
             DeleteDC(mem);
             ReleaseDC(0, screen);
-            result?;
+            result
         }
-        Ok(clip)
     }
 }
 
@@ -375,6 +450,24 @@ mod tests {
         assert!(rgb.iter().all(|&v| v == 200));
         let (sw, sh, _) = shrink(&vec![0u8; 100 * 50 * 4], 100, 50);
         assert_eq!((sw, sh), (100, 50));
+    }
+
+    /// cargo test --release mp4_pace_of_a_big_area -- --ignored --nocapture: how many
+    /// frames of a big area are kept while encoding. The file goes at once.
+    #[test]
+    #[ignore]
+    fn mp4_pace_of_a_big_area() {
+        for (w, h) in [(1200, 1600), (2560, 1440)] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let part = std::env::temp_dir().join(format!("ccm-pace-{}.mp4", std::process::id()));
+            let start = std::time::Instant::now();
+            let result = platform::record_mp4(&part, (0, 0, w, h), 6, &std::sync::atomic::AtomicBool::new(false), &tx);
+            let size = std::fs::metadata(&part).map_or(0, |m| m.len());
+            let _ = std::fs::remove_file(&part);
+            drop(tx);
+            println!("{w}x{h}: {:.2}s {} KB, {} frames, {result:?}, {} messages", start.elapsed().as_secs_f32(), size / 1024,
+                platform::GRABBED.load(std::sync::atomic::Ordering::Relaxed), rx.iter().count());
+        }
     }
 
     #[test]

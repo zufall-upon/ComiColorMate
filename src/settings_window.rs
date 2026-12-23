@@ -209,7 +209,9 @@ pub struct View {
     /// What the last deletion did, shown under the buttons.
     pub cache_message: String,
     pub colors: Colors,
-    /// A GIF of the page is being recorded or made.
+    /// Index in gif_record::MP4_SECONDS.
+    pub mp4_length: usize,
+    /// A GIF or MP4 of the page is being recorded or made.
     pub gif_busy: bool,
     /// The recording's progress or result, shown under its buttons.
     pub gif_message: String,
@@ -266,7 +268,10 @@ pub enum Change {
     ClearCache(bool),
     /// Record the page on screen as a GIF.
     RecordGif,
-    /// Show the saved GIF (or its folder) in Explorer.
+    /// The same as an MP4; index in gif_record::MP4_SECONDS.
+    RecordMp4(usize),
+    Mp4Length(usize),
+    /// Show the saved GIF or MP4 (or its folder) in Explorer.
     RevealGif,
     RevealWanPack,
     /// Open ComiColorMate.log (cache hits and misses, with reasons).
@@ -405,6 +410,8 @@ const ID_GIF_STATE: usize = 111;
 const ID_PICK: usize = 118;
 const ID_PICK_UNDO: usize = 119;
 const ID_PICK_STATE: usize = 120;
+const ID_MP4: usize = 121;
+const ID_MP4_LENGTH: usize = 122;
 const ID_ENGINE: usize = 200;
 const ID_FREQ: usize = 201;
 const ID_SIZE: usize = 202;
@@ -804,9 +811,13 @@ fn build(hwnd: Handle) {
     button(hwnd, tr("新しく保存"), x0 + 176, 334, 90, ID_PRESET_NEW, t);
     button(hwnd, tr("名前を変更"), x0 + 270, 334, 90, ID_PRESET_RENAME, t);
     tooltip(hwnd, ctl(ID_PRESET_NEW), tr("いまの設定に名前を付けて新しいプリセットを作り、この作品で使います"));
-    heading(hwnd, tr("読んでいるページをGIFに保存（6秒・着色と動きごと）"), 374, t);
-    button(hwnd, tr("GIFに保存"), x0, 400, 150, ID_GIF, t);
-    button(hwnd, tr("保存先を開く"), x0 + 160, 400, 150, ID_GIF_OPEN, t);
+    heading(hwnd, tr("読んでいるページを動画で保存（着色と動きごと）"), 374, t);
+    button(hwnd, tr("GIFに保存"), x0, 400, 88, ID_GIF, t);
+    button(hwnd, tr("MP4に保存"), x0 + 94, 400, 88, ID_MP4, t);
+    combo(hwnd, x0 + 184, 401, 66, ID_MP4_LENGTH, t);
+    button(hwnd, tr("保存先を開く"), x0 + 256, 400, 104, ID_GIF_OPEN, t);
+    tooltip(hwnd, ctl(ID_GIF), tr("6秒のくり返す画像。貼り付けるだけで動きます"));
+    tooltip(hwnd, ctl(ID_MP4), tr("右で選んだ長さの動画。GIFよりなめらかで色もきれいです（音はありません）"));
     create(hwnd, "STATIC", "", 0, x0, 431, full, 36, ID_GIF_STATE, t);
     heading(hwnd, tr("プリセットを使っている作品"), 472, t);
     create(hwnd, "LISTBOX", "", 0x00010000 | 0x00200000 | 0x00800000 | 1 | 0x100, x0, 498, full, 92, ID_LIST, t);
@@ -1452,6 +1463,11 @@ pub fn refresh(view: &View) {
 
     // GIF
     enable(ID_GIF, !view.gif_busy);
+    enable(ID_MP4, !view.gif_busy);
+    if first {
+        let lengths: Vec<String> = crate::gif_record::MP4_SECONDS.iter().map(|n| trf("{}秒", &[n])).collect();
+        fill_combo(ID_MP4_LENGTH, &lengths, view.mp4_length);
+    }
     set_text(ID_GIF_STATE, &view.gif_message);
 
     // 保存データ
@@ -1673,6 +1689,12 @@ fn command(id: usize, code: u32) {
         ID_PICK if clicked => push(Change::PickColors(true)),
         ID_PICK_UNDO if clicked => push(Change::PickColors(false)),
         ID_GIF if clicked => push(Change::RecordGif),
+        ID_MP4 if clicked => push(Change::RecordMp4(combo_selection(ID_MP4_LENGTH).unwrap_or(view.mp4_length))),
+        ID_MP4_LENGTH if selected => {
+            if let Some(i) = combo_selection(ID_MP4_LENGTH) {
+                push(Change::Mp4Length(i));
+            }
+        }
         ID_GIF_OPEN if clicked => push(Change::RevealGif),
         ID_OPEN_LOG if clicked => push(Change::OpenLog),
         ID_CLEAR_BOOK if clicked => {
@@ -1833,7 +1855,7 @@ mod tests {
     fn control_ids_do_not_share_a_number() {
         // (first id, how many in a row). Two controls on one id lose their settings:
         // hip_bob_aggressive and the language list were left empty in v0.5.0.
-        let ids = [(ID_SCROLL, 1), (ID_TARGET, 2), (ID_AI_WINDOW, 1), (ID_SUMMARY, 1), (ID_TAB, 1), (ID_BOOK, 1), (ID_PRESET, 1), (ID_COLOR_ON, 1), (ID_MOTION_ON, 1), (ID_PRESET_STATE, 1), (ID_PRESET_SAVE, 6), (ID_LIST, 1), (ID_DELETE_BOOK, 1), (ID_PICK, 1), (ID_PICK_UNDO, 1), (ID_PICK_STATE, 1), (ID_GIF, 1), (ID_GIF_OPEN, 1), (ID_GIF_STATE, 1), (ID_ENGINE, 1), (ID_FREQ, 1), (ID_SIZE, 1), (ID_SPEED, 1), (ID_SPEED_VALUE, 1), (ID_EXPR, 1), (ID_SFX, 1), (ID_FPS60, 1), (ID_MODE, 3), (ID_MODE_SIZE, 3), (ID_DET, 5), (ID_DET_VALUE, 5), (ID_DET_RESET, 1), (ID_DET_LABEL, 5), (ID_LANG, 1), (ID_MODEL, 1), (ID_STRENGTH, 1), (ID_DEVICE, 1), (ID_WEB, 1), (ID_GENERIC, 1), (ID_SANA, 5), (ID_LITE_STATE, 1), (ID_GPU_STATE, 1), (ID_GPU_BTN, 1), (ID_SANA_STATE, 1), (ID_SANA_BTN, 1), (ID_NEEVIEW, 1), (ID_GPU_BAR, 1), (ID_GPU_DETAIL, 1), (ID_SANA_BAR, 1), (ID_SANA_DETAIL, 1), (ID_AI_STATE, 1), (ID_AI_BTN, 1), (ID_AI_BAR, 1), (ID_AI_DETAIL, 1), (ID_FAST_STATE, 2), (ID_CACHE_STATE, 1), (ID_CLEAR_BOOK, 1), (ID_CLEAR_ALL, 1), (ID_CLEAR_ALL_YES, 1), (ID_CLEAR_ALL_NO, 1), (ID_CACHE_NOTE, 1), (ID_CACHE_RESULT, 1), (ID_OPEN_LOG, 1), (ID_LOG_NOTE, 1), (ID_PREFETCH, 1), (ID_PREFETCH_NOTE, 1), (ID_PREFETCH_WARN, 1), (ID_NEEVIEW_NOTE, 1), (ID_MORE, 2), (ID_SANA_HEAD, 1)];
+        let ids = [(ID_SCROLL, 1), (ID_TARGET, 2), (ID_AI_WINDOW, 1), (ID_SUMMARY, 1), (ID_TAB, 1), (ID_BOOK, 1), (ID_PRESET, 1), (ID_COLOR_ON, 1), (ID_MOTION_ON, 1), (ID_PRESET_STATE, 1), (ID_PRESET_SAVE, 6), (ID_LIST, 1), (ID_DELETE_BOOK, 1), (ID_PICK, 1), (ID_PICK_UNDO, 1), (ID_PICK_STATE, 1), (ID_GIF, 1), (ID_MP4, 1), (ID_MP4_LENGTH, 1), (ID_GIF_OPEN, 1), (ID_GIF_STATE, 1), (ID_ENGINE, 1), (ID_FREQ, 1), (ID_SIZE, 1), (ID_SPEED, 1), (ID_SPEED_VALUE, 1), (ID_EXPR, 1), (ID_SFX, 1), (ID_FPS60, 1), (ID_MODE, 3), (ID_MODE_SIZE, 3), (ID_DET, 5), (ID_DET_VALUE, 5), (ID_DET_RESET, 1), (ID_DET_LABEL, 5), (ID_LANG, 1), (ID_MODEL, 1), (ID_STRENGTH, 1), (ID_DEVICE, 1), (ID_WEB, 1), (ID_GENERIC, 1), (ID_SANA, 5), (ID_LITE_STATE, 1), (ID_GPU_STATE, 1), (ID_GPU_BTN, 1), (ID_SANA_STATE, 1), (ID_SANA_BTN, 1), (ID_NEEVIEW, 1), (ID_GPU_BAR, 1), (ID_GPU_DETAIL, 1), (ID_SANA_BAR, 1), (ID_SANA_DETAIL, 1), (ID_AI_STATE, 1), (ID_AI_BTN, 1), (ID_AI_BAR, 1), (ID_AI_DETAIL, 1), (ID_FAST_STATE, 2), (ID_CACHE_STATE, 1), (ID_CLEAR_BOOK, 1), (ID_CLEAR_ALL, 1), (ID_CLEAR_ALL_YES, 1), (ID_CLEAR_ALL_NO, 1), (ID_CACHE_NOTE, 1), (ID_CACHE_RESULT, 1), (ID_OPEN_LOG, 1), (ID_LOG_NOTE, 1), (ID_PREFETCH, 1), (ID_PREFETCH_NOTE, 1), (ID_PREFETCH_WARN, 1), (ID_NEEVIEW_NOTE, 1), (ID_MORE, 2), (ID_SANA_HEAD, 1)];
         let mut used = std::collections::HashSet::new();
         for (first, count) in ids {
             for id in first..first + count {
@@ -1879,6 +1901,7 @@ mod tests {
             cache_busy: false,
             cache_message: String::new(),
             colors: Colors { can_pick: true, ..Default::default() },
+            mp4_length: 1,
             gif_busy: false,
             gif_message: String::new(),
             position: Some((40, 40)),

@@ -42,6 +42,7 @@ mod meter;
 mod installer;
 #[cfg(any(windows, test))]
 mod layout;
+mod mp4;
 mod page_cache;
 mod par;
 #[cfg(any(windows, test))]
