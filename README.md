@@ -18,7 +18,7 @@ AI生成補完は Radeon（RX 6950 XT）で動作確認済み / AI animation tes
 
 NeeView・Chrome・Edge・Firefoxで開いた白黒漫画に、元の線と明るさを生かした淡い色をつけ、コマの人物や擬音を動かすWindows x64用のポータブルアプリです。処理はすべて手元のPCで行い、原本は書き換えません。
 
-AI生成補完（試験的）では、画像から動画を作るAI（Index-AniSora V3.1、Wan2.1 14Bベース）を、CUDAもROCmもPythonも使わずに動かします。RX 6950 XTで、体のパーツ1つ（352×288・29コマ・2ステップ）が、読み込みを含めて約25秒です。
+AI生成補完（試験的）では、画像から動画を作るAI（Index-AniSora V3.1、Wan2.1 14Bベース）を、WindowsのDirectMLで動かします。専用VRAM 16GB以上のGPUでは、TransformerのブロックをVulkanで計算します。CUDAもROCmもPythonも使いません。RX 6950 XTで、体のパーツ1つ（352×288・29コマ・2ステップ）が、読み込みを含めて約25秒です。
 
 ### 使い方
 
@@ -51,7 +51,7 @@ NeeViewへの登録（ページ送り・メニュー・先読み・GIF録画）�
 
 ComiColorMate adds soft colors to black-and-white manga in NeeView, Chrome, Edge and Firefox while keeping the original lines and shading, and animates characters and sound effects in the panels. It is a portable app for Windows x64. Everything runs on your PC, and your files are never changed.
 
-The AI animation (experimental) runs an image-to-video model (Index-AniSora V3.1, based on Wan2.1 14B) without CUDA, ROCm or Python. On an RX 6950 XT, one body part (352 × 288, 29 frames, 2 steps) takes about 25 seconds including loading.
+The AI animation (experimental) runs an image-to-video model (Index-AniSora V3.1, based on Wan2.1 14B) on Windows with DirectML, plus Vulkan for the transformer blocks on GPUs with 16 GB of dedicated VRAM. No CUDA, no ROCm, no Python. On an RX 6950 XT, one body part (352 × 288, 29 frames, 2 steps) takes about 25 seconds including loading.
 
 ### Getting started
 
@@ -84,7 +84,7 @@ Exit the app and extract the new ZIP over your existing folder. Installed models
 
 ComiColorMate 为在 NeeView、Chrome、Edge、Firefox 中打开的黑白漫画加上保留原有线条和明暗的淡色，并让分格中的人物和拟声词动起来。这是 Windows x64 便携版应用。所有处理都在本机完成，不会修改原文件。
 
-AI 动画补全（实验性）会在不使用 CUDA、ROCm、Python 的情况下运行图生视频模型（Index-AniSora V3.1，基于 Wan2.1 14B）。在 RX 6950 XT 上，一个身体部分（352×288、29 帧、2 步）含加载约 25 秒。
+AI 动画补全（实验性）在 Windows 上通过 DirectML 运行图生视频模型（Index-AniSora V3.1，基于 Wan2.1 14B）；专用显存 16GB 以上的 GPU 还会用 Vulkan 计算 Transformer 块。无需 CUDA、ROCm、Python。在 RX 6950 XT 上，一个身体部分（352×288、29 帧、2 步）含加载约 25 秒。
 
 ### 使用方法
 
