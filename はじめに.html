@@ -24,7 +24,7 @@
 <h3>設定ウィンドウ</h3>
 <p>犬アイコンを左クリックで開きます（右クリック →「設定…」でも開けます）。開いたままでも着色とアニメーションは動き、変更はすぐ反映されます。位置は次回も同じ場所に出ます。一番上に、いまの状態と、設定が全作品向けかプリセット向けかが出ます。プリセットの設定を変えたときは、そこの「変更を保存」で保存します。</p>
 <ul>
-<li><b>この作品</b>: この作品だけ着色・アニメを止める、作品ごとに使い分けるプリセットを選ぶ・作る。「GIFに保存」で、読んでいるページを着色と動きごと6秒のGIFにします（下の「GIFに保存」）。</li>
+<li><b>この作品</b>: この作品だけ着色・アニメを止める、作品ごとに使い分けるプリセットを選ぶ・作る。「このページの色で読む」で、この作品の色の基準を選ぶ（下の「色の基準」）。読んでいるページを、着色と動きごとGIFかMP4に保存する（下の「動画で保存」）。</li>
 <li><b>動き</b>: 方式（自動・軽量・高品質）、頻度、大きさ、スピード、表情・擬音、特別な動き（頭のスライド・棒に沿う動き・腰の揺れ。自動／オン／オフと大きさ）、検出の調整。各項目の下に何が動くかの説明があり、マウスを重ねると詳しい説明が出ます。</li>
 <li><b>着色</b>: モデル、着色の濃さ、使うGPU・CPU、ブラウザでも使うか、Sanaの設定。</li>
 <li><b>AI生成</b>・<b>作り置き</b>: AIでの動きづくりのオン・オフと見え方、このページだけの設定、フォルダーの本の作り置き。</li>
@@ -34,8 +34,9 @@
 <p>着色とアニメーションのオン・オフ（トレイ）は全作品共通です。表示言語はWindowsに合わせるのが既定で、トレイの「言語 / Language / 语言」でも切り替えられます。</p>
 <h3>検出の調整と判定表示</h3>
 <p>「動き」タブの検出の調整は軽量アニメのときだけ使います。スライダーを動かすと、読んでいるページの上に人物の判定が数秒だけ薄く出て、自動で消えます。水色が顔、緑が体の枠で、数字は確からしさです。点線はしきい値に届かず使われない候補です。H（頭のスライド）・S（棒に沿う動き）・P（腰の揺れ）の○は「自動」で動かす対象、×は自動では動かさない対象です。</p>
-<h3>表紙の色</h3>
-<p>本の表紙ファイル（またはカラーページ）の色を覚えて、どの着色モデルでも塗ったあとに色味を表紙へ寄せます。全体の色味をそろえ、髪や服などは表紙に近い色があるときだけ弱めに寄せます。近い色がないところは変えません。表紙が見つかると、保存済みのページにもすぐ反映されます。</p>
+<h3>色の基準</h3>
+<p>本の表紙ファイル（またはカラーページ）の色を覚えて、どの着色モデルでも塗ったあとに色味を表紙へ寄せます。全体の色味をそろえ、髪や服などは表紙に近い色があるときだけ弱めに寄せます。近い色がないところは変えません。表紙が見つかると、保存済みのページにもすぐ反映されます。表紙がない本では、最初に表示したカラーページの色を使い続けます。</p>
+<p>別の色にしたいときは、元からカラーのページを表示して、「この作品」タブの「このページの色で読む」を押します。表紙より優先し、保存済みのページにも使います。「選んだ色をやめる」で元に戻ります。ブラウザでは使えません。</p>
 <h3>GPUでより細かく動かす</h3>
 <p>「導入」タブでGPUパックをダウンロードし（導入時は約3 GBの空きが必要）、「着色」タブの使うGPU・CPUでGPUを選びます。方式が「自動」なら高品質（GPU）で動きます。GPUで解析済みのページはその結果を優先して使います。高品質も軽量と同じ解析をアプリ内で行うので、検出の調整や判定表示も使えます。</p>
 <h3>AI生成補完（専用VRAM 13GB以上）</h3>
@@ -44,8 +45,8 @@
 <p><strong>お試しの実験機能です。</strong>保存の仕組みは今後の版で変わることがあり、そのときは作り置きしたパーツが使えなくなって、作り直しになることがあります。要望や不具合は、なるべく<a href="https://github.com/zufall-upon/ComiColorMate/issues">GitHubのIssues</a>に書いてください（GitHubのアカウントが必要です）。</p>
 <h3>NeeView</h3>
 <p>「導入」タブの「NeeViewに登録…」で、ページ送り・メニュー（再開・一時停止・終了）・先読み・GIF録画を登録します。NeeViewの設定でスクリプトを有効にしてください。GIF録画には別途 <a href="https://ffmpeg.org/download.html#build-windows">Windows用FFmpeg</a> が必要です。<a href="neeview-scripts/README.txt">登録手順とコマンド一覧</a></p>
-<h3>GIFに保存</h3>
-<p>漫画を手前に表示し、アニメが見えている状態で「この作品」タブの「GIFに保存」を押します。6秒間録画して、「ビデオ」内の <code>ComiColorMate</code> にループGIFを保存します。進み具合と結果はボタンの下に出て、「保存先を開く」でフォルダーを開けます。FFmpegや再起動は不要で、NeeView以外のビューアやブラウザでも使えます。録画中は右上のゲージを隠し、設定ウィンドウもGIFに映りません。ページの上にほかのウィンドウや通知が重なると、それも映ります。</p>
+<h3>動画で保存</h3>
+<p>漫画を手前に表示し、アニメが見えている状態で「この作品」タブの「GIFに保存」か「MP4に保存」を押します。GIFは6秒のくり返し、MP4は6・15・30秒から選べて、GIFよりなめらかです（音はありません）。「ビデオ」内の <code>ComiColorMate</code> に保存します。進み具合と結果はボタンの下に出て、「保存先を開く」でフォルダーを開けます。FFmpegや再起動は不要で、NeeView以外のビューアやブラウザでも使えます。録画中は右上のゲージを隠し、設定ウィンドウも映りません。録画中にページをめくると中断します。ページの上にほかのウィンドウや通知が重なると、それも映ります。</p>
 <h3>前の版</h3>
 <p>前の動きのほうがよい場合は v0.3.16 をお使いください。<code>ComiColorMate-data</code> はどちらの版でもそのまま使えます。</p>
 </section>
@@ -62,7 +63,7 @@
 <h3>The settings window</h3>
 <p>Left-click the dog icon to open it (or right-click and choose Settings…). Coloring and animation keep running while it is open, and changes apply at once. It opens where you left it. The top line shows the current state.</p>
 <ul>
-<li><b>This title</b>: stop coloring or animation for this title only, or choose or make the preset it uses. Save GIF turns the page on screen into a six-second GIF with its colors and motion (see Save GIF below).</li>
+<li><b>This title</b>: stop coloring or animation for this title only, or choose or make the preset it uses. Use this page's colors chooses the colors this book follows (see Colors to follow below). Save GIF and Save MP4 save the page on screen with its colors and motion (see Save a moving page below).</li>
 <li><b>Motion</b>: method (Auto, light, high quality), frequency, size, speed, expressions and sound effects, the special motions (head slide, along a stick, hip bob; Auto / On / Off and a size), and detection tuning. Each mode has a short description below it and a longer one when you hover.</li>
 <li><b>Coloring</b>: model, strength, GPU / CPU, whether to work in browsers, and Sana options.</li>
 <li><b>AI</b> and <b>Make ahead</b>: turn AI motion on or off and set how it looks, settings for one page, and making a folder of books ahead.</li>
@@ -72,8 +73,9 @@
 <p>The tray's color and animation switches apply to all titles. The display language follows Windows by default; you can also switch it under "言語 / Language / 语言" in the tray menu.</p>
 <h3>Detection tuning and the detection check</h3>
 <p>Detection tuning on the Motion tab is used in light mode only. When you move a slider, faint boxes appear over the page for a few seconds and then fade out by themselves. Light blue boxes are faces, green boxes are bodies, and the numbers are scores. Dashed boxes are candidates below the threshold that are not used. For H (head_slide), S (shaft_bob) and P (hip_bob_aggressive), a ring means Auto moves that person and a cross means Auto leaves them still.</p>
-<h3>Cover colors</h3>
-<p>The app remembers the colors of the book's cover file (or a color page) and, with every coloring model, nudges each colored page toward them. The overall color balance is matched, and hair, clothes and the like move only a little, and only when the cover has a close color. Colors with no close match on the cover are left alone. Once a cover is found, pages colored earlier show the change right away.</p>
+<h3>Colors to follow</h3>
+<p>The app remembers the colors of the book's cover file (or a color page) and, with every coloring model, nudges each colored page toward them. The overall color balance is matched, and hair, clothes and the like move only a little, and only when the cover has a close color. Colors with no close match on the cover are left alone. Once a cover is found, pages colored earlier show the change right away. A book without a cover file keeps the colors of the first color page you open.</p>
+<p>To follow other colors, show a page that was in color from the start and press Use this page's colors on the This title tab. It wins over the cover and applies to saved pages too. Stop using them brings the earlier colors back. Not available in browsers.</p>
 <h3>Finer motion on the GPU</h3>
 <p>Download the GPU pack on the Setup tab (about 3 GB of free space is needed while installing), then choose your GPU under GPU / CPU on the Coloring tab. With the method on Auto, motion uses high quality (GPU). Pages already analysed on the GPU keep that result. High quality runs the same analysis as light inside the app, so detection tuning and its overlay work there too.</p>
 <h3>AI generation (13 GB or more of dedicated VRAM)</h3>
@@ -82,8 +84,8 @@
 <p><strong>This is an experimental trial feature.</strong> How parts are saved may change in later versions; parts made ahead may then no longer be used and have to be made again. Please post requests and problems to <a href="https://github.com/zufall-upon/ComiColorMate/issues">GitHub Issues</a> where you can (a GitHub account is needed).</p>
 <h3>NeeView</h3>
 <p>Use Register… on the Setup tab to add page turning, a menu (resume, pause, exit), prefetch and GIF recording to NeeView, then enable scripts in NeeView's settings. GIF recording also needs <a href="https://ffmpeg.org/download.html#build-windows">FFmpeg for Windows</a>. <a href="neeview-scripts/README.txt">Setup steps and commands (Japanese)</a></p>
-<h3>Save GIF</h3>
-<p>Bring the manga to the front with its motion playing, then press Save GIF on the This title tab. The app records six seconds and saves a looping GIF in <code>Videos\ComiColorMate</code>. Progress and the result appear under the button, and Open folder shows the folder. No FFmpeg or restart is needed, and it works with any supported viewer or browser. The gauge at the top right is hidden while recording, and the settings window does not appear in the GIF. Other windows or notifications over the page will appear.</p>
+<h3>Save a moving page</h3>
+<p>Bring the manga to the front with its motion playing, then press Save GIF or Save MP4 on the This title tab. The GIF loops for six seconds; the MP4 can be 6, 15 or 30 seconds long and is smoother (no sound). Both are saved in <code>Videos\ComiColorMate</code>. Progress and the result appear under the button, and Open folder shows the folder. No FFmpeg or restart is needed, and it works with any supported viewer or browser. The gauge at the top right is hidden while recording, and the settings window does not appear in the file. Turning the page stops the recording. Other windows or notifications over the page will appear.</p>
 <h3>Previous version</h3>
 <p>If you prefer the previous motion, keep using v0.3.16. The <code>ComiColorMate-data</code> folder works with both versions.</p>
 </section>
@@ -100,7 +102,7 @@
 <h3>设置窗口</h3>
 <p>左键单击小狗图标即可打开（也可右键单击并选择"设置…"）。窗口打开时上色和动画照常运行，修改立即生效。下次会在相同位置打开。最上方一行显示当前状态。</p>
 <ul>
-<li><b>此作品</b>：只对此作品停止上色或动画，或选择、新建此作品使用的预设。"保存 GIF"可把正在阅读的页面连同上色和动画保存为 6 秒 GIF（见下方"保存 GIF"）。</li>
+<li><b>此作品</b>：只对此作品停止上色或动画，或选择、新建此作品使用的预设。"使用本页的配色"可选择本作品的配色基准（见下方"配色基准"）。"保存 GIF"和"保存 MP4"可把正在阅读的页面连同上色和动画保存下来（见下方"保存为动态文件"）。</li>
 <li><b>动画</b>：方式（自动、轻量、高质量）、频率、幅度、速度、表情和拟声词、特殊动作（头部滑动、沿棒状物的动作、腰部摇动。自动／开／关 和幅度）、检测调整。每项下方有简短说明，鼠标悬停时显示详细说明。</li>
 <li><b>上色</b>：模型、上色浓度、使用的GPU/CPU、是否在浏览器中使用、Sana 设置。</li>
 <li><b>AI生成</b>、<b>预先生成</b>：开关 AI 动作及其呈现、仅用于此页的设置、预先生成文件夹中的书。</li>
@@ -110,8 +112,9 @@
 <p>托盘中的上色和动画开关对所有作品通用。显示语言默认跟随 Windows，也可以在托盘菜单的"言語 / Language / 语言"中切换。</p>
 <h3>检测调整与判定显示</h3>
 <p>"动画"标签页的检测调整仅在轻量动画时使用。移动滑块后，页面上会淡淡显示几秒人物的判定，然后自动消失。浅蓝色框是脸，绿色框是身体，数字是可信度。虚线框是未达到阈值、不会使用的候选。H（head_slide）、S（shaft_bob）、P（hip_bob_aggressive）后面的 ○ 表示"自动"会让此人物动起来，× 表示"自动"不会让其动。</p>
-<h3>封面配色</h3>
-<p>应用会记住本书封面文件（或彩页）的颜色，并在任何上色模型上色后，把颜色往封面方向调整。整体色调会对齐，头发、衣服等只有在封面上有相近颜色时才会轻微靠近；封面上没有相近颜色的部分保持不变。找到封面后，已保存的页面也会立即反映。</p>
+<h3>配色基准</h3>
+<p>应用会记住本书封面文件（或彩页）的颜色，并在任何上色模型上色后，把颜色往封面方向调整。整体色调会对齐，头发、衣服等只有在封面上有相近颜色时才会轻微靠近；封面上没有相近颜色的部分保持不变。找到封面后，已保存的页面也会立即反映。没有封面文件的书会一直使用最先打开的彩色页的颜色。</p>
+<p>想改用其他颜色时，请显示原本就是彩色的页面，然后按"此作品"标签页中的"使用本页的配色"。它优先于封面，也会用于已保存的页面。按"取消所选配色"可恢复。浏览器中不可用。</p>
 <h3>用 GPU 获得更细致的动画</h3>
 <p>在"安装"标签页下载 GPU 包（安装时需要约 3 GB 空闲空间），再在"上色"标签页的"使用的GPU/CPU"中选择 GPU。方式为"自动"时会使用高质量（GPU）。已用 GPU 分析过的页面会优先使用该结果。高质量与轻量在应用内进行相同的分析，因此检测调整及其显示也可使用。</p>
 <h3>AI 生成补全（需要专用显存 13GB 以上）</h3>
@@ -120,8 +123,8 @@
 <p><strong>这是试验性的体验功能。</strong>保存方式在今后的版本中可能改变，届时预先生成的部件可能无法再使用，需要重新生成。需求和问题请尽量写在 <a href="https://github.com/zufall-upon/ComiColorMate/issues">GitHub Issues</a>（需要 GitHub 账号）。</p>
 <h3>NeeView</h3>
 <p>使用"安装"标签页中的"注册…"，可在 NeeView 中注册翻页、菜单（继续、暂停、退出）、预读和 GIF 录制。请在 NeeView 的设置中启用脚本。GIF 录制还需要另外下载 <a href="https://ffmpeg.org/download.html#build-windows">Windows 版 FFmpeg</a>。<a href="neeview-scripts/README.txt">注册步骤与命令一览（日语）</a></p>
-<h3>保存 GIF</h3>
-<p>把漫画放到前台并在动画播放时，按"此作品"标签页中的"保存 GIF"。应用会录制 6 秒，并把循环 GIF 保存到"视频"中的 <code>ComiColorMate</code>。进度和结果显示在按钮下方，"打开保存位置"可打开文件夹。无需 FFmpeg 或重启，NeeView 以外的阅读器和浏览器也能用。录制时右上角的进度条会隐藏，设置窗口也不会出现在 GIF 中。页面上方叠加的其他窗口或通知会被录进去。</p>
+<h3>保存为动态文件</h3>
+<p>把漫画放到前台并在动画播放时，按"此作品"标签页中的"保存 GIF"或"保存 MP4"。GIF 为 6 秒循环，MP4 可选 6、15 或 30 秒，更加流畅（无声音）。文件保存在"视频"中的 <code>ComiColorMate</code>。进度和结果显示在按钮下方，"打开保存位置"可打开文件夹。无需 FFmpeg 或重启，NeeView 以外的阅读器和浏览器也能用。录制时右上角的进度条会隐藏，设置窗口也不会被录进去。录制过程中翻页会中断。页面上方叠加的其他窗口或通知会被录进去。</p>
 <h3>上一版本</h3>
 <p>如果更喜欢之前的动画，请继续使用 v0.3.16。<code>ComiColorMate-data</code> 文件夹两个版本都能直接使用。</p>
 </section>

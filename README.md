@@ -37,7 +37,8 @@ AI生成補完（試験的）では、画像から動画を作るAI（Index-AniS
 | 設定（この作品・動き・着色・AI生成・作り置き・導入・データ） | アイコンを左クリック（右クリック →「設定…」でも可） |
 | 表示言語 | アイコンを右クリック →「言語 / Language / 语言」 |
 | 別のビューアを対象にする・解除する | そのウィンドウを手前にして `Ctrl + Alt + Shift + C` |
-| 読んでいるページをGIFに保存 | 設定の「この作品」タブ →「GIFに保存」 |
+| 作品の色の基準を選ぶ | カラーページを表示して、設定の「この作品」タブ →「このページの色で読む」 |
+| 読んでいるページを動画で保存 | 設定の「この作品」タブ →「GIFに保存」「MP4に保存」 |
 | 保存データを消す | 設定の「データ」タブ |
 | 終了 | アイコンを右クリック →「終了」 |
 
@@ -70,7 +71,8 @@ Color and animation are turned on or off for all books at once. To skip one book
 | Settings (this title, motion, coloring, AI, make ahead, setup, data) | Left-click the icon (or right-click → Settings…) |
 | Language | Right-click the icon → 言語 / Language / 语言 |
 | Follow another viewer, or stop following it | Bring its window to the front and press `Ctrl + Alt + Shift + C` |
-| Save the page on screen as a GIF | This title tab in Settings → Save GIF |
+| Choose the colors a book follows | Show a color page, then This title tab in Settings → Use this page's colors |
+| Save the page on screen moving | This title tab in Settings → Save GIF or Save MP4 |
 | Clear saved data | The Data tab in Settings |
 | Exit | Right-click the icon → Exit |
 
@@ -103,7 +105,8 @@ AI 动画补全（实验性）在 Windows 上通过 DirectML 运行图生视频�
 | 设置（此作品、动画、上色、AI生成、预先生成、安装、数据） | 左键单击图标（或右键单击 →"设置…"） |
 | 显示语言 | 右键单击图标 →"言語 / Language / 语言" |
 | 跟随或取消跟随其他阅读器 | 将其窗口置于前台并按 `Ctrl + Alt + Shift + C` |
-| 将正在阅读的页面保存为 GIF | 设置的"此作品"标签页 →"保存 GIF" |
+| 选择作品的配色基准 | 显示彩色页，然后在设置的"此作品"标签页 →"使用本页的配色" |
+| 将正在阅读的页面保存为动态文件 | 设置的"此作品"标签页 →"保存 GIF"或"保存 MP4" |
 | 删除保存数据 | 设置的"数据"标签页 |
 | 退出 | 右键单击图标 →"退出" |
 
