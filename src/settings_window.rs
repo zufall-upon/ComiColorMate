@@ -823,7 +823,7 @@ fn build(hwnd: Handle) {
     combo(hwnd, x0 + 278, 401, 66, ID_MP4_LENGTH, t);
     button(hwnd, tr("保存先を開く"), x0, 430, 104, ID_GIF_OPEN, t);
     tooltip(hwnd, ctl(ID_GIF), tr("6秒のくり返す画像。貼り付けるだけで動きます"));
-    tooltip(hwnd, ctl(ID_WEBP), tr("6秒のくり返す画像。GIFより色がきれいです"));
+    tooltip(hwnd, ctl(ID_WEBP), tr("6秒のくり返す画像。GIFよりなめらかで色もきれいです"));
     tooltip(hwnd, ctl(ID_MP4), tr("右で選んだ長さの動画。GIFよりなめらかで色もきれいです（音はありません）"));
     create(hwnd, "STATIC", "", 0, x0, 462, full, 52, ID_GIF_STATE, t);
     heading(hwnd, tr("プリセットを使っている作品"), 519, t);

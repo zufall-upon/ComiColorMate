@@ -8,7 +8,8 @@ pub const SECONDS: u32 = 6;
 pub const FPS: u32 = 12;
 /// Longest side of the GIF.
 pub const MAX_SIDE: usize = 1200;
-/// Quality of the WebP, which is recorded as the GIF is.
+/// The WebP is as long and as large as the GIF, but smoother.
+pub const WEBP_FPS: u32 = 30;
 const WEBP_QUALITY: u8 = 85;
 /// Lengths an MP4 can have, in seconds, and its frames per second.
 pub const MP4_SECONDS: [u32; 3] = [6, 15, 30];
@@ -49,11 +50,11 @@ pub fn shrink(bgra: &[u8], w: usize, h: usize) -> (usize, usize, Vec<u8>) {
     (ow, oh, out)
 }
 
-/// Whether anything moved during the recording.
+/// Whether anything moved during the recording. Slow motion shows against the first
+/// frame only.
 pub fn moves(clip: &Clip) -> bool {
-    clip.frames.windows(2).any(|p| {
-        p[0].iter().zip(&p[1]).filter(|(a, b)| (**a as i32 - **b as i32).abs() > 24).count() > 30
-    })
+    let differ = |a: &[u8], b: &[u8]| a.iter().zip(b).filter(|(a, b)| (**a as i32 - **b as i32).abs() > 24).count() > 30;
+    (1..clip.frames.len()).any(|i| differ(&clip.frames[i - 1], &clip.frames[i]) || differ(&clip.frames[0], &clip.frames[i]))
 }
 
 /// A looping GIF: one shared 255-color palette, and after the first frame
@@ -157,14 +158,13 @@ pub fn encode(clip: &Clip) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// The same recording as an endless animated WebP, in full color.
-pub fn encode_webp(clip: &Clip) -> Result<Vec<u8>, String> {
-    let at = |frame: usize| (frame * 1000 / FPS as usize) as u32;
+/// An endless animated WebP, in full color. `shown`: when each frame starts (ms).
+pub fn encode_webp(clip: &Clip, shown: &[u32]) -> Result<Vec<u8>, String> {
     let mut animation = crate::webp::Animation::new(clip.width as u32, clip.height as u32, WEBP_QUALITY)?;
-    for (i, frame) in clip.frames.iter().enumerate() {
-        animation.add(frame, at(i))?;
+    for (frame, &at) in clip.frames.iter().zip(shown) {
+        animation.add(frame, at)?;
     }
-    animation.finish(at(clip.frames.len()))
+    animation.finish(SECONDS * 1000)
 }
 
 #[cfg(windows)]
@@ -359,12 +359,12 @@ mod platform {
     /// `stop` ends the capture early with an error (the page changed).
     pub fn start(area: (i32, i32, u32, u32), webp: bool, stop: Arc<AtomicBool>, tx: Sender<Progress>) {
         std::thread::spawn(move || {
-            let result = record(area, &stop, &tx).and_then(|clip| {
+            let result = record(area, webp, &stop, &tx).and_then(|(clip, shown)| {
                 let _ = tx.send(Progress::Encoding);
                 if !moves(&clip) {
                     return Err(still());
                 }
-                let data = if webp { encode_webp(&clip) } else { encode(&clip) }?;
+                let data = if webp { encode_webp(&clip, &shown) } else { encode(&clip) }?;
                 let path = free_path(if webp { "webp" } else { "gif" })?;
                 std::fs::write(&path, data).map_err(|e| e.to_string())?;
                 Ok(path)
@@ -373,16 +373,24 @@ mod platform {
         });
     }
 
-    fn record(area: (i32, i32, u32, u32), stop: &AtomicBool, tx: &Sender<Progress>) -> Result<Clip, String> {
+    /// The frames and when each starts (ms).
+    fn record(area: (i32, i32, u32, u32), webp: bool, stop: &AtomicBool, tx: &Sender<Progress>) -> Result<(Clip, Vec<u32>), String> {
         let mut clip = Clip { width: 0, height: 0, frames: Vec::new() };
-        grab(area, FPS, SECONDS, false, stop, tx, &mut |_, pixels| {
+        let mut shown = Vec::new();
+        let fps = if webp { WEBP_FPS } else { FPS };
+        grab(area, fps, SECONDS, webp, stop, tx, &mut |i, pixels| {
             let (ow, oh, rgb) = shrink(pixels, area.2 as usize, area.3 as usize);
+            // Nothing new: the frame before just stays longer (the GIF finds that itself).
+            if webp && clip.frames.last() == Some(&rgb) {
+                return Ok(());
+            }
             clip.width = ow;
             clip.height = oh;
             clip.frames.push(rgb);
+            shown.push(i * 1000 / fps);
             Ok(())
         })?;
-        Ok(clip)
+        Ok((clip, shown))
     }
 
     #[cfg(test)]
@@ -456,10 +464,19 @@ mod tests {
     #[test]
     fn a_webp_plays_as_long_as_the_recording() {
         let (width, height) = (64, 48);
-        let frames = (0..FPS as usize).map(|i| vec![(i * 20) as u8; width * height * 3]).collect();
-        let bytes = encode_webp(&Clip { width, height, frames }).unwrap();
+        let frames = [10u8, 60, 110].iter().map(|&v| vec![v; width * height * 3]).collect();
+        let clip = Clip { width, height, frames };
+        // The second frame stayed for a while.
+        let bytes = encode_webp(&clip, &[0, 33, 500]).unwrap();
         let (frames, loops) = crate::webp::frames(&bytes);
-        assert_eq!((frames.len(), frames.last().unwrap().1, loops), (FPS as usize, 1000, 0));
+        assert_eq!((frames.iter().map(|f| f.1).collect::<Vec<_>>(), loops), (vec![33, 500, 6000], 0));
+    }
+
+    #[test]
+    fn slow_motion_counts_as_motion() {
+        let (width, height) = (32, 32);
+        let frames = (0..10u8).map(|i| vec![i * 10; width * height * 3]).collect();
+        assert!(moves(&Clip { width, height, frames }));
     }
 
     #[test]

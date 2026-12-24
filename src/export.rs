@@ -27,8 +27,11 @@ const FAILURES_IN_A_ROW: usize = 5;
 /// minutes, and the tool or its model is then in trouble.
 const AI_FAILURES_IN_A_ROW: usize = 3;
 const LOWEST_QUALITY: u8 = 40;
-/// The time between the frames of an animated page (ms).
-const FRAME_MS: u32 = 80;
+/// The time between the frames of an animated page (ms): the smallest quality
+/// choice has fewer, to stay light.
+fn frame_ms(quality: u8) -> u32 {
+    if quality > QUALITIES[2] { 33 } else { 80 }
+}
 /// WebP (and JPEG) quality choices, best first.
 pub const QUALITIES: [u8; 3] = [92, 85, 75];
 /// The one chosen at first.
@@ -129,8 +132,10 @@ pub struct Pages<'a, C> {
 
 /// The tries to fit a moving page in the limit: quality and time between frames
 /// (ms). The resolution stays; a page that fits in none goes in still.
-fn tries(quality: u8) -> [(u8, u32); 4] {
-    [(quality, FRAME_MS), (quality.saturating_sub(20).max(LOWEST_QUALITY), FRAME_MS), (LOWEST_QUALITY, 120), (LOWEST_QUALITY, 200)]
+fn tries(quality: u8) -> Vec<(u8, u32)> {
+    let mut tries = vec![(quality, frame_ms(quality)), (quality, 80), (quality.saturating_sub(20).max(LOWEST_QUALITY), 80), (LOWEST_QUALITY, 120), (LOWEST_QUALITY, 200)];
+    tries.dedup();
+    tries
 }
 
 enum Animated {
@@ -1360,6 +1365,13 @@ pub mod tests {
         assert!(apart(&frames[0].0, &frames.last().unwrap().0) <= 2);
         assert!(frames.iter().any(|f| apart(&frames[0].0, &f.0) > 2), "something moves");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_the_smallest_quality_has_fewer_frames() {
+        assert_eq!(QUALITIES.map(frame_ms), [33, 33, 80]);
+        assert_eq!(tries(75), [(75, 80), (55, 80), (40, 120), (40, 200)]);
+        assert_eq!(tries(85)[..3], [(85, 33), (85, 80), (65, 80)]);
     }
 
     #[test]
