@@ -3,7 +3,7 @@
 //! composite that includes this window must never be used as a color reference.
 #[path = "window_motion.rs"]
 mod animation;
-pub use animation::{ai_drafts_from, set_ai_blend, set_ai_fast, PageMotion};
+pub use animation::{ai_drafts_from, ai_look, set_ai_blend, set_ai_fast, PageMotion};
 #[path = "window_reference.rs"]
 mod reference;
 #[path = "window_capture.rs"]

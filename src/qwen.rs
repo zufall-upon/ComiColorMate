@@ -77,6 +77,7 @@ fn ahead_cues(plan: &Plan) -> Vec<Cue> {
 struct Solo {
     frame: Arc<Frame>,
     adapter: u64,
+    choices: Choices,
     reply: mpsc::Sender<Result<Vec<Cue>, SoloError>>,
 }
 
@@ -89,10 +90,21 @@ pub enum SoloError {
     Page(String),
 }
 
-/// The export's way into the analysis worker, one page at a time. Dropping it
-/// says the export is over.
+/// The analysis choices a page is read with.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Choices {
+    head: bool,
+    hip: bool,
+    shaft: bool,
+    lite: crate::lite::Options,
+}
+
+/// The export's way into the analysis worker, one page at a time. It reads every
+/// page with the choices in force when it was made, whatever book is read
+/// meanwhile. Dropping it says the export is over.
 pub struct Analyzer {
     control: Arc<Control>,
+    choices: Choices,
 }
 
 impl Analyzer {
@@ -104,7 +116,7 @@ impl Analyzer {
         match adapter {
             Some(adapter) => {
                 let mut state = self.control.state.lock().unwrap();
-                state.solo = Some(Solo { frame, adapter, reply });
+                state.solo = Some(Solo { frame, adapter, choices: self.choices, reply });
                 state.solo_over = false;
                 self.control.changed.notify_one();
             }
@@ -464,7 +476,9 @@ impl Worker {
     }
 
     pub fn analyzer(&self) -> Analyzer {
-        Analyzer { control: Arc::clone(&self.control) }
+        let state = self.control.state.lock().unwrap();
+        let choices = Choices { head: state.head_bob_aggressive, hip: state.hip_bob_aggressive, shaft: state.shaft_bob_aggressive, lite: state.lite };
+        Analyzer { control: Arc::clone(&self.control), choices }
     }
 
     /// A screen is being read ahead (not the page on screen).
@@ -1323,7 +1337,8 @@ fn scan(
 
 /// The cues of one page on its own, in its pixels, as the screen would play them.
 fn read_solo(session: &mut Option<Session>, data: &Path, control: &Control, revision: u64, generation: u64, solo: &Solo,
-             (head, hip, shaft, lite): (bool, bool, bool, crate::lite::Options), log: &Path) -> Result<Vec<Cue>, SoloError> {
+             log: &Path) -> Result<Vec<Cue>, SoloError> {
+    let Choices { head, hip, shaft, lite } = solo.choices;
     let failed = |e: String| {
         crate::record(log, &format!("書き出し: ページの動きを解析できません: {e}"));
         if ccm_motion_ort::device_lost(&e) {
@@ -1397,7 +1412,8 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
     let mut session = None;
     // The export's analysis when the screen's runs elsewhere (or not at all).
     let mut solo_session: Option<Session> = None;
-    let mut solo_adapter = None;
+    // The device and the choices the export's own session was started with.
+    let mut solo_started = None;
     let mut cache = VecDeque::<(String, Plan)>::new();
     // Finished plans persist across launches; the cache is optional.
     let database = data.join("ComiColorMate.sqlite3");
@@ -1474,15 +1490,17 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
         }
         if let Some(solo) = solo {
             let generation = control.state.lock().unwrap().generation;
-            // The screen's session when it uses the same device, else one of the export's own.
-            let shared = adapter == Some(solo.adapter);
-            if shared || solo_adapter != Some(solo.adapter) {
+            // The screen's session when it uses the same device and was started with the
+            // same choices, else one of the export's own.
+            let Choices { head, hip, lite, .. } = solo.choices;
+            let shared = adapter == Some(solo.adapter) && (head, hip, lite) == (head_bob_aggressive, hip_bob_aggressive, lite_options);
+            let wanted = (solo.adapter, head, hip, lite.tag());
+            if shared || solo_started.as_ref() != Some(&wanted) {
                 solo_session = None;
-                solo_adapter = Some(solo.adapter);
+                solo_started = Some(wanted);
             }
             let slot = if shared { &mut session } else { &mut solo_session };
-            let reply = read_solo(slot, data, &control, revision, generation, &solo,
-                (head_bob_aggressive, hip_bob_aggressive, shaft_bob_aggressive, lite_options), &log);
+            let reply = read_solo(slot, data, &control, revision, generation, &solo, &log);
             let _ = solo.reply.send(reply);
             continue;
         }

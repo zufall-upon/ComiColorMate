@@ -388,6 +388,16 @@ fn header_size(reader: &mut dyn Read) -> Result<(u32, u32), String> {
     }
 }
 
+/// The size a page of this size is loaded at: `decode` reduces large ones to EDGE.
+pub fn loaded_size(width: u32, height: u32) -> (u32, u32) {
+    if width.max(height) <= EDGE {
+        return (width, height);
+    }
+    let ratio = f64::min(f64::from(EDGE) / f64::from(width), f64::from(EDGE) / f64::from(height));
+    let reduced = |v: u32| ((f64::from(v) * ratio).round() as u32).max(1);
+    (reduced(width), reduced(height))
+}
+
 fn decode(reader: impl Read) -> Result<Frame, String> {
     let mut bytes = Vec::new();
     reader

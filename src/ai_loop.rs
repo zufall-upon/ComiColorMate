@@ -825,6 +825,15 @@ pub fn exe(data: &Path) -> Option<PathBuf> {
     dev.is_file().then_some(dev)
 }
 
+/// Stands in for a part made before: one of this colour, in the reader's cache.
+#[cfg(test)]
+pub fn save_part(data: &Path, d: &Draft, faces: bool, colour: [u8; 3]) {
+    let (w, h) = (d.rect.2, d.rect.3);
+    let frame = colour.repeat(w * h);
+    let cache = crate::ai_cache::Cache::open(data).unwrap();
+    cache.put(&key(d), Model::AniSora.variant(faces, false), &encode_raw(w, h, FRAME_MS, &[frame.clone(), frame]), &look(d)).unwrap();
+}
+
 /// The store key of a draft's AI part, "ai-loop/WxH-hash": the size lets a
 /// capture a few pixels off find it among the saved drafts of that size
 /// (`cached`); the hash is `draft_hash`.
@@ -858,8 +867,14 @@ fn look(d: &Draft) -> Vec<u8> {
 /// that looks the same (the reader resamples a page a little differently on
 /// return, which changed the exact key: a page further back was made again).
 fn cached(s: &crate::store::Store, d: &Draft, key: &str, variant: &str) -> Option<(String, Vec<u8>, bool)> {
+    cached_with(s, d, key, variant, true)
+}
+
+/// `cached`; `used`: the part found counts as used (a book export only looks).
+fn cached_with(s: &crate::store::Store, d: &Draft, key: &str, variant: &str, used: bool) -> Option<(String, Vec<u8>, bool)> {
+    let saved = |k: &str| if used { s.motion(k, variant) } else { s.peek_motion(k, variant) }.ok().flatten();
     for k in [key.to_owned(), legacy_key(d)] {
-        if let Some(raw) = s.motion(&k, variant).ok().flatten() {
+        if let Some(raw) = saved(&k) {
             return Some((k, raw, false));
         }
     }
@@ -871,7 +886,7 @@ fn cached(s: &crate::store::Store, d: &Draft, key: &str, variant: &str) -> Optio
         .filter_map(|(other, saved)| crate::scene::sign_distance(&sig, &saved).filter(|&d| crate::scene::near(d)).map(|d| (d.0, other)))
         .collect();
     found.sort_by(|a, b| a.0.total_cmp(&b.0));
-    found.into_iter().find_map(|(_, other)| s.motion(&other, variant).ok().flatten().map(|raw| (other, raw, true)))
+    found.into_iter().find_map(|(_, other)| saved(&other).map(|raw| (other, raw, true)))
 }
 
 /// FNV-1a over a sample of the draft (every 4th pixel of every 4th row, every
@@ -1661,14 +1676,14 @@ pub fn fit_raw(raw: &[u8], from: [f64; 4], to: [f64; 4]) -> Option<Vec<u8>> {
 /// `screen`: the page files on screen, to file and find parts by page.
 /// Without a reliable page match the draft's own key still identifies the part.
 pub fn start(data: PathBuf, model: Model, exe: Option<PathBuf>, drafts: mpsc::Receiver<Drafting>, util: f32, screen: Option<ScreenFiles>, fast17: bool, fresh: bool, expression: u8, prompt: Option<crate::ai_prompt::Context>, saved: Option<u64>) -> Job {
-    launch(data, model, exe, util, screen, false, fast17, fresh, expression.min(100), prompt, saved, false, Box::new(move |_| Ok((drafts, None))))
+    launch(data, model, exe, util, screen, false, fast17, fresh, expression.min(100), prompt, saved, false, None, Box::new(move |_| Ok((drafts, None))))
 }
 
 /// Makes the AI parts of a screen not shown yet and saves them (filed by page):
 /// nothing goes on screen; the log and Finished come back.
 pub fn prebuild(data: PathBuf, model: Model, exe: PathBuf, util: f32, job: Prebuild) -> Job {
     let screen = ScreenFiles { check: None, capture: None, ..job.screen.clone() };
-    launch(data, model, Some(exe), util, Some(screen), true, job.screen.fast17, false, 0, None, None, false, Box::new(move |data| prebuild_drafts(job, data).map(|(rx, p)| (rx, Some(p)))))
+    launch(data, model, Some(exe), util, Some(screen), true, job.screen.fast17, false, 0, None, None, false, None, Box::new(move |data| prebuild_drafts(job, data).map(|(rx, p)| (rx, Some(p)))))
 }
 
 /// The next screen's saved AI parts, finished off screen from its page files, so the
@@ -1677,14 +1692,77 @@ pub fn prebuild(data: PathBuf, model: Model, exe: PathBuf, util: f32, job: Prebu
 pub fn ahead(data: PathBuf, model: Model, exe: PathBuf, job: Prebuild, expression: u8, prompt: Option<crate::ai_prompt::Context>) -> Job {
     let screen = ScreenFiles { check: None, capture: None, ..job.screen.clone() };
     let fast17 = job.screen.fast17;
-    launch(data, model, Some(exe), 0.5, Some(screen), false, fast17, false, expression.min(100), prompt, None, true, Box::new(move |data| prebuild_drafts(job, data).map(|(rx, p)| (rx, Some(p)))))
+    launch(data, model, Some(exe), 0.5, Some(screen), false, fast17, false, expression.min(100), prompt, None, true, None, Box::new(move |data| prebuild_drafts(job, data).map(|(rx, p)| (rx, Some(p)))))
+}
+
+/// Where a book export looks for a page's parts and puts the ones it makes: a
+/// cache of its own under `data`/export-ai. The reader's cache and database are
+/// only read, so nothing saved there changes or goes for an export.
+pub struct Keep {
+    dir: PathBuf,
+    /// The page in the two caches' indexes.
+    own_page: String,
+    reader_page: String,
+    /// The page's pixels per pixel of the page as the reader loads it.
+    scale: f64,
+    width: f64,
+}
+
+impl Keep {
+    /// `page`: the page's path as the reader names it; `original`: its picture.
+    pub fn new(data: &Path, page: &Path, original: &crate::window::Frame) -> Self {
+        use std::hash::{Hash, Hasher};
+        let mut picture = std::collections::hash_map::DefaultHasher::new();
+        (original.width, original.height, &original.rgb).hash(&mut picture);
+        let (width, height) = crate::prefetch::loaded_size(original.width, original.height);
+        Self {
+            dir: data.join("export-ai"),
+            own_page: format!("page/own-{:016x}", picture.finish()),
+            reader_page: page_id(&page.to_string_lossy(), width, height),
+            scale: f64::from(original.width) / f64::from(width),
+            width: f64::from(original.width),
+        }
+    }
+
+    /// The draft's rect on the page, in the page's pixels.
+    fn at(d: &Draft) -> [f64; 4] {
+        [(d.area.x as usize + d.rect.0) as f64, (d.area.y as usize + d.rect.1) as f64, d.rect.2 as f64, d.rect.3 as f64]
+    }
+
+    /// A saved part of the draft: the export's own or the reader's, under the
+    /// draft's key, filed on the page at the same place, or of a near same draft.
+    fn find(&self, d: &Draft, key: &str, variant: &str, own: Option<&crate::ai_cache::Cache>, reader: Option<&crate::ai_cache::Cache>, db: Option<&crate::store::Store>) -> Option<Vec<u8>> {
+        // Frames made while the page showed uncolored would gray a colored page.
+        let suits = |raw: &Vec<u8>| is_gray(&d.clean) || decode(raw).is_some_and(|(_, _, _, frames)| frames.first().is_some_and(|f| !is_gray(f)));
+        let to = Self::at(d);
+        let filed = |c: &crate::ai_cache::Cache, page: &str, scale: f64| {
+            let spot = Spot { page: page.to_owned(), rect: to.map(|v| v / scale), shift: (0, 0) };
+            let (from, at) = on_page(c, &[(page.to_owned(), 0., 0., scale, self.width)], &spot, variant)?;
+            fit_raw(&c.peek(&from, variant)?, at, to)
+        };
+        let near = |c: &crate::ai_cache::Cache| c.peek(&cached_with(&c.index, d, key, variant, false)?.0, variant);
+        own.and_then(|c| filed(c, &self.own_page, 1.).or_else(|| near(c)))
+            .or_else(|| reader.and_then(|c| c.peek(key, variant)).filter(suits))
+            .or_else(|| reader.and_then(|c| filed(c, &self.reader_page, self.scale)).filter(suits))
+            .or_else(|| reader.and_then(near).filter(suits))
+            .or_else(|| db.and_then(|s| cached_with(s, d, key, variant, false)).map(|found| found.1).filter(suits))
+            .filter(|raw| raw_layout(raw).is_some())
+    }
+}
+
+/// The AI parts of a page of a book export, drawn at the page's own size: saved
+/// ones (`Keep`), else made and saved for the export alone. Parts come as
+/// `Event::Part` / `CachedPart`, then `Finished`.
+pub fn export(data: PathBuf, model: Model, exe: PathBuf, util: f32, drafts: mpsc::Receiver<Drafting>, fast17: bool, expression: u8, prompt: Option<crate::ai_prompt::Context>, keep: Keep) -> Job {
+    launch(data, model, Some(exe), util, None, false, fast17, false, expression.min(100), prompt, None, false, Some(keep), Box::new(move |_| Ok((drafts, None))))
 }
 
 type Drafts = Box<dyn FnOnce(PathBuf) -> Result<(mpsc::Receiver<Drafting>, Option<Placed>), String> + Send>;
 
 /// `hidden`: a prebuild (no previews or parts sent). `ahead`: only saved parts,
-/// finished and sent, nothing filed or generated (see `ahead`).
-fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: Option<ScreenFiles>, hidden: bool, fast17: bool, fresh: bool, expression: u8, prompt: Option<crate::ai_prompt::Context>, saved: Option<u64>, ahead: bool, drafts: Drafts) -> Job {
+/// finished and sent, nothing filed or generated (see `ahead`). `keep`: a book
+/// export's page (see `export`).
+fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: Option<ScreenFiles>, hidden: bool, fast17: bool, fresh: bool, expression: u8, prompt: Option<crate::ai_prompt::Context>, saved: Option<u64>, ahead: bool, keep: Option<Keep>, drafts: Drafts) -> Job {
     let cancel = Arc::new(AtomicBool::new(false));
     let gpu_free = Arc::new(AtomicBool::new(false));
     let (tx, events) = mpsc::channel();
@@ -1734,7 +1812,9 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
             say("AIループ: この画面だけ再生成（DB・AVI・途中保存は参照しません）".to_string());
         }
         let store = (!fresh).then(|| crate::store::Store::open(&data.join("ComiColorMate.sqlite3")).ok()).flatten();
-        let cache = if fresh { None } else { match crate::ai_cache::Cache::open(&data) {
+        // A book export saves into a cache of its own and only looks into the reader's.
+        let reader = keep.as_ref().and_then(|_| crate::ai_cache::Cache::existing(&data));
+        let cache = if fresh { None } else { match crate::ai_cache::Cache::open(keep.as_ref().map_or(&data, |k| &k.dir)) {
             Ok(c) => Some(c),
             Err(e) => {
                 say(format!("AIループ: 保存場所を開けません {e}"));
@@ -1746,10 +1826,13 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
                 return;
             }
             if let Some(c) = &cache {
-                let filed = c.put(key, variant, raw, &look(d)).and_then(|()| match spot {
-                    Some(s) => c.add_page_part(&s.page, variant, s.rect, key),
-                    None => Ok(()),
-                });
+                let filed = match &keep {
+                    Some(k) => c.keep(key, variant, raw, &look(d)).and_then(|()| c.add_page_part(&k.own_page, variant, Keep::at(d), key)),
+                    None => c.put(key, variant, raw, &look(d)).and_then(|()| match spot {
+                        Some(s) => c.add_page_part(&s.page, variant, s.rect, key),
+                        None => Ok(()),
+                    }),
+                };
                 if let Err(e) = filed {
                     say(format!("AIループ: 保存に失敗 {e}"));
                 }
@@ -1872,6 +1955,17 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
             if stop.load(Ordering::Relaxed) {
                 return;
             }
+            if let Some(k) = &keep {
+                // Nothing found is filed or linked anywhere.
+                match raw.or_else(|| k.find(&d, &key, variant, cache.as_ref(), reader.as_ref(), store.as_ref())) {
+                    Some(raw) => hits.push((n, d, raw)),
+                    None => {
+                        say(format!("AIループ: パーツ{n} 保存なし {key} rect={:?}", d.rect));
+                        todo.push((n, d, key));
+                    }
+                }
+                continue;
+            }
             let spot = spots[n].as_ref();
             // (key found, frames, near look, in the AI cache, moved and scaled from -> to)
             let exact = raw.map(|raw| (key.clone(), raw, false, true, None));
@@ -1951,7 +2045,7 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
             let _ = tx.send(Event::Finished);
             return;
         }
-        if !hidden && !fresh {
+        if !hidden && !fresh && keep.is_none() {
             for (_, d, _) in &todo {
                 if stop.load(Ordering::Relaxed) {
                     return;
@@ -1965,7 +2059,8 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
         // The tool stays up for the batch, holding the turn; it goes when the
         // app's own GPU work wants the GPU (the rest again from the checkpoints).
         // Dropped in order: the tool, the turn, then the GPU back to the app.
-        let warm = (model == Model::AniSora && faces && !fast17 && prompt.is_none())
+        // Not kept warm for an export: its next page is colored first, which clears it.
+        let warm = (model == Model::AniSora && faces && !fast17 && prompt.is_none() && keep.is_none())
             .then(|| WarmKey { exe: exe.clone(), pack: pack.clone(), stop: stop_file.clone(),
                 util: util.to_bits(), expression });
         let mut server: Option<WorkerTurn> = if todo.is_empty() { None }
@@ -2544,6 +2639,94 @@ mod tests {
     }
 
     #[test]
+    fn a_book_export_only_reads_the_readers_parts_and_keeps_its_own() {
+        let data = std::env::temp_dir().join(format!("ccm-ai-export-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(&data).unwrap();
+        let model = Model::AniSora;
+        let variant = model.variant(false, false);
+        let solid = |colour: [u8; 3]| colour.repeat(64 * 64);
+        // A page larger than the reader loads it: its rects there are halves.
+        let original = crate::window::Frame { width: 400, height: 3200, rgb: vec![200; 400 * 3200 * 3] };
+        let page = data.join("sample.zip").join("1.png");
+        assert_eq!(crate::prefetch::loaded_size(400, 3200), (200, 1600));
+        let draft = |colour: [u8; 3], y: usize| Draft { cue: 0, area: Area { x: 0, y: 0, w: 400, h: 3200 }, rect: (100, y, 64, 64),
+            clean: solid(colour), frames: vec![solid(colour); 2], eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: false };
+        let part = |colour: [u8; 3]| encode_raw(64, 64, 80, &[solid(colour), solid(colour)]);
+        // The reader's: one under the draft's key, one filed on the page, and one
+        // made while the page showed uncolored.
+        let (same, filed, gray, missing) = (draft([200, 90, 60], 100), draft([60, 160, 200], 800), draft([90, 200, 90], 1600), draft([160, 60, 200], 2400));
+        let reader = crate::ai_cache::Cache::open(&data).unwrap();
+        reader.put(&key(&same), variant, &part([200, 90, 60]), &look(&same)).unwrap();
+        reader.put("ai-loop/32x32-other", variant, &encode_raw(32, 32, 80, &[[60u8, 160, 200].repeat(32 * 32)]), b"look").unwrap();
+        let reader_page = page_id(&page.to_string_lossy(), 200, 1600);
+        reader.add_page_part(&reader_page, variant, [50., 400., 32., 32.], "ai-loop/32x32-other").unwrap();
+        reader.put(&key(&gray), variant, &part([90, 90, 90]), &look(&gray)).unwrap();
+        let old = std::time::UNIX_EPOCH + Duration::from_secs(86_400);
+        let files = |folder: &Path| {
+            let mut found: Vec<_> = std::fs::read_dir(folder.join("ai-cache").join(variant)).unwrap()
+                .map(|f| { let f = f.unwrap(); (f.file_name(), f.metadata().unwrap().modified().unwrap()) }).collect();
+            found.sort();
+            found
+        };
+        for (name, _) in files(&data) {
+            std::fs::OpenOptions::new().write(true).open(data.join("ai-cache").join(variant).join(name)).unwrap().set_modified(old).unwrap();
+        }
+        let before = files(&data);
+        let run = |drafts: Vec<Draft>| {
+            let (tx, rx) = mpsc::channel();
+            tx.send(Drafting::Count(drafts.len(), false, String::new(), 0)).unwrap();
+            drafts.into_iter().for_each(|d| tx.send(Drafting::Part(d)).unwrap());
+            drop(tx);
+            export(data.clone(), model, data.join("worker-does-not-exist.exe"), 0.5, rx, false, 0, None, Keep::new(&data, &page, &original))
+        };
+        // The parts found arrive, and whether the tool then waits for the GPU.
+        let found = |job: &Job| {
+            let mut found = Vec::new();
+            let until = std::time::Instant::now() + Duration::from_secs(20);
+            loop {
+                assert!(std::time::Instant::now() < until);
+                match job.events.recv_timeout(Duration::from_millis(100)) {
+                    Ok(Event::CachedPart(p)) => found.push((p.rect.1, p.frames[0][..3].to_vec())),
+                    Ok(Event::Finished) => return (found, false),
+                    Ok(Event::Planned(_) | Event::SavedOnPage(_) | Event::Log(_)) => {}
+                    Ok(_) => panic!("no draft is shown and nothing is generated"),
+                    Err(mpsc::RecvTimeoutError::Timeout) if job.wants_gpu() => return (found, true),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(e) => panic!("{e}"),
+                }
+            }
+        };
+        let job = run(vec![same, filed, gray, missing]);
+        let (mut parts, waits) = found(&job);
+        parts.sort();
+        drop(job);
+        assert!(waits, "what is not saved is left to the AI tool");
+        assert_eq!(parts.iter().map(|p| p.0).collect::<Vec<_>>(), [100, 800]);
+        // BGRA of the part filed on the page: not the gray one, not a draft.
+        assert!(parts[1].1[0] > 120 && parts[1].1[2] < 120, "{:?}", parts[1].1);
+        // Nothing of the reader's changed: no file, no time of use, no index entry.
+        assert_eq!(files(&data), before);
+        assert_eq!(reader.page_parts(&reader_page, variant).len(), 1);
+        assert!(reader.index.peek_motion(&key(&draft([60, 160, 200], 800)), variant).unwrap().is_none());
+        // What an export made is found again by the next one, under the draft's key
+        // and, when the colors came out a little otherwise, by its place on the page.
+        let made = draft([160, 60, 200], 2400);
+        let keep = Keep::new(&data, &page, &original);
+        let own = crate::ai_cache::Cache::open(&keep.dir).unwrap();
+        own.keep(&key(&made), variant, &part([160, 60, 200]), &look(&made)).unwrap();
+        own.add_page_part(&keep.own_page, variant, Keep::at(&made), &key(&made)).unwrap();
+        for colour in [[160, 60, 200], [20, 220, 20]] {
+            let job = run(vec![draft(colour, 2400)]);
+            let (parts, waits) = found(&job);
+            assert_eq!((parts.len(), waits), (1, false));
+        }
+        assert_eq!(files(&data), before);
+        drop((own, reader));
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
     fn ahead_sends_saved_parts_only_and_files_or_generates_nothing() {
         let dir = std::env::temp_dir().join(format!("ccm-ai-ahead-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2566,7 +2749,7 @@ mod tests {
         tx.send(Drafting::Part(saved)).unwrap();
         tx.send(Drafting::Part(missing)).unwrap();
         drop(tx);
-        let job = launch(dir.clone(), model, Some(dir.join("worker-does-not-exist.exe")), 0.5, None, false, false, false, 0, None, None, true,
+        let job = launch(dir.clone(), model, Some(dir.join("worker-does-not-exist.exe")), 0.5, None, false, false, false, 0, None, None, true, None,
             Box::new(move |_| Ok((rx, None))));
         let mut cache_parts = 0;
         loop {

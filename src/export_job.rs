@@ -3,15 +3,52 @@
 //! worker and motion through the reader's analysis. Saved colors are only read;
 //! colors an export has to work out itself stay in its work folder.
 
-use crate::export::{self, Analyze, Colorize, Counts, Fault, Output, Pages, Source, Summary};
+use crate::export::{self, AiParts, Analyze, Colorize, Counts, Fault, Output, Pages, Shown, Source, Summary};
 use crate::i18n::{tr, trf};
 use crate::jobs::{ExportError, ExportReply, ExportRequest, ExportWork, Exporter};
 use crate::qwen::{Analyzer, SoloError};
-use crate::{engine::Model, engine::MODEL_ID, layout, palette::Palette, panel_motion::Cue, scene, store::Store, window::Frame};
+use crate::{engine::Model, engine::MODEL_ID, layout, palette::Palette, panel_motion::Cue, panel_motion::Tuning, scene, store::Store, window::Frame};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
-use std::time::Duration;
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Larger pages go out with the light motion alone: the AI parts of a page are
+/// held in memory at its own size.
+const MAX_AI_PIXELS: u64 = 12_000_000;
+
+/// The user's AI choices as they were when the export started.
+#[derive(Clone)]
+pub struct AiChoice {
+    pub model: crate::ai_loop::Model,
+    pub exe: PathBuf,
+    pub faces: bool,
+    pub gentle: bool,
+    pub fast17: bool,
+    pub expression: u8,
+    pub prompt: Option<crate::ai_prompt::Context>,
+}
+
+/// What the export's AI run and the app tell each other about the GPU: the app
+/// lends it as it does for the make-ahead.
+#[derive(Default)]
+pub struct AiGpu {
+    /// The tool waits for the GPU.
+    want: AtomicBool,
+    /// An AI run of the export is alive: a lease lent meanwhile is its own.
+    busy: AtomicBool,
+    lease: Mutex<Option<crate::gpu::Lease>>,
+}
+
+impl AiGpu {
+    /// The run is over: nothing is wanted, and a lease not taken goes back.
+    fn rest(&self) {
+        let mut slot = self.lease.lock().unwrap();
+        self.want.store(false, Ordering::Release);
+        self.busy.store(false, Ordering::Release);
+        slot.take();
+    }
+}
 
 pub struct Params {
     pub source: PathBuf,
@@ -30,6 +67,10 @@ pub struct Params {
     pub sana: crate::engine::sana::Options,
     /// The color strength the reader shows pages with (percent).
     pub strength: u8,
+    /// AI parts are baked in too (with `motion`).
+    pub ai: Option<AiChoice>,
+    /// Speed, size and AI playback of the motion, as when the export started.
+    pub tuning: Tuning,
     pub db: PathBuf,
     pub log: PathBuf,
     /// Holds the work folders of unfinished exports.
@@ -38,6 +79,8 @@ pub struct Params {
 
 enum Event {
     Counts(Counts),
+    /// AI parts of the page in work: how many are there, how many it should have.
+    Ai(usize, usize),
     Done(Result<Summary, Fault>),
 }
 
@@ -47,6 +90,7 @@ struct Task {
     stop: Arc<AtomicBool>,
     /// Set by the app while the GPU is free for an export.
     gate: Arc<AtomicBool>,
+    ai: Arc<AiGpu>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -68,13 +112,21 @@ fn start(params: Params, exporter: Exporter, analyzer: Analyzer) -> Result<Task,
     let (tx, events) = mpsc::channel();
     let stop = Arc::new(AtomicBool::new(false));
     let gate = Arc::new(AtomicBool::new(false));
-    let (stopped, open) = (Arc::clone(&stop), Arc::clone(&gate));
+    let ai = Arc::new(AiGpu::default());
+    let (stopped, open, shared) = (Arc::clone(&stop), Arc::clone(&gate), Arc::clone(&ai));
     let thread = std::thread::Builder::new()
         .name("book-export".into())
         .spawn(move || {
+            // The AI drafts and the animations are drawn on this thread and its own.
+            let _fixed = params.tuning.apply();
             let gpu = Gpu { params: &params, exporter, stop: &stopped, gate: &open };
+            let progress = tx.clone();
+            let report = move |done, planned| {
+                let _ = progress.send(Event::Ai(done, planned));
+            };
             let motion: Option<Box<dyn Analyze + '_>> = params.motion.then(|| {
-                let reading = Reading { analyzer, lite: params.lite, device: params.device.clone(), stop: &stopped, gate: &open };
+                let ai = params.ai.as_ref().map(|choice| AiRun::new(&params, choice, &shared, &report));
+                let reading = Reading { analyzer, lite: params.lite, device: params.device.clone(), stop: &stopped, gate: &open, ai };
                 Box::new(reading) as Box<dyn Analyze + '_>
             });
             let done = run(&params, gpu, motion, &stopped, &mut |counts| {
@@ -83,7 +135,7 @@ fn start(params: Params, exporter: Exporter, analyzer: Analyzer) -> Result<Task,
             let _ = tx.send(Event::Done(done));
         })
         .map_err(|e| e.to_string())?;
-    Ok(Task { events, stop, gate, thread: Some(thread) })
+    Ok(Task { events, stop, gate, ai, thread: Some(thread) })
 }
 
 /// What the colorizing model does for an export.
@@ -171,9 +223,104 @@ struct Reading<'a> {
     device: String,
     stop: &'a AtomicBool,
     gate: &'a AtomicBool,
+    ai: Option<AiRun<'a>>,
+}
+
+/// AI parts for the moving pages of an export, one page at a time.
+struct AiRun<'a> {
+    choice: &'a AiChoice,
+    /// The app's data folder.
+    data: PathBuf,
+    book: &'a Path,
+    gpu: &'a AiGpu,
+    log: &'a Path,
+    report: &'a dyn Fn(usize, usize),
+}
+
+impl<'a> AiRun<'a> {
+    fn new(params: &'a Params, choice: &'a AiChoice, gpu: &'a AiGpu, report: &'a dyn Fn(usize, usize)) -> Self {
+        let data = params.db.parent().map(Path::to_path_buf).unwrap_or_default();
+        Self { choice, data, book: &params.source, gpu, log: &params.log, report }
+    }
+
+    /// The parts of the page, drawn from the page as it goes out: saved ones,
+    /// else made by the AI tool while the reader leaves the GPU free.
+    fn parts(&self, page: &Shown, cues: &[Cue], stop: &AtomicBool, gate: &AtomicBool) -> Result<AiParts, Fault> {
+        let (width, height) = (page.drawn.width, page.drawn.height);
+        let panels: Vec<_> = cues.iter().filter(|c| c.effect.scene.is_some()).map(|c| c.panel).collect();
+        if panels.is_empty() {
+            return Ok(AiParts::default());
+        }
+        if u64::from(width) * u64::from(height) > MAX_AI_PIXELS {
+            crate::record(self.log, &format!("書き出し AI: ページが大きいので軽い動きだけにします（{width}x{height}）"));
+            return Ok(AiParts::default());
+        }
+        // Drafting is heavy too: not while the reader is busy.
+        wait_turn(stop, gate)?;
+        let choice = self.choice;
+        let whole = page.color_picture && crate::app::one_picture(&panels, width, height);
+        let bgra: Vec<u8> = page.drawn.rgb.chunks_exact(3).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
+        let drafts = crate::window::ai_drafts_from(&bgra, width, height, cues, whole, choice.faces, self.data.clone(), None);
+        let keep = crate::ai_loop::Keep::new(&self.data, &self.book.join(page.name), page.original);
+        let job = crate::ai_loop::export(self.data.clone(), choice.model, choice.exe.clone(), choice.model.gpu_duty(choice.gentle), drafts, choice.fast17, choice.expression, choice.prompt.clone(), keep);
+        self.gpu.busy.store(true, Ordering::Release);
+        let collected = self.collect(&job, stop, gate);
+        // Dropping the job stops its tool.
+        let failed = job.gpu_failed();
+        drop(job);
+        self.gpu.rest();
+        let collected = collected?;
+        if collected.parts.len() < collected.planned {
+            // Named, so that this page alone can be exported again and replaced.
+            crate::record(self.log, &format!("書き出し AI: {} のAIパーツは {}/{} だけです", page.name, collected.parts.len(), collected.planned));
+        }
+        if failed {
+            return Err(Fault::Fatal(tr("GPUのエラーのため、書き出しを止めました。もう一度「書き出す」を押すと続きから作ります。").into()));
+        }
+        Ok(collected)
+    }
+
+    fn collect(&self, job: &crate::ai_loop::Job, stop: &AtomicBool, gate: &AtomicBool) -> Result<AiParts, Fault> {
+        use crate::ai_loop::Event as Made;
+        let lost = || Fault::Page("the AI run ended unexpectedly".into());
+        let (mut parts, mut planned) = (Vec::new(), None);
+        loop {
+            if stop.load(Ordering::Acquire) {
+                return Err(Fault::Stopped);
+            }
+            job.set_gpu_free(gate.load(Ordering::Acquire));
+            self.gpu.want.store(job.wants_gpu(), Ordering::Release);
+            if let Some(lease) = self.gpu.lease.lock().unwrap().take() {
+                job.grant(lease);
+            }
+            match job.events.recv_timeout(Duration::from_millis(50)) {
+                Ok(Made::Planned(n)) => {
+                    planned = Some(n);
+                    (self.report)(0, n);
+                }
+                Ok(Made::Part(part) | Made::CachedPart(part)) => {
+                    parts.push(part);
+                    (self.report)(parts.len(), planned.unwrap_or(parts.len()));
+                }
+                Ok(Made::Log(line)) => crate::record(self.log, &line.replacen("AIループ:", "書き出し AI:", 1)),
+                Ok(Made::Finished) => break,
+                Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(lost()),
+            }
+        }
+        let planned = planned.ok_or_else(lost)?;
+        Ok(AiParts { parts, planned })
+    }
 }
 
 impl Analyze for Reading<'_> {
+    fn parts(&mut self, page: &Shown, cues: &[Cue]) -> Result<AiParts, Fault> {
+        match &self.ai {
+            Some(ai) => ai.parts(page, cues, self.stop, self.gate),
+            None => Ok(AiParts::default()),
+        }
+    }
+
     fn cues(&mut self, page: Arc<Frame>) -> Result<Vec<Cue>, Fault> {
         let stopped = || self.stop.load(Ordering::Acquire);
         loop {
@@ -420,8 +567,16 @@ fn recipe(params: &Params) -> Result<String, String> {
     } else {
         params.model.id().to_owned()
     };
-    // The analysis choices decide animated pages only.
-    let motion = if params.motion { params.analysis.as_str() } else { "still" };
+    // The analysis and AI choices decide animated pages only.
+    let mut motion = if params.motion { params.analysis.clone() } else { "still".into() };
+    if let Some(ai) = params.ai.as_ref().filter(|_| params.motion) {
+        let prompt = ai.prompt.as_ref().map_or(0, |p| p.id);
+        let t = &params.tuning;
+        motion.push_str(&format!(
+            " ai-{}-f{}-e{}-p{prompt:016x}-b{}-x{}-w{}",
+            ai.model.id(), u8::from(ai.faces), ai.expression, t.ai_blend, u8::from(t.ai_fast), u8::from(ai.fast17)
+        ));
+    }
     Ok(format!(
         "pages-2 {model} s{} q{} l{} {motion}\n{}",
         params.strength,
@@ -448,7 +603,7 @@ fn run<P: Paint>(
         std::fs::create_dir_all(&work).map_err(|e| Fault::Fatal(e.to_string()))?;
     }
     let colorize = BookColors { params, paint, stop, work: work.clone(), colors: None };
-    let mut render = Pages { colorize, quality: params.quality, limit: params.limit, motion, stop, unanalyzed: 0 };
+    let mut render = Pages { colorize, quality: params.quality, limit: params.limit, motion, stop, unanalyzed: 0, ai_failures: 0 };
     if single {
         let done = export::run_pages(&params.source, &params.pages, &mut render, stop, told);
         let _ = std::fs::remove_dir_all(&work);
@@ -462,8 +617,8 @@ fn run<P: Paint>(
 /// The counts for the log.
 fn counted(c: &Counts) -> String {
     format!(
-        "{}/{} 着色{} 動き{} そのまま{} 失敗{} 上限超え{} 上限で静止画{} 解析できず静止画{}",
-        c.done, c.total, c.colored, c.moving, c.kept, c.failed, c.over_limit, c.held_still, c.unanalyzed
+        "{}/{} 着色{} 動き{} そのまま{} 失敗{} 上限超え{} 上限で静止画{} 解析できず静止画{} AI入り{} AI失敗{}",
+        c.done, c.total, c.colored, c.moving, c.kept, c.failed, c.over_limit, c.held_still, c.unanalyzed, c.ai, c.ai_missed
     )
 }
 
@@ -472,6 +627,8 @@ fn finished_text(name: &str, c: &Counts) -> String {
     let mut text = trf("完了: {}\n全{}ページ: 着色{}・そのまま{}・失敗{}", &[&name, &c.total, &c.colored, &c.kept, &c.failed]);
     for (count, label) in [
         (c.moving, "・動くページ{}"),
+        (c.ai, "・AI入り{}"),
+        (c.ai_missed, "・AI生成に失敗{}"),
         (c.over_limit, "・上限超え{}"),
         (c.held_still, "・上限で静止画{}"),
         (c.unanalyzed, "・解析できず静止画{}"),
@@ -491,7 +648,7 @@ pub struct View {
     pub output: usize,
     pub quality: usize,
     pub limit: usize,
-    /// 0 none, 1 the light motion.
+    /// 0 none, 1 the light motion, 2 with AI parts too.
     pub motion: usize,
     pub running: bool,
     /// Per mille.
@@ -517,6 +674,14 @@ pub struct Panel {
     counts: Counts,
     message: String,
     result: Option<PathBuf>,
+    /// The running export's AI: seconds a part takes (None: no AI), parts of
+    /// the page in work, pages that waited in the work folder, and the time the
+    /// export has had the GPU since.
+    part_seconds: Option<f32>,
+    page_ai: Option<(usize, usize)>,
+    reused: Option<usize>,
+    active: Duration,
+    ticked: Option<Instant>,
 }
 
 impl Panel {
@@ -531,7 +696,7 @@ impl Panel {
             self.output = number("export_output", 0, 2);
             self.quality = number("export_quality", 0, export::QUALITIES.len());
             self.limit = number("export_limit", 0, export::LIMITS.len());
-            self.motion = number("export_motion", 0, 2);
+            self.motion = number("export_motion", 0, 3);
         }
         if self.source.is_empty() {
             if let Some(path) = reading.strip_prefix("book:").map(Path::new) {
@@ -562,7 +727,7 @@ impl Panel {
         let (field, count) = match key {
             "export_output" => (&mut self.output, 2),
             "export_quality" => (&mut self.quality, export::QUALITIES.len()),
-            "export_motion" => (&mut self.motion, 2),
+            "export_motion" => (&mut self.motion, 3),
             _ => (&mut self.limit, export::LIMITS.len()),
         };
         *field = value.min(count - 1);
@@ -571,6 +736,31 @@ impl Panel {
 
     pub fn running(&self) -> bool {
         self.task.is_some()
+    }
+
+    /// The next export bakes AI parts in: the app says which, or why it cannot.
+    pub fn wants_ai(&self) -> bool {
+        self.motion == 2
+    }
+
+    /// The AI tool of the running export waits for the GPU.
+    pub fn ai_wants_gpu(&self) -> bool {
+        !self.stopping && self.task.as_ref().is_some_and(|t| t.ai.want.load(Ordering::Acquire))
+    }
+
+    /// An AI run of the export is alive: the GPU lent out is its own.
+    pub fn ai_busy(&self) -> bool {
+        self.task.as_ref().is_some_and(|t| t.ai.busy.load(Ordering::Acquire))
+    }
+
+    /// The app's models are off the GPU. A run already over gives it back at once.
+    pub fn grant_gpu(&self, lease: crate::gpu::Lease) {
+        if let Some(task) = &self.task {
+            let mut slot = task.ai.lease.lock().unwrap();
+            if task.ai.busy.load(Ordering::Acquire) {
+                *slot = Some(lease);
+            }
+        }
     }
 
     /// The parameters' choices are filled in; the app adds what it knows. With
@@ -586,7 +776,15 @@ impl Panel {
             params.source = PathBuf::from(&self.source);
         }
         params.output = if self.output == 1 { Output::Files } else { Output::Book };
-        params.motion = self.motion == 1;
+        params.motion = self.motion >= 1;
+        if !self.wants_ai() {
+            params.ai = None;
+        }
+        self.part_seconds = params.ai.as_ref().map(|ai| ai.model.part_seconds(ai.faces, ai.gentle, ai.fast17));
+        self.page_ai = None;
+        self.reused = None;
+        self.active = Duration::ZERO;
+        self.ticked = None;
         params.quality = export::QUALITIES[self.quality];
         params.limit = export::LIMITS[self.limit];
         self.single = single;
@@ -610,6 +808,13 @@ impl Panel {
         }
     }
 
+    /// Stops an export that bakes AI parts in (the AI pack is going away).
+    pub fn stop_ai(&mut self) {
+        if self.part_seconds.is_some() {
+            self.stop();
+        }
+    }
+
     /// Says why the pages on screen cannot be exported.
     pub fn refuse(&mut self, why: &str) {
         if self.task.is_none() {
@@ -622,10 +827,22 @@ impl Panel {
     pub fn poll(&mut self, free: bool, log: &Path) {
         let Some(task) = &self.task else { return };
         task.gate.store(free, Ordering::Release);
+        let now = Instant::now();
+        if let Some(last) = self.ticked.replace(now).filter(|_| free) {
+            self.active += now - last;
+        }
         loop {
             let done = match task.events.try_recv() {
                 Ok(Event::Counts(counts)) => {
+                    self.reused.get_or_insert(counts.done);
+                    if counts.done != self.counts.done {
+                        self.page_ai = None;
+                    }
                     self.counts = counts;
+                    continue;
+                }
+                Ok(Event::Ai(done, planned)) => {
+                    self.page_ai = Some((done, planned));
                     continue;
                 }
                 Ok(Event::Done(done)) => done,
@@ -663,6 +880,21 @@ impl Panel {
         self.result.as_deref()
     }
 
+    /// Minutes an AI export may still take: from the pages made so far, else
+    /// (true) for the parts of the page in work alone.
+    fn minutes_left(&self) -> Option<(bool, u64)> {
+        let per_part = self.part_seconds?;
+        let Counts { total, done, .. } = self.counts;
+        let made = done.saturating_sub(self.reused.unwrap_or(done));
+        let (page_only, seconds) = if made > 0 && !self.active.is_zero() {
+            (false, self.active.as_secs_f64() / made as f64 * total.saturating_sub(done) as f64)
+        } else {
+            let (parts, planned) = self.page_ai.filter(|(parts, planned)| parts < planned)?;
+            (true, (planned - parts) as f64 * f64::from(per_part))
+        };
+        Some((page_only, (seconds / 60.).ceil().max(1.) as u64))
+    }
+
     /// `waiting`: why no page can be colored right now.
     pub fn view(&self, waiting: Option<&str>) -> View {
         let Counts { total, done, .. } = self.counts;
@@ -670,9 +902,17 @@ impl Panel {
             Some(_) if self.stopping => tr("中止しています…").to_owned(),
             Some(_) => {
                 let mut text = trf("書き出し中: {}/{}ページ", &[&done, &total]);
+                if let Some((parts, planned)) = self.page_ai {
+                    text.push_str(&trf("・このページのAI {}/{}", &[&parts, &planned]));
+                }
+                // The status has room for three lines: why it waits comes first.
                 if let Some(why) = waiting {
                     text.push('\n');
                     text.push_str(why);
+                } else if let Some((page_only, minutes)) = self.minutes_left() {
+                    text.push('\n');
+                    let label = if page_only { "このページのAIは残り約{}分（目安）" } else { "残り約{}分（目安）" };
+                    text.push_str(&trf(label, &[&minutes]));
                 }
                 text
             }
@@ -728,6 +968,8 @@ mod tests {
             output: Output::Book,
             pages: Vec::new(),
             motion: false,
+            ai: None,
+            tuning: Tuning::current(),
             lite: true,
             analysis: String::new(),
             quality: 90,
@@ -740,6 +982,76 @@ mod tests {
             log: dir.join("test.log"),
             work: dir.join("work"),
         }
+    }
+
+    #[test]
+    fn an_exports_ai_takes_saved_parts_without_the_gpu_and_waits_for_the_reader() {
+        use export::tests::rigged;
+        let dir = folder("ai-run");
+        let params = params(&dir);
+        let original = Arc::new(export::decode_page(&rigged::page()).unwrap().unwrap());
+        let mut colored = (*original).clone();
+        colored.rgb.chunks_exact_mut(3).for_each(|p| p[2] /= 2);
+        let drawn = Arc::new(colored);
+        let cue = rigged::cue();
+        // The part the reader made before, for the face square of this page.
+        let bgra: Vec<u8> = drawn.rgb.chunks_exact(3).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
+        let drafts = crate::window::ai_drafts_from(&bgra, 120, 180, std::slice::from_ref(&cue), false, true, dir.clone(), None);
+        let drafts: Vec<_> = drafts.iter().filter_map(|d| match d {
+            crate::ai_loop::Drafting::Part(d) => Some(d),
+            crate::ai_loop::Drafting::Count(..) => None,
+        }).collect();
+        assert_eq!(drafts.len(), 1);
+        crate::ai_loop::save_part(&dir, &drafts[0], true, [30, 220, 30]);
+        let choice = AiChoice { model: crate::ai_loop::Model::AniSora, exe: dir.join("no-tool.exe"), faces: true, gentle: false, fast17: false, expression: 0, prompt: None };
+        let gpu = AiGpu::default();
+        let told = std::cell::RefCell::new(Vec::new());
+        let report = |done, planned| told.borrow_mut().push((done, planned));
+        let ai = AiRun::new(&params, &choice, &gpu, &report);
+        let shown = Shown { name: "1.png", original: &original, drawn: &drawn, color_picture: false };
+        let (stop, gate) = (AtomicBool::new(false), AtomicBool::new(true));
+        let made = ai.parts(&shown, std::slice::from_ref(&cue), &stop, &gate).unwrap();
+        assert_eq!((made.parts.len(), made.planned), (1, 1));
+        // BGRA, the saved green (a little changed by its storage and the finishing).
+        let middle = &made.parts[0].frames[0][(made.parts[0].rect.2 * made.parts[0].rect.3 / 2 + made.parts[0].rect.2 / 2) * 4..][..3];
+        assert!(middle[1] > middle[0].saturating_add(60), "{middle:?}");
+        assert_eq!(*told.borrow(), [(0, 1), (1, 1)]);
+        assert!(!gpu.want.load(Ordering::Acquire) && !gpu.busy.load(Ordering::Acquire));
+        // Reading comes first: nothing is drafted while the reader is busy.
+        let gate = AtomicBool::new(false);
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let stopper = Arc::clone(&stop);
+        let later = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            stopper.store(true, Ordering::Release);
+        });
+        assert!(matches!(ai.parts(&shown, std::slice::from_ref(&cue), &stop, &gate), Err(Fault::Stopped)));
+        later.join().unwrap();
+        // A page without a scene to move has no AI parts, and none are asked for.
+        assert_eq!(ai.parts(&shown, &export::tests::cues(), &stop, &gate).unwrap().planned, 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_ai_choices_are_part_of_what_a_finished_page_depends_on() {
+        let dir = folder("ai-recipe");
+        let mut params = params(&dir);
+        params.motion = true;
+        params.analysis = "lite-000".into();
+        let light = recipe(&params).unwrap();
+        params.ai = Some(AiChoice { model: crate::ai_loop::Model::AniSora, exe: dir.join("tool.exe"), faces: true, gentle: false, fast17: false, expression: 0, prompt: None });
+        let with_ai = recipe(&params).unwrap();
+        assert_ne!(with_ai, light);
+        // The GPU load changes how long a part takes, not the part.
+        params.ai.as_mut().unwrap().gentle = true;
+        assert_eq!(recipe(&params).unwrap(), with_ai);
+        let changes: [fn(&mut Params); 3] = [|p| p.ai.as_mut().unwrap().faces = false, |p| p.ai.as_mut().unwrap().expression = 40, |p| p.tuning.ai_blend = 50];
+        for change in changes {
+            let before = recipe(&params).unwrap();
+            change(&mut params);
+            assert_ne!(recipe(&params).unwrap(), before);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -819,7 +1131,7 @@ mod tests {
         // No analysis models beside this folder: the worker cannot start them.
         let worker = crate::qwen::Worker::new(&data).unwrap();
         let (stop, gate) = (AtomicBool::new(false), AtomicBool::new(true));
-        let mut reading = Reading { analyzer: worker.analyzer(), lite: true, device: String::new(), stop: &stop, gate: &gate };
+        let mut reading = Reading { analyzer: worker.analyzer(), lite: true, device: String::new(), stop: &stop, gate: &gate, ai: None };
         let page = Arc::new(export::decode_page(&mono(120, 180, 1)).unwrap().unwrap());
         assert!(matches!(reading.cues(Arc::clone(&page)), Err(Fault::Fatal(_))));
         // Reading comes first: a closed gate holds the export, and a stop ends the wait.

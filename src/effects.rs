@@ -167,6 +167,19 @@ fn smooth(x: f32) -> f32 {
     x * x * (3. - 2. * x)
 }
 
+/// Seconds one pass of the shine takes.
+fn shine_period(kind: Drop) -> f32 {
+    if kind == Drop::Tears { 2.6 } else { 3.2 }
+}
+
+/// The time to draw `fx` with, `at` seconds into an animation of `length` seconds
+/// that plays over and over: a whole number of passes fit in it, so none jumps.
+pub fn looped(fx: &FaceFx, at: f32, length: f32) -> f32 {
+    let period = shine_period(fx.kind);
+    let passes = (length / period).round().max(1.);
+    at / length.max(0.001) * passes * period
+}
+
 /// Makes `fx`'s highlights glisten at time `t` (seconds), its face moved by
 /// `shift`: a band of shine runs down the face, each glint dimmed towards
 /// its surroundings between passes and brightened, with a faint glow
@@ -197,7 +210,7 @@ pub fn draw(px: &mut [u8], pw: usize, ph: usize, fx: &FaceFx, shift: (f32, f32),
     if glints.is_empty() {
         return None;
     }
-    let period = if fx.kind == Drop::Tears { 2.6 } else { 3.2 };
+    let period = shine_period(fx.kind);
     let (bx0, by0) = (glints.iter().map(|g| g.0).min()? - 1, glints.iter().map(|g| g.1).min()? - 1);
     let (bx1, by1) = (glints.iter().map(|g| g.0).max()? + 2, glints.iter().map(|g| g.1).max()? + 2);
     let bw = bx1 - bx0;

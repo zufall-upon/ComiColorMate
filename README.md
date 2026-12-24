@@ -39,7 +39,7 @@ AI生成補完（試験的）では、画像から動画を作るAI（Index-AniS
 | 別のビューアを対象にする・解除する | そのウィンドウを手前にして `Ctrl + Alt + Shift + C` |
 | 作品の色の基準を選ぶ | カラーページを表示して、設定の「この作品」タブ →「このページの色で読む」 |
 | 読んでいるページを動画で保存 | 設定の「この作品」タブ →「GIFに保存」「MP4に保存」 |
-| 着色した本を書き出す | アイコンを右クリック →「着色した本の書き出し…」 |
+| 着色した本を書き出す（動くWebP・AIの動き入りも） | アイコンを右クリック →「着色した本の書き出し…」 |
 | 保存データを消す | 設定の「データ」タブ |
 | 終了 | アイコンを右クリック →「終了」 |
 
@@ -74,7 +74,7 @@ Color and animation are turned on or off for all books at once. To skip one book
 | Follow another viewer, or stop following it | Bring its window to the front and press `Ctrl + Alt + Shift + C` |
 | Choose the colors a book follows | Show a color page, then This title tab in Settings → Use this page's colors |
 | Save the page on screen moving | This title tab in Settings → Save GIF or Save MP4 |
-| Export a colored book | Right-click the icon → Export colored book… |
+| Export a colored book (also with motion or AI motion) | Right-click the icon → Export colored book… |
 | Clear saved data | The Data tab in Settings |
 | Exit | Right-click the icon → Exit |
 
@@ -109,7 +109,7 @@ AI 动画补全（实验性）在 Windows 上通过 DirectML 运行图生视频�
 | 跟随或取消跟随其他阅读器 | 将其窗口置于前台并按 `Ctrl + Alt + Shift + C` |
 | 选择作品的配色基准 | 显示彩色页，然后在设置的"此作品"标签页 →"使用本页的配色" |
 | 将正在阅读的页面保存为动态文件 | 设置的"此作品"标签页 →"保存 GIF"或"保存 MP4" |
-| 导出上色书籍 | 右键单击图标 →"导出上色书籍…" |
+| 导出上色书籍（也可带动画或 AI 动作） | 右键单击图标 →"导出上色书籍…" |
 | 删除保存数据 | 设置的"数据"标签页 |
 | 退出 | 右键单击图标 →"退出" |
 

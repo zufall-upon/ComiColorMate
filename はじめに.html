@@ -49,7 +49,7 @@
 <h3>動画で保存</h3>
 <p>漫画を手前に表示し、アニメが見えている状態で「この作品」タブの「GIFに保存」か「MP4に保存」を押します。GIFは6秒のくり返し、MP4は6・15・30秒から選べて、GIFよりなめらかです（音はありません）。「ビデオ」内の <code>ComiColorMate</code> に保存します。進み具合と結果はボタンの下に出て、「保存先を開く」でフォルダーを開けます。FFmpegや再起動は不要で、NeeView以外のビューアやブラウザでも使えます。録画中は右上のゲージを隠し、設定ウィンドウも映りません。録画中にページをめくっても録画は続きます。ビューアのウィンドウを動かしたり、大きさを変えたりすると中断します。録画するのはページの部分だけで、タイトルバーは入りません。ページの上にほかのウィンドウや通知が重なると、それも映ります。</p>
 <h3>着色した本の書き出し</h3>
-<p>zip・cbz・画像フォルダーの本を着色して、新しい本（cbz、またはページごとのファイル）を作ります。元の本は変えません。通知領域メニューの「着色した本の書き出し…」か、「作り置き」タブの「着色した本の書き出し」で開きます。「動き」を「軽い動き」にすると、動くページをくり返し動くWebPにします（AI生成の動きはまだ入りません）。「表示中のページだけ書き出す」で、開いているページを1ファイルずつ保存できます。描き直したページは <code>.webp</code> になり、そのまま入るページは名前も中身も変わりません。</p>
+<p>zip・cbz・画像フォルダーの本を着色して、新しい本（cbz、またはページごとのファイル）を作ります。元の本は変えません。通知領域メニューの「着色した本の書き出し…」か、「作り置き」タブの「着色した本の書き出し」で開きます。「動き」を「軽い動き」にすると、動くページをくり返し動くWebPにします。「AIあり」にすると、AI生成補完の動きも入れます（パックと専用VRAM 13GB以上のGPUが必要で、1ページに数分かかることがあります。実際のGPUではまだ確かめていません）。「表示中のページだけ書き出す」で、開いているページを1ファイルずつ保存できます。描き直したページは <code>.webp</code> になり、そのまま入るページは名前も中身も変わりません。</p>
 <h3>前の版</h3>
 <p>前の動きのほうがよい場合は v0.3.16 をお使いください。<code>ComiColorMate-data</code> はどちらの版でもそのまま使えます。</p>
 </section>
@@ -91,7 +91,7 @@
 <h3>Save a moving page</h3>
 <p>Bring the manga to the front with its motion playing, then press Save GIF or Save MP4 on the This title tab. The GIF loops for six seconds; the MP4 can be 6, 15 or 30 seconds long and is smoother (no sound). Both are saved in <code>Videos\ComiColorMate</code>. Progress and the result appear under the button, and Open folder shows the folder. No FFmpeg or restart is needed, and it works with any supported viewer or browser. The gauge at the top right is hidden while recording, and the settings window does not appear in the file. You can turn pages while recording; moving or resizing the viewer's window stops it. Only the page is recorded, not the title bar. Other windows or notifications over the page will appear.</p>
 <h3>Export a colored book</h3>
-<p>Colors a zip, cbz or image folder into a new book (a cbz, or one file per page). The original is not changed. Open it with Export colored book… in the tray menu, or Export colored book on the Make ahead tab. With Motion set to Light motion, pages that move become looping animated WebP (AI-generated motion is not included yet). Export only the pages on screen saves the open pages one file each. Redrawn pages become <code>.webp</code>; pages that go in as they are keep their name and content.</p>
+<p>Colors a zip, cbz or image folder into a new book (a cbz, or one file per page). The original is not changed. Open it with Export colored book… in the tray menu, or Export colored book on the Make ahead tab. With Motion set to Light motion, pages that move become looping animated WebP. With AI puts the AI generation motion in as well (it needs the pack and a GPU with 13 GB or more of dedicated VRAM, a page can take minutes, and it has not been tried on a real GPU yet). Export only the pages on screen saves the open pages one file each. Redrawn pages become <code>.webp</code>; pages that go in as they are keep their name and content.</p>
 <h3>Previous version</h3>
 <p>If you prefer the previous motion, keep using v0.3.16. The <code>ComiColorMate-data</code> folder works with both versions.</p>
 </section>
@@ -133,7 +133,7 @@
 <h3>保存为动态文件</h3>
 <p>把漫画放到前台并在动画播放时，按"此作品"标签页中的"保存 GIF"或"保存 MP4"。GIF 为 6 秒循环，MP4 可选 6、15 或 30 秒，更加流畅（无声音）。文件保存在"视频"中的 <code>ComiColorMate</code>。进度和结果显示在按钮下方，"打开保存位置"可打开文件夹。无需 FFmpeg 或重启，NeeView 以外的阅读器和浏览器也能用。录制时右上角的进度条会隐藏，设置窗口也不会被录进去。录制过程中翻页不会中断；移动阅读器窗口或改变其大小会中断。只录制页面部分，不包含标题栏。页面上方叠加的其他窗口或通知会被录进去。</p>
 <h3>导出上色书籍</h3>
-<p>将 zip、cbz 或图片文件夹中的书上色，生成一本新书（cbz，或每页一个文件）。原书保持不变。可从托盘菜单的"导出上色书籍…"或"预先生成"标签页的"导出上色书籍"打开。将"动画"设为"轻微动画"后，会动的页面会保存为循环播放的动画 WebP（尚不包含 AI 生成的动作）。"仅导出当前显示的页面"可将打开的页面逐个保存。重新绘制的页面变为 <code>.webp</code>，原样放入的页面名称和内容都不变。</p>
+<p>将 zip、cbz 或图片文件夹中的书上色，生成一本新书（cbz，或每页一个文件）。原书保持不变。可从托盘菜单的"导出上色书籍…"或"预先生成"标签页的"导出上色书籍"打开。将"动画"设为"轻微动画"后，会动的页面会保存为循环播放的动画 WebP。设为"含AI"时还会写入 AI 生成补全的动作（需要对应的包和 13GB 以上专用显存的 GPU，一页可能需要数分钟；尚未在实际 GPU 上验证）。"仅导出当前显示的页面"可将打开的页面逐个保存。重新绘制的页面变为 <code>.webp</code>，原样放入的页面名称和内容都不变。</p>
 <h3>上一版本</h3>
 <p>如果更喜欢之前的动画，请继续使用 v0.3.16。<code>ComiColorMate-data</code> 文件夹两个版本都能直接使用。</p>
 </section>

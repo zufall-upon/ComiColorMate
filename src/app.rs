@@ -72,7 +72,7 @@ fn page_delays(neeview: bool, recent: usize, cached: bool, original_motion: bool
 /// Whether the moving panels of a colour page are one picture: one or two
 /// panels that overlap or nearly touch (a wide CG split by the panel finder)
 /// and together cover at least 60% of the page.
-fn one_picture(panels: &[Area], page_w: u32, page_h: u32) -> bool {
+pub(crate) fn one_picture(panels: &[Area], page_w: u32, page_h: u32) -> bool {
     const GAP: i64 = 12;
     let near = |a: &Area, b: &Area| {
         let apart = |a0: u32, a1: u32, b0: u32, b1: u32| i64::from(a0.max(b0)) - i64::from((a0 + a1).min(b0 + b1));
@@ -666,6 +666,8 @@ struct Reader {
     batch_message: String,
     /// The colored book export (settings window's 作り置き tab).
     export: crate::export_job::Panel,
+    /// The GPU being lent to a book export's AniSora tool (as AiLoopRun::lending).
+    export_lending: Option<(crate::gpu::Lease, std::sync::mpsc::Receiver<()>, std::sync::mpsc::Receiver<()>)>,
     ai_view_at: Instant,
     /// The caller (NeeView) exited while the folder prebuild ran: logged once, and
     /// when a restarted caller was last looked for.
@@ -1293,7 +1295,7 @@ impl Reader {
             Some(tr("一時停止中です。再開すると続きを作ります。"))
         } else if !self.prebuild_allowed(true) {
             Some(tr("読書中は待ちます。読書中も作るときは「AIの作り置き」の「読書中も作る」をオンにしてください。"))
-        } else if crate::gpu::lent_busy()
+        } else if (crate::gpu::lent_busy() && !self.export.ai_busy())
             || self.prebuild.is_some()
             || ai_waiting
             || self.ai_loop.as_ref().is_some_and(|r| r.job.is_some() && !r.finished)
@@ -1314,11 +1316,34 @@ impl Reader {
 
     fn poll_export(&mut self) {
         if !self.export.running() {
+            self.export_lending = None;
             return;
         }
         // The worker itself takes the reader's pages before an export's.
         let free = self.export_wait().is_none();
         self.export.poll(free, &self.log);
+        self.lend_to_export(free);
+    }
+
+    /// The GPU goes to the export's AniSora tool as it does to the page's AI loop:
+    /// one tool at a time, with the app's own models off the GPU.
+    fn lend_to_export(&mut self, free: bool) {
+        if !self.export.ai_wants_gpu() {
+            self.export_lending = None;
+            return;
+        }
+        if self.export_lending.is_none() && free && self.worker.idle() && self.qwen.idle() && !crate::gpu::lent() {
+            crate::record(&self.log, "書き出し AI: 着色と動き解析のモデルをGPUから外してAniSoraに渡します");
+            self.export_lending = Some((crate::gpu::lend(), self.worker.release_gpu(), self.qwen.release_gpu()));
+        }
+        let done = |r: &std::sync::mpsc::Receiver<()>| !matches!(r.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+        if self.export_lending.as_ref().is_some_and(|(_, a, b)| done(a) && done(b)) {
+            let (lease, _, _) = self.export_lending.take().unwrap();
+            // Something came up meanwhile: given back, and asked for again later.
+            if free {
+                self.export.grant_gpu(lease);
+            }
+        }
     }
 
     fn export_view(&mut self) -> crate::export_job::View {
@@ -1349,10 +1374,43 @@ impl Reader {
             };
             (pages, source) = shown;
         }
+        let mut tuning = crate::panel_motion::Tuning::current();
+        let mut ai = None;
+        if self.export.wants_ai() {
+            let model = match self.ai_model() {
+                Ok(model) => model,
+                Err(why) => {
+                    self.export.refuse(why);
+                    return;
+                }
+            };
+            let data = self.log.parent().unwrap().to_path_buf();
+            let Some(exe) = crate::ai_loop::exe(&data) else { return };
+            // The pages on screen as they play now; a whole book with the choices
+            // of pages that have none of their own.
+            let (faces, expression, prompt) = if on_screen {
+                (self.page_motion_profile().ai_faces, self.ai_bound_expression, self.effective_prompt())
+            } else {
+                tuning.ai_blend = self.ai_tuning_free.blend;
+                let prompt = self.ai_prompt_active.and_then(|id| crate::ai_prompt::context(&data, id));
+                (self.motion_profile.ai_faces, self.ai_tuning_free.expression, prompt)
+            };
+            ai = Some(crate::export_job::AiChoice {
+                model,
+                exe,
+                faces,
+                gentle: self.motion_profile.ai_gentle,
+                fast17: self.motion_profile.ai_fast17 && model.supports_fast17(&data),
+                expression,
+                prompt,
+            });
+        }
         let data = self.log.parent().unwrap().to_path_buf();
         let lite = self.platform.motion_lite();
         let params = crate::export_job::Params {
             source,
+            ai,
+            tuning,
             output: crate::export::Output::Book,
             pages,
             motion: false,
@@ -3035,6 +3093,7 @@ impl Reader {
             self.ai_ahead_wait = None;
             // Stop every AI run before its files go away: the page's, the read-ahead
             // and the folder prebuild (installer::Pack::remove waits for the tool).
+            self.export.stop_ai();
             self.ai_loop = None;
             self.prebuild = None;
             self.prebuild_queue.clear();
@@ -5018,6 +5077,7 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         batch_prefs: None,
         batch_message: String::new(),
         export: Default::default(),
+            export_lending: None,
         ai_view_at: Instant::now(),
         caller_told: false,
         caller_checked: Instant::now(),

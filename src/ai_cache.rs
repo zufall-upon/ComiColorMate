@@ -13,6 +13,9 @@ pub const BUDGET: u64 = 100 * 1024 * 1024 * 1024;
 /// Free space left on the cache's drive (review 2026-12-19): below it the oldest
 /// parts go to make room, and a part is not saved when that is not enough.
 const FREE_MIN: u64 = 10 * 1024 * 1024 * 1024;
+/// Disk budget for the parts a book export makes, kept apart from the reader's:
+/// its oldest files go first. Nothing of the reader's is removed for an export.
+const EXPORT_BUDGET: u64 = 20 * 1024 * 1024 * 1024;
 /// JPEG quality of the frames: 0.81 MB a whole part, 0.37 MB a face (PSNR 38-39 dB).
 const QUALITY: u8 = 90;
 /// Bytes of parts on disk, counted once per run (u64::MAX: not yet).
@@ -61,6 +64,11 @@ impl Cache {
         Ok(Self { dir, index })
     }
 
+    /// The cache under `data` when there is one: looking into it makes nothing.
+    pub fn existing(data: &Path) -> Option<Self> {
+        data.join("ai-cache").join("index.sqlite3").is_file().then(|| Self::open(data).ok()).flatten()
+    }
+
     fn selected_variant(variant: &str) -> bool {
         variant.rsplit_once("-page-").is_some_and(|(base, id)|
             base.starts_with("ai-loop-") && id.len() == 16 && id.bytes().all(|c| c.is_ascii_hexdigit()))
@@ -75,9 +83,18 @@ impl Cache {
     /// The part saved under `key` as the tool's raw frames (CCMAL001), marked as used now;
     /// a key filed as a link (see `link`) reads its part's file.
     pub fn read(&self, key: &str, variant: &str) -> Option<Vec<u8>> {
-        self.read_file(key, variant).or_else(|| match Link::parse(&self.index.peek_motion(key, variant).ok()??)? {
-            Link::Same(from) => self.read_file(&from, variant),
-            Link::Fit(from, at, to) => crate::ai_loop::fit_raw(&self.read_file(&from, variant)?, at, to),
+        self.follow(key, variant, true)
+    }
+
+    /// `read` without marking it used: which parts go first stays as it was.
+    pub fn peek(&self, key: &str, variant: &str) -> Option<Vec<u8>> {
+        self.follow(key, variant, false)
+    }
+
+    fn follow(&self, key: &str, variant: &str, used: bool) -> Option<Vec<u8>> {
+        self.read_file(key, variant, used).or_else(|| match Link::parse(&self.index.peek_motion(key, variant).ok()??)? {
+            Link::Same(from) => self.read_file(&from, variant, used),
+            Link::Fit(from, at, to) => crate::ai_loop::fit_raw(&self.read_file(&from, variant, used)?, at, to),
         })
     }
 
@@ -99,7 +116,7 @@ impl Cache {
         self.index.put_sign(crate::ai_loop::AI_BOOK, key, look)
     }
 
-    fn read_file(&self, key: &str, variant: &str) -> Option<Vec<u8>> {
+    fn read_file(&self, key: &str, variant: &str, used: bool) -> Option<Vec<u8>> {
         let p = self.file(key, variant);
         let bytes = std::fs::read(&p).ok()?;
         if Self::selected_variant(variant) {
@@ -107,8 +124,10 @@ impl Cache {
             return Some(bytes);
         }
         let (w, h, frame_ms, frames) = read_avi(&bytes)?;
-        if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&p) {
-            let _ = f.set_modified(std::time::SystemTime::now());
+        if used {
+            if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&p) {
+                let _ = f.set_modified(std::time::SystemTime::now());
+            }
         }
         Some(crate::ai_loop::encode_raw(w, h, frame_ms, &frames))
     }
@@ -155,6 +174,39 @@ impl Cache {
         self.index.put_motion(key, variant, b"avi")?;
         self.index.put_sign(crate::ai_loop::AI_BOOK, key, look)?;
         self.trim(avi.len() as u64);
+        Ok(())
+    }
+
+    /// Saves a part a book export made, into the export's own cache: no part is
+    /// removed to make room on the drive, and only this cache's oldest go past its
+    /// budget. (`put` counts the reader's cache, so it is not used here.)
+    pub fn keep(&self, key: &str, variant: &str, raw: &[u8], look: &[u8]) -> Result<(), String> {
+        self.keep_within(key, variant, raw, look, EXPORT_BUDGET)
+    }
+
+    fn keep_within(&self, key: &str, variant: &str, raw: &[u8], look: &[u8], budget: u64) -> Result<(), String> {
+        let (w, h, frame_ms, frames) = crate::ai_loop::decode(raw).ok_or("AI part unreadable")?;
+        let avi = write_avi(w, h, frame_ms, &frames)?;
+        if free_bytes(&self.dir).is_some_and(|free| free < FREE_MIN + avi.len() as u64) {
+            return Err("ディスクの空きが10GB未満なので保存しません".into());
+        }
+        let p = self.file(key, variant);
+        std::fs::create_dir_all(p.parent().unwrap()).map_err(|e| e.to_string())?;
+        let tmp = p.with_extension("tmp");
+        std::fs::write(&tmp, &avi).and_then(|()| std::fs::rename(&tmp, &p)).map_err(|e| format!("{}: {e}", p.display()))?;
+        self.index.put_motion(key, variant, b"avi")?;
+        self.index.put_sign(crate::ai_loop::AI_BOOK, key, look)?;
+        let mut all = self.files();
+        let mut total: u64 = all.iter().map(|f| f.1).sum();
+        all.sort();
+        for (_, len, path) in all {
+            if total <= budget {
+                break;
+            }
+            if path != p && std::fs::remove_file(&path).is_ok() {
+                total -= len;
+            }
+        }
         Ok(())
     }
 
@@ -413,6 +465,34 @@ mod tests {
         assert!(c.read("ai-loop/40x40-b", "v").is_none() && c.read("ai-loop/39x39-c", "v").is_none());
         assert!(c.link("ai-loop/40x40-f", "v", "ai-loop/40x40-a", None, b"look").is_err());
         drop(c);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn an_exports_cache_drops_only_its_own_oldest_parts() {
+        let data = std::env::temp_dir().join("opencode").join(format!("ccm-keep-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        let (reader, own) = (Cache::open(&data).unwrap(), Cache::open(&data.join("export-ai")).unwrap());
+        let raw = crate::ai_loop::encode_raw(40, 40, 100, &[vec![120; 40 * 40 * 3]]);
+        reader.put("ai-loop/40x40-a", "v", &raw, b"look").unwrap();
+        own.keep("ai-loop/40x40-b", "v", &raw, b"look").unwrap();
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(86_400);
+        for path in [reader.file("ai-loop/40x40-a", "v"), own.file("ai-loop/40x40-b", "v")] {
+            std::fs::OpenOptions::new().write(true).open(path).unwrap().set_modified(old).unwrap();
+        }
+        // Looking leaves the time of use; reading marks it.
+        let used = || std::fs::metadata(reader.file("ai-loop/40x40-a", "v")).unwrap().modified().unwrap();
+        assert!(reader.peek("ai-loop/40x40-a", "v").is_some());
+        assert_eq!(used(), old);
+        // Room for one part: the export's older one goes, the reader's stays.
+        let one = std::fs::metadata(own.file("ai-loop/40x40-b", "v")).unwrap().len();
+        own.keep_within("ai-loop/40x40-c", "v", &raw, b"look", one + one / 2).unwrap();
+        assert!(own.peek("ai-loop/40x40-b", "v").is_none() && own.peek("ai-loop/40x40-c", "v").is_some());
+        assert!(reader.peek("ai-loop/40x40-a", "v").is_some());
+        assert!(reader.read("ai-loop/40x40-a", "v").is_some());
+        assert_ne!(used(), old);
+        assert!(Cache::existing(&data.join("nothing")).is_none() && !data.join("nothing").exists());
+        drop((reader, own));
         let _ = std::fs::remove_dir_all(&data);
     }
 

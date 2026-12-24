@@ -532,8 +532,8 @@ fn build(hwnd: Handle) {
     label(hwnd, tr("画質"), x0, 172, 44);
     combo(hwnd, x0 + 46, 172, 112, ID_EXPORT_QUALITY, &[tr("高画質"), tr("標準"), tr("小さめ")]);
     label(hwnd, tr("動き"), x0 + 170, 172, 44);
-    combo(hwnd, x0 + 216, 172, full - 216, ID_EXPORT_MOTION, &[tr("なし"), tr("軽い動き")]);
-    tip(ID_EXPORT_MOTION, tr("軽い動き: 読書中と同じ解析で、動くページをくり返し動くWebPにします。動きの無いページは静止画です"));
+    combo(hwnd, x0 + 216, 172, full - 216, ID_EXPORT_MOTION, &[tr("なし"), tr("軽い動き"), tr("AIあり")]);
+    tip(ID_EXPORT_MOTION, tr("軽い動き: 読書中と同じ解析で、動くページをくり返し動くWebPにします。動きの無いページは静止画です。AIあり: さらにAI生成補完のパーツを焼き込みます。1ページに数分かかることがあります"));
     label(hwnd, tr("ページの大きさ"), x0, 198, 104);
     combo(hwnd, x0 + 108, 198, full - 108, ID_EXPORT_LIMIT, &[tr("上限なし"), tr("1ページ2MBまで"), tr("1ページ1MBまで"), tr("1ページ512KBまで")]);
     tip(ID_EXPORT_LIMIT, tr("超えるページは画質を下げます。解像度は下げません。動くページはコマ数も減らし、それでも超えるときは静止画にします"));

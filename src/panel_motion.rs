@@ -1,5 +1,6 @@
 //! Page-relative regions grounded from the visual model's answers.
 use crate::layout::Area;
+use std::cell::Cell;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -61,7 +62,7 @@ impl Kind {
             Kind::Scene => 0,
         };
         // "Motion speed" scales every clip, and with it the schedule built on them.
-        Duration::from_millis(ms * 100 / u64::from(SPEED.load(Ordering::Relaxed).clamp(25, 400)))
+        Duration::from_millis(ms * 100 / u64::from(Tuning::current().speed.clamp(25, 400)))
     }
     fn parse(word: &str) -> Option<Self> {
         Some(match word {
@@ -498,7 +499,7 @@ pub fn set_mode_size(mode: usize, index: u8) {
 }
 
 pub fn mode_size(mode: usize) -> f32 {
-    MODE_SIZE[mode].load(Ordering::Relaxed) as f32 / 100.
+    Tuning::current().mode_sizes[mode] as f32 / 100.
 }
 
 pub fn set_size(index: u8) {
@@ -507,7 +508,55 @@ pub fn set_size(index: u8) {
 
 /// The largest character scale, read on every frame so a change applies at once.
 pub fn size_limit() -> f32 {
-    SIZE_LIMIT.load(Ordering::Relaxed) as f32 / 100.
+    Tuning::current().size_limit as f32 / 100.
+}
+
+/// What the renderer reads while it draws: speed and size of the motion, and how
+/// the AI parts are played. These belong to the whole app and follow the book
+/// being read, so work off screen that takes long keeps its own (`apply`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tuning {
+    pub speed: u32,
+    pub size_limit: u32,
+    pub mode_sizes: [u32; 3],
+    pub ai_fast: bool,
+    pub ai_blend: u8,
+}
+
+thread_local!(static FIXED: Cell<Option<Tuning>> = const { Cell::new(None) });
+
+impl Tuning {
+    /// What this thread draws with.
+    pub fn current() -> Self {
+        Self::fixed().unwrap_or_else(|| {
+            let (ai_fast, ai_blend) = crate::window::ai_look();
+            Self {
+                speed: SPEED.load(Ordering::Relaxed),
+                size_limit: SIZE_LIMIT.load(Ordering::Relaxed),
+                mode_sizes: [HEAD, SHAFT, HIP].map(|mode| MODE_SIZE[mode].load(Ordering::Relaxed)),
+                ai_fast,
+                ai_blend,
+            }
+        })
+    }
+
+    /// The ones this thread was given; None: it follows the app's.
+    pub fn fixed() -> Option<Self> {
+        FIXED.get()
+    }
+
+    /// This thread draws with these until the guard goes.
+    pub fn apply(self) -> Applied {
+        Applied(FIXED.replace(Some(self)), std::marker::PhantomData)
+    }
+}
+
+pub struct Applied(Option<Tuning>, std::marker::PhantomData<*const ()>);
+
+impl Drop for Applied {
+    fn drop(&mut self) {
+        FIXED.set(self.0);
+    }
 }
 
 pub fn pace(index: u8) -> (Duration, Duration) {

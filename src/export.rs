@@ -7,7 +7,7 @@
 //! (tests use fakes, CPU only). Pages drawn anew are WebP: a still picture, or
 //! an endless animation when something on the page moves.
 
-use crate::{ai_loop::Part, panel_motion::Cue, scene, webp, window::Frame, window::PageMotion};
+use crate::{ai_loop::Part, panel_motion::Cue, panel_motion::Tuning, scene, webp, window::Frame, window::PageMotion};
 use image::{imageops, io::Limits, io::Reader as ImageReader, ImageFormat};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -24,6 +24,9 @@ const MAX_PIXELS: u64 = 60_000_000;
 /// This many colorizing failures in a row end the export: the colorizer itself
 /// is in trouble then, and the book would come out mostly uncolored.
 const FAILURES_IN_A_ROW: usize = 5;
+/// Pages in a row whose AI parts fail that end the export: each try takes
+/// minutes, and the tool or its model is then in trouble.
+const AI_FAILURES_IN_A_ROW: usize = 3;
 const LOWEST_QUALITY: u8 = 40;
 /// The time between the frames of an animated page (ms).
 const FRAME_MS: u32 = 80;
@@ -63,6 +66,10 @@ pub struct Drawn {
     pub held_still: bool,
     /// Its motion could not be worked out: it goes in still.
     pub unanalyzed: bool,
+    /// The animation holds AI parts.
+    pub ai: bool,
+    /// Some of its AI parts could not be made: it is made again when the export goes on.
+    pub ai_missed: bool,
 }
 
 pub trait Render {
@@ -79,10 +86,28 @@ pub trait Colorize {
 pub trait Analyze {
     /// The cues of one page on its own, in its pixels; empty: nothing moves.
     fn cues(&mut self, page: Arc<Frame>) -> Result<Vec<Cue>, Fault>;
-    /// AI loop parts saved for the page, played over its cues. None are made yet.
-    fn parts(&mut self, _page: &Frame, _cues: &[Cue]) -> Vec<Part> {
-        Vec::new()
+    /// AI loop parts for the page, saved or made now, played over its cues.
+    fn parts(&mut self, _page: &Shown, _cues: &[Cue]) -> Result<AiParts, Fault> {
+        Ok(AiParts::default())
     }
+}
+
+/// A moving page as its AI parts are wanted.
+pub struct Shown<'a> {
+    /// Its name in the book.
+    pub name: &'a str,
+    /// The page as it is in the book, and as it goes into the result (colored).
+    pub original: &'a Arc<Frame>,
+    pub drawn: &'a Arc<Frame>,
+    /// It was in color from the start.
+    pub color_picture: bool,
+}
+
+#[derive(Default)]
+pub struct AiParts {
+    pub parts: Vec<Part>,
+    /// How many parts the page should have.
+    pub planned: usize,
 }
 
 /// Monochrome pages are colored; with `motion`, pages with something that moves
@@ -95,6 +120,8 @@ pub struct Pages<'a, C> {
     pub stop: &'a AtomicBool,
     /// Pages in a row whose motion could not be worked out.
     pub unanalyzed: usize,
+    /// Pages in a row whose AI parts failed.
+    pub ai_failures: usize,
 }
 
 /// The tries to fit a moving page in the limit: quality and time between frames
@@ -157,7 +184,7 @@ impl<C: Colorize> Pages<'_, C> {
 }
 
 impl<C: Colorize> Render for Pages<'_, C> {
-    fn render(&mut self, _name: &str, original: &[u8]) -> Result<Drawn, Fault> {
+    fn render(&mut self, name: &str, original: &[u8]) -> Result<Drawn, Fault> {
         let mut drawn = Drawn::default();
         let Some(page) = decode_page(original).map_err(Fault::Page)? else {
             return Ok(drawn);
@@ -187,14 +214,33 @@ impl<C: Colorize> Render for Pages<'_, C> {
             match motion.cues(Arc::clone(&page)) {
                 Ok(cues) => {
                     self.unanalyzed = 0;
-                    let parts = if cues.is_empty() { Vec::new() } else { motion.parts(&page, &cues) };
                     let fits = width.max(height) <= webp::MAX_SIDE;
+                    let mut parts = Vec::new();
+                    if fits && !cues.is_empty() {
+                        match motion.parts(&Shown { name, original: &page, drawn: &shown, color_picture: info.is_color }, &cues) {
+                            Ok(made) => {
+                                drawn.ai_missed = made.parts.len() < made.planned;
+                                if made.planned > 0 && !drawn.ai_missed {
+                                    self.ai_failures = 0;
+                                }
+                                parts = made.parts;
+                            }
+                            Err(Fault::Page(_)) => drawn.ai_missed = true,
+                            Err(other) => return Err(other),
+                        }
+                        self.ai_failures += usize::from(drawn.ai_missed);
+                        if self.ai_failures >= AI_FAILURES_IN_A_ROW {
+                            return Err(Fault::Fatal(crate::i18n::tr("AI生成が続けて失敗したため、書き出しを止めました。もう一度「書き出す」を押すと続きから作ります。").into()));
+                        }
+                    }
+                    let ai = !parts.is_empty();
                     let moving = if cues.is_empty() || !fits { None } else { PageMotion::new(&shown.rgb, width, height, &cues, parts) };
                     if let Some(mut moving) = moving {
                         match self.animate(&mut moving, width, height)? {
                             Animated::Fits(bytes) => {
                                 drawn.page = Some(("webp", bytes));
                                 drawn.moving = true;
+                                drawn.ai = ai;
                                 return Ok(drawn);
                             }
                             Animated::TooLarge => drawn.held_still = true,
@@ -507,12 +553,18 @@ pub struct Counts {
     pub held_still: usize,
     /// Pages whose motion could not be worked out.
     pub unanalyzed: usize,
+    /// Animations with AI parts.
+    pub ai: usize,
+    /// Pages where some AI parts could not be made.
+    pub ai_missed: usize,
 }
 
 const OVER_LIMIT: u8 = 1;
 const HELD_STILL: u8 = 2;
 const UNANALYZED: u8 = 4;
 const COLORED: u8 = 8;
+const AI: u8 = 16;
+const AI_MISSED: u8 = 32;
 
 impl Drawn {
     /// The record's kind and flags (see `Record`).
@@ -529,6 +581,8 @@ impl Drawn {
             + u8::from(self.held_still) * HELD_STILL
             + u8::from(self.unanalyzed) * UNANALYZED
             + u8::from(self.colored && self.page.is_some()) * COLORED
+            + u8::from(self.ai) * AI
+            + u8::from(self.ai_missed) * AI_MISSED
     }
 }
 
@@ -547,6 +601,8 @@ impl Counts {
         self.over_limit += usize::from(record.flags & OVER_LIMIT != 0);
         self.held_still += usize::from(record.flags & HELD_STILL != 0);
         self.unanalyzed += usize::from(record.flags & UNANALYZED != 0);
+        self.ai += usize::from(record.flags & AI != 0);
+        self.ai_missed += usize::from(record.flags & AI_MISSED != 0);
     }
 }
 
@@ -597,8 +653,8 @@ fn prepare(work: &Path, recipe: &str) -> Result<HashMap<usize, Record>, String> 
             continue;
         };
         let whole = safe_name(name) == name && fs::metadata(work.join("pages").join(name)).is_ok_and(|m| m.len() == length);
-        // Failures are made again, motion that could not be worked out too.
-        if whole && matches!(kind, 'c' | 'm' | 'k') && flags & UNANALYZED == 0 {
+        // Failures are made again, motion or AI parts that could not be made too.
+        if whole && matches!(kind, 'c' | 'm' | 'k') && flags & (UNANALYZED | AI_MISSED) == 0 {
             records.insert(index, Record { kind, flags, length, name: name.to_owned() });
         } else {
             records.remove(&index);
@@ -636,6 +692,8 @@ pub fn run(
     stop: &AtomicBool,
     told: &mut dyn FnMut(Counts),
 ) -> Result<Summary, Fault> {
+    // Another book's preset may arrive meanwhile: the whole export moves alike.
+    let _fixed = Tuning::current().apply();
     let stopped = || if stop.load(Ordering::Acquire) { Err(Fault::Stopped) } else { Ok(()) };
     let fatal = |e: std::io::Error| Fault::Fatal(e.to_string());
     let recipe = format!("{}\n{recipe}", source.identity().map_err(Fault::Fatal)?);
@@ -808,6 +866,7 @@ pub fn run_pages(
     stop: &AtomicBool,
     told: &mut dyn FnMut(Counts),
 ) -> Result<Summary, Fault> {
+    let _fixed = Tuning::current().apply();
     let stopped = || if stop.load(Ordering::Acquire) { Err(Fault::Stopped) } else { Ok(()) };
     let singles = singles(book, paths).map_err(Fault::Fatal)?;
     let folder = beside(book, " pages").map_err(Fault::Fatal)?;
@@ -1013,7 +1072,7 @@ pub mod tests {
         }
     }
     fn export(dir: &Path, source: &Path, output: Output, fake: Fake, stop: &AtomicBool, recipe: &str) -> (Result<Summary, Fault>, Fake) {
-        let mut render = Pages { colorize: fake, quality: 90, limit: 0, motion: None, stop, unanalyzed: 0 };
+        let mut render = Pages { colorize: fake, quality: 90, limit: 0, motion: None, stop, unanalyzed: 0, ai_failures: 0 };
         let mut source = Source::open(source).unwrap();
         let work = work_folder(&dir.join("work"), &source.path);
         let done = run(&mut source, output, &work, recipe, &mut render, stop, &mut |_| {});
@@ -1146,7 +1205,7 @@ pub mod tests {
         }));
         let go = AtomicBool::new(false);
         let draw = |limit| {
-            let drawn = Pages { colorize: Fake::default(), quality: 92, limit, motion: None, stop: &go, unanalyzed: 0 }.render("1.png", &noise).unwrap();
+            let drawn = Pages { colorize: Fake::default(), quality: 92, limit, motion: None, stop: &go, unanalyzed: 0, ai_failures: 0 }.render("1.png", &noise).unwrap();
             (drawn.page.unwrap().1, drawn.over_limit)
         };
         let (free, _) = draw(0);
@@ -1205,13 +1264,183 @@ pub mod tests {
 
     fn moving<'a>(limit: u64, fails: bool, stop: &'a AtomicBool) -> Pages<'a, Fake> {
         let motion: Box<dyn Analyze> = Box::new(Moves { cues: cues(), fails });
-        Pages { colorize: Fake::default(), quality: 90, limit, motion: Some(motion), stop, unanalyzed: 0 }
+        Pages { colorize: Fake::default(), quality: 90, limit, motion: Some(motion), stop, unanalyzed: 0, ai_failures: 0 }
     }
 
     fn export_moving(dir: &Path, source: &Path, render: &mut Pages<Fake>, stop: &AtomicBool) -> Result<Summary, Fault> {
         let mut source = Source::open(source).unwrap();
         let work = work_folder(&dir.join("work"), &source.path);
         run(&mut source, Output::Book, &work, "moving", render, stop, &mut |_| {})
+    }
+
+    /// Run by the test below in a process of its own: the motion settings it
+    /// changes are the whole app's.
+    #[test]
+    #[ignore = "runs in a process of its own"]
+    fn motion_settings_probe() {
+        /// Another book's preset arrives while the second page is made.
+        struct Retuned(usize);
+        impl Analyze for Retuned {
+            fn cues(&mut self, _: Arc<Frame>) -> Result<Vec<Cue>, Fault> {
+                self.0 += 1;
+                if self.0 == 2 {
+                    crate::panel_motion::set_speed(200);
+                }
+                Ok(cues())
+            }
+        }
+        let dir = folder("retuned");
+        let source = dir.join("sample.zip");
+        book(&source, &[("1.png", &mono(120, 180, 1)), ("2.png", &mono(120, 180, 1))]);
+        let go = AtomicBool::new(false);
+        let mut render = moving(0, false, &go);
+        render.motion = Some(Box::new(Retuned(0)));
+        let done = export_moving(&dir, &source, &mut render, &go).unwrap();
+        let out = members(&done.path);
+        let length = |bytes: &[u8]| webp::frames(bytes).0.last().unwrap().1;
+        assert_eq!(length(&out[0].1), length(&out[1].1), "the second page took the new speed");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_running_export_keeps_the_motion_settings_it_started_with() {
+        let probe = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "export::tests::motion_settings_probe", "--ignored"])
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&probe.stdout);
+        assert!(probe.status.success() && said.contains("1 passed"), "{said}");
+    }
+
+    /// A sweating face with drawn glints in a panel that moves, and stand-ins for its AI parts.
+    pub mod rigged {
+        use super::*;
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        pub fn page() -> Vec<u8> {
+            encode(image::RgbImage::from_fn(120, 180, |x, y| {
+                // Glints down the face, so that the shine is on one of them at any time.
+                let glint = (48..51).contains(&x) && [46, 63, 81].iter().any(|g| (*g..g + 3).contains(&y)) || (70..73).contains(&x) && [54, 72, 90].iter().any(|g| (*g..g + 3).contains(&y));
+                image::Rgb(if glint { [255; 3] } else if x % 31 < 2 && y > 100 { [20; 3] } else { [150; 3] })
+            }))
+        }
+        pub fn cue() -> Cue {
+            let panel = Area { x: 0, y: 0, w: 120, h: 180 };
+            let scene = crate::panel_motion::Scene::parse("P nervous 0 0 120 180 1 1 ff ff 60 90 100 0|F 10 30 100 100", 120, 180).unwrap();
+            Cue::grounded(panel, panel, "scene").unwrap().with_scene(Some(Arc::new(scene)))
+        }
+        /// A plain green part below the face.
+        pub fn part(cue: &Cue) -> Part {
+            let frames = vec![[0u8, 255, 0, 255].repeat(80 * 50); 8];
+            Part { cue: 0, area: cue.effect.area(), rect: (20, 120, 80, 50), frame_ms: 80, frames: frames.into(), shown: std::time::Instant::now(), eyes: Vec::new(), flows: Vec::new().into() }
+        }
+        /// Gives `given` of `planned` parts for every page and counts the pages asked for.
+        pub struct Stand {
+            pub given: usize,
+            pub planned: usize,
+            pub asked: Rc<Cell<usize>>,
+        }
+        impl Analyze for Stand {
+            fn cues(&mut self, _: Arc<Frame>) -> Result<Vec<Cue>, Fault> {
+                Ok(vec![cue()])
+            }
+            fn parts(&mut self, page: &Shown, cues: &[Cue]) -> Result<AiParts, Fault> {
+                assert!(page.name.ends_with(".png") && page.original.rgb != page.drawn.rgb, "the page as it goes out, colored");
+                self.asked.set(self.asked.get() + 1);
+                Ok(AiParts { parts: (0..self.given).map(|_| part(&cues[0])).collect(), planned: self.planned })
+            }
+        }
+        pub fn render<'a>(given: usize, planned: usize, asked: &Rc<Cell<usize>>, stop: &'a AtomicBool) -> Pages<'a, Fake> {
+            let mut render = moving(0, false, stop);
+            render.motion = Some(Box::new(Stand { given, planned, asked: Rc::clone(asked) }));
+            render
+        }
+    }
+
+    #[test]
+    fn ai_parts_are_baked_into_the_animation_and_missing_ones_are_made_again() {
+        let dir = folder("ai");
+        let source = dir.join("sample.zip");
+        let page = rigged::page();
+        book(&source, &[("1.png", &page), ("2.png", &page)]);
+        let go = AtomicBool::new(false);
+        let asked = std::rc::Rc::default();
+        let green = |bytes: &[u8]| {
+            let (frames, _) = webp::frames(bytes);
+            let at = (145 * 120 + 60) * 3;
+            frames.iter().all(|f| f.0[at + 1] > f.0[at].saturating_add(90) && f.0[at + 1] > f.0[at + 2].saturating_add(90))
+        };
+        // Stop after the first page with one of its two parts missing.
+        let stop = AtomicBool::new(false);
+        let mut render = rigged::render(1, 2, &asked, &stop);
+        let mut book_source = Source::open(&source).unwrap();
+        let work = work_folder(&dir.join("work"), &book_source.path);
+        let stopped = run(&mut book_source, Output::Book, &work, "ai", &mut render, &stop, &mut |c| {
+            if c.done == 1 {
+                assert_eq!((c.ai, c.ai_missed), (1, 1));
+                stop.store(true, Ordering::Release);
+            }
+        });
+        assert!(matches!(stopped, Err(Fault::Stopped)));
+        // Gone on: that page is made again, the other one too.
+        let done = export_moving_as(&dir, &source, &mut rigged::render(2, 2, &asked, &go), &go, "ai").unwrap();
+        assert_eq!(asked.get(), 3);
+        assert_eq!((done.counts.moving, done.counts.ai, done.counts.ai_missed), (2, 2, 0));
+        let out = members(&done.path);
+        assert!(out.iter().all(|(name, bytes)| name.ends_with(".webp") && green(bytes)), "the parts are in every frame");
+        // Without parts the page has its light motion only.
+        let plain = rigged::render(0, 0, &asked, &go).render("1.png", &page).unwrap();
+        assert!(!plain.ai && !plain.ai_missed);
+        assert!(plain.page.is_none_or(|(_, bytes)| webp::frames(&bytes).0.len() < 2 || !green(&bytes)));
+        // The limit holds for pages with AI parts as well.
+        let mut tight = rigged::render(2, 2, &asked, &go);
+        tight.limit = 100;
+        let held = tight.render("1.png", &page).unwrap();
+        assert!(held.held_still && !held.moving && !held.ai);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn export_moving_as(dir: &Path, source: &Path, render: &mut Pages<Fake>, stop: &AtomicBool, recipe: &str) -> Result<Summary, Fault> {
+        let mut source = Source::open(source).unwrap();
+        let work = work_folder(&dir.join("work"), &source.path);
+        run(&mut source, Output::Book, &work, recipe, render, stop, &mut |_| {})
+    }
+
+    #[test]
+    fn ai_that_keeps_failing_ends_the_export() {
+        let dir = folder("ai-fails");
+        let source = dir.join("sample.zip");
+        let page = rigged::page();
+        book(&source, &[("1.png", &page), ("2.png", &page), ("3.png", &page), ("4.png", &page)]);
+        let go = AtomicBool::new(false);
+        let asked = std::rc::Rc::default();
+        let done = export_moving_as(&dir, &source, &mut rigged::render(0, 1, &asked, &go), &go, "ai");
+        assert!(matches!(done, Err(Fault::Fatal(_))));
+        assert_eq!(asked.get(), AI_FAILURES_IN_A_ROW);
+        assert_eq!(listed(&dir), ["sample.zip", "work"]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn tears_and_sweat_meet_at_the_seam_of_an_ai_animation() {
+        let page = decode_page(&rigged::page()).unwrap().unwrap();
+        let cue = rigged::cue();
+        let mut motion = PageMotion::new(&page.rgb, 120, 180, std::slice::from_ref(&cue), vec![rigged::part(&cue)]).unwrap();
+        let length = motion.period();
+        let mut frame = |at| {
+            let mut out = Vec::new();
+            motion.frame(at, &mut out);
+            out
+        };
+        // The pixels around the two drawn glints.
+        let around = |f: &[u8]| (44..95).flat_map(|y| (44..77).map(move |x| (y * 120 + x) * 3)).map(|i| f[i]).collect::<Vec<_>>();
+        let apart = |a: &[u8], b: &[u8]| a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+        let first = around(&frame(std::time::Duration::ZERO));
+        let last = around(&frame(length - std::time::Duration::from_millis(1)));
+        assert!(apart(&first, &last) <= 6, "{}", apart(&first, &last));
+        let glistens = (1..40).any(|k| apart(&first, &around(&frame(length * k / 40))) > 25);
+        assert!(glistens, "the drawn glints shimmer meanwhile");
     }
 
     #[test]
@@ -1302,7 +1531,7 @@ pub mod tests {
             }
         }
         let motion = StopsAt(Moves { cues: cues(), fails: false }, &stop, 0);
-        let mut render = Pages { colorize: Fake::default(), quality: 90, limit: 0, motion: Some(Box::new(motion)), stop: &stop, unanalyzed: 0 };
+        let mut render = Pages { colorize: Fake::default(), quality: 90, limit: 0, motion: Some(Box::new(motion)), stop: &stop, unanalyzed: 0, ai_failures: 0 };
         assert!(matches!(export_moving(&dir, &source, &mut render, &stop), Err(Fault::Stopped)));
         assert_eq!(listed(&dir), ["sample.zip", "work"]);
         drop(render);
@@ -1322,7 +1551,7 @@ pub mod tests {
         let go = AtomicBool::new(false);
         let shown = |names: &[&str]| names.iter().map(|n| format!("{}\\{n}", source.display())).collect::<Vec<_>>();
         let spread = shown(&["a\\001.png", "A\\002.PNG"]);
-        let mut render = Pages { colorize: Fake::default(), quality: 90, limit: 0, motion: None, stop: &go, unanalyzed: 0 };
+        let mut render = Pages { colorize: Fake::default(), quality: 90, limit: 0, motion: None, stop: &go, unanalyzed: 0, ai_failures: 0 };
         let done = run_pages(&source, &spread, &mut render, &go, &mut |_| {}).unwrap();
         assert_eq!((done.counts.total, done.counts.colored, done.counts.kept), (2, 1, 1));
         assert_eq!(done.path, dir.join("sample (color pages)"));

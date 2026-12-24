@@ -40,6 +40,9 @@ struct Patch {
     /// and the boxes (x0, y0, x1, y1) the last frame drew them in.
     fx: Vec<crate::effects::FaceFx>,
     fx_drawn: Vec<(usize, usize, usize, usize)>,
+    /// (time, length) of an animation that repeats (PageMotion): the tears and
+    /// sweat are timed to it instead of the cue, to meet at its seam.
+    fx_loop: Option<(f32, f32)>,
 }
 
 /// Head rotation (radians) and body translation for a character at
@@ -834,7 +837,7 @@ fn union(a: Option<(usize, usize, usize, usize)>, b: Option<(usize, usize, usize
 /// once holds the end of that period, its rest, until it plays again.
 /// With the AI window's double speed (set_ai_fast) the frames play twice a period.
 fn ai_phase(cue: &Cue, since: f32) -> f32 {
-    let times = if AI_FAST.load(std::sync::atomic::Ordering::Relaxed) { 2. } else { 1. };
+    let times = if crate::panel_motion::Tuning::current().ai_fast { 2. } else { 1. };
     loop_phase(since, cue.loop_period().as_secs_f32(), cue.repeat.is_some(), times)
 }
 
@@ -858,6 +861,10 @@ pub fn set_ai_fast(on: bool) {
 static AI_BLEND: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(100);
 pub fn set_ai_blend(percent: u8) {
     AI_BLEND.store(percent.min(100), std::sync::atomic::Ordering::Relaxed);
+}
+/// (double speed, blend percent) as the app last set them (panel_motion::Tuning).
+pub fn ai_look() -> (bool, u8) {
+    (AI_FAST.load(std::sync::atomic::Ordering::Relaxed), AI_BLEND.load(std::sync::atomic::Ordering::Relaxed))
 }
 fn smooth(s: f32) -> f32 {
     let s = s.clamp(0., 1.);
@@ -926,6 +933,7 @@ impl Patch {
             resting: false,
             fx: Vec::new(),
             fx_drawn: Vec::new(),
+            fx_loop: None,
         })
     }
 
@@ -1139,7 +1147,8 @@ impl Patch {
                 }
                 _ => (0., 0.),
             };
-            if let Some(b) = crate::effects::draw(&mut self.pixels, w, h, fx, shift, seconds) {
+            let time = self.fx_loop.map_or(seconds, |(at, length)| crate::effects::looped(fx, at, length));
+            if let Some(b) = crate::effects::draw(&mut self.pixels, w, h, fx, shift, time) {
                 self.fx_drawn.push(b);
                 out = union(out, Some(b));
             }
@@ -1199,7 +1208,7 @@ impl Patch {
             .collect();
         let mut gone = gone.into_iter();
         self.ai.retain(|_| !gone.next().unwrap_or(false));
-        let blend = f32::from(AI_BLEND.load(std::sync::atomic::Ordering::Relaxed)) * 0.01;
+        let blend = f32::from(crate::panel_motion::Tuning::current().ai_blend) * 0.01;
         let width = self.area.w as usize;
         let mut union: Option<(usize, usize, usize, usize)> = None;
         for part in &self.ai {
@@ -1615,6 +1624,7 @@ impl PageMotion {
             } else {
                 motion + (into - motion) * (own.as_secs_f64() - motion) / (slot - motion)
             };
+            patch.fx_loop = Some(((at.as_secs_f64() % self.period.as_secs_f64()) as f32, self.period.as_secs_f32()));
             // Drawn in the cue's second play: the first one fades in.
             patch.draw(cue, own + Duration::from_secs_f64(time));
             let (area, stride) = (patch.area, patch.area.w as usize * 4);
@@ -1663,6 +1673,8 @@ pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole:
             Some((i, cue, patch, scene))
         })
         .collect();
+    // A book export draws with its own speed and sizes, on every thread here.
+    let fixed = crate::panel_motion::Tuning::fixed();
     std::thread::spawn(move || {
         // The rigs and their moving boxes first, then only the largest parts are drawn.
         let mut rigged = Vec::new();
@@ -1780,6 +1792,7 @@ pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole:
                 return None;
             }
             Some(sc.spawn(move || {
+            let _fixed = fixed.map(crate::panel_motion::Tuning::apply);
             let pw = patch.area.w as usize;
             let rgb = |src: &[u8], (x, y, w, h): (usize, usize, usize, usize)| {
                 let mut out = Vec::with_capacity(w * h * 3);
