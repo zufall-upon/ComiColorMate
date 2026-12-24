@@ -684,7 +684,7 @@ fn recipe(params: &Params) -> Result<String, String> {
         ));
     }
     Ok(format!(
-        "pages-6 {model} s{} q{} l{} {motion}\n{}",
+        "pages-7 {model} s{} q{} l{} {motion}\n{}",
         params.strength,
         params.quality,
         params.limit,

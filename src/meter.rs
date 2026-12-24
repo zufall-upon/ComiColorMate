@@ -40,7 +40,7 @@ impl Row {
     }
     /// Show the total planned parts after the worker percentage.
     pub fn with_total_parts(mut self, total: Option<usize>) -> Self {
-        self.parts = total.filter(|&n| (1..=9).contains(&n));
+        self.parts = total.filter(|&n| (1..=99).contains(&n));
         self
     }
 
@@ -94,7 +94,8 @@ const FONT: [[u8; 5]; 10] = [
 
 /// Size in pixels at `scale` (whole pixels per design pixel).
 fn columns(rows: &[Row]) -> usize {
-    if rows.iter().any(Row::is_generation) { AI_DIGITS } else { DIGITS }
+    let wide = rows.iter().any(|r| r.parts.is_some_and(|n| n > 9));
+    if rows.iter().any(Row::is_generation) { AI_DIGITS + usize::from(wide) } else { DIGITS }
 }
 
 pub fn size(rows: &[Row], scale: usize) -> (usize, usize) {
@@ -500,6 +501,12 @@ fn worker_progress_is_visible_before_the_first_part_finishes() {
     let finishing = Row::generation(Some(1.)).with_total_parts(Some(4));
     assert_eq!(finishing.label(), "99%/4");
     assert_eq!(size(&[finishing], 2), (w, h));
+    // Ten parts or more take one more column.
+    let many = Row::generation(Some(0.63)).with_total_parts(Some(12));
+    assert_eq!(many.label(), "63%/12");
+    assert_eq!(columns(std::slice::from_ref(&many)), many.label().len());
+    let (w2, h2, px) = draw(&[many], 2, 0.);
+    assert_eq!((w2, h2, px.len()), (w + 2 * (DIGIT_W + 1), h, w2 * h2 * 4));
     assert_eq!(size(&[Row::generation(None).with_total_parts(Some(4))], 2), (w, h));
 }
 
