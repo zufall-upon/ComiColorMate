@@ -144,6 +144,17 @@ pub fn bar(f: &Frame, bottom: bool) -> Option<u32> {
     None
 }
 
+/// A quick number for the pixels in the rows of `rows`, to tell two captures apart.
+pub fn print(f: &Frame, rows: Area) -> u64 {
+    let line = f.width as usize * 3;
+    let end = ((rows.y + rows.h) as usize * line).min(f.rgb.len());
+    let bytes = &f.rgb[(rows.y as usize * line).min(end)..end];
+    let mix = |sum: u64, v: u64| (sum ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29);
+    let chunks = bytes.chunks_exact(8);
+    let rest = chunks.remainder().iter().fold(rows.h as u64, |s, b| mix(s, u64::from(*b)));
+    chunks.fold(rest, |s, c| mix(s, u64::from_le_bytes(c.try_into().unwrap())))
+}
+
 pub fn paper(f: &Frame, neeview: bool) -> Area {
     if f.width < 96 || f.height < 96 {
         return Area::full(f);

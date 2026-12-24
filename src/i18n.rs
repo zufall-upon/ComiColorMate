@@ -276,6 +276,7 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("待機中（リーダーを前面に）", "Waiting (bring a reader to the front)", "等待中（请将阅读器置于前台）"),
     ("待機中（ページを確認中）", "Waiting (checking the page)", "等待中（正在检查页面）"),
     ("待機中（白紙）", "Waiting (blank page)", "等待中（空白页）"),
+    ("待機中（再生中の絵が止まるのを待っています）", "Waiting (until the playing picture is still)", "等待中（等待播放中的画面静止）"),
     ("着色・アニメーションは停止中", "Color and animation are off", "上色和动画已停止"),
     ("一時停止中", "Paused", "已暂停"),
     ("エラー：{}", "Error: {}", "错误：{}"),

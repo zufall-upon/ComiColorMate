@@ -219,6 +219,48 @@ fn apply_profile_to(
     qwen.set_lite_options(profile.lite_options());
     qwen.configure(platform.motion_enabled(), &platform.device().key, platform.motion_lite());
 }
+/// A page that plays by itself (an animated GIF opened in the reader). Each of its
+/// pictures looked like a new page: the whole view was read, analysed, covered and
+/// uncovered again several times a second. While it plays the reader is left alone.
+#[derive(Default)]
+struct Playing {
+    title: String,
+    first: Option<Instant>,
+    last: Option<Instant>,
+    on: bool,
+    print: u64,
+}
+impl Playing {
+    const AFTER: Duration = Duration::from_secs(2);
+    /// Changes further apart belong to a reader's own steps, not to an animation.
+    const GAP: Duration = Duration::from_millis(700);
+    /// The page counts as still again after this long without a change.
+    const STILL: Duration = Duration::from_secs(1);
+    /// How often a playing page is looked at.
+    const CHECK: Duration = Duration::from_millis(250);
+
+    /// The view changed; true when it plays from here on. A page turn changes the title.
+    fn changed(&mut self, title: &str, now: Instant) -> bool {
+        if self.title != title || self.last.is_none_or(|t| now.duration_since(t) > Self::GAP) {
+            *self = Self { title: title.to_owned(), first: Some(now), ..Self::default() };
+        }
+        self.last = Some(now);
+        self.on = self.first.is_some_and(|t| now.duration_since(t) >= Self::AFTER);
+        self.on
+    }
+    /// Whether a playing page still plays; `print` tells its pictures apart.
+    fn goes_on(&mut self, title: &str, print: u64, now: Instant) -> bool {
+        if self.title == title && self.print != print {
+            self.print = print;
+            self.last = Some(now);
+        }
+        self.on = self.title == title && self.last.is_some_and(|t| now.duration_since(t) < Self::STILL);
+        if !self.on {
+            *self = Self::default();
+        }
+        self.on
+    }
+}
 /// Heights of the reader's own bars at the top and the bottom of one window, as far
 /// as its pages have shown them.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -546,6 +588,7 @@ struct Reader {
     gif: Option<GifJob>,
     gif_message: String,
     bars: Bars,
+    playing: Playing,
     gif_path: Option<std::path::PathBuf>,
     installer: Option<(crate::installer::Pack, std::process::Child, crate::install_progress::Tracker)>,
     settings: crate::store::Store,
@@ -3226,6 +3269,14 @@ impl Reader {
                         self.bars.learn((v.hwnd, original.width, original.height),
                             [false, true].map(|bottom| crate::layout::bar(&original, bottom)));
                     }
+                    if self.playing.on {
+                        let rows = self.bars.page((v.hwnd, original.width, original.height), Area::full(&original), 0);
+                        if self.playing.goes_on(&v.title, crate::layout::print(&original, rows), now) {
+                            self.next_capture = now + Playing::CHECK;
+                            return;
+                        }
+                        crate::record(&self.log, "絵が止まったので、着色と動きを再開");
+                    }
                     let (area, image, illustration) =
                         crate::browser::paper(&v, original, motion_allowed);
                     let info = scene::inspect(image.width, image.height, &image.rgb);
@@ -3285,6 +3336,14 @@ impl Reader {
                             // picture) may show something else now: check each new page.
                             self.platform.forget_probe(v.hwnd);
                             self.invalidate("recheck");
+                            return;
+                        }
+                        let recording = self.gif.as_ref().is_some_and(|j| j.capturing);
+                        if changed && !v.kind.is_browser() && !recording && self.playing.changed(&v.title, now) {
+                            crate::record(&self.log, "絵が動き続けている（GIFなど）ので、止まるまで着色と動きを休む");
+                            self.invalidate("playing");
+                            self.platform.status(tr("待機中（再生中の絵が止まるのを待っています）"));
+                            self.next_capture = now + Playing::CHECK;
                             return;
                         }
                         if changed {
@@ -4731,6 +4790,7 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         gif: None,
         gif_message: String::new(),
         bars: Bars::default(),
+        playing: Playing::default(),
         gif_path: None,
         installer: None,
         settings,
@@ -5161,6 +5221,31 @@ mod scheduling_tests {
         view.pid = 123;
         view.kind = ReaderKind::Chrome;
         assert!(!reader_pages(&pages, &view, "title:a.cbz"));
+    }
+    #[test]
+    fn a_page_that_plays_by_itself_is_left_alone_until_it_is_still() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut p = Playing::default();
+        // A GIF at about 8 changes a second.
+        let began = (0..40).map(|i| i * 120).find(|ms| p.changed("a.gif", at(*ms)));
+        assert_eq!(began, Some(2040));
+        assert!((1..20).all(|i| p.goes_on("a.gif", i, at(2040 + 250 * i))));
+        assert!(p.goes_on("a.gif", 19, at(2040 + 250 * 19 + 900)));
+        assert!(!p.goes_on("a.gif", 19, at(2040 + 250 * 19 + 1000)), "still again");
+        // Turning pages quickly, or a change now and then, is reading.
+        assert!((0..60).all(|i| !p.changed(&format!("page {}", i / 4), at(9000 + i * 100))));
+        assert!((0..20).all(|i| !p.changed("a.zip", at(30000 + i * 800))));
+        // The next page ends it at once.
+        assert!((0..40).any(|i| p.changed("b.gif", at(60000 + i * 100))));
+        assert!(!p.goes_on("c.jpg", 1, at(64000)));
+    }
+    #[test]
+    fn a_playing_page_is_told_from_a_still_one_without_the_bars() {
+        let f = |bar: u8, page: u8| crate::window::Frame { width: 5, height: 7, rgb: [vec![bar; 15], vec![9; 74], vec![page], vec![bar; 15]].concat() };
+        let rows = Area { x: 0, y: 1, w: 5, h: 5 };
+        assert_eq!(crate::layout::print(&f(1, 2), rows), crate::layout::print(&f(3, 2), rows));
+        assert_ne!(crate::layout::print(&f(1, 2), rows), crate::layout::print(&f(1, 4), rows));
     }
     #[test]
     fn a_recording_leaves_out_the_readers_bars() {
