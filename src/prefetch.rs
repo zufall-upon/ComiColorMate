@@ -168,6 +168,13 @@ impl Loader {
         self.open(page, &|| true, header_size)
     }
 
+    /// Whether the page is a picture that plays by itself (animated WebP or GIF), told
+    /// from its file. False when it is not known: a book read from its start each time.
+    pub fn plays(&mut self, page: &str) -> bool {
+        let kind = Path::new(page).extension().and_then(|e| e.to_str()).unwrap_or_default();
+        (kind.eq_ignore_ascii_case("webp") || kind.eq_ignore_ascii_case("gif")) && !packed(page)
+            && self.open(page, &|| true, |r| Ok(animated(r))).unwrap_or(false)
+    }
     /// A file of a rar or 7z book, by its normalized name.
     fn unpacked(&mut self, archive: &Path, member: &str, wanted: &dyn Fn() -> bool) -> Result<&[u8], String> {
         if self.read_ahead.as_ref().is_none_or(|(p, files)| p != archive || files.iter().all(|(n, _)| n != member)) {
@@ -352,6 +359,57 @@ pub(crate) fn local_name(raw: &[u8]) -> String {
     String::from_utf8_lossy(raw).into_owned()
 }
 
+/// Whether a WebP says it is animated, or a GIF has a second picture. Reads no further
+/// than needed to tell.
+fn animated(reader: &mut dyn Read) -> bool {
+    fn skip(r: &mut dyn Read, n: u64) -> Option<()> {
+        (std::io::copy(&mut r.take(n), &mut std::io::sink()).ok()? == n).then_some(())
+    }
+    fn bytes<const N: usize>(r: &mut dyn Read) -> Option<[u8; N]> {
+        let mut out = [0; N];
+        r.read_exact(&mut out).ok().map(|()| out)
+    }
+    /// The bytes of a GIF color table, from the flags before it.
+    fn table(flags: u8) -> u64 {
+        if flags & 0x80 == 0 { 0 } else { 3 << ((flags & 7) + 1) }
+    }
+    fn blocks(r: &mut dyn Read) -> Option<()> {
+        loop {
+            match bytes::<1>(r)?[0] {
+                0 => return Some(()),
+                n => skip(r, n.into())?,
+            }
+        }
+    }
+    fn look(r: &mut dyn Read) -> Option<bool> {
+        let head = bytes::<12>(r)?;
+        if head.starts_with(b"RIFF") && head.ends_with(b"WEBP") {
+            let chunk = bytes::<9>(r)?;
+            return Some(chunk.starts_with(b"VP8X") && chunk[8] & 2 != 0);
+        }
+        if !head.starts_with(b"GIF8") {
+            return Some(false);
+        }
+        skip(r, 1 + table(head[10]))?;
+        let mut pictures = 0;
+        loop {
+            match bytes::<1>(r)?[0] {
+                0x21 => skip(r, 1)?,
+                0x2C => {
+                    pictures += 1;
+                    if pictures == 2 {
+                        return Some(true);
+                    }
+                    let flags = bytes::<9>(r)?[8];
+                    skip(r, table(flags) + 1)?;
+                }
+                _ => return Some(false),
+            }
+            blocks(r)?;
+        }
+    }
+    look(&mut std::io::BufReader::new(reader)).unwrap_or(false)
+}
 /// An image's size from its first bytes (64 KB, more while the header goes on).
 fn header_size(reader: &mut dyn Read) -> Result<(u32, u32), String> {
     let mut bytes = Vec::new();
@@ -1122,6 +1180,40 @@ fn clipped_ahead_page(frame: &Frame, page: &Frame) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_picture_that_plays_is_told_from_its_file() {
+        let moving = |n: u8| {
+            let mut a = crate::webp::Animation::new(16, 16, 75).unwrap();
+            for i in 0..n {
+                a.add(&[i * 60, 0, 0].repeat(256), u32::from(i) * 80).unwrap();
+            }
+            a.finish(u32::from(n) * 80).unwrap()
+        };
+        let still = crate::webp::still(16, 16, &[9; 768], 75).unwrap();
+        // 1 x 1, a two-color table, a looping mark, then `n` pictures.
+        let gif = |n: usize| {
+            let mut b = b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff".to_vec();
+            b.extend_from_slice(b"\x21\xff\x0bNETSCAPE2.0\x03\x01\0\0\0");
+            for _ in 0..n {
+                b.extend_from_slice(b"\x21\xf9\x04\0\x0a\0\0\0\x2c\0\0\0\0\x01\0\x01\0\0\x02\x02\x44\x01\0");
+            }
+            b.push(0x3b);
+            b
+        };
+        let is = |b: &[u8]| animated(&mut &b[..]);
+        assert!(is(&moving(3)) && !is(&still));
+        assert!(is(&gif(2)) && !is(&gif(1)) && !is(&gif(2)[..30]));
+        assert!(!is(b"") && !is(&[0xff, 0xd8, 0xff, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+        let dir = std::env::temp_dir().join(format!("ccm-plays-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, bytes) in [("a.webp", moving(3)), ("b.webp", still), ("c.GIF", gif(2))] {
+            std::fs::write(dir.join(name), bytes).unwrap();
+        }
+        let mut loader = Loader::default();
+        let seen = ["a.webp", "b.webp", "c.GIF", "none.webp"].map(|n| loader.plays(&dir.join(n).display().to_string()));
+        assert_eq!(seen, [true, false, true, false]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn a_page_is_analysed_as_large_as_it_is_shown() {
         let page = |width: u32, height: u32| Frame { width, height, rgb: vec![90; (width * height * 3) as usize] };

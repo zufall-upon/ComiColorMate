@@ -1816,6 +1816,12 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                         (frame, sketch, cells, Some(plan), at, parts, places)
                     }
                     _ => {
+                        // Nothing is colored or moved on a picture that plays by itself.
+                        if ahead.pages.iter().any(|p| loader.plays(p)) {
+                            crate::record(&log, &format!("動き: 先読みしない {names:?}: 動く画像"));
+                            let _ = out.send(Event::AheadSkipped(ahead.batch));
+                            return Ok(());
+                        }
                         let mut files = Vec::new();
                         for p in &ahead.pages {
                             match loader.load_while(p, &wanted) {

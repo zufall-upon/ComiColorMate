@@ -618,6 +618,11 @@ struct Reader {
     gif_message: String,
     bars: Bars,
     playing: Playing,
+    /// The files on screen when one of them plays by itself, told from the file
+    /// (plays_check), and the window left alone for it: not even captured.
+    plays: Option<Vec<String>>,
+    plays_check: Option<(Vec<String>, std::sync::mpsc::Receiver<bool>)>,
+    resting: Option<isize>,
     gif_path: Option<std::path::PathBuf>,
     installer: Option<(crate::installer::Pack, std::process::Child, crate::install_progress::Tracker)>,
     settings: crate::store::Store,
@@ -3419,6 +3424,7 @@ impl Reader {
         }
         let target = target.filter(|_| active);
         let Some(v) = target else {
+            self.resting = None;
             if let Some(previous) = self.view.take() {
                 let reason = if active {
                     self.platform.tracking_stop_reason(&previous)
@@ -3465,6 +3471,13 @@ impl Reader {
         if !self.platform.probing(&v) {
             self.remember_cache_target();
         }
+        if let Some(plays) = self.plays_check.as_ref().and_then(|(_, rx)| rx.try_recv().ok()) {
+            self.plays = self.plays_check.take().map(|(files, _)| files).filter(|_| plays);
+        }
+        if self.resting == Some(v.hwnd) && self.known_to_play(&v) {
+            return;
+        }
+        self.resting = None;
         if self.capture_resume.is_some_and(|resume| now < resume) {
             return;
         }
@@ -3541,6 +3554,16 @@ impl Reader {
                     if !v.kind.is_browser() {
                         self.bars.learn((v.hwnd, original.width, original.height),
                             [false, true].map(|bottom| crate::layout::bar(&original, bottom)));
+                    }
+                    // Known from its file: no need to watch it change first.
+                    if self.known_to_play(&v) && self.gif.as_ref().is_none_or(|j| !j.capturing) {
+                        crate::record(&self.log, "動く画像のページなので、着色と動きを休む");
+                        self.invalidate("playing");
+                        self.platform.status(tr("待機中（再生中の絵が止まるのを待っています）"));
+                        self.platform.suspend_capture();
+                        self.playing = Playing::default();
+                        self.resting = Some(v.hwnd);
+                        return;
                     }
                     if self.playing.on {
                         let rows = self.bars.page((v.hwnd, original.width, original.height), Area::full(&original), 0);
@@ -4387,7 +4410,22 @@ impl Reader {
                 crate::record(&self.log, &format!("pages: 覚えられません（{e}）"));
             }
         }
+        if self.pages.as_ref().is_none_or(|p| p.view != pages.view) {
+            self.plays = None;
+            self.resting = None;
+            let (tx, rx) = std::sync::mpsc::channel();
+            let view = pages.view.clone();
+            self.plays_check = Some((view.clone(), rx));
+            std::thread::spawn(move || {
+                let mut loader = crate::prefetch::Loader::default();
+                let _ = tx.send(view.iter().any(|p| loader.plays(p)));
+            });
+        }
         self.pages = Some(pages);
+    }
+    /// Whether the reader shows a file known to play by itself.
+    fn known_to_play(&self, v: &View) -> bool {
+        self.plays.as_ref().is_some_and(|files| self.pages.as_ref().is_some_and(|p| p.view == *files && reader_pages(p, v, &self.book)))
     }
     /// Colors one page ahead only when nothing else uses the GPU: the view has been
     /// still for PREFETCH_QUIET, its page was submitted, and the color worker and the
@@ -5069,6 +5107,9 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         gif_message: String::new(),
         bars: Bars::default(),
         playing: Playing::default(),
+        plays: None,
+        plays_check: None,
+        resting: None,
         gif_path: None,
         installer: None,
         settings,
