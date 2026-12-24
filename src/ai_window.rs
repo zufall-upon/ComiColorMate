@@ -4,6 +4,7 @@
 //! colored book export, behind its own switch. Like the settings window it shows a
 //! `View` the app hands it and queues `Change`s that the app takes on its next poll.
 use crate::i18n::tr;
+use crate::look::{self, Role, Tone};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -80,7 +81,6 @@ unsafe extern "system" {
 #[link(name = "gdi32")]
 unsafe extern "system" {
     fn CreateFontW(height: i32, width: i32, escapement: i32, orientation: i32, weight: i32, italic: u32, underline: u32, strike: u32, charset: u32, precision: u32, clip: u32, quality: u32, pitch: u32, face: *const u16) -> Handle;
-    fn SetBkMode(dc: Handle, mode: i32) -> i32;
     fn DeleteObject(object: Handle) -> Bool;
 }
 #[link(name = "comctl32")]
@@ -277,9 +277,18 @@ const ID_EXPORT_BAR: usize = 71;
 const ID_EXPORT_STATUS: usize = 72;
 const ID_EXPORT_MOTION: usize = 73;
 const ID_EXPORT_REDO: usize = 75;
+const ID_RUN_NAME: usize = 76;
+const ID_RUN_CHOICES: usize = 77;
+const ID_RUN_STATUS: usize = 78;
+/// What an export can be, in the order of `export_job::View`'s numbers.
+const MOTIONS: [&str; 4] = ["なし（静止画だけ）", "軽い動き（AIなし・早い）", "AIの動き・顔のみ（1ページ数分）", "AIの動き・体と顔（もっと長い）"];
+const QUALITIES: [&str; 3] = ["高画質", "標準", "小さめ"];
+const OUTPUTS: [&str; 2] = ["1冊にまとめる（zip）", "ページごとの画像（フォルダー）"];
 /// The pages: AI生成, 作り置き, and the book export, the latter's second inner tab.
 const PAGE_AHEAD: usize = 1;
 const PAGE_EXPORT: usize = 2;
+/// In its place while an export runs: how far it is, without the choices.
+const PAGE_RUNNING: usize = 3;
 /// The inner tabs, on both halves of 作り置き.
 const PAGE_HALVES: usize = usize::MAX - 1;
 /// How far the shared AI controls move down below the inner tabs.
@@ -302,6 +311,8 @@ struct Ui {
     building: Option<usize>,
     /// The shared AI controls stand below the inner tabs.
     lowered: bool,
+    /// The page last shown.
+    tab: usize,
 }
 
 thread_local! {
@@ -425,13 +436,30 @@ fn create(parent: Handle, class: &str, text: &str, style: u32, ex: u32, x: i32, 
 fn label(parent: Handle, text: &str, x: i32, y: i32, w: i32) {
     create(parent, "STATIC", text, 0, 0, x, y + 3, w, 18, ID_LABEL);
 }
-/// A group's title, with a line under it.
+/// A group's title on a band, after a mark.
 fn heading(parent: Handle, text: &str, y: i32) {
-    let h = create(parent, "STATIC", text, 0, 0, 12, y, CLIENT_W - 24, 17, ID_LABEL);
+    create(parent, "STATIC", "", 0, 0, 12, y, 4, 21, look::ID_BAR);
+    // SS_CENTERIMAGE: in the middle of the band
+    embolden(create(parent, "STATIC", &format!(" {text}"), 0x200, 0, 16, y, CLIENT_W - 28, 21, look::ID_HEAD));
+}
+fn embolden(control: Handle) {
     unsafe {
-        SendMessageW(h, 0x0030, UI.with(|ui| ui.borrow().bold) as usize, 1); // WM_SETFONT
+        SendMessageW(control, 0x0030, UI.with(|ui| ui.borrow().bold) as usize, 1); // WM_SETFONT
     }
-    create(parent, "STATIC", "", 0x10, 0, 12, y + 19, CLIENT_W - 24, 2, ID_LABEL); // SS_ETCHEDHORZ
+}
+/// What a control looks like when it is drawn by hand.
+fn role(id: usize) -> Role {
+    match id {
+        ID_START | ID_EXPORT_START | ID_SAVE_PAGE | ID_SETUP => Role::Main,
+        ID_BLEND | ID_EXPRESSION => Role::Slider,
+        _ => Role::Plain,
+    }
+}
+fn tone(id: usize) -> Tone {
+    match id {
+        ID_GUIDE | ID_PAGE_GUIDE | ID_BIND_LABEL | ID_PROMPT_STATUS | ID_RUN_CHOICES => Tone::Note,
+        _ => look::part(id).unwrap_or(Tone::Text),
+    }
 }
 fn check(parent: Handle, text: &str, x: i32, y: i32, w: i32, id: usize) {
     create(parent, "BUTTON", text, 0x00010000 | 3, 0, x, y, w, 22, id); // BS_AUTOCHECKBOX
@@ -510,7 +538,7 @@ fn build(hwnd: Handle) {
     create(hwnd, "STATIC", "", 0, 0, x0, 308, full, 48, ID_PAGE_GUIDE);
 
     building(Some(PAGE_HALVES));
-    let tabs = create(hwnd, "SysTabControl32", "", 0x00010000, 0, 4, 2, CLIENT_W - 8, HALVES_H - 2, ID_HALVES);
+    let tabs = create(hwnd, "SysTabControl32", "", 0x00010000 | 0x400, 0, x0 - 2, 2, full + 4, HALVES_H - 2, ID_HALVES); // TCS_FIXEDWIDTH
     for (i, name) in [tr("AIの作り置き"), tr("本の書き出し")].into_iter().enumerate() {
         let text = wide(name);
         let item = TabItem { mask: 1, state: 0, state_mask: 0, text: text.as_ptr(), text_max: 0, image: 0, param: 0 };
@@ -518,6 +546,9 @@ fn build(hwnd: Handle) {
             SendMessageW(tabs, 0x133E, i, (&item as *const TabItem) as isize); // TCM_INSERTITEMW
         }
     }
+    let px = |v: i32| (v as f32 * UI.with(|ui| ui.borrow().scale)) as isize;
+    unsafe { SendMessageW(tabs, 0x1329, 0, px(HALVES_H - 6) << 16 | px(full / 2)); } // TCM_SETITEMSIZE
+    look::tabs(tabs, look::Tabs::Halves, bold);
 
     building(Some(PAGE_AHEAD));
     heading(hwnd, tr("作り置き（フォルダの本を先に作っておく）"), 92);
@@ -532,13 +563,14 @@ fn build(hwnd: Handle) {
     button(hwnd, tr("開始"), x0, 182, bw, ID_START);
     button(hwnd, tr("一時停止"), x0 + bw + 8, 182, bw, ID_PAUSE);
     button(hwnd, tr("停止"), x0 + 2 * (bw + 8), 182, bw, ID_STOP);
-    let progress_bar = |y: i32, id: usize| {
-        let bar = create(hwnd, "msctls_progress32", "", 0, 0, x0, y, full, 10, id);
+    let progress_bar = |y: i32, h: i32, id: usize| {
+        let bar = create(hwnd, "msctls_progress32", "", 1, 0, x0, y, full, h, id); // PBS_SMOOTH
         unsafe {
             SendMessageW(bar, 0x0406, 0, 1000); // PBM_SETRANGE32
         }
+        look::progress(bar);
     };
-    progress_bar(218, ID_BAR);
+    progress_bar(218, 10, ID_BAR);
     create(hwnd, "STATIC", "", 0, 0, x0, 234, full, 36, ID_STATUS);
     create(hwnd, "STATIC", "", 0, 0, x0, 274, full, 96, ID_GUIDE);
 
@@ -552,28 +584,34 @@ fn build(hwnd: Handle) {
     heading(hwnd, tr("2. 仕上がりを選ぶ"), 133);
     // What each choice gives is in its name; the hover text has the details.
     label(hwnd, tr("動き"), x0, 157, 104);
-    combo(hwnd, x0 + 108, 157, full - 108, ID_EXPORT_MOTION, &[tr("なし（静止画だけ）"), tr("軽い動き（AIなし・早い）"), tr("AIの動き・顔のみ（1ページ数分）"), tr("AIの動き・体と顔（もっと長い）")]);
+    combo(hwnd, x0 + 108, 157, full - 108, ID_EXPORT_MOTION, &MOTIONS.map(tr));
     tip(ID_EXPORT_MOTION, tr("軽い動き: 読書中と同じ解析で、動くページをくり返し動くWebPにします。動きの無いページは静止画です。AIの動き: 読書中に作ったAIの動きを入れ、無いページは新しく作ります。顔のみは、体を軽い動きのままにします。ページごとに範囲や動きを選んであるときは、そのページだけそちらを使います"));
     label(hwnd, tr("画質"), x0, 183, 104);
-    combo(hwnd, x0 + 108, 183, 84, ID_EXPORT_QUALITY, &[tr("高画質"), tr("標準"), tr("小さめ")]);
+    combo(hwnd, x0 + 108, 183, 84, ID_EXPORT_QUALITY, &QUALITIES.map(tr));
     tip(ID_EXPORT_QUALITY, tr("解像度はどれも元のページと同じです。高画質と標準の動きは毎秒約30コマ、小さめは約12コマで、いちばん軽くなります"));
     label(hwnd, tr("上限/ページ"), x0 + 204, 183, 72);
     combo(hwnd, x0 + 278, 183, full - 278, ID_EXPORT_LIMIT, &[tr("なし"), "2MB", "1MB", "512KB"]);
     tip(ID_EXPORT_LIMIT, tr("超えるページは画質を下げます。解像度は下げません。動くページは先にコマ数を減らし、それでも超えるときは静止画にします"));
     label(hwnd, tr("保存の形"), x0, 209, 104);
-    combo(hwnd, x0 + 108, 209, full - 108, ID_EXPORT_OUTPUT, &[tr("1冊にまとめる（zip）"), tr("ページごとの画像（フォルダー）")]);
+    combo(hwnd, x0 + 108, 209, full - 108, ID_EXPORT_OUTPUT, &OUTPUTS.map(tr));
     tip(ID_EXPORT_OUTPUT, tr("元の本と同じ場所に「名前 (color)」で作ります。同じ名前があるときは番号を付けます"));
     check(hwnd, tr("キャッシュを利用しない（AIの動きを作り直す）"), x0, 234, full, ID_EXPORT_REDO);
     tip(ID_EXPORT_REDO, tr("普段はオフのままで、保存済みのAIの動きを使って早く作ります。動きが気に入らないときだけオンにすると、別の動きを作って置き換えます。読書中の表示も新しい動きになります"));
     heading(hwnd, tr("3. 書き出す"), 260);
-    button(hwnd, tr("書き出す"), x0, 284, bw, ID_EXPORT_START);
-    button(hwnd, tr("中止"), x0 + bw + 8, 284, bw, ID_EXPORT_STOP);
-    button(hwnd, tr("保存先を開く"), x0 + 2 * (bw + 8), 284, bw, ID_EXPORT_OPEN);
-    unsafe {
-        SendMessageW(ctl(ID_EXPORT_START), 0x0030, bold as usize, 1); // WM_SETFONT
+    button(hwnd, tr("書き出す"), x0, 288, 2 * bw + 8, ID_EXPORT_START);
+    button(hwnd, tr("保存先を開く"), x0 + 2 * (bw + 8), 288, bw, ID_EXPORT_OPEN);
+    create(hwnd, "STATIC", "", 0, 0, x0, 322, full, 60, ID_EXPORT_STATUS);
+
+    building(Some(PAGE_RUNNING));
+    heading(hwnd, tr("書き出し中"), 40);
+    create(hwnd, "STATIC", "", 0x8000, 0, x0, 72, full, 18, ID_RUN_NAME); // SS_PATHELLIPSIS
+    create(hwnd, "STATIC", "", 0, 0, x0, 93, full, 34, ID_RUN_CHOICES);
+    progress_bar(136, 16, ID_EXPORT_BAR);
+    create(hwnd, "STATIC", "", 0, 0, x0, 162, full, 57, ID_RUN_STATUS);
+    button(hwnd, tr("中止"), x0, 228, bw, ID_EXPORT_STOP);
+    for id in [ID_START, ID_EXPORT_START, ID_SAVE_PAGE, ID_SETUP, ID_BLEND_PC, ID_EXPRESSION_PC, ID_RUN_NAME, ID_RUN_STATUS] {
+        embolden(ctl(id));
     }
-    progress_bar(315, ID_EXPORT_BAR);
-    create(hwnd, "STATIC", "", 0, 0, x0, 329, full, 57, ID_EXPORT_STATUS);
     building(None);
     show_tab(0);
 }
@@ -581,6 +619,17 @@ fn build(hwnd: Handle) {
 /// Controls made from now on belong to this tab page (None: always shown).
 fn building(page: Option<usize>) {
     UI.with(|ui| ui.borrow_mut().building = page);
+}
+
+/// Whether a control made for `page` shows on `tab`.
+fn on_page(page: usize, tab: usize, exporting: bool) -> bool {
+    match page {
+        PAGE_AI => tab != PAGE_EXPORT,
+        PAGE_HALVES => tab != 0,
+        PAGE_EXPORT => tab == PAGE_EXPORT && !exporting,
+        PAGE_RUNNING => tab == PAGE_EXPORT && exporting,
+        page => page == tab,
+    }
 }
 
 fn show_tab(tab: usize) {
@@ -604,13 +653,13 @@ fn show_tab(tab: usize) {
             }
         }
     }
+    let running = UI.with(|ui| {
+        let mut ui = ui.borrow_mut();
+        ui.tab = tab;
+        ui.view.as_ref().is_some_and(|v| v.export.running)
+    });
     for (h, page) in pages {
-        let shown = match page {
-            PAGE_AI => tab != PAGE_EXPORT,
-            PAGE_HALVES => tab != 0,
-            page => page == tab,
-        };
-        unsafe { ShowWindow(h, if shown { 5 } else { 0 }); }
+        unsafe { ShowWindow(h, if on_page(page, tab, running) { 5 } else { 0 }); }
     }
     // The way to the packs shows only while there is none (refresh).
     if UI.with(|ui| ui.borrow().view.as_ref().is_some_and(|v| !v.no_pack)) {
@@ -758,6 +807,7 @@ pub fn refresh(view: &View) {
     let shown = old.as_ref().map(|o| &o.export);
     if shown.is_none_or(|o| o.source != export.source) {
         set_text(ID_EXPORT_SOURCE, &export.source);
+        set_text(ID_RUN_NAME, export.source.rsplit(['\\', '/']).next().unwrap_or_default());
     }
     for (id, value, before) in [
         (ID_EXPORT_OUTPUT, export.output, shown.map(|o| o.output)),
@@ -770,6 +820,11 @@ pub fn refresh(view: &View) {
         }
         enable(id, !export.running);
     }
+    let choices = |e: &crate::export_job::View| (e.motion, e.quality, e.output);
+    if shown.is_none_or(|o| choices(o) != choices(export)) {
+        let name = |names: &[&'static str], i: usize| names.get(i).map_or("", |n| tr(n));
+        set_text(ID_RUN_CHOICES, &[name(&MOTIONS, export.motion), name(&QUALITIES, export.quality), name(&OUTPUTS, export.output)].join(" / "));
+    }
     if shown.is_none_or(|o| o.progress != export.progress) {
         unsafe {
             SendMessageW(ctl(ID_EXPORT_BAR), 0x0402, usize::from(export.progress), 0); // PBM_SETPOS
@@ -777,6 +832,7 @@ pub fn refresh(view: &View) {
     }
     if shown.is_none_or(|o| o.status != export.status) {
         set_text(ID_EXPORT_STATUS, &export.status);
+        set_text(ID_RUN_STATUS, &export.status);
     }
     enable(ID_EXPORT_FILE, !export.running);
     enable(ID_EXPORT_FOLDER, !export.running);
@@ -797,6 +853,18 @@ pub fn refresh(view: &View) {
         ui.updating = false;
         ui.view = Some(view.clone());
     });
+    if changed(&|v| v.export.running) && UI.with(|ui| ui.borrow().tab) == PAGE_EXPORT {
+        show_tab(PAGE_EXPORT);
+    }
+}
+
+#[test]
+fn a_running_export_takes_the_place_of_its_choices() {
+    let on = |page, running| on_page(page, PAGE_EXPORT, running);
+    assert!(on(PAGE_EXPORT, false) && !on(PAGE_RUNNING, false));
+    assert!(!on(PAGE_EXPORT, true) && on(PAGE_RUNNING, true));
+    assert!(on(PAGE_HALVES, true) && !on(PAGE_AI, true));
+    assert!(!on_page(PAGE_RUNNING, PAGE_AHEAD, true) && on_page(PAGE_AHEAD, PAGE_AHEAD, true));
 }
 
 #[test]
@@ -984,6 +1052,9 @@ unsafe extern "system" fn proc_(hwnd: Handle, msg: u32, wp: usize, lp: isize) ->
             0x0114 => { slider_move(lp); 0 }
             0x004E => {
                 // WM_NOTIFY: TCN_SELCHANGE of the inner tabs
+                if let Some(done) = look::custom_draw(lp, role) {
+                    return done;
+                }
                 let h = &*(lp as *const NotifyHead);
                 if h.id == ID_HALVES && h.code == (-551i32) as u32 {
                     show_export(SendMessageW(h.from, 0x130B, 0, 0) == 1); // TCM_GETCURSEL
@@ -991,9 +1062,8 @@ unsafe extern "system" fn proc_(hwnd: Handle, msg: u32, wp: usize, lp: isize) ->
                 0
             }
             0x0138 | 0x0135 => {
-                // WM_CTLCOLORSTATIC / BTN: the window's own background.
-                SetBkMode(wp as Handle, 1);
-                GetSysColorBrush(5)
+                // WM_CTLCOLORSTATIC / BTN
+                look::text_color(wp as Handle, tone(look::id_of(lp)))
             }
             0x0002 => {
                 HWND.store(0, Ordering::Relaxed);

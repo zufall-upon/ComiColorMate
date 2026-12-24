@@ -2,6 +2,7 @@
 //! and motion keep running while it is open, and every change applies at
 //! once. The window only shows a `View` the app hands it and queues `Change`s
 //! that the app's loop takes on its next poll.
+use crate::look::{self, Role, Tone};
 use crate::i18n::{tr, trf};
 use crate::settings::{Mode, MotionProfile, FREQUENCIES, SPEEDS};
 use std::cell::RefCell;
@@ -141,8 +142,6 @@ unsafe extern "system" {
         pitch: u32,
         face: *const u16,
     ) -> Handle;
-    fn SetBkMode(dc: Handle, mode: i32) -> i32;
-    fn SetTextColor(dc: Handle, color: u32) -> u32;
     fn DeleteObject(object: Handle) -> Bool;
 }
 #[link(name = "comctl32")]
@@ -326,6 +325,8 @@ struct Ui {
     offset: i32,
     /// The bottom of the scrolling view (window units): follows the window's height.
     bottom: i32,
+    /// Where the dark strip with the tabs ends (screen pixels).
+    strip: i32,
     /// The window's width and least height (screen pixels): only the height changes.
     frame: (i32, i32),
     /// Controls made from now on go in this "詳細設定" part.
@@ -722,13 +723,40 @@ fn create(parent: Handle, class: &str, text: &str, style: u32, x: i32, y: i32, w
 fn label(parent: Handle, text: &str, x: i32, y: i32, w: i32, tab: usize) -> Handle {
     create(parent, "STATIC", text, 0x100, x, y + 3, w, 18, ID_LABEL, tab) // SS_NOTIFY: for the hover tips
 }
-/// A group's title, with a line under it.
+fn note(parent: Handle, text: &str, x: i32, y: i32, w: i32, tab: usize) {
+    create(parent, "STATIC", text, 0, x, y + 3, w, 18, look::ID_NOTE, tab);
+}
+/// A group's title on a band, after a mark.
 fn heading(parent: Handle, text: &str, y: i32, tab: usize) {
-    let h = create(parent, "STATIC", text, 0, 20, y, CLIENT_W - 40, 17, ID_LABEL, tab);
+    create(parent, "STATIC", "", 0, 20, y, 4, 21, look::ID_BAR, tab);
+    // SS_CENTERIMAGE: in the middle of the band
+    embolden(create(parent, "STATIC", &format!(" {text}"), 0x200, 24, y, CLIENT_W - 44, 21, look::ID_HEAD, tab));
+}
+fn embolden(control: Handle) {
     unsafe {
-        SendMessageW(h, 0x0030, UI.with(|ui| ui.borrow().bold) as usize, 1); // WM_SETFONT
+        SendMessageW(control, 0x0030, UI.with(|ui| ui.borrow().bold) as usize, 1); // WM_SETFONT
     }
-    create(parent, "STATIC", "", 0x10, 20, y + 19, CLIENT_W - 40, 2, ID_LABEL, tab); // SS_ETCHEDHORZ
+}
+/// What a control looks like when it is drawn by hand.
+fn role(id: usize) -> Role {
+    match id {
+        ID_PRESET_SAVE => Role::Main,
+        ID_SAVE_TOP => Role::MainOnTop,
+        ID_CLEAR_ALL_YES => Role::Danger,
+        ID_SPEED => Role::Slider,
+        id if (ID_DET..ID_DET + DETECTION.len()).contains(&id) => Role::Slider,
+        _ => Role::Plain,
+    }
+}
+fn tone(id: usize, unsaved: bool) -> Tone {
+    match id {
+        ID_SUMMARY => Tone::Top,
+        ID_TARGET if unsaved => Tone::TopWarn,
+        ID_TARGET => Tone::TopNote,
+        ID_PREFETCH_WARN => Tone::Warn,
+        ID_PICK_STATE | ID_PRESET_STATE | ID_NEEVIEW_NOTE | ID_PREFETCH_NOTE | ID_CACHE_NOTE | ID_LOG_NOTE => Tone::Note,
+        _ => look::part(id).unwrap_or(Tone::Text),
+    }
 }
 fn check(parent: Handle, text: &str, x: i32, y: i32, w: i32, id: usize, tab: usize) {
     create(parent, "BUTTON", text, 0x00010000 | 3, x, y, w, 22, id, tab); // BS_AUTOCHECKBOX
@@ -741,10 +769,11 @@ fn combo(parent: Handle, x: i32, y: i32, w: i32, id: usize, tab: usize) {
     create(parent, "COMBOBOX", "", 0x00010000 | 0x00200000 | 3, x, y, w, 240, id, tab);
 }
 fn progress_bar(parent: Handle, x: i32, y: i32, w: i32, id: usize, tab: usize) {
-    let h = create(parent, "msctls_progress32", "", 0, x, y, w, 10, id, tab);
+    let h = create(parent, "msctls_progress32", "", 1, x, y, w, 10, id, tab); // PBS_SMOOTH
     unsafe {
         SendMessageW(h, 0x0406, 0, 1000); // PBM_SETRANGE32
     }
+    look::progress(h);
 }
 fn slider(parent: Handle, x: i32, y: i32, w: i32, id: usize, tab: usize, min: i32, max: i32) {
     let h = create(parent, "msctls_trackbar32", "", 0x00010000, x, y, w, 26, id, tab);
@@ -774,6 +803,8 @@ fn build(hwnd: Handle) {
     // On every tab: whose settings are being changed, and saving them.
     create(hwnd, "STATIC", "", 0x4000, 12, 30, WINDOW_W - 24 - 116, 18, ID_TARGET, usize::MAX); // SS_ENDELLIPSIS
     create(hwnd, "BUTTON", tr("変更を保存"), 0x00010000, WINDOW_W - 120, 25, 108, 25, ID_SAVE_TOP, usize::MAX);
+    embolden(ctl(ID_SUMMARY));
+    embolden(ctl(ID_SAVE_TOP));
     unsafe { ShowWindow(ctl(ID_SAVE_TOP), 0) };
     let tab = create(hwnd, "SysTabControl32", "", 0x04000000, 6, 6, WINDOW_W - 12, CLIENT_H - 12 - TOP, ID_TAB, usize::MAX);
     create(hwnd, "SCROLLBAR", "", 0x1, CLIENT_W - 8, VIEW_TOP, 14, CLIENT_H - VIEW_MARGIN - VIEW_TOP, ID_SCROLL, usize::MAX); // SBS_VERT
@@ -791,6 +822,11 @@ fn build(hwnd: Handle) {
             SendMessageW(tab, 0x133E, i, (&item as *const TcItem) as isize); // TCM_INSERTITEMW
         }
     }
+    let row = look::tabs(tab, look::Tabs::Main, bold);
+    UI.with(|ui| {
+        let mut ui = ui.borrow_mut();
+        ui.strip = ((6 + TOP) as f32 * ui.scale) as i32 + row;
+    });
     let (x0, lw, cx) = (20, 120, 145);
     let cw = CLIENT_W - cx - 22;
     let full = CLIENT_W - 2 * x0;
@@ -798,6 +834,7 @@ fn build(hwnd: Handle) {
     // この作品
     let t = TAB_BOOK;
     create(hwnd, "STATIC", "", 0, x0, 38, full, 34, ID_BOOK, t);
+    embolden(ctl(ID_BOOK));
     check(hwnd, tr("この作品では着色しない"), x0, 74, 174, ID_COLOR_ON, t);
     check(hwnd, tr("この作品ではアニメしない"), x0 + 180, 74, 180, ID_MOTION_ON, t);
     heading(hwnd, tr("この作品の色の基準"), 108, t);
@@ -809,6 +846,7 @@ fn build(hwnd: Handle) {
     combo(hwnd, x0, 232, full, ID_PRESET, t);
     create(hwnd, "STATIC", "", 0, x0, 261, full, 36, ID_PRESET_STATE, t);
     button(hwnd, tr("変更を保存"), x0, 300, 114, ID_PRESET_SAVE, t);
+    embolden(ctl(ID_PRESET_SAVE));
     button(hwnd, tr("変更を取り消す"), x0 + 123, 300, 114, ID_PRESET_REVERT, t);
     button(hwnd, tr("プリセットを削除"), x0 + 246, 300, 114, ID_PRESET_DELETE, t);
     label(hwnd, tr("名前"), x0, 336, 40, t);
@@ -850,6 +888,7 @@ fn build(hwnd: Handle) {
     slider(hwnd, cx - 4, y, cw - 50, ID_SPEED, t, 0, SPEEDS.len() as i32 - 1);
     row(tr("スピード"), tr("動きの速さ（1.0倍が標準）"), ID_SPEED, y);
     create(hwnd, "STATIC", "", 2, CLIENT_W - 70, y + 3, 48, 18, ID_SPEED_VALUE, t);
+    embolden(ctl(ID_SPEED_VALUE));
     y += 30;
     label(hwnd, tr("いっしょに動かす"), x0, y, lw, t);
     check(hwnd, tr("表情"), cx, y, 106, ID_EXPR, t);
@@ -872,7 +911,7 @@ fn build(hwnd: Handle) {
         let l = create(hwnd, "STATIC", tr(MODE_NAMES[i]), 0x100, x0, y + 3, lw + 4, 18, ID_LABEL, t); // SS_NOTIFY
         combo(hwnd, cx, y, 110, ID_MODE + i, t);
         combo(hwnd, cx + 118, y, cw - 118, ID_MODE_SIZE + i, t);
-        let d = create(hwnd, "STATIC", what, 0x100, x0 + 10, y + 25, full - 10, 16, ID_LABEL, t);
+        let d = create(hwnd, "STATIC", what, 0x100, x0 + 10, y + 25, full - 10, 16, look::ID_NOTE, t);
         // The name in the README and the log.
         let tip = format!("{what} ({})", MODE_IDS[i]);
         tooltip(hwnd, l, &tip);
@@ -881,7 +920,7 @@ fn build(hwnd: Handle) {
         tooltip(hwnd, ctl(ID_MODE_SIZE + i), tr("動く幅。小=60%、普=100%、大=150%"));
         y += 44;
     }
-    label(hwnd, tr("自動: 確かに人物と分かるコマだけ動かす"), x0, y - 2, full, t);
+    note(hwnd, tr("自動: 確かに人物と分かるコマだけ動かす"), x0, y - 2, full, t);
     y += 26;
     // Both methods run the same analysis, so the values apply to either.
     heading(hwnd, tr("検出の調整（▲が既定）"), y, t);
@@ -899,6 +938,7 @@ fn build(hwnd: Handle) {
         tooltip(hwnd, l, tip);
         tooltip(hwnd, ctl(ID_DET + i), tip);
         create(hwnd, "STATIC", "", 2, CLIENT_W - 70, y + 3, 48, 18, ID_DET_VALUE + i, t);
+        embolden(ctl(ID_DET_VALUE + i));
         y += 28;
     }
     button(hwnd, tr("検出の調整を既定に戻す"), x0, y + 2, 200, ID_DET_RESET, t);
@@ -934,6 +974,7 @@ fn build(hwnd: Handle) {
     building_more(None);
     // Shown only with Sana chosen as the model (refresh).
     create(hwnd, "STATIC", tr("Sana Manga Coloring の設定"), 0, x0, y + 3, 300, 18, ID_SANA_HEAD, t);
+    embolden(ctl(ID_SANA_HEAD));
     y += 22;
     for i in 0..5 {
         create(hwnd, "STATIC", "", 0, x0, y + 3, lw, 18, ID_LABEL + 10 + i, t);
@@ -965,7 +1006,7 @@ fn build(hwnd: Handle) {
         progress_bar(hwnd, x0, 526, full, bar, t);
         create(hwnd, "STATIC", "", 0, x0, 540, full, 18, detail, t);
     }
-    label(hwnd, tr("ダウンロードはこの画面を閉じても続きます。"), x0, 504, full, t);
+    note(hwnd, tr("ダウンロードはこの画面を閉じても続きます。"), x0, 504, full, t);
     // Also in the tray menu, under a name every language can read.
     heading(hwnd, "表示言語 / Language / 显示语言", 566, t);
     combo(hwnd, x0, 592, 200, ID_LANG, t);
@@ -979,6 +1020,7 @@ fn build(hwnd: Handle) {
     button(hwnd, tr("すべての保存データを消す"), x0, 160, 220, ID_CLEAR_ALL, t);
     // Asked here, not in a dialog box that the topmost window could cover.
     button(hwnd, tr("本当にすべて消す"), x0, 160, 140, ID_CLEAR_ALL_YES, t);
+    embolden(ctl(ID_CLEAR_ALL_YES));
     button(hwnd, tr("やめる"), x0 + 150, 160, 70, ID_CLEAR_ALL_NO, t);
     create(hwnd, "STATIC", "", 0, x0, 194, full, 54, ID_CACHE_RESULT, t);
     heading(hwnd, tr("困ったとき"), 256, t);
@@ -1757,6 +1799,9 @@ unsafe extern "system" fn proc_(hwnd: Handle, msg: u32, wp: usize, lp: isize) ->
         match msg {
             0x004E => {
                 // WM_NOTIFY: TCN_SELCHANGE
+                if let Some(done) = look::custom_draw(lp, role) {
+                    return done;
+                }
                 if let Some(h) = (lp as *const NmHdr).as_ref() {
                     if h.id == ID_TAB && h.code == (-551i32) as u32 {
                         let tab = SendMessageW(h.from, 0x130B, 0, 0); // TCM_GETCURSEL
@@ -1808,16 +1853,14 @@ unsafe extern "system" fn proc_(hwnd: Handle, msg: u32, wp: usize, lp: isize) ->
                 0
             }
             0x0138 | 0x0135 => {
-                // WM_CTLCOLORSTATIC / BTN: the window's own background.
-                SetBkMode(wp as Handle, 1);
-                let warn = UI.with(|ui| ui.try_borrow().is_ok_and(|ui| {
-                    let unsaved = ui.view.as_ref().is_some_and(|v| v.preset_changed);
-                    ui.controls.iter().any(|c| c.hwnd == lp && (c.id == ID_PREFETCH_WARN || c.id == ID_TARGET && unsaved))
-                }));
-                if lp != 0 && warn {
-                    SetTextColor(wp as Handle, 0x0000_00C8); // red (COLORREF is 0x00BBGGRR)
-                }
-                GetSysColorBrush(5)
+                // WM_CTLCOLORSTATIC / BTN
+                let unsaved = UI.with(|ui| ui.try_borrow().is_ok_and(|ui| ui.view.as_ref().is_some_and(|v| v.preset_changed)));
+                look::text_color(wp as Handle, tone(look::id_of(lp), unsaved))
+            }
+            0x0014 => {
+                // WM_ERASEBKGND
+                let strip = UI.with(|ui| ui.try_borrow().map_or(0, |ui| ui.strip));
+                if look::erase(hwnd, wp as Handle, strip) { 1 } else { DefWindowProcW(hwnd, msg, wp, lp) }
             }
             0x0010 => {
                 remember_position(hwnd);
@@ -1946,6 +1989,9 @@ mod tests {
             fn DispatchMessageW(msg: *const Msg) -> Lresult;
             fn GetDC(hwnd: Handle) -> Handle;
             fn ReleaseDC(hwnd: Handle, dc: Handle) -> i32;
+            fn PrintWindow(hwnd: Handle, dc: Handle, flags: u32) -> Bool;
+            fn CreateDesktopW(name: *const u16, device: *const u16, mode: *const u8, flags: u32, access: u32, security: *const u8) -> Handle;
+            fn SetThreadDesktop(desktop: Handle) -> Bool;
         }
         #[link(name = "gdi32")]
         unsafe extern "system" {
@@ -1953,11 +1999,13 @@ mod tests {
             fn CreateCompatibleDC(dc: Handle) -> Handle;
             fn CreateCompatibleBitmap(dc: Handle, w: i32, h: i32) -> Handle;
             fn SelectObject(dc: Handle, o: Handle) -> Handle;
-            fn BitBlt(dc: Handle, x: i32, y: i32, w: i32, h: i32, from: Handle, sx: i32, sy: i32, op: u32) -> Bool;
             fn DeleteDC(dc: Handle) -> Bool;
             fn DeleteObject(o: Handle) -> Bool;
         }
         let Some(dir) = std::env::var_os("CCM_SHOT_DIR").map(std::path::PathBuf::from) else { return };
+        // A desktop of its own: nothing shows on the screen in use.
+        let desk = wide("ccm-shots");
+        unsafe { assert!(SetThreadDesktop(CreateDesktopW(desk.as_ptr(), std::ptr::null(), std::ptr::null(), 0, 0x1000_0000, std::ptr::null())) != 0) };
         let height = std::env::var("CCM_SHOT_H").ok().and_then(|h| h.parse().ok());
         let pump = |ms: u64| {
             let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
@@ -1977,7 +2025,7 @@ mod tests {
             let dc = CreateCompatibleDC(screen);
             let bitmap = CreateCompatibleBitmap(screen, w, h);
             let old = SelectObject(dc, bitmap);
-            BitBlt(dc, 0, 0, w, h, screen, r.left, r.top, 0x00CC_0020);
+            PrintWindow(hwnd(), dc, 0);
             let img = image::RgbImage::from_fn(w as u32, h as u32, |x, y| {
                 let c = GetPixel(dc, x as i32, y as i32);
                 image::Rgb([c as u8, (c >> 8) as u8, (c >> 16) as u8])
@@ -1991,14 +2039,15 @@ mod tests {
         for (lang, code) in [(crate::i18n::Lang::Ja, "ja"), (crate::i18n::Lang::En, "en"), (crate::i18n::Lang::Zh, "zh")] {
             crate::i18n::set(lang);
             open(View { height, ..sample() });
-            crate::ai_window::refresh(&crate::ai_window::View {
+            let ai = crate::ai_window::View {
                 ai_ready: true, mode: 2, rerun_generation: Some(1), binding_generation: Some(1),
                 tuning: crate::ai_window::Tuning::default(), binding_label: tr("割り当てなし").into(),
                 prompt_label: tr("標準プロンプトを使用").into(), folder: "D:\\comics".into(),
                 page_guide: tr("オンです。開いたページの動きをAIが裏で作り、できたら差し替えます。結果は保存され、次からすぐ出ます。").into(),
                 guide: tr("読書中は待ちます。NeeViewを最小化するか、5分操作しないと作り始めます。読書中も作るときは「読書中も作る」をオンにしてください。").into(),
                 no_pack: true, ..Default::default()
-            });
+            };
+            crate::ai_window::refresh(&ai);
             pump(300);
             for tab in 0..TABS.len() {
                 show_tab(tab);
@@ -2011,6 +2060,19 @@ mod tests {
                     toggle_more(part);
                 }
             }
+            show_tab(TAB_AHEAD);
+            crate::ai_window::show_export(true);
+            let book = crate::export_job::View { source: "D:\\comics\\a book.zip".into(), motion: 2, quality: 2, ..Default::default() };
+            for (name, export) in [
+                ("idle", book.clone()),
+                ("running", crate::export_job::View { running: true, progress: 84, status: format!("{}{}\n{}", trf("書き出し中: {}/{}ページ", &[&28, &335]), trf("・このページのAI {}/{}", &[&0, &2]), trf("残り約{}分（目安）", &[&151])), ..book.clone() }),
+                ("finished", crate::export_job::View { finished: true, progress: 1000, status: trf("完了: {}\n全{}ページ: 着色{}・そのまま{}・失敗{}", &[&"a book (color).zip", &335, &330, &5, &0]), ..book }),
+            ] {
+                crate::ai_window::refresh(&crate::ai_window::View { export, no_pack: false, ..ai.clone() });
+                pump(250);
+                shot(format!("{code}-export-{name}.png"));
+            }
+            crate::ai_window::show_export(false);
             close();
             pump(100);
         }

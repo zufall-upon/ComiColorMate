@@ -681,6 +681,7 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("・上限超え{}", ", {} over the size limit", "、超出上限{}"),
     ("中止しました（{}/{}ページ済み）。もう一度「書き出す」を押すと続きから作ります。", "Stopped ({} of {} pages done). Press \"Export\" again to go on from there.", "已中止（完成 {}/{} 页）。再次点击“导出”即可从中断处继续。"),
     ("中止しています…", "Stopping…", "正在中止…"),
+    ("書き出し中", "Exporting", "正在导出"),
     ("書き出し中: {}/{}ページ", "Exporting: page {} of {}", "正在导出：{}/{} 页"),
     ("画像フォルダーを選ぶ…", "Choose image folder…", "选择图片文件夹…"),
     ("元の本と同じ場所に「名前 (color)」で作ります。同じ名前があるときは番号を付けます", "Made beside the original as \"name (color)\"; a number is added if that name is taken", "在原书旁边生成“名称 (color)”；若重名则添加编号"),
