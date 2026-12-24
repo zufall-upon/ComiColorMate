@@ -152,14 +152,15 @@ impl Source {
         }
         true
     }
-    /// How often Windows hands over a changed window: as fast as it is drawn (`fast`),
-    /// otherwise ten times a second at most.
+    /// How often Windows hands over a changed window: as fast as it is drawn (`fast`; a
+    /// big one less often), otherwise ten times a second at most.
     pub(super) fn set_pacing(&mut self, fast: bool, scrolling: bool) {
+        let big = crate::app::big_view(self.window.2, self.window.3);
         if let Mode::Live(stream) = &mut self.mode {
             stream.scrolling = scrolling;
             if stream.fast != fast {
                 stream.fast = fast;
-                let _ = stream.session.SetMinUpdateInterval(interval(fast));
+                let _ = stream.session.SetMinUpdateInterval(interval(fast, big));
             }
         }
     }
@@ -231,6 +232,13 @@ mod fault_tests {
     }
 
     #[test]
+    fn a_big_window_is_not_handed_over_at_every_refresh() {
+        assert_eq!(interval(true, false).Duration, 10_000);
+        assert_eq!(interval(true, true).Duration, 240_000);
+        assert_eq!((interval(false, false).Duration, interval(false, true).Duration), (1_000_000, 1_000_000));
+    }
+
+    #[test]
     fn unavailable_capture_and_normal_window_changes_are_quiet() {
         let mut source = Source {
             window: (0, 0, 1, 1),
@@ -252,8 +260,14 @@ mod fault_tests {
     }
 }
 
-fn interval(fast: bool) -> TimeSpan {
-    TimeSpan { Duration: if fast { 10_000 } else { 1_000_000 } }
+/// In 100 ns. Every frame of a scroll is read back and drawn again whole, which loads
+/// the GPU: a big window keeps to the pace of big moving views (app::motion_period).
+fn interval(fast: bool, big: bool) -> TimeSpan {
+    TimeSpan { Duration: match (fast, big) {
+        (true, false) => 10_000,
+        (true, true) => 240_000,
+        (false, _) => 1_000_000,
+    } }
 }
 
 struct Stream {
@@ -348,7 +362,7 @@ impl Stream {
         let _ = session.SetIsCursorCaptureEnabled(false);
         let _ = session.SetIncludeSecondaryWindows(false);
         // Newer Windows can reduce the capture work at the source, too.
-        let _ = session.SetMinUpdateInterval(interval(false));
+        let _ = session.SetMinUpdateInterval(interval(false, false));
         let (ready, arrived) = std::sync::mpsc::sync_channel(1);
         let arrival = pool.FrameArrived(&TypedEventHandler::new(move |_, _| {
             let _ = ready.try_send(());
