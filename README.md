@@ -6,9 +6,9 @@
 
 ![オリジナル漫画『鉢植えの新入り』をNeeViewで開いたときのアニメーション / Animation of the original manga "The New Arrival in a Pot" in NeeView / 在 NeeView 中打开原创漫画《花盆里的新来客》时的动画](docs/animation-demo.gif)
 
-**ダウンロード / Download / 下载 · v0.5.2**
+**ダウンロード / Download / 下载 · v0.6.0**
 
-- [ComiColorMate v0.5.2 Windows x64 ポータブル版（着色＋軽量アニメ / Portable: coloring + light animation / 便携版：上色＋轻量动画）](https://github.com/zufall-upon/ComiColorMate/releases/download/v0.5.2/ComiColorMate-v0.5.2-windows-x64.zip)
+- [ComiColorMate v0.6.0 Windows x64 ポータブル版（着色＋軽量アニメ / Portable: coloring + light animation / 便携版：上色＋轻量动画）](https://github.com/zufall-upon/ComiColorMate/releases/download/v0.6.0/ComiColorMate-v0.6.0-windows-x64.zip)
 - [変更点・前の版 / What's new and older versions / 更新内容与旧版本](https://github.com/zufall-upon/ComiColorMate/releases)
 - [Android版（ComittoNxX-CCMver） / Android version / Android 版](https://github.com/zufall-upon/ComittoNxX-CCMver-oss)
 
