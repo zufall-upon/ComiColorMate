@@ -283,6 +283,7 @@ const ID_RUN_STATUS: usize = 78;
 /// What an export can be, in the order of `export_job::View`'s numbers.
 const MOTIONS: [&str; 4] = ["なし（静止画だけ）", "軽い動き（AIなし・早い）", "AIの動き・顔のみ（1ページ数分）", "AIの動き・体と顔（もっと長い）"];
 const QUALITIES: [&str; 3] = ["高画質", "標準", "小さめ"];
+const LIMITS: [&str; 4] = ["なし", "2MB", "1MB", "512KB"];
 const OUTPUTS: [&str; 2] = ["1冊にまとめる（zip）", "ページごとの画像（フォルダー）"];
 /// The pages: AI生成, 作り置き, and the book export, the latter's second inner tab.
 const PAGE_AHEAD: usize = 1;
@@ -590,7 +591,7 @@ fn build(hwnd: Handle) {
     combo(hwnd, x0 + 108, 183, 84, ID_EXPORT_QUALITY, &QUALITIES.map(tr));
     tip(ID_EXPORT_QUALITY, tr("解像度はどれも元のページと同じです。高画質と標準の動きは毎秒約30コマ、小さめは約12コマで、いちばん軽くなります"));
     label(hwnd, tr("上限/ページ"), x0 + 204, 183, 72);
-    combo(hwnd, x0 + 278, 183, full - 278, ID_EXPORT_LIMIT, &[tr("なし"), "2MB", "1MB", "512KB"]);
+    combo(hwnd, x0 + 278, 183, full - 278, ID_EXPORT_LIMIT, &[tr(LIMITS[0]), LIMITS[1], LIMITS[2], LIMITS[3]]);
     tip(ID_EXPORT_LIMIT, tr("超えるページは画質を下げます。解像度は下げません。動くページは先にコマ数を減らし、それでも超えるときは静止画にします"));
     label(hwnd, tr("保存の形"), x0, 209, 104);
     combo(hwnd, x0 + 108, 209, full - 108, ID_EXPORT_OUTPUT, &OUTPUTS.map(tr));
@@ -787,7 +788,8 @@ pub fn refresh(view: &View) {
         set_text(ID_PAGE_GUIDE, &view.page_guide);
     }
     if changed(&|v| v.no_pack) {
-        unsafe { ShowWindow(ctl(ID_SETUP), if view.no_pack { 5 } else { 0 }); }
+        let here = on_page(PAGE_AI, UI.with(|ui| ui.borrow().tab), view.export.running);
+        unsafe { ShowWindow(ctl(ID_SETUP), if view.no_pack && here { 5 } else { 0 }); }
     }
     let on = view.ai_ready && view.mode != 0;
     enable(ID_MODE, view.ai_ready);
@@ -820,10 +822,15 @@ pub fn refresh(view: &View) {
         }
         enable(id, !export.running);
     }
-    let choices = |e: &crate::export_job::View| (e.motion, e.quality, e.output);
+    let choices = |e: &crate::export_job::View| (e.motion, e.quality, e.limit, e.output);
     if shown.is_none_or(|o| choices(o) != choices(export)) {
         let name = |names: &[&'static str], i: usize| names.get(i).map_or("", |n| tr(n));
-        set_text(ID_RUN_CHOICES, &[name(&MOTIONS, export.motion), name(&QUALITIES, export.quality), name(&OUTPUTS, export.output)].join(" / "));
+        let mut parts = vec![name(&MOTIONS, export.motion).to_owned(), name(&QUALITIES, export.quality).to_owned()];
+        if let Some(limit) = LIMITS.get(export.limit).filter(|_| export.limit > 0) {
+            parts.push(format!("{} {limit}", tr("上限/ページ")));
+        }
+        parts.push(name(&OUTPUTS, export.output).to_owned());
+        set_text(ID_RUN_CHOICES, &parts.join(" / "));
     }
     if shown.is_none_or(|o| o.progress != export.progress) {
         unsafe {

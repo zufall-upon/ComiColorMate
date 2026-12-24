@@ -79,6 +79,7 @@ unsafe extern "system" {
     fn SendMessageW(hwnd: Handle, msg: u32, wp: usize, lp: isize) -> Lresult;
     fn SystemParametersInfoW(action: u32, param: u32, value: *mut std::ffi::c_void, ini: u32) -> Bool;
     fn GetSysColorBrush(index: i32) -> Handle;
+    fn GetSysColor(index: i32) -> u32;
     fn GetClientRect(hwnd: Handle, rect: *mut Rect) -> Bool;
     fn GetDlgCtrlID(hwnd: Handle) -> i32;
     fn GetWindowTextW(hwnd: Handle, text: *mut u16, max: i32) -> i32;
@@ -170,6 +171,7 @@ pub fn text_color(dc: Handle, tone: Tone) -> Handle {
     unsafe {
         SetBkMode(dc, 1); // TRANSPARENT
         if plain() {
+            SetTextColor(dc, GetSysColor(8)); // COLOR_WINDOWTEXT
             return GetSysColorBrush(5); // COLOR_WINDOW
         }
         let (text, back) = match tone {
@@ -264,7 +266,8 @@ unsafe fn draw_tabs(hwnd: Handle, dc: Handle, kind: usize, bold: Handle) {
         };
         let row = place(0).bottom;
         let main = kind == Tabs::Main as usize;
-        fill(dc, all, WHITE);
+        // Nothing is painted twice: it would flicker while the tab scrolls.
+        fill(dc, Rect { top: if main { row } else { 0 }, ..all }, WHITE);
         if main {
             fill(dc, Rect { bottom: row, ..all }, NAVY);
         }
@@ -331,10 +334,12 @@ pub enum Role {
 /// `lp` is WM_NOTIFY's.
 pub unsafe fn custom_draw(lp: isize, role: impl Fn(usize) -> Role) -> Option<Lresult> {
     unsafe {
-        let d = (lp as *const CustomDraw).as_ref()?;
-        if d.code != (-12i32) as u32 {
+        let d = lp as *const CustomDraw;
+        // Other notices are shorter: only their head is read.
+        if d.is_null() || std::ptr::addr_of!((*d).code).read() != (-12i32) as u32 {
             return None;
         }
+        let d = &*d;
         let role = role(d.id);
         if role == Role::Plain || plain() {
             return Some(0);

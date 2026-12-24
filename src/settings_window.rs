@@ -534,6 +534,8 @@ pub fn open(view: View) {
         };
         RegisterClassW(&class); // fails harmlessly when already registered
         let scale = GetDpiForSystem().max(96) as f32 / 96.;
+        #[cfg(test)]
+        let scale = std::env::var("CCM_SHOT_SCALE").ok().and_then(|s| s.parse().ok()).unwrap_or(scale);
         UI.with(|ui| {
             let mut ui = ui.borrow_mut();
             ui.scale = scale;
@@ -1976,7 +1978,7 @@ mod tests {
 
     /// CCM_SHOT_DIR=<folder> cargo test draws_every_tab -- --ignored: a PNG of each tab in
     /// each language, to look at after a change (cut or overlapping text). CCM_SHOT_H: the
-    /// window's height.
+    /// window's height; CCM_SHOT_SCALE: 1.5 for 150%.
     #[test]
     #[ignore]
     fn draws_every_tab() {
