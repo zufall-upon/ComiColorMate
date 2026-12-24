@@ -209,7 +209,7 @@ pub fn looks_like_spread(frame: &Frame) -> bool {
 }
 
 /// The whole page in one pass, or a wide spread as two overlapping halves
-/// (each at full model resolution), merging boxes seen on both.
+/// (each read on its own), merging boxes seen on both.
 pub fn detect_page(detector: &mut dyn PeopleDetector, frame: &Frame, luma: &Luma) -> Result<Detections, String> {
     let (w, h) = (luma.w, luma.h);
     if !(w as f32 > 1.25 * h as f32 && looks_like_spread(frame)) {

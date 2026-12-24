@@ -39,9 +39,11 @@ pub fn single(mut d: Detections, width: usize) -> Detections {
             let same = kept.iter_mut().find(|k| (cut || k.cut || (k.second != second && !k.twice)) && overlap(&k.area, &area) > 0.5);
             match same {
                 Some(k) => {
-                    k.twice |= k.second != second;
                     if k.cut && !cut {
-                        (k.area, k.cut) = (area, false);
+                        // Seen whole after all; its match on the other copy may still come.
+                        (k.area, k.cut, k.second) = (area, false, second);
+                    } else if !cut {
+                        k.twice = true;
                     }
                 }
                 None => kept.push(Seen { score, area, second, cut, twice: false }),
@@ -61,8 +63,8 @@ pub fn unsure(d: &Detections) -> bool {
 }
 
 /// The upper and the lower part of a tall page side by side (they share a tenth), and
-/// where the lower one starts. Small people are larger here: three bodies 0.38, 0.35,
-/// 0.43 in `doubled` got 0.49, 0.55, 0.56.
+/// where the lower one starts. People are taller here, as wide as in `doubled`: three
+/// bodies 0.38, 0.35, 0.43 there got 0.49, 0.55, 0.56.
 pub fn halves(page: &Luma) -> (Luma, usize) {
     let (w, part) = (page.w, (page.h * 11).div_ceil(20));
     let below = page.h - part;
@@ -76,13 +78,20 @@ pub fn halves(page: &Luma) -> (Luma, usize) {
 pub fn surer(first: &mut Detections, parts: &Detections, width: usize, below: usize) {
     let (w, down) = (width as f32, below as f32);
     for (list, more) in [(&mut first.faces, &parts.faces), (&mut first.bodies, &parts.bodies)] {
+        let mut raised: Vec<f32> = list.iter().map(|(s, _)| *s).collect();
         for (score, b) in more {
             let (left, top) = if b[0] + b[2] >= 2. * w { (w, down) } else { (0., 0.) };
             let area = [(b[0] - left).max(0.), b[1] + top, (b[2] - left).min(w), b[3] + top];
-            let same = list.iter_mut().map(|e| (overlap(&e.1, &area), e)).filter(|(o, _)| *o > 0.5).max_by(|a, b| a.0.total_cmp(&b.0));
-            if let Some((_, e)) = same {
-                e.0 = e.0.max(*score);
+            // The surest one there (the list is sorted): raising a weaker box of the same
+            // person would make two of them.
+            if let Some(i) = list.iter().position(|e| overlap(&e.1, &area) > 0.5) {
+                if list[i].0 >= UNSURE.start {
+                    raised[i] = raised[i].max(*score);
+                }
             }
+        }
+        for (e, score) in list.iter_mut().zip(raised) {
+            e.0 = score;
         }
         list.sort_by(|a, b| b.0.total_cmp(&a.0));
     }
@@ -150,6 +159,10 @@ mod tests {
         surer(&mut found, &parts, 10, 9);
         assert_eq!(found.faces, [(0.5, [1., 1., 3., 3.])], "never lower");
         assert_eq!(found.bodies, [(0.6, [0., 12., 8., 20.]), (0.4, [0., 0., 8., 6.])], "the lower one is surer, and nothing new");
+        let mut found = Detections { bodies: vec![(0.42, [0., 12., 8., 20.]), (0.25, [0., 13., 8., 20.]), (0.15, [0., 0., 8., 6.])], ..Default::default() };
+        let parts = Detections { bodies: vec![(0.6, [10., 4., 18., 11.]), (0.9, [0., 0., 8., 6.])], ..Default::default() };
+        surer(&mut found, &parts, 10, 9);
+        assert_eq!(found.bodies.iter().map(|b| b.0).collect::<Vec<_>>(), [0.6, 0.25, 0.15], "one person stays one, and hardly anything stays hardly anything");
         found.bodies.clear();
         assert!(!unsure(&found));
     }
@@ -171,6 +184,8 @@ mod tests {
         assert_eq!(back.bodies, [(0.8, [0., 0., 6., 6.]), (0.7, [0., 0., 5., 6.])], "two people close together stay two");
         assert_eq!(back.frames, [(0.9, [0., 1., 10., 20.])], "both copies in one, and this one alone: one frame, uncut");
         assert_eq!(back.text, [(0.6, [0., 0., 10., 5.])], "over both copies only");
+        let bodies = vec![(0.7, [8., 0., 16., 6.]), (0.6, [0., 0., 6., 6.]), (0.5, [10., 0., 16., 6.])];
+        assert_eq!(single(Detections { bodies, ..Default::default() }, 10).bodies, [(0.7, [0., 0., 6., 6.])], "cut at the seam, then whole on both: one person");
         assert!(doubled(&Luma { w: 6, h: 4, px: vec![0; 24] }).is_none(), "a wide picture");
         assert!(doubled(&Luma { w: 2, h: 12, px: vec![0; 24] }).is_none(), "a long strip");
     }
