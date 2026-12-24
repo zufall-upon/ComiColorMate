@@ -17,6 +17,18 @@ use std::time::{Duration, Instant};
 /// held in memory at its own size.
 const MAX_AI_PIXELS: u64 = 12_000_000;
 
+/// The setting that holds what the user chose for a page's AI motion, in the form of
+/// the one for the screen, named by the page's file.
+pub fn page_choice_key(salt: u64, page: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (salt, page.replace('/', "\\").to_lowercase()).hash(&mut h);
+    format!("ai_tuning_binding_v1_file_{:016x}", h.finish())
+}
+
+/// Changes with every change of a page's choices.
+pub const PAGE_CHOICES: &str = "ai_page_choices";
+
 /// The user's AI choices as they were when the export started.
 #[derive(Clone)]
 pub struct AiChoice {
@@ -29,6 +41,10 @@ pub struct AiChoice {
     pub prompt: Option<crate::ai_prompt::Context>,
     /// Saved parts are not used but made anew, and replaced.
     pub redo: bool,
+    /// The motion the user chose for the page ("このページに保存").
+    pub saved: Option<u64>,
+    /// Look up each page's own choices, named with this salt (`page_choice_key`).
+    pub pages: Option<u64>,
 }
 
 /// What the export's AI run and the app tell each other about the GPU: the app
@@ -233,6 +249,7 @@ struct AiRun<'a> {
     choice: &'a AiChoice,
     /// The app's data folder.
     data: PathBuf,
+    db: &'a Path,
     book: &'a Path,
     gpu: &'a AiGpu,
     log: &'a Path,
@@ -242,7 +259,24 @@ struct AiRun<'a> {
 impl<'a> AiRun<'a> {
     fn new(params: &'a Params, choice: &'a AiChoice, gpu: &'a AiGpu, report: &'a dyn Fn(usize, usize)) -> Self {
         let data = params.db.parent().map(Path::to_path_buf).unwrap_or_default();
-        Self { choice, data, book: &params.source, gpu, log: &params.log, report }
+        Self { choice, data, db: &params.db, book: &params.source, gpu, log: &params.log, report }
+    }
+
+    /// The choices for one page, with how strongly its parts show if that is its own.
+    fn page_choice(&self, page: &Path) -> (AiChoice, Option<u8>) {
+        let mut choice = self.choice.clone();
+        let own = choice.pages.and_then(|salt| {
+            let value = Store::open(self.db).ok()?.setting(&page_choice_key(salt, &page.to_string_lossy())).ok()??;
+            crate::app::decode_tuning_binding(&value)
+        });
+        let Some((tuning, mode, prompt, saved)) = own else { return (choice, None) };
+        if mode != 0 {
+            choice.faces = mode == 1;
+        }
+        choice.expression = tuning.expression;
+        choice.prompt = prompt.and_then(|id| crate::ai_prompt::context(&self.data, id));
+        choice.saved = saved;
+        (choice, Some(tuning.blend))
     }
 
     /// The parts of the page, drawn from the page as it goes out: saved ones,
@@ -259,11 +293,14 @@ impl<'a> AiRun<'a> {
         }
         // Drafting is heavy too: not while the reader is busy.
         wait_turn(stop, gate)?;
-        let choice = self.choice;
+        let path = self.book.join(page.name);
+        let (choice, blend) = self.page_choice(&path);
         let whole = page.color_picture && crate::app::one_picture(&panels, width, height);
         let bgra: Vec<u8> = page.drawn.rgb.chunks_exact(3).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
-        let keep = crate::ai_loop::Keep::new(&self.book.join(page.name), page.original, choice.redo);
-        let places = keep.rects(&self.data, choice.model.variant(choice.faces, choice.fast17));
+        let variant = choice.model.variant(choice.faces, choice.fast17);
+        let chosen = choice.saved.map(|id| crate::ai_loop::saved_variant(variant, id));
+        let keep = crate::ai_loop::Keep::new(&path, page.original, choice.redo, chosen);
+        let places = keep.rects(&self.data, variant);
         let drafts = crate::window::ai_drafts_from(&bgra, width, height, cues, whole, choice.faces, self.data.clone(), None, places);
         let job = crate::ai_loop::export(self.data.clone(), choice.model, choice.exe.clone(), choice.model.gpu_duty(choice.gentle), drafts, choice.fast17, choice.expression, choice.prompt.clone(), keep);
         self.gpu.busy.store(true, Ordering::Release);
@@ -280,7 +317,7 @@ impl<'a> AiRun<'a> {
         if failed {
             return Err(Fault::Fatal(tr("GPUのエラーのため、書き出しを止めました。もう一度「書き出す」を押すと続きから作ります。").into()));
         }
-        Ok(collected)
+        Ok(AiParts { blend, ..collected })
     }
 
     fn collect(&self, job: &crate::ai_loop::Job, stop: &AtomicBool, gate: &AtomicBool) -> Result<AiParts, Fault> {
@@ -312,7 +349,7 @@ impl<'a> AiRun<'a> {
             }
         }
         let planned = planned.ok_or_else(lost)?;
-        Ok(AiParts { parts, planned })
+        Ok(AiParts { parts, planned, blend: None })
     }
 }
 
@@ -576,8 +613,9 @@ fn recipe(params: &Params) -> Result<String, String> {
         let prompt = ai.prompt.as_ref().map_or(0, |p| p.id);
         let t = &params.tuning;
         motion.push_str(&format!(
-            " ai-{}-f{}-e{}-p{prompt:016x}-b{}-x{}-w{}{}",
-            ai.model.id(), u8::from(ai.faces), ai.expression, t.ai_blend, u8::from(t.ai_fast), u8::from(ai.fast17), if ai.redo { "-anew" } else { "" }
+            " ai-{}-f{}-e{}-p{prompt:016x}-b{}-x{}-w{}{}-c{}",
+            ai.model.id(), u8::from(ai.faces), ai.expression, t.ai_blend, u8::from(t.ai_fast), u8::from(ai.fast17), if ai.redo { "-anew" } else { "" },
+            store.setting(PAGE_CHOICES)?.unwrap_or_default()
         ));
     }
     Ok(format!(
@@ -1023,7 +1061,7 @@ mod tests {
         }).collect();
         assert_eq!(drafts.len(), 1);
         crate::ai_loop::save_part(&dir, &drafts[0], true, [30, 220, 30]);
-        let choice = AiChoice { model: crate::ai_loop::Model::AniSora, exe: dir.join("no-tool.exe"), faces: true, gentle: false, fast17: false, expression: 0, prompt: None, redo: false };
+        let choice = AiChoice { model: crate::ai_loop::Model::AniSora, exe: dir.join("no-tool.exe"), faces: true, gentle: false, fast17: false, expression: 0, prompt: None, redo: false, saved: None, pages: None };
         let gpu = AiGpu::default();
         let told = std::cell::RefCell::new(Vec::new());
         let report = |done, planned| told.borrow_mut().push((done, planned));
@@ -1053,13 +1091,33 @@ mod tests {
     }
 
     #[test]
+    fn a_page_goes_out_with_the_motion_chosen_for_it() {
+        let dir = folder("page-choice");
+        let params = params(&dir);
+        let choice = AiChoice { model: crate::ai_loop::Model::AniSora, exe: dir.join("no-tool.exe"), faces: true, gentle: false, fast17: false, expression: 5, prompt: None, redo: false, saved: None, pages: Some(9) };
+        let (gpu, report) = (AiGpu::default(), |_, _| {});
+        let store = Store::open(&params.db).unwrap();
+        let page = params.source.join("a/1.png");
+        // Named as NeeView names it: other slashes, other case.
+        let named = page.to_string_lossy().replace('/', "\\").to_uppercase();
+        store.save_setting(&page_choice_key(9, &named), "60,20;2;-;000000000000002a").unwrap();
+        let ai = AiRun::new(&params, &choice, &gpu, &report);
+        let (own, blend) = ai.page_choice(&page);
+        assert_eq!((own.faces, own.expression, own.saved, blend), (false, 20, Some(42), Some(60)));
+        let (other, blend) = ai.page_choice(&params.source.join("a/2.png"));
+        assert_eq!((other.faces, other.expression, other.saved, blend), (true, 5, None, None));
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn the_ai_choices_are_part_of_what_a_finished_page_depends_on() {
         let dir = folder("ai-recipe");
         let mut params = params(&dir);
         params.motion = true;
         params.analysis = "lite-000".into();
         let light = recipe(&params).unwrap();
-        params.ai = Some(AiChoice { model: crate::ai_loop::Model::AniSora, exe: dir.join("tool.exe"), faces: true, gentle: false, fast17: false, expression: 0, prompt: None, redo: false });
+        params.ai = Some(AiChoice { model: crate::ai_loop::Model::AniSora, exe: dir.join("tool.exe"), faces: true, gentle: false, fast17: false, expression: 0, prompt: None, redo: false, saved: None, pages: None });
         let with_ai = recipe(&params).unwrap();
         assert_ne!(with_ai, light);
         // The GPU load changes how long a part takes, not the part.

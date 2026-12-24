@@ -367,7 +367,7 @@ struct ReplayScreen {
     bytes: usize,
 }
 
-fn decode_tuning_binding(value: &str) -> Option<(crate::ai_window::Tuning, usize, Option<u64>, Option<u64>)> {
+pub fn decode_tuning_binding(value: &str) -> Option<(crate::ai_window::Tuning, usize, Option<u64>, Option<u64>)> {
     let mut values = value.split(';');
     let tuning = crate::ai_window::Tuning::decode(values.next()?)?;
     let mode = values.next().unwrap_or("0").parse::<usize>().ok().filter(|&i| i < 3)?;
@@ -476,6 +476,8 @@ struct PagePreviewTask {
     previous: Option<String>,
     id: u64,
     binding: String,
+    /// The files of the pages on screen, for a book export.
+    pages: Vec<String>,
     done: std::sync::mpsc::Receiver<Result<(), String>>,
 }
 
@@ -1017,6 +1019,15 @@ impl Reader {
         };
         let draft_only = self.motion_profile.ai_draft_only;
         let fresh = self.ai_rerun.take() == Some(self.generation);
+        // A choice made before the files were kept with it.
+        if let (Some(0), Some(p), Some(v)) = (self.ai_binding_source, &self.pages, &self.view) {
+            if reader_pages(p, v, &self.book) {
+                let pages = p.view.clone();
+                if let Some(value) = self.current_tuning_key(0).and_then(|key| self.settings.setting(&key).ok().flatten()) {
+                    self.note_page_choice(&pages, Some(&value));
+                }
+            }
+        }
         let faces = if fresh && self.ai_binding_mode != 0 { self.ai_binding_mode == 1 } else { self.page_motion_profile().ai_faces };
         if !fresh && !draft_only && self.use_ai_ahead(whole, faces) {
             return;
@@ -1398,8 +1409,8 @@ impl Reader {
             };
             let data = self.log.parent().unwrap().to_path_buf();
             let Some(exe) = crate::ai_loop::exe(&data) else { return };
-            // The pages on screen as they play now; a whole book with the choices
-            // of pages that have none of their own.
+            // The pages on screen as they play now; a whole book with each page's own
+            // choices, else those of pages that have none.
             let (faces, expression, prompt) = if on_screen {
                 (self.page_motion_profile().ai_faces, self.ai_bound_expression, self.effective_prompt())
             } else {
@@ -1416,6 +1427,8 @@ impl Reader {
                 expression,
                 prompt,
                 redo,
+                saved: if on_screen { self.ai_saved_preview } else { None },
+                pages: (!on_screen).then_some(self.ai_binding_salt),
             });
         }
         let data = self.log.parent().unwrap().to_path_buf();
@@ -1460,6 +1473,33 @@ impl Reader {
         }
     }
 
+    /// Keeps what was chosen for the page on screen under its files too, where a book
+    /// export finds it. None: nothing is chosen any more.
+    fn note_page_choice(&mut self, pages: &[String], value: Option<&str>) {
+        let mut changed = false;
+        let result = pages.iter().try_for_each(|page| {
+            let key = crate::export_job::page_choice_key(self.ai_binding_salt, page);
+            if self.settings.setting(&key)?.as_deref() == value {
+                return Ok(());
+            }
+            changed = true;
+            match value {
+                Some(value) => self.settings.save_setting(&key, value),
+                None => self.settings.delete_setting(&key),
+            }
+        });
+        let result = result.and_then(|()| {
+            if !changed {
+                return Ok(());
+            }
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
+            self.settings.save_setting(crate::export_job::PAGE_CHOICES, &now.to_string())
+        });
+        if let Err(e) = result {
+            self.error(e, Instant::now());
+        }
+    }
+
     /// The AI window's changes, and its view refreshed twice a second.
     fn start_save_page_preview(&mut self, generation: u64) {
         if generation != self.generation || self.ai_save_task.is_some() { return; }
@@ -1480,7 +1520,8 @@ impl Reader {
         let (tx, done) = std::sync::mpsc::channel();
         std::thread::spawn(move || { let _ = tx.send(preview.persist(&data, id)); });
         self.ai_save_status = Some("このページに保存中…");
-        self.ai_save_task = Some(PagePreviewTask { generation, key, previous, id, binding, done });
+        let pages = self.pages_on_screen().map(|(pages, _)| pages).unwrap_or_default();
+        self.ai_save_task = Some(PagePreviewTask { generation, key, previous, id, binding, pages, done });
     }
 
     fn poll_ai_window(&mut self) {
@@ -1496,6 +1537,9 @@ impl Reader {
                 }
                 self.settings.save_setting(&task.key, &task.binding)
             });
+            if result.is_ok() {
+                self.note_page_choice(&task.pages, Some(&task.binding));
+            }
             if let Err(e) = &result {
                 crate::record(&self.log, &format!("AIページ保存: {e}"));
             }
@@ -1673,6 +1717,10 @@ impl Reader {
                         };
                         match result {
                             Ok(()) => {
+                                if let Some((pages, _)) = self.pages_on_screen() {
+                                    let value = self.settings.setting(&key).ok().flatten();
+                                    self.note_page_choice(&pages, value.as_deref());
+                                }
                                 self.restore_tuning_binding();
                                 if old != (self.ai_bound_expression, self.page_motion_profile().ai_faces, self.effective_prompt().map(|p| p.id), self.ai_saved_preview) {
                                     self.last_motion_scene = None;

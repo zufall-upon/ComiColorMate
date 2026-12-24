@@ -110,6 +110,8 @@ pub struct AiParts {
     pub parts: Vec<Part>,
     /// How many parts the page should have.
     pub planned: usize,
+    /// How strongly they show, where the page has a choice of its own (percent).
+    pub blend: Option<u8>,
 }
 
 /// Monochrome pages are colored; with `motion`, pages with something that moves
@@ -218,6 +220,8 @@ impl<C: Colorize> Render for Pages<'_, C> {
                     self.unanalyzed = 0;
                     let fits = width.max(height) <= webp::MAX_SIDE;
                     let mut parts = Vec::new();
+                    // Drawn with the page's own blend until it is done.
+                    let mut _own = None;
                     if fits && !cues.is_empty() {
                         match motion.parts(&Shown { name, original: &page, drawn: &shown, color_picture: info.is_color }, &cues) {
                             Ok(made) => {
@@ -225,6 +229,7 @@ impl<C: Colorize> Render for Pages<'_, C> {
                                 if made.planned > 0 && !drawn.ai_missed {
                                     self.ai_failures = 0;
                                 }
+                                _own = made.blend.map(|ai_blend| Tuning { ai_blend, ..Tuning::current() }.apply());
                                 parts = made.parts;
                             }
                             Err(Fault::Page(_)) => drawn.ai_missed = true,
@@ -1350,7 +1355,7 @@ pub mod tests {
             fn parts(&mut self, page: &Shown, cues: &[Cue]) -> Result<AiParts, Fault> {
                 assert!(page.name.ends_with(".png") && page.original.rgb != page.drawn.rgb, "the page as it goes out, colored");
                 self.asked.set(self.asked.get() + 1);
-                Ok(AiParts { parts: (0..self.given).map(|_| part(&cues[0])).collect(), planned: self.planned })
+                Ok(AiParts { parts: (0..self.given).map(|_| part(&cues[0])).collect(), planned: self.planned, blend: None })
             }
         }
         pub fn render<'a>(given: usize, planned: usize, asked: &Rc<Cell<usize>>, stop: &'a AtomicBool) -> Pages<'a, Fake> {

@@ -1566,6 +1566,9 @@ fn on_page(c: &crate::ai_cache::Cache, pages: &[(String, f64, f64, f64, f64)], s
     Some((key, [px + r[0] * scale + f64::from(spot.shift.0), py + r[1] * scale + f64::from(spot.shift.1), r[2] * scale, r[3] * scale]))
 }
 
+/// Index entry of a page's chosen parts (`saved_variant`): they are filed by page.
+const PLACED: &str = "page/placed";
+
 /// Overlap (intersection over union) a part filed on a page needs with the draft.
 const PAGE_OVERLAP: f64 = 0.8;
 
@@ -1729,12 +1732,14 @@ pub struct Keep {
     width: f64,
     /// Make every part anew, from this noise; None: saved parts are taken.
     redo: Option<u64>,
+    /// The variant of the parts the user chose for the page: these come before all.
+    chosen: Option<String>,
 }
 
 impl Keep {
     /// `page`: the page's path as the reader names it; `original`: its picture;
-    /// `redo`: saved parts are not taken but made anew, and replaced.
-    pub fn new(page: &Path, original: &crate::window::Frame, redo: bool) -> Self {
+    /// `redo`: saved parts are not taken but made anew, and replaced; `chosen`: see there.
+    pub fn new(page: &Path, original: &crate::window::Frame, redo: bool, chosen: Option<String>) -> Self {
         let (width, height) = crate::prefetch::loaded_size(original.width, original.height);
         Self {
             page: page_id(&page.to_string_lossy(), width, height),
@@ -1742,6 +1747,7 @@ impl Keep {
             width: f64::from(original.width),
             // The same noise would make the same motion again.
             redo: redo.then(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |t| t.as_millis() as u64)),
+            chosen,
         }
     }
 
@@ -1754,24 +1760,28 @@ impl Keep {
     /// drafts take these places (see `saved_rects`).
     pub fn rects(&self, data: &Path, variant: &str) -> Vec<[f64; 4]> {
         let Ok(cache) = crate::ai_cache::Cache::open(data) else { return Vec::new() };
-        cache.page_parts(&self.page, variant).into_iter().map(|(r, _)| r.map(|v| v * self.scale)).collect()
+        let on = |variant: &str| -> Vec<[f64; 4]> { cache.page_parts(&self.page, variant).into_iter().map(|(r, _)| r.map(|v| v * self.scale)).collect() };
+        self.chosen.as_deref().map(on).filter(|rects| !rects.is_empty()).unwrap_or_else(|| on(variant))
     }
 
-    /// A saved part of the draft: filed on the page at the same place, else under its
-    /// key (`exact`), or of a near same draft.
+    /// A saved part of the draft: the one chosen for the page, else one filed on the
+    /// page at the same place, under its key (`exact`), or of a near same draft.
     fn find(&self, d: &Draft, key: &str, variant: &str, exact: Option<Vec<u8>>, cache: Option<&crate::ai_cache::Cache>, db: Option<&crate::store::Store>) -> Option<Vec<u8>> {
-        if self.redo.is_some() {
-            return None;
-        }
         // Frames made while the page showed uncolored would gray a colored page.
         let suits = |raw: &Vec<u8>| is_gray(&d.clean) || decode(raw).is_some_and(|(_, _, _, frames)| frames.first().is_some_and(|f| !is_gray(f)));
         let to = self.at(d);
-        let filed = |c: &crate::ai_cache::Cache| {
+        let filed = |c: &crate::ai_cache::Cache, variant: &str| {
             let spot = Spot { page: self.page.clone(), rect: to, shift: (0, 0) };
             let (from, at) = on_page(c, &[(self.page.clone(), 0., 0., 1., self.width / self.scale)], &spot, variant)?;
             fit_raw(&c.peek(&from, variant)?, at, to)
         };
-        cache.and_then(filed).filter(suits)
+        if let Some(raw) = self.chosen.as_deref().and_then(|v| filed(cache?, v)).filter(suits) {
+            return Some(raw);
+        }
+        if self.redo.is_some() {
+            return None;
+        }
+        cache.and_then(|c| filed(c, variant)).filter(suits)
             .or_else(|| exact.filter(suits))
             .or_else(|| cache.and_then(|c| c.peek(&cached_with(&c.index, d, key, variant, false)?.0, variant)).filter(suits))
             .or_else(|| db.and_then(|s| cached_with(s, d, key, variant, false)).map(|found| found.1).filter(suits))
@@ -1968,7 +1978,9 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
             let raw = cache.as_ref().and_then(|c| c.read(&key, variant)).filter(|raw| raw_layout(raw).is_some());
             (key, raw)
         }).collect();
-        let all_exact = !hidden && !exact_hits.is_empty() && exact_hits.iter().all(|(_, raw)| raw.is_some());
+        // Parts chosen for the page before they were filed by page are, once.
+        let filed_by_page = saved.is_none() || cache.as_ref().is_some_and(|c| c.index.peek_motion(PLACED, variant).ok().flatten().is_some());
+        let all_exact = !hidden && filed_by_page && !exact_hits.is_empty() && exact_hits.iter().all(|(_, raw)| raw.is_some());
         let placed = if all_exact { None } else if given.is_some() { given } else { match (&screen, waiting.first()) {
             (Some(sf), Some(first)) => match place(sf, first) {
                 Ok(p) => {
@@ -1989,6 +2001,9 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
             _ => None,
         } };
         let spots: Vec<Option<Spot>> = waiting.iter().map(|d| placed.as_ref().and_then(|p| page_spot(p, d))).collect();
+        if let (Some(c), true) = (cache.as_ref().filter(|_| !ahead && !filed_by_page), placed.is_some()) {
+            let _ = c.index.put_motion(PLACED, variant, b"1");
+        }
         // Only looked up (nothing new is filed by it): see locate_loose.
         let loose = if placed.is_none() && !all_exact && cache.is_some() { screen.as_ref().and_then(locate_loose) } else { None };
         let mut todo: Vec<(usize, Draft, String)> = Vec::new();
@@ -2154,7 +2169,7 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
                         if fresh {
                             let path = dir.join(format!("save-part-{n}.rgb"));
                             if raw_layout(&raw).is_some() && std::fs::write(&path, &raw).is_ok() {
-                                staged_preview.push((key.clone(), path, look(d)));
+                                staged_preview.push((key.clone(), path, look(d), spots[*n].clone()));
                             }
                         }
                         !gone
@@ -2215,14 +2230,15 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
     Job { model, progress, cancel, gpu_free, want, leases, events, gpu_error }
 }
 
-fn saved_variant(base: &str, id: u64) -> String {
+/// The variant of the parts chosen for a page ("このページに保存").
+pub fn saved_variant(base: &str, id: u64) -> String {
     format!("{base}-page-{id:016x}")
 }
 
 pub struct PreviewSave {
     _scratch: RerunScratch,
     base: &'static str,
-    parts: Vec<(String, PathBuf, Vec<u8>)>,
+    parts: Vec<(String, PathBuf, Vec<u8>, Option<Spot>)>,
 }
 
 impl PreviewSave {
@@ -2232,7 +2248,7 @@ impl PreviewSave {
         let cache = crate::ai_cache::Cache::open(data)?;
         let variant = saved_variant(self.base, id);
         let mut seen: std::collections::HashMap<&str, &Path> = std::collections::HashMap::new();
-        for (key, path, look) in &self.parts {
+        for (key, path, look, spot) in &self.parts {
             let raw = std::fs::read(path).map_err(|_| "preview part missing")?;
             if let Some(previous) = seen.insert(key, path) {
                 if std::fs::read(previous).map_err(|_| "preview part missing")? != raw {
@@ -2240,6 +2256,11 @@ impl PreviewSave {
                 }
             } else {
                 cache.put_selected(key, &variant, &raw, look)?;
+                if let Some(spot) = spot {
+                    // By page too, for a book export.
+                    cache.add_page_part(&spot.page, &variant, spot.rect, key)?;
+                    cache.index.put_motion(PLACED, &variant, b"1")?;
+                }
             }
         }
         Ok(())
@@ -2255,13 +2276,14 @@ fn selected_preview_keeps_exact_frames_and_older_selection_on_failure() {
     let raw = encode_raw(2, 2, 70, &[vec![82; 12], vec![97; 12]]);
     let staged = dir.0.join("test.rgb");
     std::fs::write(&staged, &raw).unwrap();
-    let preview = PreviewSave { _scratch: dir, base: "ai-loop-test", parts: vec![("a".into(), staged.clone(), vec![0; 8])] };
+    let preview = PreviewSave { _scratch: dir, base: "ai-loop-test", parts: vec![("a".into(), staged.clone(), vec![0; 8], Some(Spot { page: "page/a".into(), rect: [1., 2., 3., 4.], shift: (0, 0) }))] };
     let cache = crate::ai_cache::Cache::open(&data).unwrap();
     if let Err(error) = preview.persist(&data, 12) {
         assert!(error.contains("ディスク"), "{error}");
     } else {
         let old = saved_variant("ai-loop-test", 12);
         assert_eq!(cache.read("a", &old), Some(raw.clone()));
+        assert_eq!(cache.page_parts("page/a", &old), [([1., 2., 3., 4.], "a".to_owned())]);
         std::fs::write(&staged, b"bad").unwrap();
         assert!(preview.persist(&data, 13).is_err());
         assert_eq!(cache.read("a", &old), Some(raw));
@@ -2717,7 +2739,7 @@ mod tests {
             tx.send(Drafting::Count(drafts.len(), false, String::new(), 0)).unwrap();
             drafts.into_iter().for_each(|d| tx.send(Drafting::Part(d)).unwrap());
             drop(tx);
-            export(data.clone(), model, data.join("worker-does-not-exist.exe"), 0.5, rx, false, 0, None, Keep::new(&page, &original, redo))
+            export(data.clone(), model, data.join("worker-does-not-exist.exe"), 0.5, rx, false, 0, None, Keep::new(&page, &original, redo, None))
         };
         let run = |drafts| run_with(drafts, false);
         // The parts found arrive, and whether the tool then waits for the GPU.
@@ -2752,7 +2774,7 @@ mod tests {
         // What an export made is found again by the next one, under the draft's key
         // and, when the colors came out a little otherwise, by its place on the page.
         let made = draft([160, 60, 200], 2400);
-        Keep::new(&page, &original, false).save(&reader, &made, &key(&made), variant, &part([160, 60, 200])).unwrap();
+        Keep::new(&page, &original, false, None).save(&reader, &made, &key(&made), variant, &part([160, 60, 200])).unwrap();
         for colour in [[160, 60, 200], [20, 220, 20]] {
             let job = run(vec![draft(colour, 2400)]);
             let (parts, waits) = found(&job);
@@ -2765,10 +2787,21 @@ mod tests {
         // Without the saved ones everything is made anew, and takes their place.
         let again = || draft([60, 160, 200], 800);
         assert_eq!(found(&run_with(vec![again()], true)), (Vec::new(), true));
-        Keep::new(&page, &original, true).save(&reader, &again(), &key(&again()), variant, &part([10, 200, 10])).unwrap();
+        Keep::new(&page, &original, true, None).save(&reader, &again(), &key(&again()), variant, &part([10, 200, 10])).unwrap();
         let old = decode(&reader.peek("ai-loop/32x32-other", variant).unwrap()).unwrap().3;
         assert!(old[0][1] > 150 && old[0][0] < 60, "{:?}", &old[0][..3]);
         assert_eq!(reader.page_parts(&reader_page, variant).len(), 3);
+        // The motion chosen for the page comes first, also when all else is made anew.
+        let chosen = saved_variant(variant, 7);
+        reader.put_selected("ai-loop/32x32-chosen", &chosen, &encode_raw(32, 32, 80, &[[90u8, 30, 220].repeat(32 * 32)]), b"look").unwrap();
+        reader.add_page_part(&reader_page, &chosen, [50., 400., 32., 32.], "ai-loop/32x32-chosen").unwrap();
+        for redo in [false, true] {
+            let keep = Keep::new(&page, &original, redo, Some(chosen.clone()));
+            let raw = keep.find(&again(), &key(&again()), variant, None, Some(&reader), None).unwrap();
+            assert_eq!(decode(&raw).unwrap().3[0][..3], [90, 30, 220]);
+            assert_eq!(keep.find(&made, &key(&made), variant, None, Some(&reader), None).is_some(), !redo);
+            assert_eq!(keep.rects(&data, variant), [[100., 800., 64., 64.]]);
+        }
         drop(reader);
         let _ = std::fs::remove_dir_all(&data);
     }
