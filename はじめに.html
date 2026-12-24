@@ -47,7 +47,7 @@
 <h3>NeeView</h3>
 <p>「導入」タブの「NeeViewに登録…」で、ページ送り・メニュー（再開・一時停止・終了）・先読み・GIF録画を登録します。NeeViewの設定でスクリプトを有効にしてください。GIF録画には別途 <a href="https://ffmpeg.org/download.html#build-windows">Windows用FFmpeg</a> が必要です。<a href="neeview-scripts/README.txt">登録手順とコマンド一覧</a></p>
 <h3>動画で保存</h3>
-<p>漫画を手前に表示し、アニメが見えている状態で「この作品」タブの「GIFに保存」か「MP4に保存」を押します。GIFは6秒のくり返し、MP4は6・15・30秒から選べて、GIFよりなめらかです（音はありません）。「ビデオ」内の <code>ComiColorMate</code> に保存します。進み具合と結果はボタンの下に出て、「保存先を開く」でフォルダーを開けます。FFmpegや再起動は不要で、NeeView以外のビューアやブラウザでも使えます。録画中は右上のゲージを隠し、設定ウィンドウも映りません。録画中にページをめくると中断します。ページの上にほかのウィンドウや通知が重なると、それも映ります。</p>
+<p>漫画を手前に表示し、アニメが見えている状態で「この作品」タブの「GIFに保存」か「MP4に保存」を押します。GIFは6秒のくり返し、MP4は6・15・30秒から選べて、GIFよりなめらかです（音はありません）。「ビデオ」内の <code>ComiColorMate</code> に保存します。進み具合と結果はボタンの下に出て、「保存先を開く」でフォルダーを開けます。FFmpegや再起動は不要で、NeeView以外のビューアやブラウザでも使えます。録画中は右上のゲージを隠し、設定ウィンドウも映りません。録画中にページをめくると中断します。録画するのはページの部分だけで、タイトルバーは入りません。ページの上にほかのウィンドウや通知が重なると、それも映ります。</p>
 <h3>前の版</h3>
 <p>前の動きのほうがよい場合は v0.3.16 をお使いください。<code>ComiColorMate-data</code> はどちらの版でもそのまま使えます。</p>
 </section>
@@ -87,7 +87,7 @@
 <h3>NeeView</h3>
 <p>Use Register… on the Setup tab to add page turning, a menu (resume, pause, exit), prefetch and GIF recording to NeeView, then enable scripts in NeeView's settings. GIF recording also needs <a href="https://ffmpeg.org/download.html#build-windows">FFmpeg for Windows</a>. <a href="neeview-scripts/README.txt">Setup steps and commands (Japanese)</a></p>
 <h3>Save a moving page</h3>
-<p>Bring the manga to the front with its motion playing, then press Save GIF or Save MP4 on the This title tab. The GIF loops for six seconds; the MP4 can be 6, 15 or 30 seconds long and is smoother (no sound). Both are saved in <code>Videos\ComiColorMate</code>. Progress and the result appear under the button, and Open folder shows the folder. No FFmpeg or restart is needed, and it works with any supported viewer or browser. The gauge at the top right is hidden while recording, and the settings window does not appear in the file. Turning the page stops the recording. Other windows or notifications over the page will appear.</p>
+<p>Bring the manga to the front with its motion playing, then press Save GIF or Save MP4 on the This title tab. The GIF loops for six seconds; the MP4 can be 6, 15 or 30 seconds long and is smoother (no sound). Both are saved in <code>Videos\ComiColorMate</code>. Progress and the result appear under the button, and Open folder shows the folder. No FFmpeg or restart is needed, and it works with any supported viewer or browser. The gauge at the top right is hidden while recording, and the settings window does not appear in the file. Turning the page stops the recording. Only the page is recorded, not the title bar. Other windows or notifications over the page will appear.</p>
 <h3>Previous version</h3>
 <p>If you prefer the previous motion, keep using v0.3.16. The <code>ComiColorMate-data</code> folder works with both versions.</p>
 </section>
@@ -127,7 +127,7 @@
 <h3>NeeView</h3>
 <p>使用"安装"标签页中的"注册…"，可在 NeeView 中注册翻页、菜单（继续、暂停、退出）、预读和 GIF 录制。请在 NeeView 的设置中启用脚本。GIF 录制还需要另外下载 <a href="https://ffmpeg.org/download.html#build-windows">Windows 版 FFmpeg</a>。<a href="neeview-scripts/README.txt">注册步骤与命令一览（日语）</a></p>
 <h3>保存为动态文件</h3>
-<p>把漫画放到前台并在动画播放时，按"此作品"标签页中的"保存 GIF"或"保存 MP4"。GIF 为 6 秒循环，MP4 可选 6、15 或 30 秒，更加流畅（无声音）。文件保存在"视频"中的 <code>ComiColorMate</code>。进度和结果显示在按钮下方，"打开保存位置"可打开文件夹。无需 FFmpeg 或重启，NeeView 以外的阅读器和浏览器也能用。录制时右上角的进度条会隐藏，设置窗口也不会被录进去。录制过程中翻页会中断。页面上方叠加的其他窗口或通知会被录进去。</p>
+<p>把漫画放到前台并在动画播放时，按"此作品"标签页中的"保存 GIF"或"保存 MP4"。GIF 为 6 秒循环，MP4 可选 6、15 或 30 秒，更加流畅（无声音）。文件保存在"视频"中的 <code>ComiColorMate</code>。进度和结果显示在按钮下方，"打开保存位置"可打开文件夹。无需 FFmpeg 或重启，NeeView 以外的阅读器和浏览器也能用。录制时右上角的进度条会隐藏，设置窗口也不会被录进去。录制过程中翻页会中断。只录制页面部分，不包含标题栏。页面上方叠加的其他窗口或通知会被录进去。</p>
 <h3>上一版本</h3>
 <p>如果更喜欢之前的动画，请继续使用 v0.3.16。<code>ComiColorMate-data</code> 文件夹两个版本都能直接使用。</p>
 </section>

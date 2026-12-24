@@ -118,6 +118,10 @@ pub fn viewport(v: &View) -> Area {
         h: v.height - top,
     }
 }
+/// Height of a usual title bar drawn by the program itself, in this window's pixels.
+pub fn usual_bar(hwnd: isize) -> u32 {
+    32 * unsafe { GetDpiForWindow(hwnd) }.max(96) / 96
+}
 pub fn paper(v: &View, f: Frame, motion: bool) -> (Area, Frame, bool) {
     let viewport = if v.kind.is_browser() {
         viewport(v)

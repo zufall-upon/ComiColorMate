@@ -219,6 +219,36 @@ fn apply_profile_to(
     qwen.set_lite_options(profile.lite_options());
     qwen.configure(platform.motion_enabled(), &platform.device().key, platform.motion_lite());
 }
+/// Heights of the reader's own bars at the top and the bottom of one window, as far
+/// as its pages have shown them.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct Bars {
+    window: (isize, u32, u32),
+    seen: [Option<u32>; 2],
+}
+impl Bars {
+    fn learn(&mut self, window: (isize, u32, u32), now: [Option<u32>; 2]) {
+        if self.window != window {
+            *self = Self { window, seen: [None; 2] };
+        }
+        for (seen, now) in self.seen.iter_mut().zip(now) {
+            *seen = match (now, *seen) {
+                // A page margin of the same color makes a bar look higher, never lower.
+                (Some(n), Some(s)) if n > 0 && s > 0 => Some(n.min(s)),
+                (Some(n), _) => Some(n),
+                (None, s) => s,
+            };
+        }
+    }
+    /// The part of the window that is recorded: the page (x, y, w, h) without the bars. A bar
+    /// that cannot be told from the page is taken to be there: it can name the book.
+    fn page(&self, window: (isize, u32, u32), page: Area, usual: u32) -> Area {
+        let [top, bottom] = if self.window == window { self.seen } else { [None; 2] }.map(|b| b.unwrap_or(usual));
+        let y = page.y.max(top);
+        let (right, end) = ((page.x + page.w).min(window.1), (page.y + page.h).min(window.2.saturating_sub(bottom)));
+        Area { x: page.x, y, w: right.saturating_sub(page.x), h: end.saturating_sub(y) }
+    }
+}
 struct Candidate {
     illustration: bool,
     frame: Option<Frame>,
@@ -515,6 +545,7 @@ struct Reader {
     /// A GIF being recorded from the settings window, and what to show for it.
     gif: Option<GifJob>,
     gif_message: String,
+    bars: Bars,
     gif_path: Option<std::path::PathBuf>,
     installer: Option<(crate::installer::Pack, std::process::Child, crate::install_progress::Tracker)>,
     settings: crate::store::Store,
@@ -2572,7 +2603,18 @@ impl Reader {
             self.gif_message = tr("読んでいる画面が見つかりません。漫画を手前に表示してから押してください。").into();
             return;
         };
-        let area = (v.x, v.y, v.width, v.height);
+        // Only the page: the window's own bars name the book, a browser's its address.
+        let Some(page) = self.candidate.as_ref().map(|c| c.area) else {
+            self.gif_message = tr("読んでいる画面が見つかりません。漫画を手前に表示してから押してください。").into();
+            return;
+        };
+        let page = if v.kind.is_browser() {
+            page
+        } else {
+            self.bars.page((v.hwnd, v.width, v.height), page, crate::browser::usual_bar(v.hwnd))
+        };
+        let area = (v.x + page.x as i32, v.y + page.y as i32, page.w, page.h);
+        let window = (v.x, v.y, v.width, v.height);
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
         self.platform.set_recordable(true);
@@ -2582,7 +2624,7 @@ impl Reader {
             Some(seconds) => crate::gif_record::start_mp4(area, seconds, stop.clone(), tx),
             None => crate::gif_record::start(area, stop.clone(), tx),
         }
-        let job = GifJob { rx, stop, area, capturing: true, mp4 };
+        let job = GifJob { rx, stop, window, capturing: true, mp4 };
         self.gif_message = trf("録画中… {}/{}秒", &[&0, &job.seconds()]);
         crate::record(&self.log, &format!("{}録画開始 {}x{} {}秒", job.name(), area.2, area.3, job.seconds()));
         self.gif = Some(job);
@@ -2598,7 +2640,7 @@ impl Reader {
     fn poll_gif(&mut self) {
         use crate::gif_record::Progress;
         let Some(job) = &self.gif else { return };
-        if job.capturing && self.view.as_ref().map(|v| (v.x, v.y, v.width, v.height)) != Some(job.area) {
+        if job.capturing && self.view.as_ref().map(|v| (v.x, v.y, v.width, v.height)) != Some(job.window) {
             job.stop.store(true, std::sync::atomic::Ordering::Release);
         }
         let mut done = None;
@@ -3175,6 +3217,10 @@ impl Reader {
             }
             match capture {
                 Ok(Some(original)) => {
+                    if !v.kind.is_browser() {
+                        self.bars.learn((v.hwnd, original.width, original.height),
+                            [false, true].map(|bottom| crate::layout::bar(&original, bottom)));
+                    }
                     let (area, image, illustration) =
                         crate::browser::paper(&v, original, motion_allowed);
                     let info = scene::inspect(image.width, image.height, &image.rgb);
@@ -4679,6 +4725,7 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         cache_message: String::new(),
         gif: None,
         gif_message: String::new(),
+        bars: Bars::default(),
         gif_path: None,
         installer: None,
         settings,
@@ -5107,13 +5154,32 @@ mod scheduling_tests {
         view.kind = ReaderKind::Chrome;
         assert!(!reader_pages(&pages, &view, "title:a.cbz"));
     }
+    #[test]
+    fn a_recording_leaves_out_the_readers_bars() {
+        let window = (7, 2590, 1731);
+        let whole = Area { x: 0, y: 0, w: 2590, h: 1731 };
+        let page = Area { x: 0, y: 31, w: 2590, h: 1674 };
+        let mut bars = Bars::default();
+        assert_eq!(bars.page(window, whole, 32), Area { x: 0, y: 32, w: 2590, h: 1667 }, "nothing known yet");
+        bars.learn(window, [Some(50), Some(26)]);
+        bars.learn(window, [Some(31), Some(40)]);
+        bars.learn(window, [None, None]);
+        assert_eq!(bars.page(window, whole, 32), page, "a page whose detection took the whole window");
+        assert_eq!(bars.page(window, page, 32), page);
+        let single = Area { x: 700, y: 60, w: 1190, h: 1600 };
+        assert_eq!(bars.page(window, single, 32), single);
+        // Full screen: no bars.
+        let full = (7, 2590, 1800);
+        bars.learn(full, [Some(0), Some(0)]);
+        assert_eq!(bars.page(full, Area { h: 1800, ..whole }, 32), Area { h: 1800, ..whole });
+    }
 }
 
 struct GifJob {
     rx: std::sync::mpsc::Receiver<crate::gif_record::Progress>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// The page area being recorded (screen pixels).
-    area: (i32, i32, u32, u32),
+    /// The reader's window; a recording ends when it changes.
+    window: (i32, i32, u32, u32),
     /// Still taking pictures (the colors are visible to capture meanwhile).
     capturing: bool,
     /// An MP4 of this many seconds; None: a GIF.

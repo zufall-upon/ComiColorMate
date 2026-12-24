@@ -103,6 +103,47 @@ fn caption_bottom(f: &Frame, first_bright: u32) -> u32 {
         .unwrap_or(0)
 }
 
+/// Height of a reader's own flat bar at the top (title and menu) or at the bottom
+/// (page slider): 0 without one, None when a page of the same color hides its end.
+pub fn bar(f: &Frame, bottom: bool) -> Option<u32> {
+    // Row 3 is above the bar's text; its text and slider leave short gaps.
+    const FIRST: u32 = 3;
+    const GAP: u32 = 8;
+    let limit = (f.height / 10).min(80);
+    if f.width < 96 || limit < 2 * GAP {
+        return Some(0);
+    }
+    let offset = |x: u32, d: u32| {
+        let y = if bottom { f.height - 1 - d } else { d };
+        3 * (y as usize * f.width as usize + x as usize)
+    };
+    let bg = [0, 1, 2].map(|c| {
+        let mut row: Vec<u8> = (0..64).map(|x| f.rgb[offset((2 * x + 1) * f.width / 128, FIRST) + c]).collect();
+        row.sort_unstable();
+        row[32]
+    });
+    let matches = |d| {
+        (0..64)
+            .filter(|x| {
+                let i = offset((2 * x + 1) * f.width / 128, d);
+                (0..3).all(|c| f.rgb[i + c].abs_diff(bg[c]) <= 3)
+            })
+            .count()
+    };
+    if matches(FIRST) < 48 {
+        return Some(0);
+    }
+    let mut last = FIRST;
+    for d in FIRST..limit + GAP {
+        if matches(d) >= 16 {
+            last = d;
+        } else if d - last >= GAP {
+            return Some(last + 1);
+        }
+    }
+    None
+}
+
 pub fn paper(f: &Frame, neeview: bool) -> Area {
     if f.width < 96 || f.height < 96 {
         return Area::full(f);
@@ -367,5 +408,30 @@ mod embedded_tests {
             let area = paper(&frame, false);
             assert_eq!((area.x, area.w), (0, 300), "textured={textured}");
         }
+    }
+    #[test]
+    fn finds_a_readers_own_bars_over_any_page() {
+        let (w, h) = (1200, 900);
+        let make = |bars: bool, page: &dyn Fn(u32, u32) -> [u8; 3]| {
+            let mut f = Frame { width: w, height: h, rgb: Vec::with_capacity((w * h * 3) as usize) };
+            for y in 0..h {
+                for x in 0..w {
+                    f.rgb.extend_from_slice(&match y {
+                        // A long title, and a slider across the window.
+                        0..=30 if bars => if (9..22).contains(&y) && x > 40 && (x / 3 + y / 2) % 2 == 0 { [230; 3] } else { [51; 3] },
+                        874.. if bars => if (885..889).contains(&y) { [90; 3] } else { [51; 3] },
+                        _ => page(x, y),
+                    });
+                }
+            }
+            (bar(&f, false), bar(&f, true))
+        };
+        let art = |x: u32, y: u32| -> [u8; 3] { [(x * 7 + y * 3) as u8, (x * 5 + y * 11) as u8, (x + y * 5) as u8] };
+        let both = (Some(31), Some(26));
+        assert_eq!(make(true, &art), both);
+        assert_eq!(make(true, &|_, _| [0; 3]), both, "a black page");
+        assert_eq!(make(true, &|_, _| [255; 3]), both, "a white page");
+        assert_eq!(make(true, &|_, _| [51; 3]), (None, None), "a page like the bars");
+        assert_eq!(make(false, &art), (Some(0), Some(0)));
     }
 }
