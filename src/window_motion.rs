@@ -1765,7 +1765,7 @@ pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole:
             for (j, r) in list.iter_mut() {
                 let a = rigged[*j].2.area;
                 let area = (f64::from(a.x), f64::from(a.y), f64::from(a.w), f64::from(a.h));
-                let found = crate::ai_loop::snap_rect(*r, area, saved).or_else(|| face.then(|| crate::ai_loop::snap_face(*r, area, saved)).flatten());
+                let found = crate::ai_loop::snap_rect(*r, area, saved, whole(rigged[*j].0) && !face).or_else(|| face.then(|| crate::ai_loop::snap_face(*r, area, saved)).flatten());
                 if let Some(s) = found {
                     *r = s;
                     n += 1;

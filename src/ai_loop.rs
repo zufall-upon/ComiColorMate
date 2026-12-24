@@ -1607,11 +1607,12 @@ pub fn saved_rects(sf: &ScreenFiles, data: &Path) -> (Vec<[f64; 4]>, Vec<[f64; 4
 
 /// The saved part's rect (screen pixels) a draft's rect `r` (in its area at
 /// (x, y), w x h) overlaps most, when by half or more: in the area's pixels,
-/// clipped to it.
-pub fn snap_rect(r: (usize, usize, usize, usize), area: (f64, f64, f64, f64), saved: &[[f64; 4]]) -> Option<(usize, usize, usize, usize)> {
+/// clipped to it. A `whole` picture only takes one of nearly all of it: a part of it,
+/// made before the page counted as one picture, would come back instead.
+pub fn snap_rect(r: (usize, usize, usize, usize), area: (f64, f64, f64, f64), saved: &[[f64; 4]], whole: bool) -> Option<(usize, usize, usize, usize)> {
     let d = [area.0 + r.0 as f64, area.1 + r.1 as f64, r.2 as f64, r.3 as f64];
     let (o, s) = saved.iter().map(|s| (overlap(&d, s), s)).max_by(|a, b| a.0.total_cmp(&b.0))?;
-    if o < SNAP_OVERLAP {
+    if o < if whole { PAGE_OVERLAP } else { SNAP_OVERLAP } {
         return None;
     }
     clip_rect(s, area)
@@ -2874,7 +2875,7 @@ mod tests {
         // (centres 60 px apart): too little overlap for snap_rect, the same face.
         let saved = [[383. + 308., 31. + 248., 1180., 1180.]];
         let r = (220, 0, 1677, 1677);
-        assert_eq!(snap_rect(r, area, &saved), None);
+        assert_eq!(snap_rect(r, area, &saved, false), None);
         assert_eq!(snap_face(r, area, &saved), Some((528, 248, 1180, 1180)));
         // Another face beside it, or a square twice the size, stays apart.
         assert_eq!(snap_face(r, area, &[[383. + 1300., 31., 1677., 1677.]]), None);
@@ -2949,11 +2950,17 @@ mod tests {
         // Shown at 190 where the part was made at 198 a few px off (log gen=12), in an
         // area at (100, 50).
         let saved = [[340., 66., 198., 198.], [700., 200., 330., 330.]];
-        assert_eq!(snap_rect((244, 21, 190, 190), (100., 50., 1191., 1684.), &saved), Some((240, 16, 198, 198)));
+        assert_eq!(snap_rect((244, 21, 190, 190), (100., 50., 1191., 1684.), &saved, false), Some((240, 16, 198, 198)));
         // Nothing near: kept.
-        assert_eq!(snap_rect((0, 900, 190, 190), (100., 50., 1191., 1684.), &saved), None);
+        assert_eq!(snap_rect((0, 900, 190, 190), (100., 50., 1191., 1684.), &saved, false), None);
+        // A whole picture: not a part of 60 % of it, but itself made a few pixels off.
+        let (picture, area) = ((0, 0, 1190, 1680), (100., 50., 1190., 1680.));
+        let part = [100., 50., 1190., 1008.];
+        assert!(snap_rect(picture, area, &[part], false).is_some());
+        assert_eq!(snap_rect(picture, area, &[part], true), None);
+        assert_eq!(snap_rect(picture, area, &[part, [102., 51., 1184., 1676.]], true), Some((2, 1, 1184, 1676)));
         // Past the area's edge: clipped to it.
-        assert_eq!(snap_rect((0, 0, 200, 200), (330., 60., 150., 600.), &saved), Some((10, 6, 140, 198)));
+        assert_eq!(snap_rect((0, 0, 200, 200), (330., 60., 150., 600.), &saved, false), Some((10, 6, 140, 198)));
     }
 
     #[test]
