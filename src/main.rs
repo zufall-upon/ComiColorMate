@@ -19,6 +19,10 @@ mod browser;
 mod cover;
 mod effects;
 mod engine;
+#[cfg(windows)]
+mod export;
+#[cfg(windows)]
+mod export_job;
 mod fast_pack;
 mod follow;
 #[cfg(any(windows, test))]

@@ -338,6 +338,7 @@ const CLEAR_TITLE_CACHE: usize = 50;
 const CLEAR_ALL_CACHE: usize = 51;
 /// "AI generation": opens the AI window (its mode and the folder prebuild).
 const PREBUILD_FOLDER: usize = 52;
+const EXPORT_BOOK: usize = 54;
 /// "起動時に設定画面も開く" (a check in the tray menu).
 const SETTINGS_AT_START: usize = 53;
 const SANA_FIRST: usize = 1000;
@@ -583,6 +584,8 @@ pub struct Events {
     pub toggle_settings_at_start: bool,
     /// The tray's AI window (the AI mode and the folder prebuild).
     pub prebuild_folder: bool,
+    /// The tray's colored book export.
+    pub export_book: bool,
     pub register_neeview: bool,
     /// Motion profile edits from the settings window, in order.
     pub profile: Vec<crate::settings_window::Change>,
@@ -959,6 +962,7 @@ fn tray_menu(state: &TrayState) -> Handle {
             AppendMenuW(menu, 0x800, 0, null());
             AppendMenuW(menu, 0, SETTINGS, utf16(crate::i18n::tr("設定…")).as_ptr());
             AppendMenuW(menu, 0, PREBUILD_FOLDER, utf16(crate::i18n::tr("AI生成補完・作り置き…")).as_ptr());
+            AppendMenuW(menu, 0, EXPORT_BOOK, utf16(crate::i18n::tr("着色した本の書き出し…")).as_ptr());
             AppendMenuW(menu, checked(state.settings_at_start), SETTINGS_AT_START, utf16(crate::i18n::tr("起動時に設定画面も開く")).as_ptr());
             // Named in all three languages, so anyone can find it.
             let languages = CreatePopupMenu();
@@ -1582,6 +1586,7 @@ impl Platform {
                     MENU_CLOSED => events.menu_closed = true,
                     SETTINGS => events.open_settings = true,
                     PREBUILD_FOLDER => events.prebuild_folder = true,
+                    EXPORT_BOOK => events.export_book = true,
                     SETTINGS_AT_START => events.toggle_settings_at_start = true,
                     id if (STRENGTH_FIRST..STRENGTH_FIRST + crate::app::STRENGTHS.len())
                         .contains(&id) =>
@@ -2281,6 +2286,7 @@ mod tests {
             assert_eq!(motion & 1 != 0, !state.lite_ready);
             assert_eq!(motion & MF_CHECKED != 0, state.lite_ready && state.motion_enabled);
             assert_ne!(unsafe { GetMenuState(menu, SETTINGS as u32, 0) }, u32::MAX);
+            assert_ne!(unsafe { GetMenuState(menu, EXPORT_BOOK as u32, 0) }, u32::MAX);
             assert_ne!(unsafe { GetMenuState(menu, QUIT as u32, 0) }, u32::MAX);
             assert_eq!(unsafe { GetMenuState(menu, HEAD_BOB as u32, 0) }, u32::MAX);
             unsafe {

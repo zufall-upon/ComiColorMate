@@ -659,6 +659,8 @@ struct Reader {
     /// result line; when the window was last refreshed.
     batch_prefs: Option<BatchPrefs>,
     batch_message: String,
+    /// The colored book export (settings window's 作り置き tab).
+    export: crate::export_job::Panel,
     ai_view_at: Instant,
     /// The caller (NeeView) exited while the folder prebuild ran: logged once, and
     /// when a restarted caller was last looked for.
@@ -1260,6 +1262,84 @@ impl Reader {
         self.ai_pages_opened();
     }
 
+    /// The tray's "着色した本の書き出し…": the settings window on that half of 作り置き.
+    fn open_export_window(&mut self) {
+        let view = self.settings_view();
+        crate::settings_window::open(view);
+        crate::ai_window::show_export(true);
+        crate::settings_window::select_tab(crate::settings_window::AI_TABS[1].0);
+        self.settings_view_at = Instant::now();
+        self.ai_pages_opened();
+    }
+
+    /// Why no export page can be colored now: reading and the AI come first, as
+    /// with the make-ahead. None while the GPU is free for one.
+    fn export_wait(&mut self) -> Option<&'static str> {
+        use crate::i18n::tr;
+        self.prefs(); // "読書中も作る" holds for the export too.
+        // Only work that can start now holds the export back.
+        let ai_on = self.motion_profile.ai_loop && !self.motion_profile.ai_draft_only;
+        let ai_waiting = ai_on
+            && ((!self.prebuild_queue.is_empty() && self.prebuild_allowed(false))
+                || (self.view_box.is_some() && self.batch.as_ref().is_some_and(|b| !b.paused)));
+        let color_ahead = self.color_enabled && self.platform.model() != crate::engine::Model::Sana && !self.prefetch_queue.is_empty();
+        let motion_ahead = self.platform.motion_enabled() && self.qwen.adapter().is_some() && self.motion_screen.is_some() && !self.motion_queue.is_empty();
+        if self.paused {
+            Some(tr("一時停止中です。再開すると続きを作ります。"))
+        } else if !self.prebuild_allowed(true) {
+            Some(tr("読書中は待ちます。読書中も作るときは「AIの作り置き」の「読書中も作る」をオンにしてください。"))
+        } else if crate::gpu::lent_busy()
+            || self.prebuild.is_some()
+            || ai_waiting
+            || self.ai_loop.as_ref().is_some_and(|r| r.job.is_some() && !r.finished)
+        {
+            Some(tr("AIの生成や作り置きが終わるのを待っています。"))
+        } else if !self.qwen.idle()
+            || self.gif.is_some()
+            || self.page_changed.elapsed() < Duration::from_secs(2)
+            // A page on screen is waiting for the worker.
+            || self.candidate.as_ref().is_some_and(|c| c.blocked.is_some())
+            || (self.view.is_some() && (color_ahead || motion_ahead))
+        {
+            Some(tr("表示中のページの処理を待っています。"))
+        } else {
+            None
+        }
+    }
+
+    fn poll_export(&mut self) {
+        if !self.export.running() {
+            return;
+        }
+        // The worker itself takes the reader's pages before an export's.
+        let free = self.export_wait().is_none();
+        self.export.poll(free, &self.log);
+    }
+
+    fn export_view(&mut self) -> crate::export_job::View {
+        let waiting = if self.export.running() { self.export_wait() } else { None };
+        self.export.load(&self.settings, &self.book);
+        self.export.view(waiting)
+    }
+
+    fn start_export(&mut self) {
+        let data = self.log.parent().unwrap().to_path_buf();
+        let params = crate::export_job::Params {
+            source: Default::default(),
+            output: crate::export::Output::Book,
+            quality: 0,
+            limit: 0,
+            model: self.platform.model(),
+            device: self.platform.device().key.clone(),
+            sana: self.platform.sana_options(),
+            strength: self.platform.strength(),
+            db: data.join("ComiColorMate.sqlite3"),
+            log: self.log.clone(),
+            work: data.join("export"),
+        };
+        self.export.begin(&self.settings, params, self.worker.exporter());
+    }
+
     /// The AI pages were just made inside the settings window: filled at once.
     fn ai_pages_opened(&mut self) {
         if crate::ai_window::hwnd() != 0 {
@@ -1546,6 +1626,33 @@ impl Reader {
                     crate::record(&self.log, if b.paused { "AI一括: 一時停止" } else { "AI一括: 再開" });
                 }
             }
+            Change::ExportSource(path) => {
+                if let Err(e) = self.export.choose_source(&self.settings, path) {
+                    self.error(e, Instant::now());
+                }
+            }
+            Change::ExportOutput(i) => {
+                if let Err(e) = self.export.choose(&self.settings, "export_output", i) {
+                    self.error(e, Instant::now());
+                }
+            }
+            Change::ExportQuality(i) => {
+                if let Err(e) = self.export.choose(&self.settings, "export_quality", i) {
+                    self.error(e, Instant::now());
+                }
+            }
+            Change::ExportLimit(i) => {
+                if let Err(e) = self.export.choose(&self.settings, "export_limit", i) {
+                    self.error(e, Instant::now());
+                }
+            }
+            Change::ExportStart => self.start_export(),
+            Change::ExportStop => self.export.stop(),
+            Change::ExportOpen => {
+                if let Some(path) = self.export.result().filter(|p| p.exists()) {
+                    crate::gif_record::reveal(path);
+                }
+            }
             Change::Stop => {
                 if self.batch_pick.take().is_some() {
                     // Still looking through the folder: the scan ends and nothing starts.
@@ -1593,6 +1700,7 @@ impl Reader {
     fn ai_view(&mut self) -> crate::ai_window::View {
         use crate::i18n::{tr, trf};
         let prefs = self.prefs();
+        let export = self.export_view();
         let folder = self.batch_folder();
         let model = self.ai_model();
         let p = &self.motion_profile;
@@ -1702,6 +1810,7 @@ impl Reader {
             guide: guide.to_owned(),
             page_guide: page_guide.to_owned(),
             no_pack: crate::ai_loop::Model::installed(self.log.parent().unwrap()).is_none(),
+            export,
         }
     }
 
@@ -4261,7 +4370,7 @@ impl Reader {
             self.platform.set_can_clear_title(self.cache_clear.is_none() && self.cache_target.is_some());
             let events = self.platform.poll(self.color_enabled);
             let mut caller_gone = !closing && self.platform.caller_exited();
-            let batch_on = self.batch.is_some() || self.batch_pick.is_some();
+            let batch_on = self.batch.is_some() || self.batch_pick.is_some() || self.export.running();
             // A restarted reader takes over (looked for every 2 s while the batch runs).
             if caller_gone && (!batch_on || self.caller_checked.elapsed() >= Duration::from_secs(2)) {
                 self.caller_checked = Instant::now();
@@ -4274,7 +4383,7 @@ impl Reader {
             // The folder prebuild goes on without the reader (the AI window stays open).
             if caller_gone && batch_on {
                 if !self.caller_told {
-                    crate::record(&self.log, "呼び出し元のアプリが終了したが、AIの作り置き中なので続ける（終わったら終了）");
+                    crate::record(&self.log, "呼び出し元のアプリが終了したが、作り置きか書き出しの途中なので続ける（終わったら終了）");
                     self.caller_told = true;
                 }
                 caller_gone = false;
@@ -4303,6 +4412,9 @@ impl Reader {
             }
             if events.prebuild_folder {
                 self.open_ai_window();
+            }
+            if events.export_book {
+                self.open_export_window();
             }
             if events.toggle_settings_at_start {
                 let on = !self.platform.settings_at_start();
@@ -4619,6 +4731,7 @@ impl Reader {
             self.poll_batch_events();
             self.poll_ai_prebuild();
             self.poll_batch();
+            self.poll_export();
             self.poll_ai_window();
             self.feed_prefetch(Instant::now());
             let moving = self.scroll.as_ref().is_some_and(|s| s.moving);
@@ -4858,6 +4971,7 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         reader_view: None,
         batch_prefs: None,
         batch_message: String::new(),
+        export: Default::default(),
         ai_view_at: Instant::now(),
         caller_told: false,
         caller_checked: Instant::now(),

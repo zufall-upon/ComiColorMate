@@ -64,7 +64,61 @@ struct Queue {
     picks: VecDeque<(String, Option<Arc<Frame>>)>,
     /// Drop the model from the GPU (for the AniSora AI loop); answered when done.
     release: Option<mpsc::Sender<()>>,
+    /// One step of a book export; runs only when nothing else is waiting.
+    export: Option<ExportRequest>,
     closed: bool,
+}
+impl Queue {
+    fn export_turn(&self) -> bool {
+        self.pending.is_empty() && self.prefetch.is_empty() && self.picks.is_empty() && self.clear.is_none() && self.release.is_none()
+    }
+}
+pub enum ExportWork {
+    /// ColorUNet's reference from a color page of the exported book.
+    Reference(Arc<Frame>),
+    /// A page colored as on screen (spread halves and all), without the cover color match.
+    Paint {
+        page: Arc<Frame>,
+        info: scene::Scene,
+        reference: Option<Arc<Vec<u8>>>,
+    },
+}
+pub enum ExportReply {
+    Reference(Vec<u8>),
+    Painted(Frame),
+}
+pub enum ExportError {
+    /// The GPU is wanted elsewhere: ask again later.
+    Interrupted,
+    /// The model does not load: no page can be colored.
+    Load(String),
+    Page(String),
+}
+pub struct ExportRequest {
+    pub model: Model,
+    pub device: String,
+    pub sana: crate::engine::sana::Options,
+    pub work: ExportWork,
+    pub reply: mpsc::Sender<Result<ExportReply, ExportError>>,
+}
+/// The export thread's way into the coloring worker, one request at a time.
+#[derive(Clone)]
+pub struct Exporter {
+    queue: Arc<(Mutex<Queue>, Condvar)>,
+}
+impl Exporter {
+    pub fn submit(&self, request: ExportRequest) {
+        let (lock, signal) = &*self.queue;
+        let mut q = lock.lock().unwrap();
+        if !q.closed {
+            q.export = Some(request);
+            signal.notify_one();
+        }
+    }
+    /// Takes back a request the worker has not started.
+    pub fn withdraw(&self) {
+        self.queue.0.lock().unwrap().export = None;
+    }
 }
 /// The setting that holds the colors read from a page the reader chose, in the
 /// same form as "cover-palette:{book}". It has a name of its own, so giving the
@@ -73,7 +127,7 @@ pub fn picked_palette(book: &str) -> String {
     format!("picked-palette:{book}")
 }
 /// The name of the ColorUNet reference made from the chosen page.
-fn picked_reference(book: &str) -> String {
+pub fn picked_reference(book: &str) -> String {
     format!("picked:{book}")
 }
 fn picked_key(page: &Frame) -> String {
@@ -151,6 +205,8 @@ pub struct Worker {
     running: Arc<AtomicBool>,
     /// The running inference colors a page ahead, not the page on screen.
     prefetching: Arc<AtomicBool>,
+    /// The running inference is a book export's.
+    exporting: Arc<AtomicBool>,
     recent: Arc<Mutex<Recent>>,
     /// Pages colored ahead (by model id and page path), shared with the processor.
     prepared: Arc<Mutex<VecDeque<(String, Arc<crate::prefetch::Prepared>)>>>,
@@ -166,6 +222,7 @@ impl Worker {
                 prefetch: VecDeque::new(),
                 picks: VecDeque::new(),
                 release: None,
+                export: None,
                 closed: false,
             }),
             Condvar::new(),
@@ -187,6 +244,8 @@ impl Worker {
         let state = Arc::clone(&running);
         let prefetching = Arc::new(AtomicBool::new(false));
         let ahead_flag = Arc::clone(&prefetching);
+        let exporting = Arc::new(AtomicBool::new(false));
+        let export_flag = Arc::clone(&exporting);
         thread::Builder::new()
             .name("manga-colorizer".into())
             .spawn(move || {
@@ -203,10 +262,14 @@ impl Worker {
                 loop {
                     let (lock, signal) = &*input;
                     let mut q = lock.lock().unwrap();
-                    while q.pending.is_empty() && q.prefetch.is_empty() && q.picks.is_empty() && q.clear.is_none() && q.release.is_none() && !q.closed {
+                    while q.pending.is_empty() && q.prefetch.is_empty() && q.picks.is_empty() && q.clear.is_none() && q.release.is_none() && q.export.is_none() && !q.closed {
                         q = signal.wait(q).unwrap();
                     }
                     if let Some(done) = q.release.take() {
+                        // The GPU goes to the AI loop: an export step waits for it.
+                        if let Some(export) = q.export.take() {
+                            let _ = export.reply.send(Err(ExportError::Interrupted));
+                        }
                         state.store(true, Ordering::Release);
                         drop(q);
                         processor.engine = None;
@@ -232,6 +295,28 @@ impl Worker {
                         drop(q);
                         processor.pick(&book, page);
                         state.store(false, Ordering::Release);
+                        continue;
+                    }
+                    if q.export_turn() {
+                        let Some(request) = q.export.take() else { continue };
+                        export_flag.store(true, Ordering::Release);
+                        state.store(true, Ordering::Release);
+                        drop(q);
+                        let screen_waiting = || {
+                            let q = lock.lock().unwrap();
+                            q.closed || !q.pending.is_empty() || q.release.is_some()
+                        };
+                        let result = if crate::gpu::lent_busy() {
+                            Err(ExportError::Interrupted)
+                        } else {
+                            processor.export(&request, &|| !screen_waiting())
+                        };
+                        if let Some(reason) = processor.engine.as_ref().and_then(Engine::take_fallback) {
+                            crate::record(&log, &format!("書き出し: DirectML → CPU: {reason}"));
+                        }
+                        state.store(false, Ordering::Release);
+                        export_flag.store(false, Ordering::Release);
+                        let _ = request.reply.send(result);
                         continue;
                     }
                     if q.pending.is_empty() {
@@ -316,9 +401,13 @@ impl Worker {
             recent,
             running,
             prefetching,
+            exporting,
             prepared,
             completed: rx,
         })
+    }
+    pub fn exporter(&self) -> Exporter {
+        Exporter { queue: Arc::clone(&self.queue) }
     }
     /// One page colored ahead by this model.
     pub fn colored_page(&self, model: Model, page: &str) -> Option<Arc<crate::prefetch::Prepared>> {
@@ -339,7 +428,7 @@ impl Worker {
     /// No queued or in-flight inference. A CPU-only cache write may remain.
     pub fn idle(&self) -> bool {
         let q = self.queue.0.lock().unwrap();
-        q.pending.is_empty() && q.prefetch.is_empty() && q.picks.is_empty() && q.clear.is_none() && q.release.is_none() && !self.running.load(Ordering::Acquire)
+        q.pending.is_empty() && q.prefetch.is_empty() && q.picks.is_empty() && q.clear.is_none() && q.release.is_none() && q.export.is_none() && !self.running.load(Ordering::Acquire)
     }
     /// Drops the coloring model from the GPU; the receiver gets () when it is gone.
     /// The next page loads it again.
@@ -358,6 +447,8 @@ impl Worker {
         let pending = !self.queue.0.lock().unwrap().pending.is_empty();
         let running = self.running.load(Ordering::Acquire);
         let ahead = self.prefetching.load(Ordering::Acquire);
+        // An export is not the reader's coloring: the meter leaves it out.
+        let running = running && !self.exporting.load(Ordering::Acquire);
         (pending || (running && !ahead), running && ahead)
     }
     pub fn clear_cache(&self, book: Option<String>) -> mpsc::Receiver<CacheResponse> {
@@ -869,6 +960,34 @@ impl Processor {
         }
         None
     }
+    /// One step of a book export. The colors come from the export thread: nothing
+    /// is read from or written to the saved data here.
+    fn export(&mut self, request: &ExportRequest, wanted: &dyn Fn() -> bool) -> Result<ExportReply, ExportError> {
+        if self.device != request.device || self.selected != request.model {
+            self.selected = request.model;
+            self.last_cover_probe = None;
+            self.engine = None;
+            self.device = request.device.clone();
+        }
+        crate::gpu::wait_returned();
+        let model = self.selected;
+        let engine = self.model(wanted).map_err(|e| {
+            if e == crate::engine::sana::CANCELLED { ExportError::Interrupted } else { ExportError::Load(e) }
+        })?;
+        let result = match &request.work {
+            ExportWork::Reference(page) => engine.reference(page).map(ExportReply::Reference),
+            ExportWork::Paint { page, info, reference } => paint_layout(page, info, wanted, |frame| {
+                ensure_wanted(wanted)?;
+                if model == Model::Sana {
+                    engine.sana_colorize(frame, request.sana, &|| !wanted())
+                } else {
+                    engine.colorize(frame, reference.as_ref().map(|r| r.as_slice()))
+                }
+            })
+            .map(ExportReply::Painted),
+        };
+        result.map_err(|e| if e == crate::engine::sana::CANCELLED { ExportError::Interrupted } else { ExportError::Page(e) })
+    }
     /// Colors a page, then nudges it toward the book's cover colors. The saved
     /// page stays as the model painted it, so a new cover applies at once.
     fn process(
@@ -1101,19 +1220,7 @@ impl Processor {
                 engine.colorize(frame, ref_data.as_deref())
             }
         };
-        let mut result = if mixed {
-            let area = side[if info.left_color { 1 } else { 0 }];
-            paint_areas(frame, &[area], &wanted, paint)?
-        } else {
-            // A full-width illustration should keep one shared composition.
-            // Split only if there is a neutral vertical gutter in the middle.
-            let wants_split = wide && has_gutter(frame);
-            if wants_split {
-                paint_areas(frame, &side, &wanted, paint)?
-            } else {
-                paint(frame)?
-            }
-        };
+        let mut result = paint_layout(frame, info, &wanted, paint)?;
         if web {
             preserve_web_pixels(&frame.rgb, &mut result.rgb);
         }
@@ -1151,6 +1258,26 @@ fn ensure_wanted(wanted: &dyn Fn() -> bool) -> Result<(), String> {
     if wanted() { Ok(()) } else { Err(crate::engine::sana::CANCELLED.into()) }
 }
 
+/// Which parts of a screen or page are painted: the monochrome half of a mixed
+/// spread, both halves of a spread with a gutter, else the whole.
+fn paint_layout(
+    frame: &Frame,
+    info: &scene::Scene,
+    wanted: &dyn Fn() -> bool,
+    mut paint: impl FnMut(&Frame) -> Result<Frame, String>,
+) -> Result<Frame, String> {
+    let wide = frame.width as f64 / frame.height as f64 >= 1.14;
+    let side = layout::halves(frame);
+    if wide && (info.left_color != info.right_color) {
+        paint_areas(frame, &[side[if info.left_color { 1 } else { 0 }]], wanted, paint)
+    } else if wide && has_gutter(frame) {
+        // A full-width illustration keeps one shared composition; split only
+        // if there is a neutral vertical gutter in the middle.
+        paint_areas(frame, &side, wanted, paint)
+    } else {
+        paint(frame)
+    }
+}
 fn paint_areas(
     frame: &Frame,
     areas: &[layout::Area],
@@ -1205,13 +1332,39 @@ mod recent_tests {
     }
 
     #[test]
+    fn an_export_step_waits_for_everything_else_and_counts_as_work() {
+        let queue = Arc::new((Mutex::new(Queue {
+            pending: VecDeque::new(), prefetch: VecDeque::new(), picks: VecDeque::new(), clear: None, release: None, export: None, closed: false,
+        }), Condvar::new()));
+        let exporter = Exporter { queue: Arc::clone(&queue) };
+        let (reply, answer) = mpsc::channel();
+        exporter.submit(ExportRequest {
+            model: Model::ColorUnet, device: String::new(), sana: Default::default(),
+            work: ExportWork::Reference(Arc::new(Frame { width: 8, height: 8, rgb: vec![0; 192] })), reply,
+        });
+        {
+            let mut q = queue.0.lock().unwrap();
+            assert!(q.export.is_some() && q.export_turn());
+            q.prefetch.push_back(Prefetch { model: Model::ColorUnet, device: String::new(), book: "book:a".into(), page: "b".into() });
+            assert!(!q.export_turn());
+            q.prefetch.clear();
+            q.release = Some(mpsc::channel().0);
+            assert!(!q.export_turn());
+        }
+        exporter.withdraw();
+        assert!(queue.0.lock().unwrap().export.is_none());
+        assert!(matches!(answer.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
+    }
+
+    #[test]
     fn page_turn_drops_queued_prefetch_but_retains_cover() {
         let worker = Worker {
             generation: Default::default(),
             color_epoch: Default::default(),
             prefetch_epoch: Default::default(),
+            exporting: Default::default(),
             queue: Arc::new((Mutex::new(Queue {
-                pending: VecDeque::new(), prefetch: VecDeque::new(), picks: VecDeque::new(), clear: None, release: None, closed: false,
+                pending: VecDeque::new(), prefetch: VecDeque::new(), picks: VecDeque::new(), clear: None, release: None, export: None, closed: false,
             }), Condvar::new())),
             running: Default::default(),
             prefetching: Default::default(),

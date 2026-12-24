@@ -111,6 +111,27 @@ fn dialog(owner: isize, save: bool) -> Option<PathBuf> {
     (ok != 0 && path.is_absolute()).then_some(path)
 }
 
+/// The book to export: a zip or cbz.
+pub fn pick_book(owner: isize) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    let filter: Vec<u16> = "zip, cbz\0*.zip;*.cbz\0\0".encode_utf16().collect();
+    let mut file = vec![0u16; 32_768];
+    let mut init: FileDialog = unsafe { std::mem::zeroed() };
+    init.size = std::mem::size_of::<FileDialog>() as u32;
+    init.owner = owner;
+    init.filter = filter.as_ptr();
+    init.filter_index = 1;
+    init.file = file.as_mut_ptr();
+    init.file_len = file.len() as u32;
+    // DONTADDTORECENT | EXPLORER | FILEMUSTEXIST | PATHMUSTEXIST | NOCHANGEDIR
+    init.flags = 0x0200_0000 | 0x0008_0000 | 0x1000 | 0x0800 | 0x0008;
+    if unsafe { GetOpenFileNameW(&mut init) } == 0 {
+        return None;
+    }
+    let path = PathBuf::from(std::ffi::OsString::from_wide(&file[..file.iter().position(|&c| c == 0)?]));
+    path.is_absolute().then_some(path)
+}
+
 pub fn import(owner: isize) -> Option<Result<Tuning, ()>> {
     let path = dialog(owner, false)?;
     Some((|| {

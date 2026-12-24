@@ -1,6 +1,7 @@
 //! The settings window's "AI生成" and "作り置き" tabs: the AI loop's mode and values, and
 //! the folder prebuild (P3b): its folder and subfolders, start / pause-resume / stop,
-//! progress, and one line on what it is waiting for. Like the settings window it shows a
+//! progress, and one line on what it is waiting for. The "作り置き" tab also holds the
+//! colored book export, behind its own switch. Like the settings window it shows a
 //! `View` the app hands it and queues `Change`s that the app takes on its next poll.
 use crate::i18n::tr;
 use std::cell::RefCell;
@@ -65,6 +66,7 @@ unsafe extern "system" {
     fn LoadCursorW(instance: Handle, name: *const u16) -> Handle;
     fn GetWindowRect(hwnd: Handle, rect: *mut Rect) -> Bool;
     fn GetParent(hwnd: Handle) -> Handle;
+    fn IsWindowVisible(hwnd: Handle) -> Bool;
     fn CreatePopupMenu() -> Handle;
     fn AppendMenuW(menu: Handle, flags: u32, id: usize, text: *const u16) -> Bool;
     fn TrackPopupMenu(menu: Handle, flags: u32, x: i32, y: i32, reserved: i32, hwnd: Handle, rect: *const Rect) -> Bool;
@@ -163,6 +165,7 @@ pub struct View {
     pub page_guide: String,
     /// No pack on this PC: the way to the 導入 tab shows.
     pub no_pack: bool,
+    pub export: crate::export_job::View,
 }
 
 #[derive(Clone, Debug)]
@@ -191,6 +194,13 @@ pub enum Change {
     SavePagePreview(u64),
     PauseResume,
     Stop,
+    ExportSource(String),
+    ExportOutput(usize),
+    ExportQuality(usize),
+    ExportLimit(usize),
+    ExportStart,
+    ExportStop,
+    ExportOpen,
 }
 
 static HWND: AtomicIsize = AtomicIsize::new(0);
@@ -232,6 +242,26 @@ const ID_SAVE_PAGE: usize = 49;
 const ID_SETUP: usize = 51;
 const ID_PAGE_GUIDE: usize = 52;
 const ID_LABEL: usize = 90;
+const ID_TO_AHEAD: usize = 60;
+const ID_TO_EXPORT: usize = 61;
+const ID_EXPORT_SOURCE: usize = 62;
+const ID_EXPORT_FILE: usize = 63;
+const ID_EXPORT_FOLDER: usize = 64;
+const ID_EXPORT_OUTPUT: usize = 65;
+const ID_EXPORT_QUALITY: usize = 66;
+const ID_EXPORT_LIMIT: usize = 67;
+const ID_EXPORT_START: usize = 68;
+const ID_EXPORT_STOP: usize = 69;
+const ID_EXPORT_OPEN: usize = 70;
+const ID_EXPORT_BAR: usize = 71;
+const ID_EXPORT_STATUS: usize = 72;
+/// The pages: AI生成, 作り置き, and the book export behind the latter's switch.
+const PAGE_AHEAD: usize = 1;
+const PAGE_EXPORT: usize = 2;
+/// Controls of every page but the export.
+const PAGE_AI: usize = usize::MAX;
+/// The "作り置き" tab shows the book export.
+static EXPORT_SHOWN: AtomicBool = AtomicBool::new(false);
 #[derive(Default)]
 struct Ui {
     controls: Vec<(usize, Handle)>,
@@ -319,9 +349,18 @@ pub fn show_embedded(page: Option<usize>) {
         return;
     }
     if let Some(page) = page {
-        show_tab(page);
+        show_tab(if page == PAGE_AHEAD && EXPORT_SHOWN.load(Ordering::Relaxed) { PAGE_EXPORT } else { page });
     }
     unsafe { ShowWindow(h, if page.is_some() { 5 } else { 0 }); }
+}
+
+/// Which of the two the "作り置き" tab shows (the tray opens the export directly).
+pub fn show_export(on: bool) {
+    EXPORT_SHOWN.store(on, Ordering::Relaxed);
+    let h = hwnd();
+    if h != 0 && unsafe { IsWindowVisible(h) } != 0 {
+        show_tab(if on { PAGE_EXPORT } else { PAGE_AHEAD });
+    }
 }
 
 /// The window dialogs and file pickers belong to: the settings window.
@@ -402,6 +441,7 @@ fn build(hwnd: Handle) {
     let x0 = 12;
     let full = CLIENT_W - 2 * x0;
     let tip = |id: usize, text: &str| crate::settings_window::tooltip(hwnd, ctl(id), text);
+    building(Some(PAGE_AI));
     label(hwnd, tr("AI生成補完"), x0, 4, 96);
     combo(hwnd, x0 + 98, 4, full - 98, ID_MODE, &[tr("オフ"), tr("体と顔（VRAM13GB要）"), tr("顔のみ（VRAM13GB要）")]);
     tip(ID_MODE, tr("「顔のみ」は顔だけをAIで作り、体はアプリの動きのままにします。体と顔より早くできます"));
@@ -441,25 +481,60 @@ fn build(hwnd: Handle) {
     create(hwnd, "STATIC", "", 0, 0, x0 + (full + 8) / 2, 270, (full - 8) / 2, 34, ID_PROMPT_STATUS);
     create(hwnd, "STATIC", "", 0, 0, x0, 308, full, 48, ID_PAGE_GUIDE);
 
-    building(Some(1));
-    heading(hwnd, tr("作り置き（フォルダの本を先に作っておく）"), 62);
+    // The two halves of the "作り置き" tab, the same switch on each.
+    let half = (full - 8) / 2;
+    let switch = |export: bool| {
+        for (text, x, id, on) in [(tr("AIの作り置き"), x0, ID_TO_AHEAD, !export), (tr("着色した本の書き出し"), x0 + half + 8, ID_TO_EXPORT, export)] {
+            // BS_RADIOBUTTON | BS_PUSHLIKE
+            let h = create(hwnd, "BUTTON", text, 0x00010000 | 0x1000 | 4, 0, x, 60, half, 26, id);
+            unsafe {
+                SendMessageW(h, 0x00F1, usize::from(on), 0); // BM_SETCHECK
+            }
+        }
+    };
+    building(Some(PAGE_AHEAD));
+    switch(false);
+    heading(hwnd, tr("作り置き（フォルダの本を先に作っておく）"), 92);
     // ES_AUTOHSCROLL | ES_READONLY, WS_EX_CLIENTEDGE
-    create(hwnd, "EDIT", "", 0x80 | 0x800, 0x200, x0, 90, full - 72, 22, ID_FOLDER);
-    button(hwnd, tr("選ぶ…"), x0 + full - 66, 88, 66, ID_PICK);
-    label(hwnd, tr("サブフォルダ"), x0, 120, 84);
-    combo(hwnd, x0 + 86, 120, 84, ID_DEPTH, &[tr("なし"), tr("1階層"), tr("すべて")]);
-    check(hwnd, tr("読書中も作る"), x0 + 186, 120, full - 186, ID_WHILE);
+    create(hwnd, "EDIT", "", 0x80 | 0x800, 0x200, x0, 120, full - 72, 22, ID_FOLDER);
+    button(hwnd, tr("選ぶ…"), x0 + full - 66, 118, 66, ID_PICK);
+    label(hwnd, tr("サブフォルダ"), x0, 150, 84);
+    combo(hwnd, x0 + 86, 150, 84, ID_DEPTH, &[tr("なし"), tr("1階層"), tr("すべて")]);
+    check(hwnd, tr("読書中も作る"), x0 + 186, 150, full - 186, ID_WHILE);
     tip(ID_WHILE, tr("オフのときは、NeeViewが最小化されているか、5分操作がないときだけ作ります"));
     let bw = (full - 16) / 3;
-    button(hwnd, tr("開始"), x0, 152, bw, ID_START);
-    button(hwnd, tr("一時停止"), x0 + bw + 8, 152, bw, ID_PAUSE);
-    button(hwnd, tr("停止"), x0 + 2 * (bw + 8), 152, bw, ID_STOP);
-    let bar = create(hwnd, "msctls_progress32", "", 0, 0, x0, 188, full, 10, ID_BAR);
-    unsafe {
-        SendMessageW(bar, 0x0406, 0, 1000); // PBM_SETRANGE32
-    }
-    create(hwnd, "STATIC", "", 0, 0, x0, 204, full, 36, ID_STATUS);
-    create(hwnd, "STATIC", "", 0, 0, x0, 246, full, 68, ID_GUIDE);
+    button(hwnd, tr("開始"), x0, 182, bw, ID_START);
+    button(hwnd, tr("一時停止"), x0 + bw + 8, 182, bw, ID_PAUSE);
+    button(hwnd, tr("停止"), x0 + 2 * (bw + 8), 182, bw, ID_STOP);
+    let progress_bar = |y: i32, id: usize| {
+        let bar = create(hwnd, "msctls_progress32", "", 0, 0, x0, y, full, 10, id);
+        unsafe {
+            SendMessageW(bar, 0x0406, 0, 1000); // PBM_SETRANGE32
+        }
+    };
+    progress_bar(218, ID_BAR);
+    create(hwnd, "STATIC", "", 0, 0, x0, 234, full, 36, ID_STATUS);
+    create(hwnd, "STATIC", "", 0, 0, x0, 274, full, 68, ID_GUIDE);
+
+    building(Some(PAGE_EXPORT));
+    create(hwnd, "STATIC", tr("zip・cbz・画像フォルダーの本を着色して、新しい本を作ります。元の本は変えません。カラーのページはそのまま入ります。"), 0, 0, x0, 6, full, 52, ID_LABEL);
+    switch(true);
+    create(hwnd, "EDIT", "", 0x80 | 0x800, 0x200, x0, 96, full, 22, ID_EXPORT_SOURCE);
+    button(hwnd, tr("本を選ぶ（zip・cbz）…"), x0, 124, half, ID_EXPORT_FILE);
+    button(hwnd, tr("画像フォルダーを選ぶ…"), x0 + half + 8, 124, half, ID_EXPORT_FOLDER);
+    label(hwnd, tr("書き出し先"), x0, 158, 104);
+    combo(hwnd, x0 + 108, 158, full - 108, ID_EXPORT_OUTPUT, &[tr("1冊の本（cbz）"), tr("ページごとのファイル（フォルダー）")]);
+    tip(ID_EXPORT_OUTPUT, tr("元の本と同じ場所に「名前 (color)」で作ります。同じ名前があるときは番号を付けます"));
+    label(hwnd, tr("画質"), x0, 186, 104);
+    combo(hwnd, x0 + 108, 186, full - 108, ID_EXPORT_QUALITY, &[tr("高画質"), tr("標準"), tr("小さめ")]);
+    label(hwnd, tr("ページの大きさ"), x0, 214, 104);
+    combo(hwnd, x0 + 108, 214, full - 108, ID_EXPORT_LIMIT, &[tr("上限なし"), tr("1ページ2MBまで"), tr("1ページ1MBまで"), tr("1ページ512KBまで")]);
+    tip(ID_EXPORT_LIMIT, tr("着色したページが超えるときは画質を下げます。解像度は下げません"));
+    button(hwnd, tr("書き出す"), x0, 246, bw, ID_EXPORT_START);
+    button(hwnd, tr("中止"), x0 + bw + 8, 246, bw, ID_EXPORT_STOP);
+    button(hwnd, tr("保存先を開く"), x0 + 2 * (bw + 8), 246, bw, ID_EXPORT_OPEN);
+    progress_bar(280, ID_EXPORT_BAR);
+    create(hwnd, "STATIC", "", 0, 0, x0, 296, full, 60, ID_EXPORT_STATUS);
     building(None);
     show_tab(0);
 }
@@ -472,7 +547,12 @@ fn building(page: Option<usize>) {
 fn show_tab(tab: usize) {
     let pages = UI.with(|ui| ui.borrow().pages.clone());
     for (h, page) in pages {
-        unsafe { ShowWindow(h, if page == tab { 5 } else { 0 }); }
+        let shown = if page == PAGE_AI { tab != PAGE_EXPORT } else { page == tab };
+        unsafe { ShowWindow(h, if shown { 5 } else { 0 }); }
+    }
+    // The way to the packs shows only while there is none (refresh).
+    if UI.with(|ui| ui.borrow().view.as_ref().is_some_and(|v| !v.no_pack)) {
+        unsafe { ShowWindow(ctl(ID_SETUP), 0); }
     }
 }
 
@@ -612,7 +692,36 @@ pub fn refresh(view: &View) {
     }
     enable(ID_BIND_SAVE, on && view.binding_generation.is_some() && !view.prompt_busy);
     enable(ID_BIND_CLEAR, on && view.binding_generation.is_some());
-    enable(ID_WHILE, on);
+    let export = &view.export;
+    let shown = old.as_ref().map(|o| &o.export);
+    if shown.is_none_or(|o| o.source != export.source) {
+        set_text(ID_EXPORT_SOURCE, &export.source);
+    }
+    for (id, value, before) in [
+        (ID_EXPORT_OUTPUT, export.output, shown.map(|o| o.output)),
+        (ID_EXPORT_QUALITY, export.quality, shown.map(|o| o.quality)),
+        (ID_EXPORT_LIMIT, export.limit, shown.map(|o| o.limit)),
+    ] {
+        if before != Some(value) {
+            set_combo(id, value);
+        }
+        enable(id, !export.running);
+    }
+    if shown.is_none_or(|o| o.progress != export.progress) {
+        unsafe {
+            SendMessageW(ctl(ID_EXPORT_BAR), 0x0402, usize::from(export.progress), 0); // PBM_SETPOS
+        }
+    }
+    if shown.is_none_or(|o| o.status != export.status) {
+        set_text(ID_EXPORT_STATUS, &export.status);
+    }
+    enable(ID_EXPORT_FILE, !export.running);
+    enable(ID_EXPORT_FOLDER, !export.running);
+    enable(ID_EXPORT_START, !export.running && !export.source.is_empty());
+    enable(ID_EXPORT_STOP, export.running);
+    enable(ID_EXPORT_OPEN, export.finished);
+    // "読書中も作る" holds for the export too.
+    enable(ID_WHILE, true);
     for id in [ID_FOLDER, ID_PICK, ID_DEPTH] {
         enable(id, !view.running);
     }
@@ -709,22 +818,47 @@ fn command(id: usize, code: u32) {
         ID_PAUSE if clicked => push(Change::PauseResume),
         ID_STOP if clicked => push(Change::Stop),
         ID_PICK if clicked => {
-            if PICKING.swap(true, Ordering::Relaxed) {
-                return;
-            }
             let initial = UI.with(|ui| ui.borrow().view.as_ref().map(|v| v.folder.clone())).unwrap_or_default();
-            let owner = owner();
-            // Its own thread: the dialog runs its own message loop and needs a
-            // single-threaded COM apartment; the app's loop keeps going.
-            std::thread::spawn(move || {
-                if let Some(folder) = pick_folder(owner, &initial) {
-                    push(Change::Folder(folder.display().to_string()));
-                }
-                PICKING.store(false, Ordering::Relaxed);
+            picker(move |owner| {
+                pick_folder(owner, &initial, tr("作り置きする本のあるフォルダを選んでください"))
+                    .map(|f| Change::Folder(f.display().to_string()))
             });
         }
+        ID_TO_AHEAD if clicked => show_export(false),
+        ID_TO_EXPORT if clicked => show_export(true),
+        ID_EXPORT_FILE if clicked => picker(|owner| {
+            crate::ai_preset_file::pick_book(owner).map(|f| Change::ExportSource(f.display().to_string()))
+        }),
+        ID_EXPORT_FOLDER if clicked => {
+            let initial = UI.with(|ui| ui.borrow().view.as_ref().map(|v| v.export.source.clone())).unwrap_or_default();
+            picker(move |owner| {
+                pick_folder(owner, &initial, tr("書き出す本の画像フォルダーを選んでください"))
+                    .map(|f| Change::ExportSource(f.display().to_string()))
+            });
+        }
+        ID_EXPORT_OUTPUT if selected => push(Change::ExportOutput(combo_selection(ID_EXPORT_OUTPUT).unwrap_or(0))),
+        ID_EXPORT_QUALITY if selected => push(Change::ExportQuality(combo_selection(ID_EXPORT_QUALITY).unwrap_or(0))),
+        ID_EXPORT_LIMIT if selected => push(Change::ExportLimit(combo_selection(ID_EXPORT_LIMIT).unwrap_or(0))),
+        ID_EXPORT_START if clicked => push(Change::ExportStart),
+        ID_EXPORT_STOP if clicked => push(Change::ExportStop),
+        ID_EXPORT_OPEN if clicked => push(Change::ExportOpen),
         _ => {}
     }
+}
+
+/// A file or folder dialog on its own thread: it runs its own message loop and
+/// needs a single-threaded COM apartment; the app's loop keeps going.
+fn picker(pick: impl FnOnce(Handle) -> Option<Change> + Send + 'static) {
+    if PICKING.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let owner = owner();
+    std::thread::spawn(move || {
+        if let Some(change) = pick(owner) {
+            push(change);
+        }
+        PICKING.store(false, Ordering::Relaxed);
+    });
 }
 
 unsafe extern "system" fn browse_start(hwnd: Handle, msg: u32, _lp: isize, data: isize) -> i32 {
@@ -737,8 +871,8 @@ unsafe extern "system" fn browse_start(hwnd: Handle, msg: u32, _lp: isize, data:
 }
 
 /// The folder picker, opened at `initial`. None when cancelled.
-fn pick_folder(owner: Handle, initial: &str) -> Option<PathBuf> {
-    let title = wide(tr("作り置きする本のあるフォルダを選んでください"));
+fn pick_folder(owner: Handle, initial: &str, title: &str) -> Option<PathBuf> {
+    let title = wide(title);
     let start = wide(initial);
     let mut display = vec![0u16; 260];
     let info = BrowseInfo {
