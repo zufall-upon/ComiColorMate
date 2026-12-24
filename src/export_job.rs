@@ -303,7 +303,7 @@ impl<'a> AiRun<'a> {
         let variant = choice.model.variant(choice.faces, choice.fast17);
         let chosen = choice.saved.map(|id| crate::ai_loop::saved_variant(variant, id));
         let keep = crate::ai_loop::Keep::new(&path, page.original, choice.redo, chosen);
-        let places = keep.rects(&self.data, variant);
+        let places = keep.rects(&self.data, &crate::ai_loop::tuned_variant(variant, choice.expression, choice.prompt.as_ref()));
         let drafts = crate::window::ai_drafts_from(&bgra, width, height, cues, whole, choice.faces, self.data.clone(), None, places);
         let job = crate::ai_loop::export(self.data.clone(), choice.model, choice.exe.clone(), choice.model.gpu_duty(choice.gentle), drafts, choice.fast17, choice.expression, choice.prompt.clone(), keep);
         self.gpu.busy.store(true, Ordering::Release);
@@ -688,8 +688,8 @@ fn finished_text(name: &str, c: &Counts) -> String {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct View {
     pub source: String,
-    /// Where the pickers open.
-    pub folder: String,
+    /// Where the pickers open: the folder used last, else the reader's book's.
+    pub folders: [String; 2],
     /// 0 one .zip, 1 a folder of page files.
     pub output: usize,
     pub quality: usize,
@@ -702,6 +702,13 @@ pub struct View {
     pub status: String,
     /// There is a finished result to show in Explorer.
     pub finished: bool,
+}
+
+impl View {
+    /// Looked up when a picker opens only: a drive that is gone can take long.
+    pub fn folder(&self) -> String {
+        self.folders.iter().find(|f| Path::new(f).is_dir()).cloned().unwrap_or_default()
+    }
 }
 
 /// The choices (kept in the settings) and the export running.
@@ -996,7 +1003,7 @@ impl Panel {
         };
         View {
             source: self.source.clone(),
-            folder: [&self.folder, &self.near].into_iter().find(|f| Path::new(f).is_dir()).cloned().unwrap_or_default(),
+            folders: [self.folder.clone(), self.near.clone()],
             output: self.output,
             quality: self.quality,
             limit: self.limit,

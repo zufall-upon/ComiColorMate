@@ -1843,14 +1843,8 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
             return;
         };
         let base_variant = model.variant(faces, fast17);
-        let tuning_variant = if let Some(id) = saved {
-            Some(saved_variant(base_variant, id))
-        } else if let Some(prompt) = &prompt {
-            Some(format!("{base_variant}-text{:016x}", prompt.id))
-        } else {
-            (expression > 0).then(|| format!("{base_variant}-expr{expression}"))
-        };
-        let variant = tuning_variant.as_deref().unwrap_or(base_variant);
+        let tuned = saved.map_or_else(|| tuned_variant(base_variant, expression, prompt.as_ref()), |id| saved_variant(base_variant, id));
+        let variant = tuned.as_str();
         let say = |s: String| {
             let _ = tx.send(Event::Log(s));
         };
@@ -2001,9 +1995,6 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
             _ => None,
         } };
         let spots: Vec<Option<Spot>> = waiting.iter().map(|d| placed.as_ref().and_then(|p| page_spot(p, d))).collect();
-        if let (Some(c), true) = (cache.as_ref().filter(|_| !ahead && !filed_by_page), placed.is_some()) {
-            let _ = c.index.put_motion(PLACED, variant, b"1");
-        }
         // Only looked up (nothing new is filed by it): see locate_loose.
         let loose = if placed.is_none() && !all_exact && cache.is_some() { screen.as_ref().and_then(locate_loose) } else { None };
         let mut todo: Vec<(usize, Draft, String)> = Vec::new();
@@ -2080,6 +2071,9 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
                     todo.push((n, d, key));
                 }
             }
+        }
+        if let (Some(c), true) = (cache.as_ref().filter(|_| !ahead && !filed_by_page), !spots.is_empty() && spots.iter().all(Option::is_some)) {
+            let _ = c.index.put_motion(PLACED, variant, b"1");
         }
         // Cache hits are finalized in parallel and each is sent immediately,
         // rather than waiting for the slowest part or showing its draft first.
@@ -2228,6 +2222,15 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
         let _ = tx.send(Event::Finished);
     });
     Job { model, progress, cancel, gpu_free, want, leases, events, gpu_error }
+}
+
+/// The variant of the parts made with a text or an expression of the user's.
+pub fn tuned_variant(base: &str, expression: u8, prompt: Option<&crate::ai_prompt::Context>) -> String {
+    match prompt {
+        Some(prompt) => format!("{base}-text{:016x}", prompt.id),
+        None if expression > 0 => format!("{base}-expr{expression}"),
+        None => base.to_owned(),
+    }
 }
 
 /// The variant of the parts chosen for a page ("このページに保存").

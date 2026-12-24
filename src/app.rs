@@ -1024,7 +1024,7 @@ impl Reader {
             if reader_pages(p, v, &self.book) {
                 let pages = p.view.clone();
                 if let Some(value) = self.current_tuning_key(0).and_then(|key| self.settings.setting(&key).ok().flatten()) {
-                    self.note_page_choice(&pages, Some(&value));
+                    self.note_page_choice(&pages, Some(&value), true);
                 }
             }
         }
@@ -1380,7 +1380,8 @@ impl Reader {
     /// The files of the pages on screen, as the reader last named them, and their book.
     fn pages_on_screen(&self) -> Option<(Vec<String>, std::path::PathBuf)> {
         use std::path::Path;
-        let pages = self.pages.as_ref().filter(|p| !p.view.is_empty() && pages_of_book(p, &self.book))?;
+        let view = self.view.as_ref()?;
+        let pages = self.pages.as_ref().filter(|p| !p.view.is_empty() && reader_pages(p, view, &self.book))?;
         let book = [pages.book.as_str(), self.book.strip_prefix("book:").unwrap_or_default()]
             .into_iter()
             .map(Path::new)
@@ -1404,16 +1405,15 @@ impl Reader {
         // The pages on screen as NeeView shows them.
         let motion = on_screen && self.platform.motion_enabled();
         let mut ai = None;
-        if if on_screen { motion && self.motion_profile.ai_loop } else { self.export.wants_ai() } {
-            let model = match self.ai_model() {
-                Ok(model) => model,
-                Err(why) => {
-                    self.export.refuse(why);
-                    return;
-                }
-            };
-            let data = self.log.parent().unwrap().to_path_buf();
-            let Some(exe) = crate::ai_loop::exe(&data) else { return };
+        let wants = if on_screen { motion && self.motion_profile.ai_loop && !self.motion_profile.ai_draft_only } else { self.export.wants_ai() };
+        let model = self.ai_model();
+        if let (true, false, Err(why)) = (wants, on_screen, &model) {
+            self.export.refuse(why);
+            return;
+        }
+        let data = self.log.parent().unwrap().to_path_buf();
+        // Without the pack the pages on screen play without AI there too.
+        if let (true, Ok(model), Some(exe)) = (wants, model, crate::ai_loop::exe(&data)) {
             // The pages on screen as they play now; a whole book with each page's own
             // choices, else those of pages that have none.
             let (faces, expression, prompt) = if on_screen {
@@ -1479,12 +1479,14 @@ impl Reader {
     }
 
     /// Keeps what was chosen for the page on screen under its files too, where a book
-    /// export finds it. None: nothing is chosen any more.
-    fn note_page_choice(&mut self, pages: &[String], value: Option<&str>) {
+    /// export finds it. None: nothing is chosen any more. `taken_over`: an older choice,
+    /// which leaves a page alone that has one (made in another view of it).
+    fn note_page_choice(&mut self, pages: &[String], value: Option<&str>, taken_over: bool) {
         let mut changed = false;
         let result = pages.iter().try_for_each(|page| {
             let key = crate::export_job::page_choice_key(self.ai_binding_salt, page);
-            if self.settings.setting(&key)?.as_deref() == value {
+            let now = self.settings.setting(&key)?;
+            if now.as_deref() == value || (taken_over && now.is_some()) {
                 return Ok(());
             }
             changed = true;
@@ -1543,7 +1545,7 @@ impl Reader {
                 self.settings.save_setting(&task.key, &task.binding)
             });
             if result.is_ok() {
-                self.note_page_choice(&task.pages, Some(&task.binding));
+                self.note_page_choice(&task.pages, Some(&task.binding), false);
             }
             if let Err(e) = &result {
                 crate::record(&self.log, &format!("AIページ保存: {e}"));
@@ -1724,7 +1726,7 @@ impl Reader {
                             Ok(()) => {
                                 if let Some((pages, _)) = self.pages_on_screen() {
                                     let value = self.settings.setting(&key).ok().flatten();
-                                    self.note_page_choice(&pages, value.as_deref());
+                                    self.note_page_choice(&pages, value.as_deref(), false);
                                 }
                                 self.restore_tuning_binding();
                                 if old != (self.ai_bound_expression, self.page_motion_profile().ai_faces, self.effective_prompt().map(|p| p.id), self.ai_saved_preview) {

@@ -889,14 +889,14 @@ fn command(id: usize, code: u32) {
             });
         }
         ID_EXPORT_FILE if clicked => {
-            let folder = UI.with(|ui| ui.borrow().view.as_ref().map(|v| v.export.folder.clone())).unwrap_or_default();
+            let folder = UI.with(|ui| ui.borrow().view.as_ref().map(|v| v.export.folder())).unwrap_or_default();
             picker(move |owner| crate::ai_preset_file::pick_book(owner, &folder).map(|f| Change::ExportSource(f.display().to_string())));
         }
         ID_EXPORT_FOLDER if clicked => {
             let initial = UI.with(|ui| {
                 let ui = ui.borrow();
                 let export = ui.view.as_ref().map(|v| &v.export)?;
-                Some(if std::path::Path::new(&export.source).is_dir() { export.source.clone() } else { export.folder.clone() })
+                Some(if std::path::Path::new(&export.source).is_dir() { export.source.clone() } else { export.folder() })
             }).unwrap_or_default();
             picker(move |owner| {
                 pick_folder(owner, &initial, tr("書き出す本の画像フォルダーを選んでください"))
