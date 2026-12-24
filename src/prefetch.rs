@@ -163,6 +163,15 @@ impl Loader {
         self.open(page, wanted, |r| decode(r))
     }
 
+    /// The page's file as it is.
+    pub fn bytes(&mut self, page: &str) -> Result<Vec<u8>, String> {
+        self.open(page, &|| true, |r| {
+            let mut out = Vec::new();
+            r.take(MAX_ENCODED).read_to_end(&mut out).map_err(|e| e.to_string())?;
+            Ok(out)
+        })
+    }
+
     /// The page's size from its image header, without decoding it.
     pub fn dimensions(&mut self, page: &str) -> Result<(u32, u32), String> {
         self.open(page, &|| true, header_size)

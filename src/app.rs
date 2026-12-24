@@ -136,6 +136,11 @@ fn reader_pages(pages: &crate::prefetch::Pages, view: &View, book: &str) -> bool
     if view.kind != crate::browser::ReaderKind::NeeView || (pages.pid != 0 && pages.pid != view.pid) {
         return false;
     }
+    pages_of_book(pages, book)
+}
+
+/// Whether the pages are of `book` (a reader's book key or title).
+fn pages_of_book(pages: &crate::prefetch::Pages, book: &str) -> bool {
     let path = pages.book.replace('/', "\\").to_lowercase();
     path.is_empty() || book.strip_prefix("book:").is_some_and(|b| b.replace('/', "\\").to_lowercase() == path)
         || scene::matches_book_title(&format!("book:{path}"), book)
@@ -1294,7 +1299,7 @@ impl Reader {
             || self.ai_loop.as_ref().is_some_and(|r| r.job.is_some() && !r.finished)
         {
             Some(tr("AIの生成や作り置きが終わるのを待っています。"))
-        } else if !self.qwen.idle()
+        } else if !(self.qwen.idle() || self.qwen.exporting())
             || self.gif.is_some()
             || self.page_changed.elapsed() < Duration::from_secs(2)
             // A page on screen is waiting for the worker.
@@ -1322,11 +1327,46 @@ impl Reader {
         self.export.view(waiting)
     }
 
-    fn start_export(&mut self) {
+    /// The files of the pages on screen, as the reader last named them, and their book.
+    fn pages_on_screen(&self) -> Option<(Vec<String>, std::path::PathBuf)> {
+        use std::path::Path;
+        let pages = self.pages.as_ref().filter(|p| !p.view.is_empty() && pages_of_book(p, &self.book))?;
+        let book = [pages.book.as_str(), self.book.strip_prefix("book:").unwrap_or_default()]
+            .into_iter()
+            .map(Path::new)
+            .find(|p| p.is_absolute() && p.exists())
+            .or_else(|| Path::new(&pages.view[0]).ancestors().skip(1).find(|a| a.exists()))?;
+        Some((pages.view.clone(), book.to_path_buf()))
+    }
+
+    /// `on_screen`: only the pages on screen, one file each.
+    fn start_export(&mut self, on_screen: bool) {
+        let (mut pages, mut source) = (Vec::new(), std::path::PathBuf::new());
+        if on_screen {
+            let Some(shown) = self.pages_on_screen() else {
+                self.export.refuse(crate::i18n::tr("表示中のページのファイルが分かりません。NeeView で本を開いてから使ってください。"));
+                return;
+            };
+            (pages, source) = shown;
+        }
         let data = self.log.parent().unwrap().to_path_buf();
+        let lite = self.platform.motion_lite();
         let params = crate::export_job::Params {
-            source: Default::default(),
+            source,
             output: crate::export::Output::Book,
+            pages,
+            motion: false,
+            lite,
+            // What decides an animated page: the analysis and its values, and how
+            // fast and how far things move.
+            analysis: format!(
+                "{}-{}-{}-{}-{:?}",
+                if lite { "lite" } else { "gpu" },
+                self.qwen.analysis_tag(),
+                self.motion_profile.speed,
+                self.motion_profile.size,
+                self.motion_profile.mode_sizes
+            ),
             quality: 0,
             limit: 0,
             model: self.platform.model(),
@@ -1337,7 +1377,7 @@ impl Reader {
             log: self.log.clone(),
             work: data.join("export"),
         };
-        self.export.begin(&self.settings, params, self.worker.exporter());
+        self.export.begin(&self.settings, params, self.worker.exporter(), self.qwen.analyzer());
     }
 
     /// The AI pages were just made inside the settings window: filled at once.
@@ -1646,7 +1686,13 @@ impl Reader {
                     self.error(e, Instant::now());
                 }
             }
-            Change::ExportStart => self.start_export(),
+            Change::ExportMotion(i) => {
+                if let Err(e) = self.export.choose(&self.settings, "export_motion", i) {
+                    self.error(e, Instant::now());
+                }
+            }
+            Change::ExportStart => self.start_export(false),
+            Change::ExportPages => self.start_export(true),
             Change::ExportStop => self.export.stop(),
             Change::ExportOpen => {
                 if let Some(path) = self.export.result().filter(|p| p.exists()) {
@@ -2840,7 +2886,7 @@ impl Reader {
         // Reading a screen ahead is shown on its own row, not as the page's motion.
         let reading_ahead = self.qwen.reading_ahead();
         let motion_replayed = self.ai_loop.as_ref().is_some_and(|run| run.generation == self.generation && run.replayed);
-        let motion_busy = self.platform.motion_enabled() && !self.paused && !self.qwen.idle() && !reading_ahead && !motion_replayed;
+        let motion_busy = self.platform.motion_enabled() && !self.paused && !self.qwen.idle() && !self.qwen.exporting() && !reading_ahead && !motion_replayed;
         let motion = self.motion_estimate.update(motion_busy, now);
         if ahead {
             self.prefetch_seen = Some(now);

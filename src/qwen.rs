@@ -72,6 +72,64 @@ fn ahead_cues(plan: &Plan) -> Vec<Cue> {
     cues
 }
 
+/// One page to analyse on its own for the book export. Nothing is saved, cached,
+/// shown or taken from what the screen's analysis keeps.
+struct Solo {
+    frame: Arc<Frame>,
+    adapter: u64,
+    reply: mpsc::Sender<Result<Vec<Cue>, SoloError>>,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum SoloError {
+    /// A page turn or a settings change got in the way: ask again.
+    Interrupted,
+    /// The analysis cannot start.
+    Load(String),
+    Page(String),
+}
+
+/// The export's way into the analysis worker, one page at a time. Dropping it
+/// says the export is over.
+pub struct Analyzer {
+    control: Arc<Control>,
+}
+
+impl Analyzer {
+    /// `lite` picks the bundled CPU analysis, else the GPU pack on device `key`,
+    /// as for the pages on screen.
+    pub fn submit(&self, frame: Arc<Frame>, lite: bool, key: &str) -> mpsc::Receiver<Result<Vec<Cue>, SoloError>> {
+        let (reply, answer) = mpsc::channel();
+        let adapter = if lite { Some(LITE) } else { crate::gpu::inference_luid(key) };
+        match adapter {
+            Some(adapter) => {
+                let mut state = self.control.state.lock().unwrap();
+                state.solo = Some(Solo { frame, adapter, reply });
+                state.solo_over = false;
+                self.control.changed.notify_one();
+            }
+            None => {
+                let _ = reply.send(Err(SoloError::Load(crate::i18n::tr("解析に使うGPUが見つかりません。").into())));
+            }
+        }
+        answer
+    }
+
+    /// The waiting page is not wanted any more.
+    pub fn withdraw(&self) {
+        self.control.state.lock().unwrap().solo = None;
+    }
+}
+
+impl Drop for Analyzer {
+    fn drop(&mut self) {
+        let mut state = self.control.state.lock().unwrap();
+        state.solo = None;
+        state.solo_over = true;
+        self.control.changed.notify_one();
+    }
+}
+
 /// A screen NeeView will show next, analysed from its page files while the
 /// GPU is idle. When it comes on screen, the reading is used at once.
 pub struct Ahead {
@@ -229,6 +287,11 @@ struct State {
     pending: Option<Page>,
     /// A screen to read ahead; dropped whenever a page arrives.
     ahead: Option<Ahead>,
+    solo: Option<Solo>,
+    /// The export that asked for `solo` pages is over.
+    solo_over: bool,
+    /// The work in hand is an export's page (meaningful while busy).
+    solving: bool,
     forget: bool,
     probe: Option<(u64, Arc<Frame>)>,
     /// Includes starting and tearing down the inference process.
@@ -383,6 +446,25 @@ impl Worker {
     pub fn idle(&self) -> bool {
         let state = self.control.state.lock().unwrap();
         !state.busy && !state.forget && state.pending.is_none() && state.probe.is_none() && state.ahead.is_none() && state.release.is_none()
+            && state.solo.is_none()
+    }
+
+    /// The only work is a page of a book export.
+    pub fn exporting(&self) -> bool {
+        let state = self.control.state.lock().unwrap();
+        (if state.busy { state.solving } else { state.solo.is_some() })
+            && state.pending.is_none() && state.probe.is_none() && state.ahead.is_none()
+    }
+
+    /// The analysis choices now in force, for what a result depends on.
+    pub fn analysis_tag(&self) -> String {
+        let state = self.control.state.lock().unwrap();
+        let bobs = [state.head_bob_aggressive, state.shaft_bob_aggressive, state.hip_bob_aggressive].map(u8::from);
+        format!("{}{}{}{}", bobs[0], bobs[1], bobs[2], state.lite.tag())
+    }
+
+    pub fn analyzer(&self) -> Analyzer {
+        Analyzer { control: Arc::clone(&self.control) }
     }
 
     /// A screen is being read ahead (not the page on screen).
@@ -1239,6 +1321,70 @@ fn scan(
     Ok(())
 }
 
+/// The cues of one page on its own, in its pixels, as the screen would play them.
+fn read_solo(session: &mut Option<Session>, data: &Path, control: &Control, revision: u64, generation: u64, solo: &Solo,
+             (head, hip, shaft, lite): (bool, bool, bool, crate::lite::Options), log: &Path) -> Result<Vec<Cue>, SoloError> {
+    let failed = |e: String| {
+        crate::record(log, &format!("書き出し: ページの動きを解析できません: {e}"));
+        if ccm_motion_ort::device_lost(&e) {
+            SoloError::Load(crate::i18n::tr("GPUがリセットされたため、書き出しを止めました。もう一度「書き出す」を押すと続きから作ります。").into())
+        } else {
+            SoloError::Page(e)
+        }
+    };
+    let worker = match session {
+        Some(worker) => worker,
+        None => {
+            let started = Session::launch(data, solo.adapter, head, hip, lite).and_then(|mut fresh| {
+                if fresh.reply(control, revision, Duration::from_secs(180))? != "READY" {
+                    return Err(crate::i18n::tr("アニメ解析の起動応答が不正です").into());
+                }
+                Ok(fresh)
+            });
+            match started {
+                Ok(fresh) => session.insert(fresh),
+                Err(_) if !control.current(revision) => return Err(SoloError::Interrupted),
+                Err(e) => return Err(SoloError::Load(e)),
+            }
+        }
+    };
+    let page = Page {
+        book: String::new(),
+        inference_after: Instant::now(),
+        exact: "export".into(),
+        generation,
+        frame: Arc::clone(&solo.frame),
+        illustration: false,
+        shaft_bob_aggressive: shaft,
+        lite,
+        views: Vec::new(),
+        view: (solo.frame.width, 0),
+    };
+    let mut plan = Plan {
+        page_key: page.exact.clone(),
+        adapter: solo.adapter,
+        panels: Vec::new(),
+        faces: Vec::new(),
+        finals: Vec::new(),
+        answers: Vec::new(),
+        replies: Vec::new(),
+        persisted: false,
+        saved_faces: false,
+        lite: solo.adapter == LITE,
+    };
+    // Nothing of it reaches the display.
+    let (sink, _) = mpsc::channel();
+    let scanned = scan(&page, &mut plan, worker, control, revision, &sink, log, || None);
+    match scanned {
+        Ok(()) if plan.finished() => Ok(ahead_cues(&plan)),
+        Ok(()) => Err(SoloError::Interrupted),
+        Err(e) => {
+            *session = None;
+            if control.current(revision) { Err(failed(e)) } else { Err(SoloError::Interrupted) }
+        }
+    }
+}
+
 /// Whether pass 2 asks the reader about panels with nothing else moving.
 /// Off: it found a motion in 3 of 56 distinct answers ("Still.", "A cup of
 /// coffee sits on a saucer."), and with it off the worker never loads Qwen
@@ -1249,6 +1395,9 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
     let log = data.join("ComiColorMate.log");
     let mut revision = 0;
     let mut session = None;
+    // The export's analysis when the screen's runs elsewhere (or not at all).
+    let mut solo_session: Option<Session> = None;
+    let mut solo_adapter = None;
     let mut cache = VecDeque::<(String, Plan)>::new();
     // Finished plans persist across launches; the cache is optional.
     let database = data.join("ComiColorMate.sqlite3");
@@ -1270,7 +1419,7 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
         // change must first dispose of the old child and all of its GPU work.
         state.busy = false;
         while !state.closed && !state.forget && state.revision == revision && state.pending.is_none() && state.probe.is_none()
-            && state.ahead.is_none() && state.release.is_none()
+            && state.ahead.is_none() && state.release.is_none() && state.solo.is_none() && !state.solo_over
         {
             state = control.changed.wait(state).unwrap();
         }
@@ -1281,7 +1430,14 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
             state.busy = true;
             drop(state);
             session = None;
+            solo_session = None;
             let _ = done.send(());
+            continue;
+        }
+        if std::mem::take(&mut state.solo_over) {
+            state.busy = true;
+            drop(state);
+            solo_session = None;
             continue;
         }
         let adapter = state.adapter;
@@ -1298,19 +1454,37 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
         let ahead = state.ahead.take().filter(|_| page.is_none());
         let shaft_bob_aggressive = state.shaft_bob_aggressive;
         let probe = state.probe.take();
+        // An export's page runs when nothing for the screen waits.
+        let solo = if page.is_none() && ahead.is_none() && probe.is_none() { state.solo.take() } else { None };
         state.busy = true;
         state.reading_ahead = ahead.is_some();
+        state.solving = solo.is_some();
         drop(state);
         // The GPU may be lent to the AniSora AI loop: wait for it to come back.
         crate::gpu::wait_returned();
         if changed {
             session = None;
+            solo_session = None;
         }
         if changed || forget {
             // No stale RAM replay after a purge. Keep the GPU session warm.
             cache.clear();
             ready.clear();
             sides = None;
+        }
+        if let Some(solo) = solo {
+            let generation = control.state.lock().unwrap().generation;
+            // The screen's session when it uses the same device, else one of the export's own.
+            let shared = adapter == Some(solo.adapter);
+            if shared || solo_adapter != Some(solo.adapter) {
+                solo_session = None;
+                solo_adapter = Some(solo.adapter);
+            }
+            let slot = if shared { &mut session } else { &mut solo_session };
+            let reply = read_solo(slot, data, &control, revision, generation, &solo,
+                (head_bob_aggressive, hip_bob_aggressive, shaft_bob_aggressive, lite_options), &log);
+            let _ = solo.reply.send(reply);
+            continue;
         }
         let Some(adapter) = adapter else { continue };
         let mut page = page;

@@ -198,7 +198,9 @@ pub enum Change {
     ExportOutput(usize),
     ExportQuality(usize),
     ExportLimit(usize),
+    ExportMotion(usize),
     ExportStart,
+    ExportPages,
     ExportStop,
     ExportOpen,
 }
@@ -255,6 +257,8 @@ const ID_EXPORT_STOP: usize = 69;
 const ID_EXPORT_OPEN: usize = 70;
 const ID_EXPORT_BAR: usize = 71;
 const ID_EXPORT_STATUS: usize = 72;
+const ID_EXPORT_MOTION: usize = 73;
+const ID_EXPORT_PAGES: usize = 74;
 /// The pages: AI生成, 作り置き, and the book export behind the latter's switch.
 const PAGE_AHEAD: usize = 1;
 const PAGE_EXPORT: usize = 2;
@@ -517,24 +521,29 @@ fn build(hwnd: Handle) {
     create(hwnd, "STATIC", "", 0, 0, x0, 274, full, 68, ID_GUIDE);
 
     building(Some(PAGE_EXPORT));
-    create(hwnd, "STATIC", tr("zip・cbz・画像フォルダーの本を着色して、新しい本を作ります。元の本は変えません。カラーのページはそのまま入ります。"), 0, 0, x0, 6, full, 52, ID_LABEL);
+    create(hwnd, "STATIC", tr("zip・cbz・画像フォルダーの本を着色して、新しい本を作ります。元の本は変えません。カラーで動かないページはそのまま入ります。"), 0, 0, x0, 6, full, 52, ID_LABEL);
     switch(true);
-    create(hwnd, "EDIT", "", 0x80 | 0x800, 0x200, x0, 96, full, 22, ID_EXPORT_SOURCE);
-    button(hwnd, tr("本を選ぶ（zip・cbz）…"), x0, 124, half, ID_EXPORT_FILE);
-    button(hwnd, tr("画像フォルダーを選ぶ…"), x0 + half + 8, 124, half, ID_EXPORT_FOLDER);
-    label(hwnd, tr("書き出し先"), x0, 158, 104);
-    combo(hwnd, x0 + 108, 158, full - 108, ID_EXPORT_OUTPUT, &[tr("1冊の本（cbz）"), tr("ページごとのファイル（フォルダー）")]);
+    create(hwnd, "EDIT", "", 0x80 | 0x800, 0x200, x0, 90, full, 22, ID_EXPORT_SOURCE);
+    button(hwnd, tr("本を選ぶ（zip・cbz）…"), x0, 116, half, ID_EXPORT_FILE);
+    button(hwnd, tr("画像フォルダーを選ぶ…"), x0 + half + 8, 116, half, ID_EXPORT_FOLDER);
+    label(hwnd, tr("書き出し先"), x0, 146, 104);
+    combo(hwnd, x0 + 108, 146, full - 108, ID_EXPORT_OUTPUT, &[tr("1冊の本（cbz）"), tr("ページごとのファイル（フォルダー）")]);
     tip(ID_EXPORT_OUTPUT, tr("元の本と同じ場所に「名前 (color)」で作ります。同じ名前があるときは番号を付けます"));
-    label(hwnd, tr("画質"), x0, 186, 104);
-    combo(hwnd, x0 + 108, 186, full - 108, ID_EXPORT_QUALITY, &[tr("高画質"), tr("標準"), tr("小さめ")]);
-    label(hwnd, tr("ページの大きさ"), x0, 214, 104);
-    combo(hwnd, x0 + 108, 214, full - 108, ID_EXPORT_LIMIT, &[tr("上限なし"), tr("1ページ2MBまで"), tr("1ページ1MBまで"), tr("1ページ512KBまで")]);
-    tip(ID_EXPORT_LIMIT, tr("着色したページが超えるときは画質を下げます。解像度は下げません"));
-    button(hwnd, tr("書き出す"), x0, 246, bw, ID_EXPORT_START);
-    button(hwnd, tr("中止"), x0 + bw + 8, 246, bw, ID_EXPORT_STOP);
-    button(hwnd, tr("保存先を開く"), x0 + 2 * (bw + 8), 246, bw, ID_EXPORT_OPEN);
-    progress_bar(280, ID_EXPORT_BAR);
-    create(hwnd, "STATIC", "", 0, 0, x0, 296, full, 60, ID_EXPORT_STATUS);
+    label(hwnd, tr("画質"), x0, 172, 44);
+    combo(hwnd, x0 + 46, 172, 112, ID_EXPORT_QUALITY, &[tr("高画質"), tr("標準"), tr("小さめ")]);
+    label(hwnd, tr("動き"), x0 + 170, 172, 44);
+    combo(hwnd, x0 + 216, 172, full - 216, ID_EXPORT_MOTION, &[tr("なし"), tr("軽い動き")]);
+    tip(ID_EXPORT_MOTION, tr("軽い動き: 読書中と同じ解析で、動くページをくり返し動くWebPにします。動きの無いページは静止画です"));
+    label(hwnd, tr("ページの大きさ"), x0, 198, 104);
+    combo(hwnd, x0 + 108, 198, full - 108, ID_EXPORT_LIMIT, &[tr("上限なし"), tr("1ページ2MBまで"), tr("1ページ1MBまで"), tr("1ページ512KBまで")]);
+    tip(ID_EXPORT_LIMIT, tr("超えるページは画質を下げます。解像度は下げません。動くページはコマ数も減らし、それでも超えるときは静止画にします"));
+    button(hwnd, tr("書き出す"), x0, 226, bw, ID_EXPORT_START);
+    button(hwnd, tr("中止"), x0 + bw + 8, 226, bw, ID_EXPORT_STOP);
+    button(hwnd, tr("保存先を開く"), x0 + 2 * (bw + 8), 226, bw, ID_EXPORT_OPEN);
+    button(hwnd, tr("表示中のページだけ書き出す"), x0, 254, full, ID_EXPORT_PAGES);
+    tip(ID_EXPORT_PAGES, tr("開いているページ（見開きは左右）を、本の隣の「名前 (color pages)」フォルダーに1枚ずつ書き出します。同じ名前があるときは番号を付けます"));
+    progress_bar(284, ID_EXPORT_BAR);
+    create(hwnd, "STATIC", "", 0, 0, x0, 298, full, 58, ID_EXPORT_STATUS);
     building(None);
     show_tab(0);
 }
@@ -701,6 +710,7 @@ pub fn refresh(view: &View) {
         (ID_EXPORT_OUTPUT, export.output, shown.map(|o| o.output)),
         (ID_EXPORT_QUALITY, export.quality, shown.map(|o| o.quality)),
         (ID_EXPORT_LIMIT, export.limit, shown.map(|o| o.limit)),
+        (ID_EXPORT_MOTION, export.motion, shown.map(|o| o.motion)),
     ] {
         if before != Some(value) {
             set_combo(id, value);
@@ -719,6 +729,7 @@ pub fn refresh(view: &View) {
     enable(ID_EXPORT_FOLDER, !export.running);
     enable(ID_EXPORT_START, !export.running && !export.source.is_empty());
     enable(ID_EXPORT_STOP, export.running);
+    enable(ID_EXPORT_PAGES, !export.running);
     enable(ID_EXPORT_OPEN, export.finished);
     // "読書中も作る" holds for the export too.
     enable(ID_WHILE, true);
@@ -839,7 +850,9 @@ fn command(id: usize, code: u32) {
         ID_EXPORT_OUTPUT if selected => push(Change::ExportOutput(combo_selection(ID_EXPORT_OUTPUT).unwrap_or(0))),
         ID_EXPORT_QUALITY if selected => push(Change::ExportQuality(combo_selection(ID_EXPORT_QUALITY).unwrap_or(0))),
         ID_EXPORT_LIMIT if selected => push(Change::ExportLimit(combo_selection(ID_EXPORT_LIMIT).unwrap_or(0))),
+        ID_EXPORT_MOTION if selected => push(Change::ExportMotion(combo_selection(ID_EXPORT_MOTION).unwrap_or(0))),
         ID_EXPORT_START if clicked => push(Change::ExportStart),
+        ID_EXPORT_PAGES if clicked => push(Change::ExportPages),
         ID_EXPORT_STOP if clicked => push(Change::ExportStop),
         ID_EXPORT_OPEN if clicked => push(Change::ExportOpen),
         _ => {}

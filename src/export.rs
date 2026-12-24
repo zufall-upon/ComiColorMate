@@ -1,10 +1,13 @@
 //! Colored book export: a new .cbz, or a folder of page files, made from a zip,
-//! cbz or image folder. The original is only read. Finished pages wait in a work
-//! folder, so a stopped export goes on where it was, and the result gets its
-//! final name only when it is complete. How a page is drawn is a `Render`, how it
-//! is colored a `Colorize`: both can be replaced (tests use a fake, CPU only).
+//! cbz or image folder, and single pages of a book as files of their own. The
+//! original is only read. Finished pages wait in a work folder, so a stopped
+//! export goes on where it was, and the result gets its final name only when it
+//! is complete. How a page is drawn is a `Render`, how it is colored a
+//! `Colorize`, where its motion comes from an `Analyze`: all can be replaced
+//! (tests use fakes, CPU only). Pages drawn anew are WebP: a still picture, or
+//! an endless animation when something on the page moves.
 
-use crate::{scene, window::Frame};
+use crate::{ai_loop::Part, panel_motion::Cue, scene, webp, window::Frame, window::PageMotion};
 use image::{imageops, io::Limits, io::Reader as ImageReader, ImageFormat};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -22,7 +25,9 @@ const MAX_PIXELS: u64 = 60_000_000;
 /// is in trouble then, and the book would come out mostly uncolored.
 const FAILURES_IN_A_ROW: usize = 5;
 const LOWEST_QUALITY: u8 = 40;
-/// JPEG quality choices, best first.
+/// The time between the frames of an animated page (ms).
+const FRAME_MS: u32 = 80;
+/// WebP (and JPEG) quality choices, best first.
 pub const QUALITIES: [u8; 3] = [92, 85, 75];
 /// Largest size of one colored page in bytes; 0 is no limit.
 pub const LIMITS: [u64; 4] = [0, 2 << 20, 1 << 20, 512 << 10];
@@ -46,16 +51,22 @@ pub enum Fault {
     Fatal(String),
 }
 
-/// A page drawn anew.
+/// A page as it goes into the result.
+#[derive(Default)]
 pub struct Drawn {
-    pub extension: &'static str,
-    pub bytes: Vec<u8>,
+    /// Its new file (extension and bytes). None: the page goes in as it is.
+    pub page: Option<(&'static str, Vec<u8>)>,
+    pub colored: bool,
+    pub moving: bool,
     pub over_limit: bool,
+    /// It has motion, which does not fit in the size limit: it goes in still.
+    pub held_still: bool,
+    /// Its motion could not be worked out: it goes in still.
+    pub unanalyzed: bool,
 }
 
 pub trait Render {
-    /// None: the page goes into the result as it is.
-    fn render(&mut self, name: &str, original: &[u8]) -> Result<Option<Drawn>, Fault>;
+    fn render(&mut self, name: &str, original: &[u8]) -> Result<Drawn, Fault>;
 }
 
 pub trait Colorize {
@@ -64,39 +75,149 @@ pub trait Colorize {
     fn colorize(&mut self, page: Arc<Frame>, info: &scene::Scene) -> Result<Frame, Fault>;
 }
 
-/// Still pages: monochrome ones are colored and saved as JPEG.
-pub struct Still<C> {
+/// Where the motion of a page comes from.
+pub trait Analyze {
+    /// The cues of one page on its own, in its pixels; empty: nothing moves.
+    fn cues(&mut self, page: Arc<Frame>) -> Result<Vec<Cue>, Fault>;
+    /// AI loop parts saved for the page, played over its cues. None are made yet.
+    fn parts(&mut self, _page: &Frame, _cues: &[Cue]) -> Vec<Part> {
+        Vec::new()
+    }
+}
+
+/// Monochrome pages are colored; with `motion`, pages with something that moves
+/// become animations.
+pub struct Pages<'a, C> {
     pub colorize: C,
     pub quality: u8,
     pub limit: u64,
+    pub motion: Option<Box<dyn Analyze + 'a>>,
+    pub stop: &'a AtomicBool,
+    /// Pages in a row whose motion could not be worked out.
+    pub unanalyzed: usize,
 }
 
-impl<C: Colorize> Render for Still<C> {
-    fn render(&mut self, _name: &str, original: &[u8]) -> Result<Option<Drawn>, Fault> {
-        let Some(page) = decode_page(original).map_err(Fault::Page)? else {
-            return Ok(None);
-        };
-        let Some(info) = scene::inspect(page.width, page.height, &page.rgb) else {
-            return Ok(None);
-        };
-        let mixed = f64::from(page.width) / f64::from(page.height) >= 1.14 && info.left_color != info.right_color;
-        if info.blank || (info.is_color && !mixed) {
-            return Ok(None);
+/// The tries to fit a moving page in the limit: quality and time between frames
+/// (ms). The resolution stays; a page that fits in none goes in still.
+fn tries(quality: u8) -> [(u8, u32); 4] {
+    [(quality, FRAME_MS), (quality.saturating_sub(20).max(LOWEST_QUALITY), FRAME_MS), (LOWEST_QUALITY, 120), (LOWEST_QUALITY, 200)]
+}
+
+enum Animated {
+    Fits(Vec<u8>),
+    TooLarge,
+    /// Nothing on the page changes over the loop.
+    Still,
+}
+
+impl<C: Colorize> Pages<'_, C> {
+    fn animate(&self, motion: &mut PageMotion, width: u32, height: u32) -> Result<Animated, Fault> {
+        let period = motion.period();
+        let length = period.as_millis() as u32;
+        let mut picture = Vec::new();
+        for (quality, frame_ms) in tries(self.quality) {
+            let count = ((length + frame_ms / 2) / frame_ms).max(2);
+            let mut animation = webp::Animation::new(width, height, quality).map_err(Fault::Page)?;
+            let mut moved = false;
+            for k in 0..count {
+                if self.stop.load(Ordering::Acquire) {
+                    return Err(Fault::Stopped);
+                }
+                moved |= motion.frame(period * k / count, &mut picture);
+                animation.add(&picture, (u64::from(length) * u64::from(k) / u64::from(count)) as u32).map_err(Fault::Page)?;
+                // Leave the frame workers to the motion on screen in between, as the
+                // AI drafts do.
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            if !moved {
+                return Ok(Animated::Still);
+            }
+            let bytes = animation.finish(length).map_err(Fault::Page)?;
+            if self.limit == 0 || bytes.len() as u64 <= self.limit {
+                return Ok(Animated::Fits(bytes));
+            }
         }
-        let size = (page.width, page.height);
-        let colored = self.colorize.colorize(Arc::new(page), &info)?;
-        if (colored.width, colored.height) != size {
-            return Err(Fault::Colorizer("the colored page has another size".into()));
-        }
+        Ok(Animated::TooLarge)
+    }
+
+    fn still(&self, frame: &Frame) -> Result<(&'static str, Vec<u8>, bool), Fault> {
+        // WebP ends at MAX_SIDE; a longer strip stays a JPEG.
+        let wide = frame.width.max(frame.height) > webp::MAX_SIDE;
         let mut quality = self.quality;
         loop {
-            let bytes = jpeg(&colored, quality).map_err(Fault::Page)?;
+            let bytes = if wide { jpeg(frame, quality) } else { webp::still(frame.width, frame.height, &frame.rgb, quality) }
+                .map_err(Fault::Page)?;
             let over_limit = self.limit > 0 && bytes.len() as u64 > self.limit;
             if !over_limit || quality <= LOWEST_QUALITY {
-                return Ok(Some(Drawn { extension: "jpg", bytes, over_limit }));
+                return Ok((if wide { "jpg" } else { "webp" }, bytes, over_limit));
             }
             quality = quality.saturating_sub(10).max(LOWEST_QUALITY);
         }
+    }
+}
+
+impl<C: Colorize> Render for Pages<'_, C> {
+    fn render(&mut self, _name: &str, original: &[u8]) -> Result<Drawn, Fault> {
+        let mut drawn = Drawn::default();
+        let Some(page) = decode_page(original).map_err(Fault::Page)? else {
+            return Ok(drawn);
+        };
+        let Some(info) = scene::inspect(page.width, page.height, &page.rgb) else {
+            return Ok(drawn);
+        };
+        let mixed = f64::from(page.width) / f64::from(page.height) >= 1.14 && info.left_color != info.right_color;
+        drawn.colored = !info.blank && (!info.is_color || mixed);
+        // A page already in color is only drawn anew when it moves.
+        if info.blank || (!drawn.colored && self.motion.is_none()) {
+            return Ok(drawn);
+        }
+        let (width, height) = (page.width, page.height);
+        let page = Arc::new(page);
+        let shown = if drawn.colored {
+            let colored = self.colorize.colorize(Arc::clone(&page), &info)?;
+            if (colored.width, colored.height) != (width, height) {
+                return Err(Fault::Colorizer("the colored page has another size".into()));
+            }
+            Arc::new(colored)
+        } else {
+            Arc::clone(&page)
+        };
+        if let Some(motion) = &mut self.motion {
+            // The reader analyses pages as they are, before coloring; so does this.
+            match motion.cues(Arc::clone(&page)) {
+                Ok(cues) => {
+                    self.unanalyzed = 0;
+                    let parts = if cues.is_empty() { Vec::new() } else { motion.parts(&page, &cues) };
+                    let fits = width.max(height) <= webp::MAX_SIDE;
+                    let moving = if cues.is_empty() || !fits { None } else { PageMotion::new(&shown.rgb, width, height, &cues, parts) };
+                    if let Some(mut moving) = moving {
+                        match self.animate(&mut moving, width, height)? {
+                            Animated::Fits(bytes) => {
+                                drawn.page = Some(("webp", bytes));
+                                drawn.moving = true;
+                                return Ok(drawn);
+                            }
+                            Animated::TooLarge => drawn.held_still = true,
+                            Animated::Still => {}
+                        }
+                    }
+                }
+                Err(Fault::Page(error)) => {
+                    self.unanalyzed += 1;
+                    if self.unanalyzed >= FAILURES_IN_A_ROW {
+                        return Err(Fault::Fatal(error));
+                    }
+                    drawn.unanalyzed = true;
+                }
+                Err(other) => return Err(other),
+            }
+        }
+        if drawn.colored {
+            let (extension, bytes, over_limit) = self.still(&shown)?;
+            drawn.page = Some((extension, bytes));
+            drawn.over_limit = over_limit;
+        }
+        Ok(drawn)
     }
 }
 
@@ -134,7 +255,7 @@ pub fn decode_page(bytes: &[u8]) -> Result<Option<Frame>, String> {
     let mut reader = open();
     reader.limits(limits);
     let mut image = reader.decode().map_err(|e| e.to_string())?;
-    // The saved JPEG carries no EXIF: turn the pixels as viewers show them.
+    // The page drawn anew carries no EXIF: turn the pixels as viewers show them.
     if format == ImageFormat::Jpeg {
         image = match orientation(bytes) {
             2 => image.fliph(),
@@ -376,10 +497,39 @@ pub struct Counts {
     pub total: usize,
     pub done: usize,
     pub colored: usize,
-    /// Color and blank pages, and kinds that are not colored.
+    /// Pages saved as animations (colored ones count in `colored` too).
+    pub moving: usize,
+    /// Pages that went in as they are.
     pub kept: usize,
     pub failed: usize,
     pub over_limit: usize,
+    /// Pages with motion that went in still to fit the size limit.
+    pub held_still: usize,
+    /// Pages whose motion could not be worked out.
+    pub unanalyzed: usize,
+}
+
+const OVER_LIMIT: u8 = 1;
+const HELD_STILL: u8 = 2;
+const UNANALYZED: u8 = 4;
+const COLORED: u8 = 8;
+
+impl Drawn {
+    /// The record's kind and flags (see `Record`).
+    fn kind(&self) -> char {
+        match &self.page {
+            Some(_) if self.moving => 'm',
+            Some(_) => 'c',
+            None => 'k',
+        }
+    }
+
+    fn flags(&self) -> u8 {
+        u8::from(self.over_limit) * OVER_LIMIT
+            + u8::from(self.held_still) * HELD_STILL
+            + u8::from(self.unanalyzed) * UNANALYZED
+            + u8::from(self.colored && self.page.is_some()) * COLORED
+    }
 }
 
 impl Counts {
@@ -387,10 +537,16 @@ impl Counts {
         self.done += 1;
         match record.kind {
             'c' => self.colored += 1,
+            'm' => {
+                self.moving += 1;
+                self.colored += usize::from(record.flags & COLORED != 0);
+            }
             'k' => self.kept += 1,
             _ => self.failed += 1,
         }
-        self.over_limit += usize::from(record.over_limit);
+        self.over_limit += usize::from(record.flags & OVER_LIMIT != 0);
+        self.held_still += usize::from(record.flags & HELD_STILL != 0);
+        self.unanalyzed += usize::from(record.flags & UNANALYZED != 0);
     }
 }
 
@@ -403,9 +559,9 @@ pub struct Summary {
 /// One finished page in the work folder.
 #[derive(Clone)]
 struct Record {
-    /// 'c' colored, 'k' kept, 'f' failed (made again when the export goes on).
+    /// 'c' colored still, 'm' animation, 'k' kept, 'f' failed.
     kind: char,
-    over_limit: bool,
+    flags: u8,
     length: u64,
     name: String,
 }
@@ -432,17 +588,20 @@ fn prepare(work: &Path, recipe: &str) -> Result<HashMap<usize, Record>, String> 
     let mut records = HashMap::new();
     for line in fs::read_to_string(work.join("done.tsv")).unwrap_or_default().lines() {
         let mut fields = line.splitn(5, '\t');
-        let (Some(index), Some(kind), Some(over), Some(length), Some(name)) =
+        let (Some(index), Some(kind), Some(flags), Some(length), Some(name)) =
             (fields.next(), fields.next(), fields.next(), fields.next(), fields.next())
         else {
             continue;
         };
-        let (Ok(index), Ok(length), Some(kind)) = (index.parse::<usize>(), length.parse::<u64>(), kind.chars().next()) else {
+        let (Ok(index), Ok(length), Ok(flags), Some(kind)) = (index.parse::<usize>(), length.parse::<u64>(), flags.parse::<u8>(), kind.chars().next()) else {
             continue;
         };
         let whole = safe_name(name) == name && fs::metadata(work.join("pages").join(name)).is_ok_and(|m| m.len() == length);
-        if whole && matches!(kind, 'c' | 'k') {
-            records.insert(index, Record { kind, over_limit: over == "1", length, name: name.to_owned() });
+        // Failures are made again, motion that could not be worked out too.
+        if whole && matches!(kind, 'c' | 'm' | 'k') && flags & UNANALYZED == 0 {
+            records.insert(index, Record { kind, flags, length, name: name.to_owned() });
+        } else {
+            records.remove(&index);
         }
     }
     Ok(records)
@@ -506,30 +665,29 @@ pub fn run(
         stopped()?;
         let original = source.read(index).map_err(Fault::Fatal)?;
         let name = source.pages[index].name.clone();
-        let (kind, drawn) = match render.render(&name, &original) {
-            Ok(Some(drawn)) => {
+        let (kind, flags, drawn) = match render.render(&name, &original) {
+            Ok(drawn) => {
                 in_a_row = 0;
-                ('c', Some(drawn))
+                (drawn.kind(), drawn.flags(), drawn.page)
             }
-            Ok(None) => ('k', None),
-            Err(Fault::Page(_)) => ('f', None),
+            Err(Fault::Page(_)) => ('f', 0, None),
             Err(Fault::Colorizer(e)) => {
                 in_a_row += 1;
                 if in_a_row >= FAILURES_IN_A_ROW {
                     return Err(Fault::Colorizer(e));
                 }
-                ('f', None)
+                ('f', 0, None)
             }
             Err(other) => return Err(other),
         };
         stopped()?;
-        let (name, bytes, over_limit) = match drawn {
-            Some(drawn) => {
-                let candidate = drawn_name(&name, drawn.extension, shared[&stem_of(&name)] > 1);
+        let (name, bytes) = match drawn {
+            Some((extension, bytes)) => {
+                let candidate = drawn_name(&name, extension, shared[&stem_of(&name)] > 1);
                 let candidate = free_name(&candidate, |n| used.contains(n) || originals.get(n).is_some_and(|&i| i != index));
-                (candidate, drawn.bytes, drawn.over_limit)
+                (candidate, bytes)
             }
-            None => (free_name(&name, |n| used.contains(n)), original, false),
+            None => (free_name(&name, |n| used.contains(n)), original),
         };
         used.insert(name.to_lowercase());
         let target = work.join("pages").join(&name);
@@ -539,8 +697,8 @@ pub fn run(
         let part = work.join("page.part");
         fs::write(&part, &bytes).map_err(fatal)?;
         fs::rename(&part, &target).map_err(fatal)?;
-        let record = Record { kind, over_limit, length: bytes.len() as u64, name };
-        writeln!(log, "{index}\t{kind}\t{}\t{}\t{}", u8::from(over_limit), record.length, record.name).map_err(fatal)?;
+        let record = Record { kind, flags, length: bytes.len() as u64, name };
+        writeln!(log, "{index}\t{kind}\t{flags}\t{}\t{}", record.length, record.name).map_err(fatal)?;
         counts.add(&record);
         records.insert(index, record);
         told(counts);
@@ -563,12 +721,131 @@ pub fn run(
     Ok(Summary { counts, path })
 }
 
+/// A single page to export: its name in the book, whether another page differs
+/// from it only by the extension, and its file.
+struct Single {
+    name: String,
+    shared: bool,
+    bytes: Vec<u8>,
+}
+
+/// The pages at `paths` (NeeView's page paths) of `book`, named as the export of
+/// the whole book names them.
+fn singles(book: &Path, paths: &[String]) -> Result<Vec<Single>, String> {
+    let normal = |p: &str| p.replace('\\', "/").to_lowercase();
+    let mut loader = crate::prefetch::Loader::default();
+    let mut singles = Vec::new();
+    for path in paths {
+        let file = Path::new(path);
+        // The book the page is read from: the given one when the page is its own
+        // file or member, else the folder the page lies in (a subfolder).
+        let own = normal(path).strip_prefix(&format!("{}/", normal(&book.to_string_lossy()).trim_end_matches('/'))).map(str::to_owned);
+        let archive = book.is_file() && book.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("zip") || e.eq_ignore_ascii_case("cbz"));
+        let found = match own {
+            Some(member) if archive || (book.is_dir() && !member.contains('/')) => Some((book.to_path_buf(), member)),
+            _ if file.is_file() => file.parent().map(|p| (p.to_path_buf(), file.file_name().unwrap_or_default().to_string_lossy().into_owned())),
+            _ => None,
+        };
+        let single = match found {
+            Some((root, member)) => {
+                let mut source = Source::open(&root)?;
+                let wanted = safe_name(&member).to_lowercase();
+                let index = source
+                    .pages
+                    .iter()
+                    .position(|p| p.name.to_lowercase() == wanted)
+                    .ok_or_else(|| crate::i18n::tr("表示中のページのファイルが見つかりません。").to_owned())?;
+                let name = source.pages[index].name.clone();
+                let shared = source.pages.iter().filter(|p| stem_of(&p.name) == stem_of(&name)).count() > 1;
+                Single { shared, bytes: source.read(index)?, name }
+            }
+            // A page of a rar or 7z book, by its file name.
+            None => {
+                let name = safe_name(file.file_name().and_then(|n| n.to_str()).unwrap_or("page"));
+                Single { shared: false, bytes: loader.bytes(path)?, name }
+            }
+        };
+        singles.push(single);
+    }
+    Ok(singles)
+}
+
+/// Writes `bytes` in `folder` as `name`, or with a number when that exists.
+fn write_new(folder: &Path, name: &str, bytes: &[u8]) -> Result<String, String> {
+    let error = |e: std::io::Error| e.to_string();
+    let part = folder.join(format!("ccm-page-{}.part", std::process::id()));
+    let mut taken = HashSet::new();
+    for _ in 0..1000 {
+        let name = free_name(name, |n| taken.contains(n));
+        taken.insert(name.to_lowercase());
+        let target = folder.join(&name);
+        if target.exists() {
+            continue;
+        }
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(error)?;
+        }
+        fs::write(&part, bytes).map_err(error)?;
+        match rename_new(&part, &target) {
+            Ok(()) => return Ok(name),
+            Err(_) if target.exists() => {}
+            Err(e) => {
+                let _ = fs::remove_file(&part);
+                return Err(error(e));
+            }
+        }
+    }
+    let _ = fs::remove_file(&part);
+    Err("no free name for the page".into())
+}
+
+/// Exports the pages on screen as one file each into a folder beside the book,
+/// under the names the export of the whole book gives them. Nothing is replaced.
+pub fn run_pages(
+    book: &Path,
+    paths: &[String],
+    render: &mut dyn Render,
+    stop: &AtomicBool,
+    told: &mut dyn FnMut(Counts),
+) -> Result<Summary, Fault> {
+    let stopped = || if stop.load(Ordering::Acquire) { Err(Fault::Stopped) } else { Ok(()) };
+    let singles = singles(book, paths).map_err(Fault::Fatal)?;
+    let folder = beside(book, " pages").map_err(Fault::Fatal)?;
+    let mut counts = Counts { total: singles.len(), ..Counts::default() };
+    told(counts);
+    for single in singles {
+        stopped()?;
+        let (kind, flags, drawn) = match render.render(&single.name, &single.bytes) {
+            Ok(drawn) => (drawn.kind(), drawn.flags(), drawn.page),
+            Err(Fault::Page(_) | Fault::Colorizer(_)) => ('f', 0, None),
+            Err(other) => return Err(other),
+        };
+        stopped()?;
+        let (name, bytes) = match drawn {
+            Some((extension, bytes)) => (drawn_name(&single.name, extension, single.shared), bytes),
+            None => (single.name, single.bytes),
+        };
+        fs::create_dir_all(&folder).map_err(|e| Fault::Fatal(e.to_string()))?;
+        let name = write_new(&folder, &name, &bytes).map_err(Fault::Fatal)?;
+        counts.add(&Record { kind, flags, length: bytes.len() as u64, name });
+        told(counts);
+    }
+    Ok(Summary { counts, path: folder })
+}
+
+/// The folder beside the book that carries its name: "name (color)" + `suffix`.
+fn beside(book: &Path, suffix: &str) -> Result<PathBuf, String> {
+    let folder = book.parent().ok_or("the book has no parent folder")?;
+    let stem = if book.is_dir() { book.file_name() } else { book.file_stem() };
+    Ok(folder.join(format!("{} (color{suffix})", stem.map(|s| s.to_string_lossy()).unwrap_or_else(|| "book".into()))))
+}
+
 /// Puts the finished pages beside the book under a name nothing else has.
 fn finish(book: &Path, output: Output, pages: &Path, names: &[String], stop: &AtomicBool) -> Result<PathBuf, Fault> {
     let fatal = |e: std::io::Error| Fault::Fatal(e.to_string());
-    let folder = book.parent().ok_or_else(|| Fault::Fatal("the book has no parent folder".into()))?;
-    let stem = if book.is_dir() { book.file_name() } else { book.file_stem() };
-    let stem = format!("{} (color)", stem.map(|s| s.to_string_lossy()).unwrap_or_else(|| "book".into()));
+    let named = beside(book, "").map_err(Fault::Fatal)?;
+    let folder = named.parent().ok_or_else(|| Fault::Fatal("the book has no parent folder".into()))?;
+    let stem = named.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let extension = match output {
         Output::Book => ".cbz",
         Output::Files => "",
@@ -656,6 +933,7 @@ fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use crate::layout::Area;
 
     /// A monochrome page of drawn lines; `seed` makes pages differ.
     pub fn mono(width: u32, height: u32, seed: u32) -> Vec<u8> {
@@ -735,7 +1013,7 @@ pub mod tests {
         }
     }
     fn export(dir: &Path, source: &Path, output: Output, fake: Fake, stop: &AtomicBool, recipe: &str) -> (Result<Summary, Fault>, Fake) {
-        let mut render = Still { colorize: fake, quality: 90, limit: 0 };
+        let mut render = Pages { colorize: fake, quality: 90, limit: 0, motion: None, stop, unanalyzed: 0 };
         let mut source = Source::open(source).unwrap();
         let work = work_folder(&dir.join("work"), &source.path);
         let done = run(&mut source, output, &work, recipe, &mut render, stop, &mut |_| {});
@@ -757,7 +1035,7 @@ pub mod tests {
         assert_eq!(done.path, dir.join("sample (color).cbz"));
         let out = members(&done.path);
         let names: Vec<_> = out.iter().map(|(n, _)| n.as_str()).collect();
-        assert_eq!(names, ["b/002.jpg", "b/001.png", "b/010.jpg", "b/003.png", "ComicInfo.xml"]);
+        assert_eq!(names, ["b/002.webp", "b/001.png", "b/010.webp", "b/003.png", "ComicInfo.xml"]);
         assert!(out[1].1 == painted && out[3].1 == broken, "color and failed pages keep their bytes");
         let page = decode_page(&out[2].1).unwrap().unwrap();
         assert_eq!((page.width, page.height), (2000, 2600), "the page keeps its resolution");
@@ -833,7 +1111,7 @@ pub mod tests {
         assert_eq!(files, dir.join("sample (color)"));
         let out = members(&cbz);
         // Pages that differ only by their extension stay apart.
-        assert_eq!(out.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["001.jpg", "001.png.jpg", "2.jpg", "10.jpg"]);
+        assert_eq!(out.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["001.jpg", "001.png.webp", "2.webp", "10.webp"]);
         assert_eq!(listed(&files).len(), 4);
         for (name, bytes) in out {
             assert!(fs::read(files.join(name)).unwrap() == bytes);
@@ -866,13 +1144,17 @@ pub mod tests {
         let noise = encode(image::RgbImage::from_fn(400, 600, |x, y| {
             image::Rgb([((x * 7919 + y * 104_729) % 251) as u8; 3])
         }));
-        let draw = |limit| Still { colorize: Fake::default(), quality: 92, limit }.render("1.png", &noise).unwrap().unwrap();
-        let free = draw(0);
-        let held = draw(free.bytes.len() as u64 * 3 / 4);
-        assert!(held.bytes.len() < free.bytes.len() && !held.over_limit);
-        let tiny = draw(100);
-        assert!(tiny.over_limit);
-        let page = decode_page(&tiny.bytes).unwrap().unwrap();
+        let go = AtomicBool::new(false);
+        let draw = |limit| {
+            let drawn = Pages { colorize: Fake::default(), quality: 92, limit, motion: None, stop: &go, unanalyzed: 0 }.render("1.png", &noise).unwrap();
+            (drawn.page.unwrap().1, drawn.over_limit)
+        };
+        let (free, _) = draw(0);
+        let (held, over) = draw(free.len() as u64 * 3 / 4);
+        assert!(held.len() < free.len() && !over);
+        let (tiny, over) = draw(100);
+        assert!(over);
+        let page = decode_page(&tiny).unwrap().unwrap();
         assert_eq!((page.width, page.height), (400, 600));
     }
 
@@ -898,4 +1180,171 @@ pub mod tests {
         let size = |b: &[u8]| decode_page(b).unwrap().map(|f| (f.width, f.height)).unwrap();
         assert_eq!((size(&bytes), size(&turned)), ((40, 20), (20, 40)));
     }
-}
+
+    /// Stands in for the analysis: the same hand-made cues for every page, or a failure.
+    struct Moves {
+        cues: Vec<Cue>,
+        fails: bool,
+    }
+    impl Analyze for Moves {
+        fn cues(&mut self, _: Arc<Frame>) -> Result<Vec<Cue>, Fault> {
+            if self.fails {
+                return Err(Fault::Page("fake analysis failure".into()));
+            }
+            Ok(self.cues.clone())
+        }
+    }
+
+    /// Two moving areas of a 120 x 180 page, with different loop periods.
+    pub fn cues() -> Vec<Cue> {
+        let panel = |y| Area { x: 0, y, w: 120, h: 90 };
+        let mut lower = Cue::grounded(panel(90), panel(90), "ripple").unwrap();
+        lower.panel_index = 3;
+        vec![Cue::grounded(panel(0), panel(0), "swim").unwrap(), lower]
+    }
+
+    fn moving<'a>(limit: u64, fails: bool, stop: &'a AtomicBool) -> Pages<'a, Fake> {
+        let motion: Box<dyn Analyze> = Box::new(Moves { cues: cues(), fails });
+        Pages { colorize: Fake::default(), quality: 90, limit, motion: Some(motion), stop, unanalyzed: 0 }
+    }
+
+    fn export_moving(dir: &Path, source: &Path, render: &mut Pages<Fake>, stop: &AtomicBool) -> Result<Summary, Fault> {
+        let mut source = Source::open(source).unwrap();
+        let work = work_folder(&dir.join("work"), &source.path);
+        run(&mut source, Output::Book, &work, "moving", render, stop, &mut |_| {})
+    }
+
+    #[test]
+    fn moving_pages_become_endless_animations_of_the_colored_page() {
+        let dir = folder("moving");
+        let source = dir.join("sample.zip");
+        book(&source, &[("1.png", &mono(120, 180, 1)), ("2.png", &color(120, 180)), ("3.png", b"broken")]);
+        let go = AtomicBool::new(false);
+        let done = export_moving(&dir, &source, &mut moving(0, false, &go), &go).unwrap();
+        let counts = done.counts;
+        assert_eq!((counts.total, counts.colored, counts.moving, counts.kept, counts.failed), (3, 1, 2, 0, 1));
+        let out = members(&done.path);
+        assert_eq!(out.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["1.webp", "2.webp", "3.png"]);
+        let (frames, loops) = webp::frames(&out[0].1);
+        assert_eq!(loops, 0, "loops forever");
+        assert!(frames.len() > 10);
+        // The longest cue decides the loop.
+        let period = cues().iter().map(|c| c.loop_period()).max().unwrap();
+        assert_eq!(frames.last().unwrap().1 as u128, period.as_millis());
+        // It starts and ends on the page at rest, so the seam does not show.
+        let paper = (15 * 120 + 15) * 3;
+        assert!(frames[0].0[paper] > frames[0].0[paper + 1].saturating_add(60), "the page is colored");
+        let apart = |a: &[u8], b: &[u8]| a.iter().zip(b).map(|(a, b)| u64::from(a.abs_diff(*b))).sum::<u64>() / a.len() as u64;
+        assert!(apart(&frames[0].0, &frames.last().unwrap().0) <= 2);
+        assert!(frames.iter().any(|f| apart(&frames[0].0, &f.0) > 2), "something moves");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_moving_page_that_cannot_fit_the_limit_goes_in_still() {
+        let dir = folder("held");
+        let source = dir.join("sample.zip");
+        let painted = color(120, 180);
+        book(&source, &[("1.png", &mono(120, 180, 1)), ("2.png", &painted)]);
+        let go = AtomicBool::new(false);
+        let done = export_moving(&dir, &source, &mut moving(100, false, &go), &go).unwrap();
+        let counts = done.counts;
+        assert_eq!((counts.moving, counts.colored, counts.kept, counts.held_still, counts.over_limit), (0, 1, 1, 2, 1));
+        let out = members(&done.path);
+        assert_eq!(out[0].0, "1.webp");
+        assert!(decode_page(&out[0].1).unwrap().is_some(), "a still WebP");
+        assert!(out[1].0 == "2.png" && out[1].1 == painted);
+        // A limit the animation fits in keeps it.
+        let free = moving(0, false, &go).render("1.png", &mono(120, 180, 1)).unwrap().page.unwrap().1;
+        let fitted = moving(free.len() as u64, false, &go).render("1.png", &mono(120, 180, 1)).unwrap();
+        assert!(fitted.moving && !fitted.held_still);
+        let tight = moving(free.len() as u64 - 1, false, &go).render("1.png", &mono(120, 180, 1)).unwrap();
+        assert!(tight.page.unwrap().1.len() < free.len());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pages_without_an_analysis_go_in_still_and_are_analysed_again() {
+        let dir = folder("unanalyzed");
+        let source = dir.join("sample.zip");
+        let page = mono(120, 180, 1);
+        book(&source, &[("1.png", &page), ("2.png", &page)]);
+        let go = AtomicBool::new(false);
+        let stop = AtomicBool::new(false);
+        // Stopped after the first page: the next run analyses it again.
+        let mut render = moving(0, true, &go);
+        let mut book_source = Source::open(&source).unwrap();
+        let work = work_folder(&dir.join("work"), &book_source.path);
+        let done = run(&mut book_source, Output::Book, &work, "moving", &mut render, &stop, &mut |c| stop.store(c.done == 1, Ordering::Release));
+        assert!(matches!(done, Err(Fault::Stopped)));
+        let done = export_moving(&dir, &source, &mut moving(0, true, &go), &go).unwrap();
+        assert_eq!((done.counts.unanalyzed, done.counts.colored, render.colorize.calls), (2, 2, 1));
+        // An analysis that never works ends the export.
+        let names: Vec<String> = (0..8).map(|i| format!("{i}.png")).collect();
+        book(&source, &names.iter().map(|n| (n.as_str(), page.as_slice())).collect::<Vec<_>>());
+        assert!(matches!(export_moving(&dir, &source, &mut moving(0, true, &go), &go), Err(Fault::Fatal(_))));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_stopped_animation_is_not_saved_and_finished_pages_stay() {
+        let dir = folder("moving-stopped");
+        let source = dir.join("sample.zip");
+        book(&source, &[("1.png", &mono(120, 180, 1)), ("2.png", &mono(120, 180, 2))]);
+        let stop = AtomicBool::new(false);
+        // Stops while the second page is drawn.
+        struct StopsAt<'a>(Moves, &'a AtomicBool, usize);
+        impl Analyze for StopsAt<'_> {
+            fn cues(&mut self, page: Arc<Frame>) -> Result<Vec<Cue>, Fault> {
+                self.2 += 1;
+                self.1.store(self.2 == 2, Ordering::Release);
+                self.0.cues(page)
+            }
+        }
+        let motion = StopsAt(Moves { cues: cues(), fails: false }, &stop, 0);
+        let mut render = Pages { colorize: Fake::default(), quality: 90, limit: 0, motion: Some(Box::new(motion)), stop: &stop, unanalyzed: 0 };
+        assert!(matches!(export_moving(&dir, &source, &mut render, &stop), Err(Fault::Stopped)));
+        assert_eq!(listed(&dir), ["sample.zip", "work"]);
+        drop(render);
+        let go = AtomicBool::new(false);
+        let mut render = moving(0, false, &go);
+        let done = export_moving(&dir, &source, &mut render, &go).unwrap();
+        assert_eq!((done.counts.moving, render.colorize.calls), (2, 1));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pages_on_screen_are_saved_one_by_one_under_their_names_in_the_book() {
+        let dir = folder("singles");
+        let source = dir.join("sample.cbz");
+        let (first, second) = (mono(120, 180, 1), color(120, 180));
+        book(&source, &[("a/001.png", &first), ("a/001.jpg", &second), ("a/002.png", &second)]);
+        let go = AtomicBool::new(false);
+        let shown = |names: &[&str]| names.iter().map(|n| format!("{}\\{n}", source.display())).collect::<Vec<_>>();
+        let spread = shown(&["a\\001.png", "A\\002.PNG"]);
+        let mut render = Pages { colorize: Fake::default(), quality: 90, limit: 0, motion: None, stop: &go, unanalyzed: 0 };
+        let done = run_pages(&source, &spread, &mut render, &go, &mut |_| {}).unwrap();
+        assert_eq!((done.counts.total, done.counts.colored, done.counts.kept), (2, 1, 1));
+        assert_eq!(done.path, dir.join("sample (color pages)"));
+        // The names are those of the whole book's export.
+        let whole = export(&dir, &source, Output::Book, Fake::default(), &go, "r").0.unwrap();
+        let names: Vec<String> = members(&whole.path).into_iter().map(|m| m.0).collect();
+        assert_eq!(names, ["a/001.png.webp", "a/001.jpg", "a/002.png"]);
+        assert_eq!(listed(&done.path.join("a")), ["001.png.webp", "002.png"]);
+        assert!(fs::read(done.path.join("a/002.png")).unwrap() == second);
+        // Again, moving: nothing is replaced.
+        let kept = fs::read(done.path.join("a/001.png.webp")).unwrap();
+        run_pages(&source, &spread, &mut moving(0, false, &go), &go, &mut |_| {}).unwrap();
+        assert_eq!(listed(&done.path.join("a")), ["001.png (2).webp", "001.png.webp", "002.png", "002.webp"]);
+        assert!(fs::read(done.path.join("a/001.png.webp")).unwrap() == kept);
+        assert!(webp::frames(&fs::read(done.path.join("a/002.webp")).unwrap()).0.len() > 1);
+        // A folder book's page, and a page that is not in the book.
+        let folder_book = dir.join("loose");
+        fs::create_dir(&folder_book).unwrap();
+        fs::write(folder_book.join("7.png"), &first).unwrap();
+        let page = vec![folder_book.join("7.png").display().to_string()];
+        let done = run_pages(&folder_book, &page, &mut moving(0, false, &go), &go, &mut |_| {}).unwrap();
+        assert_eq!((done.path, listed(&dir.join("loose (color pages)"))), (dir.join("loose (color pages)"), vec!["7.webp".to_owned()]));
+        assert!(run_pages(&source, &shown(&["a\\009.png"]), &mut moving(0, false, &go), &go, &mut |_| {}).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }}

@@ -1,11 +1,13 @@
 //! The book export on the settings window: its choices, the thread that runs
-//! `export::run`, and coloring through the worker. Saved colors are only read;
+//! `export::run` (or `run_pages` for the pages on screen), coloring through the
+//! worker and motion through the reader's analysis. Saved colors are only read;
 //! colors an export has to work out itself stay in its work folder.
 
-use crate::export::{self, Colorize, Counts, Fault, Output, Source, Still, Summary};
+use crate::export::{self, Analyze, Colorize, Counts, Fault, Output, Pages, Source, Summary};
 use crate::i18n::{tr, trf};
 use crate::jobs::{ExportError, ExportReply, ExportRequest, ExportWork, Exporter};
-use crate::{engine::Model, engine::MODEL_ID, layout, palette::Palette, scene, store::Store, window::Frame};
+use crate::qwen::{Analyzer, SoloError};
+use crate::{engine::Model, engine::MODEL_ID, layout, palette::Palette, panel_motion::Cue, scene, store::Store, window::Frame};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -14,6 +16,13 @@ use std::time::Duration;
 pub struct Params {
     pub source: PathBuf,
     pub output: Output,
+    /// The pages on screen to export alone (NeeView's page paths); empty: the whole book.
+    pub pages: Vec<String>,
+    /// Pages with motion become animations.
+    pub motion: bool,
+    /// The reader's analysis: the bundled CPU one, else the GPU pack; and its choices.
+    pub lite: bool,
+    pub analysis: String,
     pub quality: u8,
     pub limit: u64,
     pub model: Model,
@@ -55,7 +64,7 @@ impl Drop for Task {
     }
 }
 
-fn start(params: Params, exporter: Exporter) -> Result<Task, String> {
+fn start(params: Params, exporter: Exporter, analyzer: Analyzer) -> Result<Task, String> {
     let (tx, events) = mpsc::channel();
     let stop = Arc::new(AtomicBool::new(false));
     let gate = Arc::new(AtomicBool::new(false));
@@ -64,7 +73,11 @@ fn start(params: Params, exporter: Exporter) -> Result<Task, String> {
         .name("book-export".into())
         .spawn(move || {
             let gpu = Gpu { params: &params, exporter, stop: &stopped, gate: &open };
-            let done = run(&params, gpu, &stopped, &mut |counts| {
+            let motion: Option<Box<dyn Analyze + '_>> = params.motion.then(|| {
+                let reading = Reading { analyzer, lite: params.lite, device: params.device.clone(), stop: &stopped, gate: &open };
+                Box::new(reading) as Box<dyn Analyze + '_>
+            });
+            let done = run(&params, gpu, motion, &stopped, &mut |counts| {
                 let _ = tx.send(Event::Counts(counts));
             });
             let _ = tx.send(Event::Done(done));
@@ -91,15 +104,7 @@ impl Gpu<'_> {
         let stopped = || self.stop.load(Ordering::Acquire);
         let gone = || Fault::Fatal("the coloring worker is gone".into());
         loop {
-            while !self.gate.load(Ordering::Acquire) {
-                if stopped() {
-                    return Err(Fault::Stopped);
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            if stopped() {
-                return Err(Fault::Stopped);
-            }
+            wait_turn(self.stop, self.gate)?;
             let (reply, answer) = mpsc::channel();
             self.exporter.submit(ExportRequest {
                 model: self.params.model,
@@ -145,6 +150,56 @@ impl Paint for Gpu<'_> {
     }
 }
 
+/// Waits while the GPU is not free for the export (reading comes first).
+fn wait_turn(stop: &AtomicBool, gate: &AtomicBool) -> Result<(), Fault> {
+    while !gate.load(Ordering::Acquire) {
+        if stop.load(Ordering::Acquire) {
+            return Err(Fault::Stopped);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if stop.load(Ordering::Acquire) {
+        return Err(Fault::Stopped);
+    }
+    Ok(())
+}
+
+/// The reading analysis of the viewer, one export page at a time through its worker.
+struct Reading<'a> {
+    analyzer: Analyzer,
+    lite: bool,
+    device: String,
+    stop: &'a AtomicBool,
+    gate: &'a AtomicBool,
+}
+
+impl Analyze for Reading<'_> {
+    fn cues(&mut self, page: Arc<Frame>) -> Result<Vec<Cue>, Fault> {
+        let stopped = || self.stop.load(Ordering::Acquire);
+        loop {
+            wait_turn(self.stop, self.gate)?;
+            let answer = self.analyzer.submit(Arc::clone(&page), self.lite, &self.device);
+            let result = loop {
+                match answer.recv_timeout(Duration::from_millis(50)) {
+                    Ok(result) => break result,
+                    Err(mpsc::RecvTimeoutError::Timeout) if stopped() => {
+                        self.analyzer.withdraw();
+                        return Err(Fault::Stopped);
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    // Put aside by the worker (a settings change): ask again.
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break Err(SoloError::Interrupted),
+                }
+            };
+            match result {
+                Ok(cues) => return Ok(cues),
+                Err(SoloError::Interrupted) => std::thread::sleep(Duration::from_millis(200)),
+                Err(SoloError::Load(e)) => return Err(Fault::Fatal(e)),
+                Err(SoloError::Page(e)) => return Err(Fault::Page(e)),
+            }
+        }
+    }
+}
 /// The names the reader may have saved this book's colors under: its path (with
 /// the NeeView script) or its title.
 fn book_key(store: &Store, path: &Path) -> String {
@@ -210,7 +265,8 @@ impl Colors {
 
 /// The book's first page in color, as the reader would learn from it.
 fn first_color_page(path: &Path, stop: &AtomicBool) -> Result<Option<Frame>, Fault> {
-    let mut source = Source::open(path).map_err(Fault::Fatal)?;
+    // A rar or 7z book (only single pages of it are exported) is not searched.
+    let Ok(mut source) = Source::open(path) else { return Ok(None) };
     for index in 0..source.len() {
         if stop.load(Ordering::Acquire) {
             return Err(Fault::Stopped);
@@ -364,8 +420,10 @@ fn recipe(params: &Params) -> Result<String, String> {
     } else {
         params.model.id().to_owned()
     };
+    // The analysis choices decide animated pages only.
+    let motion = if params.motion { params.analysis.as_str() } else { "still" };
     Ok(format!(
-        "still-1 {model} s{} q{} l{}\n{}",
+        "pages-2 {model} s{} q{} l{} {motion}\n{}",
         params.strength,
         params.quality,
         params.limit,
@@ -373,13 +431,56 @@ fn recipe(params: &Params) -> Result<String, String> {
     ))
 }
 
-fn run<P: Paint>(params: &Params, paint: P, stop: &AtomicBool, told: &mut dyn FnMut(Counts)) -> Result<Summary, Fault> {
-    let mut source = Source::open(&params.source).map_err(Fault::Fatal)?;
-    let work = export::work_folder(&params.work, &params.source);
-    let recipe = recipe(params).map_err(Fault::Fatal)?;
+fn run<P: Paint>(
+    params: &Params,
+    paint: P,
+    motion: Option<Box<dyn Analyze + '_>>,
+    stop: &AtomicBool,
+    told: &mut dyn FnMut(Counts),
+) -> Result<Summary, Fault> {
+    let mut work = export::work_folder(&params.work, &params.source);
+    let single = !params.pages.is_empty();
+    if single {
+        // The pages on screen are few: worked out anew each time, apart from the
+        // book's unfinished export.
+        work.set_extension("pages");
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(&work).map_err(|e| Fault::Fatal(e.to_string()))?;
+    }
     let colorize = BookColors { params, paint, stop, work: work.clone(), colors: None };
-    let mut render = Still { colorize, quality: params.quality, limit: params.limit };
+    let mut render = Pages { colorize, quality: params.quality, limit: params.limit, motion, stop, unanalyzed: 0 };
+    if single {
+        let done = export::run_pages(&params.source, &params.pages, &mut render, stop, told);
+        let _ = std::fs::remove_dir_all(&work);
+        return done;
+    }
+    let mut source = Source::open(&params.source).map_err(Fault::Fatal)?;
+    let recipe = recipe(params).map_err(Fault::Fatal)?;
     export::run(&mut source, params.output, &work, &recipe, &mut render, stop, told)
+}
+
+/// The counts for the log.
+fn counted(c: &Counts) -> String {
+    format!(
+        "{}/{} 着色{} 動き{} そのまま{} 失敗{} 上限超え{} 上限で静止画{} 解析できず静止画{}",
+        c.done, c.total, c.colored, c.moving, c.kept, c.failed, c.over_limit, c.held_still, c.unanalyzed
+    )
+}
+
+/// What the window says about a finished export.
+fn finished_text(name: &str, c: &Counts) -> String {
+    let mut text = trf("完了: {}\n全{}ページ: 着色{}・そのまま{}・失敗{}", &[&name, &c.total, &c.colored, &c.kept, &c.failed]);
+    for (count, label) in [
+        (c.moving, "・動くページ{}"),
+        (c.over_limit, "・上限超え{}"),
+        (c.held_still, "・上限で静止画{}"),
+        (c.unanalyzed, "・解析できず静止画{}"),
+    ] {
+        if count > 0 {
+            text.push_str(&trf(label, &[&count]));
+        }
+    }
+    text
 }
 
 /// The export's part of the settings window.
@@ -390,6 +491,8 @@ pub struct View {
     pub output: usize,
     pub quality: usize,
     pub limit: usize,
+    /// 0 none, 1 the light motion.
+    pub motion: usize,
     pub running: bool,
     /// Per mille.
     pub progress: u16,
@@ -406,6 +509,9 @@ pub struct Panel {
     output: usize,
     quality: usize,
     limit: usize,
+    motion: usize,
+    /// The export running or last run is of the pages on screen only.
+    single: bool,
     task: Option<Task>,
     stopping: bool,
     counts: Counts,
@@ -425,6 +531,7 @@ impl Panel {
             self.output = number("export_output", 0, 2);
             self.quality = number("export_quality", 0, export::QUALITIES.len());
             self.limit = number("export_limit", 0, export::LIMITS.len());
+            self.motion = number("export_motion", 0, 2);
         }
         if self.source.is_empty() {
             if let Some(path) = reading.strip_prefix("book:").map(Path::new) {
@@ -455,6 +562,7 @@ impl Panel {
         let (field, count) = match key {
             "export_output" => (&mut self.output, 2),
             "export_quality" => (&mut self.quality, export::QUALITIES.len()),
+            "export_motion" => (&mut self.motion, 2),
             _ => (&mut self.limit, export::LIMITS.len()),
         };
         *field = value.min(count - 1);
@@ -465,22 +573,28 @@ impl Panel {
         self.task.is_some()
     }
 
-    /// The parameters' choices are filled in; the app adds what it knows.
-    pub fn begin(&mut self, store: &Store, mut params: Params, exporter: Exporter) {
-        if self.task.is_some() || self.source.is_empty() {
+    /// The parameters' choices are filled in; the app adds what it knows. With
+    /// `pages` in the parameters only those pages of their book are exported.
+    pub fn begin(&mut self, store: &Store, mut params: Params, exporter: Exporter, analyzer: Analyzer) {
+        let single = !params.pages.is_empty();
+        if self.task.is_some() || (!single && self.source.is_empty()) {
             return;
         }
-        // The suggested book is remembered once it is used.
-        let _ = store.save_setting("export_source", &self.source);
-        params.source = PathBuf::from(&self.source);
+        if !single {
+            // The suggested book is remembered once it is used.
+            let _ = store.save_setting("export_source", &self.source);
+            params.source = PathBuf::from(&self.source);
+        }
         params.output = if self.output == 1 { Output::Files } else { Output::Book };
+        params.motion = self.motion == 1;
         params.quality = export::QUALITIES[self.quality];
         params.limit = export::LIMITS[self.limit];
+        self.single = single;
         self.counts = Counts::default();
         self.result = None;
         self.stopping = false;
-        crate::record(&params.log, &format!("書き出し: 開始 画質{} 上限{}", params.quality, params.limit));
-        match start(params, exporter) {
+        crate::record(&params.log, &format!("書き出し: 開始 画質{} 上限{} 動き{} 表示中のページ{}", params.quality, params.limit, params.motion, params.pages.len()));
+        match start(params, exporter, analyzer) {
             Ok(task) => {
                 self.task = Some(task);
                 self.message.clear();
@@ -493,6 +607,14 @@ impl Panel {
         if let Some(task) = &self.task {
             task.stop.store(true, Ordering::Release);
             self.stopping = true;
+        }
+    }
+
+    /// Says why the pages on screen cannot be exported.
+    pub fn refuse(&mut self, why: &str) {
+        if self.task.is_none() {
+            self.message = why.to_owned();
+            self.result = None;
         }
     }
 
@@ -510,21 +632,21 @@ impl Panel {
                 Err(mpsc::TryRecvError::Empty) => return,
                 Err(mpsc::TryRecvError::Disconnected) => Err(Fault::Fatal("the export ended unexpectedly".into())),
             };
-            let Counts { total, done: made, colored, kept, failed, over_limit } = self.counts;
+            let (total, made) = (self.counts.total, self.counts.done);
             match done {
                 Ok(summary) => {
-                    let Counts { total, colored, kept, failed, over_limit, .. } = summary.counts;
                     let name = summary.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                    self.message = trf("完了: {}\n全{}ページ: 着色{}・そのまま{}・失敗{}", &[&name, &total, &colored, &kept, &failed]);
-                    if over_limit > 0 {
-                        self.message.push_str(&trf("・上限超え{}", &[&over_limit]));
-                    }
-                    crate::record(log, &format!("書き出し: 完了 全{total} 着色{colored} そのまま{kept} 失敗{failed} 上限超え{over_limit}"));
+                    self.message = finished_text(&name, &summary.counts);
+                    crate::record(log, &format!("書き出し: 完了 {}", counted(&summary.counts)));
                     self.result = Some(summary.path);
                 }
                 Err(Fault::Stopped) => {
-                    self.message = trf("中止しました（{}/{}ページ済み）。もう一度「書き出す」を押すと続きから作ります。", &[&made, &total]);
-                    crate::record(log, &format!("書き出し: 中止 {made}/{total} 着色{colored} そのまま{kept} 失敗{failed} 上限超え{over_limit}"));
+                    self.message = if self.single {
+                        trf("中止しました（{}/{}ページ済み）。", &[&made, &total])
+                    } else {
+                        trf("中止しました（{}/{}ページ済み）。もう一度「書き出す」を押すと続きから作ります。", &[&made, &total])
+                    };
+                    crate::record(log, &format!("書き出し: 中止 {}", counted(&self.counts)));
                 }
                 Err(Fault::Page(e) | Fault::Colorizer(e) | Fault::Fatal(e)) => {
                     self.message = trf("書き出せませんでした: {}", &[&crate::i18n::tr_str(&e)]);
@@ -561,6 +683,7 @@ impl Panel {
             output: self.output,
             quality: self.quality,
             limit: self.limit,
+            motion: self.motion,
             running: self.task.is_some(),
             progress: match (self.result.is_some(), total) {
                 (true, _) => 1000,
@@ -603,6 +726,10 @@ mod tests {
         Params {
             source: dir.join("sample.zip"),
             output: Output::Book,
+            pages: Vec::new(),
+            motion: false,
+            lite: true,
+            analysis: String::new(),
             quality: 90,
             limit: 0,
             model: Model::ColorUnet,
@@ -621,7 +748,7 @@ mod tests {
         let params = params(&dir);
         book(&params.source, &[("p1.png", &mono(120, 180, 1)), ("p2.png", &mono(120, 180, 2)), ("p3.png", &color(120, 180))]);
         let go = AtomicBool::new(false);
-        let export = |fake: &mut Fake| run(&params, fake, &go, &mut |_| {}).unwrap();
+        let export = |fake: &mut Fake| run(&params, fake, None, &go, &mut |_| {}).unwrap();
         // Nothing saved: the book's own color page gives the colors and the reference, once.
         let mut fake = Fake::default();
         let first = export(&mut fake);
@@ -655,13 +782,59 @@ mod tests {
         let go = AtomicBool::new(false);
         let mut blue = |strength| {
             params.strength = strength;
-            let done = run(&params, &mut Fake::default(), &go, &mut |_| {}).unwrap();
+            let done = run(&params, &mut Fake::default(), None, &go, &mut |_| {}).unwrap();
             let page = export::decode_page(&members(&done.path)[0].1).unwrap().unwrap();
             // The paper, away from the lines.
             page.rgb[(15 * 120 + 15) * 3 + 2]
         };
         let (full, half) = (blue(100), blue(45));
         assert!(half > full.saturating_add(40), "{full} {half}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pages_on_screen_take_the_books_colors_and_leave_the_books_export_alone() {
+        let dir = folder("on-screen");
+        let mut params = params(&dir);
+        book(&params.source, &[("p1.png", &mono(120, 180, 1)), ("p2.png", &mono(120, 180, 2)), ("p3.png", &color(120, 180))]);
+        let unfinished = export::work_folder(&params.work, &params.source);
+        std::fs::create_dir_all(&unfinished).unwrap();
+        std::fs::write(unfinished.join("done.tsv"), "kept").unwrap();
+        params.pages = vec![format!("{}\\p2.png", params.source.display())];
+        let go = AtomicBool::new(false);
+        let mut fake = Fake::default();
+        let done = run(&params, &mut fake, None, &go, &mut |_| {}).unwrap();
+        assert_eq!(fake.painted, vec![Some(b"from the book".to_vec())]);
+        assert_eq!(done.path, dir.join("sample (color pages)"));
+        assert!(export::decode_page(&std::fs::read(done.path.join("p2.webp")).unwrap()).unwrap().is_some());
+        assert_eq!(std::fs::read_to_string(unfinished.join("done.tsv")).unwrap(), "kept");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_reading_that_cannot_start_ends_with_its_reason_and_a_stop_is_heard() {
+        let dir = folder("analysis");
+        let data = dir.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        // No analysis models beside this folder: the worker cannot start them.
+        let worker = crate::qwen::Worker::new(&data).unwrap();
+        let (stop, gate) = (AtomicBool::new(false), AtomicBool::new(true));
+        let mut reading = Reading { analyzer: worker.analyzer(), lite: true, device: String::new(), stop: &stop, gate: &gate };
+        let page = Arc::new(export::decode_page(&mono(120, 180, 1)).unwrap().unwrap());
+        assert!(matches!(reading.cues(Arc::clone(&page)), Err(Fault::Fatal(_))));
+        // Reading comes first: a closed gate holds the export, and a stop ends the wait.
+        gate.store(false, Ordering::Release);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(100));
+                stop.store(true, Ordering::Release);
+            });
+            assert!(matches!(reading.cues(page), Err(Fault::Stopped)));
+        });
+        drop(reading);
+        // Nothing of the reader's saved motion is made.
+        assert!(!data.join("ComiColorMate.sqlite3").exists());
+        drop(worker);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

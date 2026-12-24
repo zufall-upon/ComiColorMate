@@ -1532,6 +1532,110 @@ fn one_square_per_face(faces: &[(usize, [f64; 4], (usize, usize, usize, usize))]
     keep
 }
 
+/// The least rest between two plays of a cue in an exported loop (seconds).
+const MIN_REST: f64 = 0.15;
+
+struct PageCue {
+    cue: Cue,
+    patch: Patch,
+    /// How often the cue plays in one loop of the page.
+    times: f64,
+}
+
+/// A page's cues drawn off screen for the book export, looping without a seam:
+/// each cue moves at its own speed, and only its rests are lengthened or
+/// shortened so that it plays a whole number of times in `period`.
+pub struct PageMotion {
+    /// The page at rest, RGB.
+    page: Vec<u8>,
+    width: usize,
+    period: Duration,
+    cues: Vec<PageCue>,
+}
+
+impl PageMotion {
+    /// `rgb` is the page as it is shown (colored), `cues` in its pixels, `parts`
+    /// the AI loop parts saved for them. None: nothing on it can move.
+    pub fn new(rgb: &[u8], width: u32, height: u32, cues: &[Cue], parts: Vec<crate::ai_loop::Part>) -> Option<Self> {
+        if rgb.len() != width as usize * height as usize * 3 {
+            return None;
+        }
+        let bgra: Vec<u8> = rgb.chunks_exact(3).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
+        let mut drawn: Vec<(usize, Cue, Patch)> = cues
+            .iter()
+            .enumerate()
+            .filter_map(|(i, cue)| {
+                let patch = Patch::from_pixels(&bgra, width, height, cue.effect.area())?
+                    .with_shape(cue.effect.shape.as_deref())
+                    .with_scene(cue.effect.scene.as_deref())?;
+                let mut cue = cue.clone();
+                cue.delay = Duration::ZERO;
+                cue.repeat = Some(cue.loop_period());
+                Some((i, cue, patch))
+            })
+            .collect();
+        // Saved parts play at once (on screen they fade in).
+        let now = std::time::Instant::now();
+        let shown = now.checked_sub(Duration::from_millis(300)).unwrap_or(now);
+        for part in parts {
+            if let Some((_, _, patch)) = drawn.iter_mut().find(|(i, _, p)| *i == part.cue && p.area == part.area && p.scene.is_some()) {
+                crate::effects::set_eyes(&mut patch.fx, &part.eyes);
+                patch.ai.push(crate::ai_loop::Part { shown, ..part });
+            }
+        }
+        let period = drawn.iter().map(|(_, cue, _)| cue.loop_period()).max()?;
+        let cues = drawn
+            .into_iter()
+            .map(|(_, cue, patch)| {
+                let total = period.as_secs_f64();
+                let most = (total / (cue.effect.duration().as_secs_f64() + MIN_REST)).floor();
+                let times = (total / cue.loop_period().as_secs_f64()).round().min(most).max(1.);
+                PageCue { cue, patch, times }
+            })
+            .collect();
+        Some(Self { page: rgb.to_vec(), width: width as usize, period, cues })
+    }
+
+    pub fn period(&self) -> Duration {
+        self.period
+    }
+
+    /// The page `at` into the loop, written to `out`. False: it is at rest.
+    pub fn frame(&mut self, at: Duration, out: &mut Vec<u8>) -> bool {
+        out.clear();
+        out.extend_from_slice(&self.page);
+        let mut moved = false;
+        for PageCue { cue, patch, times } in &mut self.cues {
+            let (own, motion) = (cue.loop_period(), cue.effect.duration().as_secs_f64());
+            let slot = self.period.as_secs_f64() / *times;
+            let into = at.as_secs_f64() % slot;
+            // The cue's own time: the motion as it is, the rest after it stretched.
+            let time = if into <= motion {
+                into
+            } else {
+                motion + (into - motion) * (own.as_secs_f64() - motion) / (slot - motion)
+            };
+            // Drawn in the cue's second play: the first one fades in.
+            patch.draw(cue, own + Duration::from_secs_f64(time));
+            let (area, stride) = (patch.area, patch.area.w as usize * 4);
+            for (row, (live, clean)) in patch.pixels.chunks_exact(stride).zip(patch.clean.chunks_exact(stride)).enumerate() {
+                if live == clean {
+                    continue;
+                }
+                let start = ((area.y as usize + row) * self.width + area.x as usize) * 3;
+                let line = &mut out[start..start + area.w as usize * 3];
+                for ((pixel, new), old) in line.chunks_exact_mut(3).zip(live.chunks_exact(4)).zip(clean.chunks_exact(4)) {
+                    if new[..3] != old[..3] {
+                        pixel.copy_from_slice(&[new[2], new[1], new[0]]);
+                        moved = true;
+                    }
+                }
+            }
+        }
+        moved
+    }
+}
+
 /// Experimental AI loop: draws the moving parts of the page's rigged cues
 /// off screen on a thread, `FRAMES` frames `FRAME_MS` apart, each cue
 /// looping from its start. The largest `MAX_PARTS` parts are drafted;

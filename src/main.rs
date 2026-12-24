@@ -72,6 +72,7 @@ mod settings_window;
 mod scene;
 mod scroll;
 mod store;
+mod webp;
 #[cfg(windows)]
 mod tar_archive;
 #[cfg(windows)]
