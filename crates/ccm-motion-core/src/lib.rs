@@ -140,6 +140,18 @@ pub struct Timings {
     pub silhouette_ms: f64,
 }
 
+impl Timings {
+    fn add(&mut self, o: &Timings) {
+        self.luma_ms += o.luma_ms;
+        self.panels_ms += o.panels_ms;
+        self.detect_ms += o.detect_ms;
+        self.rigs_ms += o.rigs_ms;
+        self.tag_ms += o.tag_ms;
+        self.letters_ms += o.letters_ms;
+        self.silhouette_ms += o.silhouette_ms;
+    }
+}
+
 /// One motion in a panel, for reports and overlays (panel pixels).
 #[derive(Clone, Debug)]
 pub struct Motion {
@@ -286,6 +298,51 @@ pub fn analyze_with(frame: &Frame, detector: &mut dyn PeopleDetector, tuning: &T
     analyze_motion(frame, detector, &mut Models::default(), tuning)
 }
 
+/// A screen of several page files, each analysed on its own as if it were shown alone:
+/// `pages` are their places on the frame (none: the frame is one page). What the page
+/// beside it shows then changes nothing. The panels come right page first, on the frame.
+pub fn analyze_pages(frame: &Frame, pages: &[Area], detector: &mut dyn PeopleDetector, models: &mut Models, tuning: &Tuning) -> Result<PageScene, String> {
+    if pages.len() < 2 {
+        return analyze_motion(frame, detector, models, tuning);
+    }
+    let mut order = pages.to_vec();
+    order.sort_by_key(|a| std::cmp::Reverse(a.x));
+    let mut all: Option<PageScene> = None;
+    for at in order {
+        let mut one = analyze_motion(&frame.crop(at), detector, models, tuning)?;
+        for p in one.panels.iter_mut() {
+            p.panel.x += at.x;
+            p.panel.y += at.y;
+        }
+        let d = &mut one.detections;
+        for (_, b) in d.faces.iter_mut().chain(&mut d.bodies).chain(&mut d.frames).chain(&mut d.text) {
+            for (v, by) in b.iter_mut().zip([at.x, at.y, at.x, at.y]) {
+                *v += by as f32;
+            }
+        }
+        let l = &mut one.letters;
+        for l in l.text.iter_mut().chain(&mut l.sound).chain(&mut l.bubble) {
+            l.x += i64::from(at.x);
+            l.y += i64::from(at.y);
+        }
+        match all.as_mut() {
+            None => all = Some(one),
+            Some(all) => {
+                all.panels.append(&mut one.panels);
+                all.detections.faces.append(&mut one.detections.faces);
+                all.detections.bodies.append(&mut one.detections.bodies);
+                all.detections.frames.append(&mut one.detections.frames);
+                all.detections.text.append(&mut one.detections.text);
+                all.letters.text.append(&mut one.letters.text);
+                all.letters.sound.append(&mut one.letters.sound);
+                all.letters.bubble.append(&mut one.letters.bubble);
+                all.colour |= one.colour;
+                all.timings.add(&one.timings);
+            }
+        }
+    }
+    Ok(all.expect("two pages or more"))
+}
 /// One page, end to end: panels, characters, expressions and props,
 /// lower-body and connected motion, lettering protection and onomatopoeia.
 pub fn analyze_motion(frame: &Frame, detector: &mut dyn PeopleDetector, models: &mut Models, tuning: &Tuning) -> Result<PageScene, String> {
@@ -669,6 +726,41 @@ fn usable(d: &Detections, tuning: &Tuning) -> Detections {
 mod halves_tests {
     use super::*;
 
+    /// One body per frame, 10 % in from its left edge; remembers the widths it saw.
+    struct OneBody(Vec<usize>);
+    impl PeopleDetector for OneBody {
+        fn name(&self) -> &str { "one" }
+        fn finds_layout(&self) -> bool { true }
+        fn detect(&mut self, page: &Luma) -> Result<Detections, String> {
+            self.0.push(page.w);
+            let (w, h) = (page.w as f32, page.h as f32);
+            Ok(Detections {
+                bodies: vec![(0.9, [w * 0.1, h * 0.1, w * 0.6, h * 0.9])],
+                frames: vec![(0.9, [0., 0., w, h])],
+                ..Default::default()
+            })
+        }
+    }
+
+    #[test]
+    fn each_page_of_a_spread_is_read_as_if_alone() {
+        let frame = Frame { width: 500, height: 300, rgb: (0..500 * 300 * 3).map(|i| (i * 7 % 251) as u8).collect() };
+        let a = |x, w| Area { x, y: 0, w, h: 300 };
+        let tuning = Tuning { hip: true, ..Default::default() };
+        let mut seen = OneBody(Vec::new());
+        let both = analyze_pages(&frame, &[a(0, 200), a(200, 300)], &mut seen, &mut Models::default(), &tuning).unwrap();
+        assert_eq!(seen.0, [300, 200], "the right page first, neither with the other");
+        assert_eq!(both.panels.iter().map(|p| p.panel).collect::<Vec<_>>(), [a(200, 300), a(0, 200)]);
+        assert_eq!(both.detections.bodies.iter().map(|b| b.1[0]).collect::<Vec<_>>(), [230., 20.]);
+        for (at, there) in [(a(200, 300), &both.panels[0]), (a(0, 200), &both.panels[1])] {
+            let alone = analyze_motion(&frame.crop(at), &mut OneBody(Vec::new()), &mut Models::default(), &tuning).unwrap();
+            assert!(there.line.is_some());
+            assert_eq!(alone.panels[0].line, there.line);
+        }
+        seen.0.clear();
+        analyze_pages(&frame, &[], &mut seen, &mut Models::default(), &tuning).unwrap();
+        assert_ne!(seen.0, [300, 200], "one file is one picture");
+    }
     #[test]
     fn overlapping_halves_match_the_app() {
         let a = |x, y, w, h| Area { x, y, w, h };

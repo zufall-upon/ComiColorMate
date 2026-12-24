@@ -4,7 +4,7 @@
 //! detector run through the app's own onnxruntime.dll; ccm-motion-core does
 //! the rest. One analysis per page answers PAGE, then every FACES and FINAL.
 use crate::{layout::Area, window::Frame};
-use ccm_motion_core::{analyze_motion, frame::{Frame as CoreFrame, Luma}, Detections, Models, PeopleDetector, Tuning};
+use ccm_motion_core::{analyze_pages, frame::{Area as CoreArea, Frame as CoreFrame, Luma}, Detections, Models, PeopleDetector, Tuning};
 use ccm_motion_ort::{Device, IsNet, Koharu, Placement, RtDetr, WdTagger};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -137,7 +137,7 @@ pub struct LiteSession {
     /// when the scan asks for it (see `letters`).
     finals: Vec<(Area, String)>,
     /// The page still waiting for its full reading.
-    unread: Option<(CoreFrame, bool)>,
+    unread: Option<(CoreFrame, Vec<CoreArea>, bool)>,
     /// Recent people-detector results, so the full reading reuses the first.
     seen: VecDeque<(u64, Detections)>,
     /// Recent silhouettes, for the same reason.
@@ -422,17 +422,19 @@ impl LiteSession {
         (self.options.expressions && self.tagger.is_some()) || (self.options.sfx && self.letters.is_some())
     }
 
-    pub fn page(&mut self, frame: &Frame, shaft: bool) -> Result<(), String> {
+    /// `pages`: where each page file sits on the frame, when it shows several.
+    pub fn page(&mut self, frame: &Frame, pages: &[Area], shaft: bool) -> Result<(), String> {
         let frame = core_frame(frame);
+        let pages: Vec<CoreArea> = pages.iter().map(|a| CoreArea { x: a.x, y: a.y, w: a.w, h: a.h }).collect();
         let first = self.progressive();
-        let scene = self.read(&frame, shaft, !first, &|| false)?;
+        let scene = self.read(&frame, &pages, shaft, !first, &|| false)?;
         self.judged = Some((frame.width, frame.height, scene.detections.faces.clone(), scene.detections.bodies.clone()));
         self.panels = panel_lines(&scene);
         self.notes = scene.panels.iter().flat_map(|p| p.notes.iter().cloned()).collect();
         self.notes.push(self.breakdown(&scene, !first));
         if first {
             self.finals.clear();
-            self.unread = Some((frame, shaft));
+            self.unread = Some((frame, pages, shaft));
         } else {
             self.finals = self.panels.clone();
             self.unread = None;
@@ -444,7 +446,7 @@ impl LiteSession {
     /// One reading of the page; `full` adds the expression and lettering models.
     /// `stop` is asked before each panel's expressions and before the lettering,
     /// so a page turn ends the slow part within one panel.
-    fn read(&mut self, frame: &CoreFrame, shaft: bool, full: bool, stop: &dyn Fn() -> bool)
+    fn read(&mut self, frame: &CoreFrame, pages: &[CoreArea], shaft: bool, full: bool, stop: &dyn Fn() -> bool)
             -> Result<ccm_motion_core::PageScene, String> {
         let mut tuning = self.tuning;
         tuning.shaft = shaft;
@@ -472,7 +474,7 @@ impl LiteSession {
             models.segmenter = Some(c as &mut dyn ccm_motion_core::silhouette::Segmenter);
         }
         let mut detector = Remembered { inner: &mut self.detector, seen: &mut self.seen };
-        analyze_motion(frame, &mut detector, &mut models, &tuning)
+        analyze_pages(frame, pages, &mut detector, &mut models, &tuning)
     }
 
     fn breakdown(&self, scene: &ccm_motion_core::PageScene, full: bool) -> String {
@@ -495,15 +497,15 @@ impl LiteSession {
     /// False when `stop` ended it (a page turn): the page stays unread, so
     /// asking again reads it in full.
     pub fn letters(&mut self, stop: &dyn Fn() -> bool) -> Result<bool, String> {
-        if let Some((frame, shaft)) = self.unread.take() {
-            let scene = match self.read(&frame, shaft, true, stop) {
+        if let Some((frame, pages, shaft)) = self.unread.take() {
+            let scene = match self.read(&frame, &pages, shaft, true, stop) {
                 Err(e) if e == STOPPED || stop() => {
-                    self.unread = Some((frame, shaft));
+                    self.unread = Some((frame, pages, shaft));
                     return Ok(false);
                 }
                 Ok(_) if stop() => {
                     // A model asked after the turn answered nothing (props).
-                    self.unread = Some((frame, shaft));
+                    self.unread = Some((frame, pages, shaft));
                     return Ok(false);
                 }
                 other => other?,

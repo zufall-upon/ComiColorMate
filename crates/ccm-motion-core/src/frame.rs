@@ -8,6 +8,15 @@ pub struct Area {
     pub h: u32,
 }
 
+impl Frame {
+    pub fn crop(&self, a: Area) -> Self {
+        let row = self.width as usize * 3;
+        let (x, w) = (a.x as usize * 3, a.w as usize * 3);
+        let rgb = (a.y as usize..(a.y + a.h) as usize).flat_map(|y| &self.rgb[y * row + x..y * row + x + w]).copied().collect();
+        Self { width: a.w, height: a.h, rgb }
+    }
+}
+
 impl Area {
     pub fn full(f: &Frame) -> Self {
         Self { x: 0, y: 0, w: f.width, h: f.height }

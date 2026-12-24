@@ -233,6 +233,8 @@ struct Ready {
     plan: Plan,
     /// Where its pages' cut (the frame analysed) sits on the screen.
     at: (u32, u32),
+    /// Where each page sits on that cut (page_parts).
+    parts: Vec<Area>,
 }
 
 /// A plan's cues as the screen plays them, from the pages' cut at `at` on it.
@@ -251,7 +253,7 @@ const CUT_LIMIT: Duration = Duration::from_secs(2);
 /// the analysis, and the screens drawn off screen (read-ahead, folder prebuild) are
 /// analysed on the same cut (NOTES P3b hits).
 /// Reading the files ends when `wanted` says no.
-fn page_cut(frame: &Frame, views: &[String], loader: &mut crate::prefetch::Loader, wanted: &dyn Fn() -> bool) -> Result<Option<((u32, u32, u32, u32), Vec<String>)>, f64> {
+fn page_cut(frame: &Frame, views: &[String], loader: &mut crate::prefetch::Loader, wanted: &dyn Fn() -> bool) -> Result<Option<((u32, u32, u32, u32), Vec<String>, Vec<Area>)>, f64> {
     if views.is_empty() || views.len() > 2 {
         return Ok(None);
     }
@@ -266,7 +268,22 @@ fn page_cut(frame: &Frame, views: &[String], loader: &mut crate::prefetch::Loade
     let x1 = rects.iter().map(|r| r.0 + r.2).fold(0., f64::max);
     let y1 = rects.iter().map(|r| r.1 + r.3).fold(0., f64::max);
     let cut = (x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32);
-    Ok(Some((cut, order.iter().map(|&i| views[i].clone()).collect())))
+    Ok(Some((cut, order.iter().map(|&i| views[i].clone()).collect(), page_parts(&rects, cut))))
+}
+
+/// Where the two page files of a spread sit on their cut; none for one file, which is
+/// one picture even when it is as wide as a spread.
+fn page_parts(rects: &[(f64, f64, f64, f64)], cut: (u32, u32, u32, u32)) -> Vec<Area> {
+    if rects.len() < 2 {
+        return Vec::new();
+    }
+    let within = |v: f64, from: u32, size: u32| (v - f64::from(from)).round().clamp(0., f64::from(size)) as u32;
+    let parts: Vec<Area> = rects.iter().map(|&(x, y, w, h)| {
+        let (x0, x1) = (within(x, cut.0, cut.2), within(x + w, cut.0, cut.2));
+        let (y0, y1) = (within(y, cut.1, cut.3), within(y + h, cut.1, cut.3));
+        Area { x: x0, y: y0, w: x1.saturating_sub(x0), h: y1.saturating_sub(y0) }
+    }).collect();
+    if parts.iter().all(|a| a.w >= 16 && a.h >= 16) { parts } else { Vec::new() }
 }
 
 /// Whether the screen shows more than the pages.
@@ -351,6 +368,9 @@ struct Page {
     /// NeeView's page files on this screen (empty: unknown); the motion is analysed
     /// on the pages' cut when they match the screen (page_cut).
     views: Vec<String>,
+    /// Where each page file sits on `frame` when it shows two (page_parts): each is
+    /// analysed on its own.
+    parts: Vec<Area>,
     /// The reader's view width and where the capture starts in it (prefetch::render_in).
     view: (u32, u32),
 }
@@ -603,6 +623,7 @@ impl Worker {
                 generation, frame, illustration, shaft_bob_aggressive: state.shaft_bob_aggressive,
                 lite: state.lite,
                 views,
+                parts: Vec::new(),
                 view,
             });
             self.control.changed.notify_one();
@@ -725,7 +746,7 @@ impl Session {
     }
     fn page(&mut self, page: &Page) -> Result<(), String> {
         self.0.set_options(page.lite);
-        self.0.page(&page.frame, page.shaft_bob_aggressive)
+        self.0.page(&page.frame, &page.parts, page.shaft_bob_aggressive)
     }
 }
 
@@ -848,21 +869,23 @@ struct Plan {
 
 /// Memory, partial scans and SQLite use the same three independent switches.
 /// v51: scenes carry face boxes ("F" parts) for the AI loop's blink.
+/// v53: each page of a spread is analysed on its own, and a page taller than wide on a
+/// square (rtdetr::framed).
 /// v52: an "F" part may end in "tears" / "sweat" / "tears+sweat" (tagger, any expression).
 fn motion_variant(head: bool, shaft: bool, hip: bool) -> &'static str {
     if hip {
         return match (head, shaft) {
-            (false, false) => "motion-v52-hip",
-            (true, false) => "motion-v52-head-hip",
-            (false, true) => "motion-v52-shaft-hip",
-            (true, true) => "motion-v52-head-shaft-hip",
+            (false, false) => "motion-v53-hip",
+            (true, false) => "motion-v53-head-hip",
+            (false, true) => "motion-v53-shaft-hip",
+            (true, true) => "motion-v53-head-shaft-hip",
         };
     }
     match (head, shaft) {
-        (false, false) => "motion-v52",
-        (true, false) => "motion-v52-head",
-        (false, true) => "motion-v52-shaft",
-        (true, true) => "motion-v52-head-shaft",
+        (false, false) => "motion-v53",
+        (true, false) => "motion-v53-head",
+        (false, true) => "motion-v53-shaft",
+        (true, true) => "motion-v53-head-shaft",
     }
 }
 
@@ -1442,6 +1465,7 @@ fn read_solo(session: &mut Option<Session>, data: &Path, control: &Control, revi
         shaft_bob_aggressive: shaft,
         lite,
         views: Vec::new(),
+        parts: Vec::new(),
         view: (solo.frame.width, 0),
     };
     let mut plan = Plan {
@@ -1586,8 +1610,12 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                 &|| started.elapsed() < CUT_LIMIT && control.wanted(revision, p.generation));
             match cut {
                 // The whole screen is the cut; it is still filed by its pages.
-                Ok(Some((cut, files))) if !has_margin(&p.frame, cut) => alias = Some((files, cut.3)),
-                Ok(Some((cut, files))) => {
+                Ok(Some((cut, files, parts))) if !has_margin(&p.frame, cut) => {
+                    alias = Some((files, cut.3));
+                    p.parts = parts.into_iter().map(|a| Area { x: a.x + cut.0, y: a.y + cut.1, ..a }).collect();
+                }
+                Ok(Some((cut, files, parts))) => {
+                    p.parts = parts;
                     if cut.2 + 4 < p.frame.width {
                         page_height = Some(cut.3);
                     }
@@ -1717,10 +1745,10 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                 }
                 let started = Instant::now();
                 // A screen left unfinished goes on from its characters.
-                let (frame, sketch, cells, plan, at) = match earlier.and_then(|i| ready.remove(i)) {
-                    Some(Ready { frame: Some(frame), sketch, cells, plan, at, .. }) => {
+                let (frame, sketch, cells, plan, at, parts) = match earlier.and_then(|i| ready.remove(i)) {
+                    Some(Ready { frame: Some(frame), sketch, cells, plan, at, parts, .. }) => {
                         crate::record(&log, &format!("動き: 先読み解析を再開 {names:?}"));
-                        (frame, sketch, cells, Some(plan), at)
+                        (frame, sketch, cells, Some(plan), at, parts)
                     }
                     _ => {
                         let mut files = Vec::new();
@@ -1749,6 +1777,7 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                         let frame = crate::prefetch::crop(&crate::prefetch::render(ahead.width, ahead.height, ahead.background, &refs), cut);
                         let cells = crate::prefetch::page_cells(frame.width, frame.height, &refs);
                         let at = (cut.0, cut.1);
+                        let parts = page_parts(&crate::prefetch::page_rects(ahead.width, ahead.height, &refs), cut);
                         drop(files);
                         let sketch = crate::prefetch::sketch(&frame);
                         if store.is_none() {
@@ -1766,12 +1795,12 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                             let _ = out.send(Event::Ahead(AheadScreen { pages: ahead.pages.clone(), width: ahead.width, height: ahead.height,
                                 background: ahead.background, illustration: ahead.illustration, cues: moved_cues(&plan, at), batch: ahead.batch }));
                             ready.push_front(Ready { key, frame: None, sketch, cells, width: frame.width, height: frame.height,
-                                                     variant, adapter, plan, at });
+                                                     variant, adapter, plan, at, parts });
                             ready.truncate(crate::prefetch::MAX_NEXT);
                             return Ok(());
                         }
                         crate::record(&log, &format!("動き: 先読み解析を開始 {names:?}"));
-                        (Arc::new(frame), sketch, cells, None, at)
+                        (Arc::new(frame), sketch, cells, None, at, parts)
                     }
                 };
                 if session.is_none() {
@@ -1788,6 +1817,7 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                     generation: ahead.generation,
                     frame: frame.clone(),
                     views: Vec::new(),
+                    parts: parts.clone(),
                     view: (frame.width, 0),
                 };
                 let mut plan = plan.unwrap_or_else(|| Plan {
@@ -1843,6 +1873,7 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                     adapter,
                     plan,
                     at,
+                    parts,
                 });
                 ready.truncate(crate::prefetch::MAX_NEXT);
                 // Unfinished screens hold their drawn screen (about 13 MB each): keep a few.
@@ -1870,7 +1901,7 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
             let mut sign: Option<Vec<u8>> = None;
             let mut nearest: Option<(f32, u8)> = None;
             // An unfinished screen read ahead goes on in the screen it was drawn as.
-            let mut drawn: Option<Arc<Frame>> = None;
+            let mut drawn: Option<(Arc<Frame>, Vec<Area>)> = None;
             if store.is_none() {
                 match crate::store::Store::open(&database) {
                     Ok(opened) => store = Some(opened),
@@ -1952,7 +1983,7 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                                 .min_by(|a, b| a.1.total_cmp(&b.1));
                             if let Some((i, d)) = closest.filter(|(_, d)| *d <= crate::prefetch::SKETCH_LIMIT) {
                                 let found = ready.remove(i).unwrap();
-                                drawn = found.frame;
+                                drawn = found.frame.map(|f| (f, found.parts));
                                 let mut plan = found.plan;
                                 plan.page_key = key.clone();
                                 plan.persisted = false;
@@ -2043,7 +2074,7 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                 let worker = session.as_mut().unwrap();
                 let old_key = plan.page_key.clone();
                 let page = match drawn.take() {
-                    Some(frame) => Page { frame, ..page.clone() },
+                    Some((frame, parts)) => Page { frame, parts, ..page.clone() },
                     None => page.clone(),
                 };
                 scan(&page, &mut plan, worker, &control, revision, &out, &log, || {
@@ -2497,7 +2528,7 @@ mod tests {
         let files = vec![path.to_string_lossy().into_owned()];
         let frame = Frame { width: 160, height: 100, rgb: page.into_raw() };
         let shown = Arc::new(crate::prefetch::render(200, 100, [0; 3], &[&frame]));
-        let (cut, _) = page_cut(&shown, &files, &mut crate::prefetch::Loader::default(), &|| true).unwrap().unwrap();
+        let (cut, _, _) = page_cut(&shown, &files, &mut crate::prefetch::Loader::default(), &|| true).unwrap().unwrap();
         assert_eq!(cut, (20, 0, 160, 100));
         let exact = scene::pixel_key(160, 100, &crate::prefetch::crop(&shown, cut).rgb);
         let alias = cut_key(&files, 100);
@@ -2586,14 +2617,14 @@ mod tests {
         let variants: Vec<_> = (0..8).map(|bits| (bits & 4 != 0, bits & 2 != 0, bits & 1 != 0)).collect();
         let tags: std::collections::HashSet<_> = variants.iter().map(|&(h, s, p)| motion_variant(h, s, p)).collect();
         assert_eq!(tags.len(), 8);
-        assert_eq!(motion_variant(false, false, false), "motion-v52");
-        assert_eq!(motion_variant(true, false, false), "motion-v52-head");
-        assert_eq!(motion_variant(false, false, true), "motion-v52-hip");
-        assert_eq!(motion_variant(true, false, true), "motion-v52-head-hip");
-        assert_eq!(motion_variant(false, true, false), "motion-v52-shaft");
-        assert_eq!(motion_variant(true, true, false), "motion-v52-head-shaft");
-        assert_eq!(motion_variant(false, true, true), "motion-v52-shaft-hip");
-        assert_eq!(motion_variant(true, true, true), "motion-v52-head-shaft-hip");
+        assert_eq!(motion_variant(false, false, false), "motion-v53");
+        assert_eq!(motion_variant(true, false, false), "motion-v53-head");
+        assert_eq!(motion_variant(false, false, true), "motion-v53-hip");
+        assert_eq!(motion_variant(true, false, true), "motion-v53-head-hip");
+        assert_eq!(motion_variant(false, true, false), "motion-v53-shaft");
+        assert_eq!(motion_variant(true, true, false), "motion-v53-head-shaft");
+        assert_eq!(motion_variant(false, true, true), "motion-v53-shaft-hip");
+        assert_eq!(motion_variant(true, true, true), "motion-v53-head-shaft-hip");
         for &(head, shaft, hip) in &variants {
             let kind = if hip { "hop" } else { "bob" };
             let plan = format!("PANELS 0 0 100 80\nF 0 CUE {kind} 2 3 10 10\nL 0 NONE\nA 0 NONE\n");
