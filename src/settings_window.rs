@@ -2051,6 +2051,7 @@ mod tests {
         // A desktop of its own: nothing shows on the screen in use.
         let desk = wide("ccm-shots");
         unsafe { assert!(SetThreadDesktop(CreateDesktopW(desk.as_ptr(), std::ptr::null(), std::ptr::null(), 0, 0x1000_0000, std::ptr::null())) != 0) };
+        look::set_theme(std::env::var("CCM_SHOT_DARK").ok().and_then(|v| v.parse::<usize>().ok()).map_or(0, |v| v + 1));
         let height = std::env::var("CCM_SHOT_H").ok().and_then(|h| h.parse().ok());
         let pump = |ms: u64| {
             let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
@@ -2118,6 +2119,17 @@ mod tests {
                 shot(format!("{code}-export-{name}.png"));
             }
             crate::ai_window::show_export(false);
+            // Light and dark chosen while the window is open.
+            let theme = look::theme();
+            for (i, (to, tab)) in [(1, TAB_MOTION), (2, TAB_MOTION), (1, TAB_MOTION), (2, TAB_AI), (1, TAB_AI), (1, TAB_AHEAD), (2, TAB_AHEAD)].into_iter().enumerate() {
+                show_tab(tab);
+                pump(150);
+                look::set_theme(to);
+                recolor();
+                pump(250);
+                shot(format!("{code}-live-{i}.png"));
+            }
+            look::set_theme(theme);
             close();
             pump(100);
         }

@@ -516,7 +516,7 @@ fn build(hwnd: Handle) {
     tip(ID_MODE, tr("「顔のみ」は顔だけをAIで作り、体はアプリの動きのままにします。体と顔より早くできます"));
     label(hwnd, tr("AIで動かす所"), x0, 32, 96);
     combo(hwnd, x0 + 98, 32, full - 98, ID_PARTS, &[tr("全部（時間がかかる）"), tr("大きい4か所だけ（早い）")]);
-    tip(ID_PARTS, tr("1画面に動く人物や顔がたくさんあるときの決め方です。AIで作らない所は、軽い動きのままです。作り置きと本の書き出しにも使います"));
+    tip(ID_PARTS, tr("1画面に動く人物や顔がたくさんあるときの決め方です。AIで作らない所は、軽い動きのままです。作り置きと本の書き出しにも使います。中止した書き出しは、これを変えると最初から作り直します"));
     // Paces generation on both tabs (reading and make ahead).
     check(hwnd, tr("GPU控えめ（50%）"), x0, 60, 190, ID_GENTLE);
     tip(ID_GENTLE, tr("GPUを休ませながら作ります。発熱・音・画面の重さは減り、時間は長くなります"));
@@ -812,7 +812,7 @@ pub fn refresh(view: &View) {
     let on = view.ai_ready && view.mode != 0;
     enable(ID_MODE, view.ai_ready);
     enable(ID_GENTLE, on);
-    enable(ID_PARTS, on);
+    enable(ID_PARTS, view.ai_ready); // the export uses it with the reader's AI off too
     enable(ID_FAST, on);
     enable(ID_RERUN, on && view.rerun_generation.is_some());
     enable(ID_SAVE_PAGE, on && view.save_page_generation.is_some());

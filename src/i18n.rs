@@ -537,7 +537,7 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("AIで動かす所", "AI moves", "AI 制作范围"),
     ("全部（時間がかかる）", "Everything found (takes longer)", "全部（较慢）"),
     ("大きい4か所だけ（早い）", "Only the 4 largest (faster)", "仅最大的4处（较快）"),
-    ("1画面に動く人物や顔がたくさんあるときの決め方です。AIで作らない所は、軽い動きのままです。作り置きと本の書き出しにも使います", "For screens with many moving people or faces. What the AI does not make keeps the light motion. Make ahead and the book export use this too", "用于一个画面中有很多会动的人物或脸时。AI 未制作的部分保持轻量动画。预先生成和导出书籍也使用此设置"),
+    ("1画面に動く人物や顔がたくさんあるときの決め方です。AIで作らない所は、軽い動きのままです。作り置きと本の書き出しにも使います。中止した書き出しは、これを変えると最初から作り直します", "For screens with many moving people or faces. What the AI does not make keeps the light motion. Make ahead and the book export use this too. A stopped export starts over when this is changed", "用于一个画面中有很多会动的人物或脸时。AI 未制作的部分保持轻量动画。预先生成和导出书籍也使用此设置。更改后，已中止的导出会从头开始"),
     ("この作品の保存データを消す", "Clear this title's saved data", "删除此作品的保存数据"),
     ("すべての保存データを消す", "Clear all saved data", "删除所有保存数据"),
     ("本当にすべて消す", "Yes, clear all", "确定全部删除"),

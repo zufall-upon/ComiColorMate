@@ -2611,6 +2611,11 @@ impl Reader {
             || previous.bob_options() != profile.bob_options()
             || previous.lite_options() != profile.lite_options();
         crate::record(&self.log, &format!("動きの設定 {}", profile.encode()));
+        if previous.ai_few != profile.ai_few {
+            // Made ready for the next page with the other choice.
+            self.ai_ahead = None;
+            self.ai_ahead_wait = None;
+        }
         if analysis || was_on != self.platform.motion_enabled() || previous.speed != profile.speed
             || previous.ai_fast17 != profile.ai_fast17 || previous.ai_few != profile.ai_few
             || previous.ai_loop != profile.ai_loop || previous.ai_draft_only != profile.ai_draft_only

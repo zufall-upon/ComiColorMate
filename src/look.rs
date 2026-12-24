@@ -76,6 +76,10 @@ pub const THEMES: [&str; 3] = ["", "light", "dark"];
 pub fn set_theme(i: usize) {
     THEME.store(i, Ordering::Relaxed);
 }
+#[cfg(test)]
+pub fn theme() -> usize {
+    THEME.load(Ordering::Relaxed)
+}
 fn colors() -> &'static Colors {
     if IS_DARK.load(Ordering::Relaxed) { &DARK } else { &LIGHT }
 }
@@ -213,8 +217,6 @@ pub fn follow() -> bool {
         2 => true,
         _ => found && light == 0,
     };
-    #[cfg(test)]
-    let dark = std::env::var("CCM_SHOT_DARK").map_or(dark, |v| v == "1");
     IS_DARK.swap(dark && !plain(), Ordering::Relaxed) != (dark && !plain())
 }
 
@@ -243,6 +245,8 @@ pub fn dress(hwnd: Handle) {
         "Edit" => theme(hwnd, "DarkMode_CFD"),
         "ListBox" | "ScrollBar" | "tooltips_class32" => theme(hwnd, "DarkMode_Explorer"),
         "msctls_progress32" => progress(hwnd),
+        // It keeps a picture of what is behind it until its theme is set again.
+        "msctls_trackbar32" => unsafe { SetWindowTheme(hwnd, std::ptr::null(), std::ptr::null()); },
         _ => {}
     }
 }

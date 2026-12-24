@@ -1763,13 +1763,12 @@ pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole:
             }
         }
         ranked.sort_by_key(|&(_, r)| std::cmp::Reverse(r.2 * r.3));
-        ranked.truncate(most);
         ranked_faces.sort_by_key(|&(_, r)| std::cmp::Reverse(r.2 * r.3));
-        ranked_faces.truncate(most);
         // Rects of the parts made for these pages before, taken by the drafts near them.
         let (saved, saved_faces) = snap.as_ref().map(|sf| crate::ai_loop::saved_rects(sf, &data)).unwrap_or_default();
         let snapped = |list: &mut Vec<(usize, (usize, usize, usize, usize))>, saved: &[[f64; 4]], face: bool| -> usize {
             let mut n = 0;
+            let mut placed = Vec::new();
             for (j, r) in list.iter_mut() {
                 let a = rigged[*j].2.area;
                 let area = (f64::from(a.x), f64::from(a.y), f64::from(a.w), f64::from(a.h));
@@ -1777,6 +1776,7 @@ pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole:
                 if let Some(s) = found {
                     *r = s;
                     n += 1;
+                    placed.push((*j, s));
                 }
             }
             // Two drafts on one saved part: one draft.
@@ -1785,6 +1785,11 @@ pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole:
                 seen.push(*e);
                 true
             });
+            // The largest only: still largest first, each part once.
+            if list.len() > most {
+                list.truncate(most);
+                n = list.iter().filter(|e| placed.contains(e)).count();
+            }
             n
         };
         if faces { ranked = ranked_faces; }
