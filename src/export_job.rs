@@ -27,7 +27,7 @@ pub struct AiChoice {
     pub fast17: bool,
     pub expression: u8,
     pub prompt: Option<crate::ai_prompt::Context>,
-    /// Saved parts are not used but made anew (the pages on screen only).
+    /// Saved parts are not used but made anew, and replaced.
     pub redo: bool,
 }
 
@@ -262,8 +262,9 @@ impl<'a> AiRun<'a> {
         let choice = self.choice;
         let whole = page.color_picture && crate::app::one_picture(&panels, width, height);
         let bgra: Vec<u8> = page.drawn.rgb.chunks_exact(3).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
-        let drafts = crate::window::ai_drafts_from(&bgra, width, height, cues, whole, choice.faces, self.data.clone(), None);
-        let keep = crate::ai_loop::Keep::new(&self.data, &self.book.join(page.name), page.original, choice.redo);
+        let keep = crate::ai_loop::Keep::new(&self.book.join(page.name), page.original, choice.redo);
+        let places = keep.rects(&self.data, choice.model.variant(choice.faces, choice.fast17));
+        let drafts = crate::window::ai_drafts_from(&bgra, width, height, cues, whole, choice.faces, self.data.clone(), None, places);
         let job = crate::ai_loop::export(self.data.clone(), choice.model, choice.exe.clone(), choice.model.gpu_duty(choice.gentle), drafts, choice.fast17, choice.expression, choice.prompt.clone(), keep);
         self.gpu.busy.store(true, Ordering::Release);
         let collected = self.collect(&job, stop, gate);
@@ -575,8 +576,8 @@ fn recipe(params: &Params) -> Result<String, String> {
         let prompt = ai.prompt.as_ref().map_or(0, |p| p.id);
         let t = &params.tuning;
         motion.push_str(&format!(
-            " ai-{}-f{}-e{}-p{prompt:016x}-b{}-x{}-w{}",
-            ai.model.id(), u8::from(ai.faces), ai.expression, t.ai_blend, u8::from(t.ai_fast), u8::from(ai.fast17)
+            " ai-{}-f{}-e{}-p{prompt:016x}-b{}-x{}-w{}{}",
+            ai.model.id(), u8::from(ai.faces), ai.expression, t.ai_blend, u8::from(t.ai_fast), u8::from(ai.fast17), if ai.redo { "-anew" } else { "" }
         ));
     }
     Ok(format!(
@@ -646,7 +647,9 @@ fn finished_text(name: &str, c: &Counts) -> String {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct View {
     pub source: String,
-    /// 0 one .cbz, 1 a folder of page files.
+    /// Where the pickers open.
+    pub folder: String,
+    /// 0 one .zip, 1 a folder of page files.
     pub output: usize,
     pub quality: usize,
     pub limit: usize,
@@ -665,6 +668,9 @@ pub struct View {
 pub struct Panel {
     loaded: bool,
     source: String,
+    /// The folder a book was last picked in; else the reader's book's.
+    folder: String,
+    near: String,
     output: usize,
     quality: usize,
     limit: usize,
@@ -695,10 +701,14 @@ impl Panel {
         if !self.loaded {
             self.loaded = true;
             self.source = store.setting("export_source").ok().flatten().unwrap_or_default();
+            self.folder = store.setting("export_folder").ok().flatten().unwrap_or_default();
             self.output = number("export_output", 0, 2);
             self.quality = number("export_quality", export::FIRST_QUALITY, export::QUALITIES.len());
             self.limit = number("export_limit", 0, export::LIMITS.len());
             self.motion = number("export_motion", 0, 3);
+        }
+        if let Some(folder) = reading.strip_prefix("book:").and_then(|p| Path::new(p).parent()) {
+            self.near = folder.display().to_string();
         }
         if self.source.is_empty() {
             if let Some(path) = reading.strip_prefix("book:").map(Path::new) {
@@ -715,6 +725,10 @@ impl Panel {
             return Ok(());
         }
         store.save_setting("export_source", &source)?;
+        if let Some(folder) = Path::new(&source).parent() {
+            self.folder = folder.display().to_string();
+            store.save_setting("export_folder", &self.folder)?;
+        }
         self.source = source;
         self.message.clear();
         self.result = None;
@@ -778,9 +792,12 @@ impl Panel {
             params.source = PathBuf::from(&self.source);
         }
         params.output = if self.output == 1 { Output::Files } else { Output::Book };
-        params.motion = self.motion >= 1;
-        if !self.wants_ai() {
-            params.ai = None;
+        // The pages on screen go out as they play there.
+        if !single {
+            params.motion = self.motion >= 1;
+            if !self.wants_ai() {
+                params.ai = None;
+            }
         }
         self.part_seconds = params.ai.as_ref().map(|ai| ai.model.part_seconds(ai.faces, ai.gentle, ai.fast17));
         self.page_ai = None;
@@ -922,6 +939,7 @@ impl Panel {
         };
         View {
             source: self.source.clone(),
+            folder: [&self.folder, &self.near].into_iter().find(|f| Path::new(f).is_dir()).cloned().unwrap_or_default(),
             output: self.output,
             quality: self.quality,
             limit: self.limit,
@@ -998,7 +1016,7 @@ mod tests {
         let cue = rigged::cue();
         // The part the reader made before, for the face square of this page.
         let bgra: Vec<u8> = drawn.rgb.chunks_exact(3).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
-        let drafts = crate::window::ai_drafts_from(&bgra, 120, 180, std::slice::from_ref(&cue), false, true, dir.clone(), None);
+        let drafts = crate::window::ai_drafts_from(&bgra, 120, 180, std::slice::from_ref(&cue), false, true, dir.clone(), None, Vec::new());
         let drafts: Vec<_> = drafts.iter().filter_map(|d| match d {
             crate::ai_loop::Drafting::Part(d) => Some(d),
             crate::ai_loop::Drafting::Count(..) => None,

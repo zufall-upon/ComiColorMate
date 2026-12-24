@@ -1,4 +1,4 @@
-//! Colored book export: a new .cbz, or a folder of page files, made from a zip,
+//! Colored book export: a new .zip, or a folder of page files, made from a zip,
 //! cbz or image folder, and single pages of a book as files of their own. The
 //! original is only read. Finished pages wait in a work folder, so a stopped
 //! export goes on where it was, and the result gets its final name only when it
@@ -33,18 +33,14 @@ const FRAME_MS: u32 = 80;
 /// WebP (and JPEG) quality choices, best first.
 pub const QUALITIES: [u8; 3] = [92, 85, 75];
 /// The one chosen at first.
-pub const FIRST_QUALITY: usize = 1;
-/// Blocks of a frame that differ from what is shown by no more than this, on
-/// average and at most (0-255), stay as shown: unseen, and much of a page's size.
-const HELD: (u32, u8) = (3, 24);
-const BLOCK: usize = 8;
+pub const FIRST_QUALITY: usize = 2;
 /// Largest size of one colored page in bytes; 0 is no limit.
 pub const LIMITS: [u64; 4] = [0, 2 << 20, 1 << 20, 512 << 10];
 
 /// Where the pages go. The page files are the same either way.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Output {
-    /// One new .cbz.
+    /// One new .zip.
     Book,
     /// A new folder with one file per page.
     Files,
@@ -136,35 +132,6 @@ fn tries(quality: u8) -> [(u8, u32); 4] {
     [(quality, FRAME_MS), (quality.saturating_sub(20).max(LOWEST_QUALITY), FRAME_MS), (LOWEST_QUALITY, 120), (LOWEST_QUALITY, 200)]
 }
 
-/// Brings `shown` up to `frame`, but for the blocks that hardly differ (`HELD`).
-fn update(shown: &mut Vec<u8>, frame: &[u8], width: usize) {
-    if shown.len() != frame.len() {
-        shown.clear();
-        shown.extend_from_slice(frame);
-        return;
-    }
-    let row = width * 3;
-    for (shown, frame) in shown.chunks_mut(row * BLOCK).zip(frame.chunks(row * BLOCK)) {
-        for left in (0..row).step_by(BLOCK * 3) {
-            let right = (left + BLOCK * 3).min(row);
-            let (mut sum, mut most, mut count) = (0, 0, 0);
-            for (a, b) in shown.chunks(row).zip(frame.chunks(row)) {
-                for (a, b) in a[left..right].iter().zip(&b[left..right]) {
-                    let apart = a.abs_diff(*b);
-                    sum += u32::from(apart);
-                    most = most.max(apart);
-                    count += 1;
-                }
-            }
-            if sum > HELD.0 * count || most > HELD.1 {
-                for (a, b) in shown.chunks_mut(row).zip(frame.chunks(row)) {
-                    a[left..right].copy_from_slice(&b[left..right]);
-                }
-            }
-        }
-    }
-}
-
 enum Animated {
     Fits(Vec<u8>),
     TooLarge,
@@ -181,14 +148,12 @@ impl<C: Colorize> Pages<'_, C> {
             let count = ((length + frame_ms / 2) / frame_ms).max(2);
             let mut animation = webp::Animation::new(width, height, quality).map_err(Fault::Page)?;
             let mut moved = false;
-            let mut shown = Vec::new();
             for k in 0..count {
                 if self.stop.load(Ordering::Acquire) {
                     return Err(Fault::Stopped);
                 }
                 moved |= motion.frame(period * k / count, &mut picture);
-                update(&mut shown, &picture, width as usize);
-                animation.add(&shown, (u64::from(length) * u64::from(k) / u64::from(count)) as u32).map_err(Fault::Page)?;
+                animation.add(&picture, (u64::from(length) * u64::from(k) / u64::from(count)) as u32).map_err(Fault::Page)?;
                 // Leave the frame workers to the motion on screen in between, as the
                 // AI drafts do.
                 std::thread::sleep(std::time::Duration::from_millis(2));
@@ -943,7 +908,7 @@ fn finish(book: &Path, output: Output, pages: &Path, names: &[String], stop: &At
     let folder = named.parent().ok_or_else(|| Fault::Fatal("the book has no parent folder".into()))?;
     let stem = named.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let extension = match output {
-        Output::Book => ".cbz",
+        Output::Book => ".zip",
         Output::Files => "",
     };
     let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_nanos());
@@ -1128,7 +1093,7 @@ pub mod tests {
         let done = done.unwrap();
         assert_eq!(fake.calls, 2, "only the monochrome pages are colored");
         assert_eq!((done.counts.total, done.counts.colored, done.counts.kept, done.counts.failed), (4, 2, 1, 1));
-        assert_eq!(done.path, dir.join("sample (color).cbz"));
+        assert_eq!(done.path, dir.join("sample (color).zip"));
         let out = members(&done.path);
         let names: Vec<_> = out.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(names, ["b/002.webp", "b/001.png", "b/010.webp", "b/003.png", "ComicInfo.xml"]);
@@ -1138,7 +1103,7 @@ pub mod tests {
         let paper = (15 * 2000 + 15) * 3;
         assert!(page.rgb[paper] > page.rgb[paper + 1].saturating_add(60), "the page is colored");
         assert!(fs::read(&source).unwrap() == before, "the original is unchanged");
-        assert_eq!(listed(&dir), ["sample (color).cbz", "sample.zip", "work"]);
+        assert_eq!(listed(&dir), ["sample (color).zip", "sample.zip", "work"]);
         assert!(listed(&dir.join("work")).is_empty());
         fs::remove_dir_all(dir).unwrap();
     }
@@ -1148,19 +1113,19 @@ pub mod tests {
         let dir = folder("taken");
         let source = dir.join("sample.cbz");
         book(&source, &[("1.png", &mono(120, 180, 1))]);
-        fs::write(dir.join("sample (color).cbz"), b"mine").unwrap();
+        fs::write(dir.join("sample (color).zip"), b"mine").unwrap();
         fs::create_dir(dir.join("sample (color)")).unwrap();
         let go = AtomicBool::new(false);
         let (done, _) = export(&dir, &source, Output::Book, Fake::default(), &go, "r");
-        assert_eq!(done.unwrap().path, dir.join("sample (color) (2).cbz"));
+        assert_eq!(done.unwrap().path, dir.join("sample (color) (2).zip"));
         let (done, _) = export(&dir, &source, Output::Files, Fake::default(), &go, "r");
         assert_eq!(done.unwrap().path, dir.join("sample (color) (2)"));
-        assert_eq!(fs::read(dir.join("sample (color).cbz")).unwrap(), b"mine");
+        assert_eq!(fs::read(dir.join("sample (color).zip")).unwrap(), b"mine");
         assert!(listed(&dir.join("sample (color)")).is_empty());
         // The last step itself refuses an existing name (std::fs::rename would not).
         fs::write(dir.join("new"), b"new").unwrap();
-        assert!(rename_new(&dir.join("new"), &dir.join("sample (color).cbz")).is_err());
-        assert_eq!(fs::read(dir.join("sample (color).cbz")).unwrap(), b"mine");
+        assert!(rename_new(&dir.join("new"), &dir.join("sample (color).zip")).is_err());
+        assert_eq!(fs::read(dir.join("sample (color).zip")).unwrap(), b"mine");
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1504,29 +1469,6 @@ pub mod tests {
         assert!(apart(&frames[0].0, &frames.last().unwrap().0) <= 2);
         assert!(frames.iter().any(|f| apart(&frames[0].0, &f.0) > 2), "something moves");
         fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn only_blocks_that_visibly_differ_change_in_an_animation() {
-        // 20 x 10: blocks cut off at the right and the bottom too.
-        let first = vec![100u8; 20 * 10 * 3];
-        let mut shown = Vec::new();
-        update(&mut shown, &first, 20);
-        assert_eq!(shown, first);
-        let mut next: Vec<u8> = first.iter().map(|v| v + 2).collect();
-        let last = next.len() - 1;
-        next[last] = 200;
-        update(&mut shown, &next, 20);
-        for y in 0..10 {
-            for x in 0..60 {
-                let changed = y >= 8 && x >= 48;
-                assert_eq!(shown[y * 60 + x], if changed { next[y * 60 + x] } else { 100 }, "{x} {y}");
-            }
-        }
-        // Small steps do not add up unseen.
-        let more: Vec<u8> = first.iter().map(|v| v + 4).collect();
-        update(&mut shown, &more, 20);
-        assert_eq!(shown, more);
     }
 
     #[test]

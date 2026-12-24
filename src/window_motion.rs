@@ -1657,9 +1657,10 @@ impl PageMotion {
 /// Drawn from `bgra` (`width` x `height`): the screen, or one drawn off screen from page files.
 ///
 /// `snap`: the screen's page files; parts made for those pages before (off screen) give
-/// the drafts their rects (ai_loop::snap_rect) in the requested mode only.
+/// the drafts their rects (ai_loop::snap_rect) in the requested mode only. `places`: the
+/// same for the page of a book export, already looked up.
 pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole: bool, faces: bool, data: std::path::PathBuf,
-                      snap: Option<crate::ai_loop::ScreenFiles>) -> std::sync::mpsc::Receiver<crate::ai_loop::Drafting> {
+                      snap: Option<crate::ai_loop::ScreenFiles>, places: Vec<[f64; 4]>) -> std::sync::mpsc::Receiver<crate::ai_loop::Drafting> {
     use crate::ai_loop::{Draft, Drafting, FRAMES, MAX_PARTS};
     // Page-sized drafts: at most one waits for the AI loop job.
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
@@ -1771,7 +1772,7 @@ pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole:
             n
         };
         if faces { ranked = ranked_faces; }
-        let hit = snapped(&mut ranked, if faces { &saved_faces } else { &saved }, faces);
+        let hit = snapped(&mut ranked, if !places.is_empty() { &places } else if faces { &saved_faces } else { &saved }, faces);
         let note = if faces && ranked.is_empty() {
             "顔のみ: 顔を検出できなかったのでAI生成しません".into()
         } else if hit > 0 {
@@ -1985,7 +1986,7 @@ impl Platform {
     /// overlapping squares as one. Saved parts never change the requested mode.
     pub fn ai_drafts(&self, cues: &[Cue], whole: bool, faces: bool, data: std::path::PathBuf, snap: Option<crate::ai_loop::ScreenFiles>) -> std::sync::mpsc::Receiver<crate::ai_loop::Drafting> {
         let width = u32::try_from(self.surface.info.width).unwrap_or(0);
-        ai_drafts_from(&self.surface.bgra, width, self.surface.info.height.unsigned_abs(), cues, whole, faces, data, snap)
+        ai_drafts_from(&self.surface.bgra, width, self.surface.info.height.unsigned_abs(), cues, whole, faces, data, snap, Vec::new())
     }
 
     pub fn add_ai_part(&mut self, part: crate::ai_loop::Part, instant: bool) -> bool {
@@ -2253,7 +2254,7 @@ mod tests {
             let spec=format!("P calm 0 0 192 128 1 1 ff ff 96 64 100 0{boxes}");
             let motion=Scene::parse(&spec, area.w,area.h).unwrap();
             let cue=Cue::grounded(area,area,"calm").unwrap().with_scene(Some(std::sync::Arc::new(motion)));
-            let rx=ai_drafts_from(&bgra,area.w,area.h,&[cue],true,faces,std::path::PathBuf::new(),None);
+            let rx=ai_drafts_from(&bgra,area.w,area.h,&[cue],true,faces,std::path::PathBuf::new(),None,Vec::new());
             let Drafting::Count(n,chosen,note,_)=rx.recv().unwrap() else { panic!("missing count") };
             assert_eq!(chosen,faces);
             let rects=rx.iter().map(|m| match m {

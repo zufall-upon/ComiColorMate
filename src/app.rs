@@ -595,6 +595,8 @@ struct Reader {
     bars: Bars,
     playing: Playing,
     gif_path: Option<std::path::PathBuf>,
+    /// What the GIF part of the settings window tells of is the pages saved last.
+    page_shown: bool,
     installer: Option<(crate::installer::Pack, std::process::Child, crate::install_progress::Tracker)>,
     settings: crate::store::Store,
     platform: Platform,
@@ -1294,7 +1296,7 @@ impl Reader {
         if self.paused {
             Some(tr("一時停止中です。再開すると続きを作ります。"))
         } else if !self.prebuild_allowed(true) {
-            Some(tr("読書中は待ちます。読書中も作るときは「AIの作り置き」の「読書中も作る」をオンにしてください。"))
+            Some(tr("読書中は待ちます。読書中も作るときは「作り置き」タブの「読書中も作る」をオンにしてください。"))
         } else if (crate::gpu::lent_busy() && !self.export.ai_busy())
             || self.prebuild.is_some()
             || ai_waiting
@@ -1322,6 +1324,13 @@ impl Reader {
         // The worker itself takes the reader's pages before an export's.
         let free = self.export_wait().is_none();
         self.export.poll(free, &self.log);
+        if !self.export.running() {
+            // Parts made for it show on screen the next time, not the ones in memory.
+            self.replay_cache.0.clear();
+            if let Some(path) = self.export.result().filter(|_| self.page_shown) {
+                self.gif_path = Some(path.to_path_buf());
+            }
+        }
         self.lend_to_export(free);
     }
 
@@ -1366,6 +1375,7 @@ impl Reader {
 
     /// `on_screen`: only the pages on screen, one file each.
     fn start_export(&mut self, on_screen: bool, redo: bool) {
+        self.page_shown = on_screen;
         let (mut pages, mut source) = (Vec::new(), std::path::PathBuf::new());
         if on_screen {
             let Some(shown) = self.pages_on_screen() else {
@@ -1375,8 +1385,10 @@ impl Reader {
             (pages, source) = shown;
         }
         let mut tuning = crate::panel_motion::Tuning::current();
+        // The pages on screen as NeeView shows them.
+        let motion = on_screen && self.platform.motion_enabled();
         let mut ai = None;
-        if self.export.wants_ai() {
+        if if on_screen { motion && self.motion_profile.ai_loop } else { self.export.wants_ai() } {
             let model = match self.ai_model() {
                 Ok(model) => model,
                 Err(why) => {
@@ -1403,7 +1415,7 @@ impl Reader {
                 fast17: self.motion_profile.ai_fast17 && model.supports_fast17(&data),
                 expression,
                 prompt,
-                redo: on_screen && redo,
+                redo,
             });
         }
         let data = self.log.parent().unwrap().to_path_buf();
@@ -1414,7 +1426,7 @@ impl Reader {
             tuning,
             output: crate::export::Output::Book,
             pages,
-            motion: false,
+            motion,
             lite,
             // What decides an animated page: the analysis and its values, and how
             // fast and how far things move.
@@ -1750,8 +1762,7 @@ impl Reader {
                     self.error(e, Instant::now());
                 }
             }
-            Change::ExportStart => self.start_export(false, false),
-            Change::ExportPages(redo) => self.start_export(true, redo),
+            Change::ExportStart(redo) => self.start_export(false, redo),
             Change::ExportStop => self.export.stop(),
             Change::ExportOpen => {
                 if let Some(path) = self.export.result().filter(|p| p.exists()) {
@@ -2630,6 +2641,7 @@ impl Reader {
                 }
             }
             Change::PickColors(on) => self.pick_colors(on),
+            Change::SavePages => self.start_export(true, false),
             Change::RecordGif => self.start_gif(None),
             Change::RecordMp4(i) => {
                 if let Some(&seconds) = crate::gif_record::MP4_SECONDS.get(i) {
@@ -2804,7 +2816,8 @@ impl Reader {
             mp4_length: self.settings.setting("mp4_seconds").ok().flatten()
                 .and_then(|v| crate::gif_record::MP4_SECONDS.iter().position(|s| s.to_string() == v)).unwrap_or(0),
             gif_busy: self.gif.is_some(),
-            gif_message: self.gif_message.clone(),
+            gif_message: if self.page_shown { self.export_view().status } else { self.gif_message.clone() },
+            pages_busy: self.export.running(),
         }
     }
     /// Whether the open book's colors can be taken from the page on screen, and
@@ -2861,6 +2874,7 @@ impl Reader {
         if self.gif.is_some() {
             return;
         }
+        self.page_shown = false;
         let Some(v) = self.view.as_ref().filter(|_| !self.paused) else {
             self.gif_message = tr("読んでいる画面が見つかりません。漫画を手前に表示してから押してください。").into();
             return;
@@ -5011,6 +5025,7 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         bars: Bars::default(),
         playing: Playing::default(),
         gif_path: None,
+        page_shown: false,
         installer: None,
         settings,
         platform,

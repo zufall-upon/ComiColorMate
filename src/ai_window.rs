@@ -67,6 +67,7 @@ unsafe extern "system" {
     fn GetWindowRect(hwnd: Handle, rect: *mut Rect) -> Bool;
     fn GetParent(hwnd: Handle) -> Handle;
     fn IsWindowVisible(hwnd: Handle) -> Bool;
+    fn SetWindowPos(hwnd: Handle, after: Handle, x: i32, y: i32, w: i32, h: i32, flags: u32) -> Bool;
     fn CreatePopupMenu() -> Handle;
     fn AppendMenuW(menu: Handle, flags: u32, id: usize, text: *const u16) -> Bool;
     fn TrackPopupMenu(menu: Handle, flags: u32, x: i32, y: i32, reserved: i32, hwnd: Handle, rect: *const Rect) -> Bool;
@@ -199,9 +200,8 @@ pub enum Change {
     ExportQuality(usize),
     ExportLimit(usize),
     ExportMotion(usize),
-    ExportStart,
-    /// The pages on screen; true: their AI motion is made anew.
-    ExportPages(bool),
+    /// true: the AI motion is made anew.
+    ExportStart(bool),
     ExportStop,
     ExportOpen,
 }
@@ -209,6 +209,24 @@ pub enum Change {
 static HWND: AtomicIsize = AtomicIsize::new(0);
 static CHANGES: Mutex<Vec<Change>> = Mutex::new(Vec::new());
 static PICKING: AtomicBool = AtomicBool::new(false);
+
+#[repr(C)]
+struct NotifyHead {
+    from: Handle,
+    id: usize,
+    code: u32,
+}
+
+#[repr(C)]
+struct TabItem {
+    mask: u32,
+    state: u32,
+    state_mask: u32,
+    text: *const u16,
+    text_max: i32,
+    image: i32,
+    param: isize,
+}
 
 const CLASS: &str = "ComiColorMate.AiWindow";
 /// The pages are laid out for this width, in the settings window's units.
@@ -245,8 +263,7 @@ const ID_SAVE_PAGE: usize = 49;
 const ID_SETUP: usize = 51;
 const ID_PAGE_GUIDE: usize = 52;
 const ID_LABEL: usize = 90;
-const ID_TO_AHEAD: usize = 60;
-const ID_TO_EXPORT: usize = 61;
+const ID_HALVES: usize = 60;
 const ID_EXPORT_SOURCE: usize = 62;
 const ID_EXPORT_FILE: usize = 63;
 const ID_EXPORT_FOLDER: usize = 64;
@@ -259,11 +276,14 @@ const ID_EXPORT_OPEN: usize = 70;
 const ID_EXPORT_BAR: usize = 71;
 const ID_EXPORT_STATUS: usize = 72;
 const ID_EXPORT_MOTION: usize = 73;
-const ID_EXPORT_PAGES: usize = 74;
 const ID_EXPORT_REDO: usize = 75;
-/// The pages: AI生成, 作り置き, and the book export behind the latter's switch.
+/// The pages: AI生成, 作り置き, and the book export, the latter's second inner tab.
 const PAGE_AHEAD: usize = 1;
 const PAGE_EXPORT: usize = 2;
+/// The inner tabs, on both halves of 作り置き.
+const PAGE_HALVES: usize = usize::MAX - 1;
+/// How far the shared AI controls move down below the inner tabs.
+const HALVES_H: i32 = 28;
 /// Controls of every page but the export.
 const PAGE_AI: usize = usize::MAX;
 /// The "作り置き" tab shows the book export.
@@ -280,6 +300,8 @@ struct Ui {
     /// The tab page of each control made on one (see `building`).
     pages: Vec<(Handle, usize)>,
     building: Option<usize>,
+    /// The shared AI controls stand below the inner tabs.
+    lowered: bool,
 }
 
 thread_local! {
@@ -360,7 +382,7 @@ pub fn show_embedded(page: Option<usize>) {
     unsafe { ShowWindow(h, if page.is_some() { 5 } else { 0 }); }
 }
 
-/// Which of the two the "作り置き" tab shows (the tray opens the export directly).
+/// Which inner tab "作り置き" shows (the tray opens the export directly).
 pub fn show_export(on: bool) {
     EXPORT_SHOWN.store(on, Ordering::Relaxed);
     let h = hwnd();
@@ -487,19 +509,17 @@ fn build(hwnd: Handle) {
     create(hwnd, "STATIC", "", 0, 0, x0 + (full + 8) / 2, 270, (full - 8) / 2, 34, ID_PROMPT_STATUS);
     create(hwnd, "STATIC", "", 0, 0, x0, 308, full, 48, ID_PAGE_GUIDE);
 
-    // The two halves of the "作り置き" tab, the same switch on each.
-    let half = (full - 8) / 2;
-    let switch = |export: bool| {
-        for (text, x, id, on) in [(tr("AIの作り置き"), x0, ID_TO_AHEAD, !export), (tr("着色した本の書き出し"), x0 + half + 8, ID_TO_EXPORT, export)] {
-            // BS_RADIOBUTTON | BS_PUSHLIKE
-            let h = create(hwnd, "BUTTON", text, 0x00010000 | 0x1000 | 4, 0, x, 60, half, 26, id);
-            unsafe {
-                SendMessageW(h, 0x00F1, usize::from(on), 0); // BM_SETCHECK
-            }
+    building(Some(PAGE_HALVES));
+    let tabs = create(hwnd, "SysTabControl32", "", 0x00010000, 0, 4, 2, CLIENT_W - 8, HALVES_H - 2, ID_HALVES);
+    for (i, name) in [tr("AIの作り置き"), tr("本の書き出し")].into_iter().enumerate() {
+        let text = wide(name);
+        let item = TabItem { mask: 1, state: 0, state_mask: 0, text: text.as_ptr(), text_max: 0, image: 0, param: 0 };
+        unsafe {
+            SendMessageW(tabs, 0x133E, i, (&item as *const TabItem) as isize); // TCM_INSERTITEMW
         }
-    };
+    }
+
     building(Some(PAGE_AHEAD));
-    switch(false);
     heading(hwnd, tr("作り置き（フォルダの本を先に作っておく）"), 92);
     // ES_AUTOHSCROLL | ES_READONLY, WS_EX_CLIENTEDGE
     create(hwnd, "EDIT", "", 0x80 | 0x800, 0x200, x0, 120, full - 72, 22, ID_FOLDER);
@@ -520,34 +540,40 @@ fn build(hwnd: Handle) {
     };
     progress_bar(218, ID_BAR);
     create(hwnd, "STATIC", "", 0, 0, x0, 234, full, 36, ID_STATUS);
-    create(hwnd, "STATIC", "", 0, 0, x0, 274, full, 68, ID_GUIDE);
+    create(hwnd, "STATIC", "", 0, 0, x0, 274, full, 96, ID_GUIDE);
 
     building(Some(PAGE_EXPORT));
-    create(hwnd, "STATIC", tr("zip・cbz・画像フォルダーの本を着色して、新しい本を作ります。元の本は変えません。カラーで動かないページはそのまま入ります。"), 0, 0, x0, 6, full, 52, ID_LABEL);
-    switch(true);
-    create(hwnd, "EDIT", "", 0x80 | 0x800, 0x200, x0, 90, full, 22, ID_EXPORT_SOURCE);
-    button(hwnd, tr("本を選ぶ（zip・cbz）…"), x0, 116, half, ID_EXPORT_FILE);
-    button(hwnd, tr("画像フォルダーを選ぶ…"), x0 + half + 8, 116, half, ID_EXPORT_FOLDER);
-    label(hwnd, tr("書き出し先"), x0, 146, 104);
-    combo(hwnd, x0 + 108, 146, full - 108, ID_EXPORT_OUTPUT, &[tr("1冊の本（cbz）"), tr("ページごとのファイル（フォルダー）")]);
-    tip(ID_EXPORT_OUTPUT, tr("元の本と同じ場所に「名前 (color)」で作ります。同じ名前があるときは番号を付けます"));
-    label(hwnd, tr("画質"), x0, 172, 44);
-    combo(hwnd, x0 + 46, 172, 112, ID_EXPORT_QUALITY, &[tr("高画質"), tr("標準"), tr("小さめ")]);
-    label(hwnd, tr("動き"), x0 + 170, 172, 44);
-    combo(hwnd, x0 + 216, 172, full - 216, ID_EXPORT_MOTION, &[tr("なし"), tr("軽い動き"), tr("AIあり")]);
-    tip(ID_EXPORT_MOTION, tr("軽い動き: 読書中と同じ解析で、動くページをくり返し動くWebPにします。動きの無いページは静止画です。AIあり: さらにAI生成補完のパーツを焼き込みます。1ページに数分かかることがあります"));
-    label(hwnd, tr("ページの大きさ"), x0, 198, 104);
-    combo(hwnd, x0 + 108, 198, full - 108, ID_EXPORT_LIMIT, &[tr("上限なし"), tr("1ページ2MBまで"), tr("1ページ1MBまで"), tr("1ページ512KBまで")]);
+    let half = (full - 8) / 2;
+    label(hwnd, tr("着色して動く本を、新しく作ります。元の本は変えません。"), x0, 28, full);
+    heading(hwnd, tr("1. 本を選ぶ"), 52);
+    create(hwnd, "EDIT", "", 0x80 | 0x800, 0x200, x0, 76, full, 22, ID_EXPORT_SOURCE);
+    button(hwnd, tr("zip・cbzを選ぶ…"), x0, 101, half, ID_EXPORT_FILE);
+    button(hwnd, tr("画像フォルダーを選ぶ…"), x0 + half + 8, 101, half, ID_EXPORT_FOLDER);
+    heading(hwnd, tr("2. 仕上がりを選ぶ"), 133);
+    // What each choice gives is in its name; the hover text has the details.
+    label(hwnd, tr("動き"), x0, 157, 104);
+    combo(hwnd, x0 + 108, 157, full - 108, ID_EXPORT_MOTION, &[tr("なし（静止画だけ）"), tr("軽い動き（AIなし・早い）"), tr("AIの動き（1ページ数分）")]);
+    tip(ID_EXPORT_MOTION, tr("軽い動き: 読書中と同じ解析で、動くページをくり返し動くWebPにします。動きの無いページは静止画です。AIの動き: 読書中に作ったAIの動きを入れ、無いページは新しく作ります"));
+    label(hwnd, tr("画質"), x0, 183, 104);
+    combo(hwnd, x0 + 108, 183, 84, ID_EXPORT_QUALITY, &[tr("高画質"), tr("標準"), tr("小さめ")]);
+    tip(ID_EXPORT_QUALITY, tr("解像度はどれも元のページと同じです。小さめがいちばん軽くなります"));
+    label(hwnd, tr("上限/ページ"), x0 + 204, 183, 72);
+    combo(hwnd, x0 + 278, 183, full - 278, ID_EXPORT_LIMIT, &[tr("なし"), "2MB", "1MB", "512KB"]);
     tip(ID_EXPORT_LIMIT, tr("超えるページは画質を下げます。解像度は下げません。動くページはコマ数も減らし、それでも超えるときは静止画にします"));
-    button(hwnd, tr("書き出す"), x0, 226, bw, ID_EXPORT_START);
-    button(hwnd, tr("中止"), x0 + bw + 8, 226, bw, ID_EXPORT_STOP);
-    button(hwnd, tr("保存先を開く"), x0 + 2 * (bw + 8), 226, bw, ID_EXPORT_OPEN);
-    button(hwnd, tr("表示中のページだけ書き出す"), x0, 254, half, ID_EXPORT_PAGES);
-    tip(ID_EXPORT_PAGES, tr("開いているページ（見開きは左右）を、本の隣の「名前 (color pages)」フォルダーに1枚ずつ書き出します。同じ名前があるときは番号を付けます"));
-    check(hwnd, tr("AIの動きを作り直す"), x0 + half + 8, 256, half, ID_EXPORT_REDO);
-    tip(ID_EXPORT_REDO, tr("表示中のページだけに効きます。保存済みのAIの動きを使わず、別の動きを作って保存します。次からの書き出しにも使い、読書中の表示は変えません"));
-    progress_bar(284, ID_EXPORT_BAR);
-    create(hwnd, "STATIC", "", 0, 0, x0, 298, full, 58, ID_EXPORT_STATUS);
+    label(hwnd, tr("保存の形"), x0, 209, 104);
+    combo(hwnd, x0 + 108, 209, full - 108, ID_EXPORT_OUTPUT, &[tr("1冊にまとめる（zip）"), tr("ページごとの画像（フォルダー）")]);
+    tip(ID_EXPORT_OUTPUT, tr("元の本と同じ場所に「名前 (color)」で作ります。同じ名前があるときは番号を付けます"));
+    check(hwnd, tr("キャッシュを利用しない（AIの動きを作り直す）"), x0, 234, full, ID_EXPORT_REDO);
+    tip(ID_EXPORT_REDO, tr("普段はオフのままで、保存済みのAIの動きを使って早く作ります。動きが気に入らないときだけオンにすると、別の動きを作って置き換えます。読書中の表示も新しい動きになります"));
+    heading(hwnd, tr("3. 書き出す"), 260);
+    button(hwnd, tr("書き出す"), x0, 284, bw, ID_EXPORT_START);
+    button(hwnd, tr("中止"), x0 + bw + 8, 284, bw, ID_EXPORT_STOP);
+    button(hwnd, tr("保存先を開く"), x0 + 2 * (bw + 8), 284, bw, ID_EXPORT_OPEN);
+    unsafe {
+        SendMessageW(ctl(ID_EXPORT_START), 0x0030, bold as usize, 1); // WM_SETFONT
+    }
+    progress_bar(315, ID_EXPORT_BAR);
+    create(hwnd, "STATIC", "", 0, 0, x0, 329, full, 57, ID_EXPORT_STATUS);
     building(None);
     show_tab(0);
 }
@@ -559,8 +585,31 @@ fn building(page: Option<usize>) {
 
 fn show_tab(tab: usize) {
     let pages = UI.with(|ui| ui.borrow().pages.clone());
+    if tab != 0 {
+        unsafe { SendMessageW(ctl(ID_HALVES), 0x130C, usize::from(tab == PAGE_EXPORT), 0); } // TCM_SETCURSEL
+    }
+    let lower = tab == PAGE_AHEAD;
+    let (moves, scale) = UI.with(|ui| {
+        let mut ui = ui.borrow_mut();
+        (std::mem::replace(&mut ui.lowered, lower) != lower, ui.scale)
+    });
+    if moves {
+        let by = (HALVES_H as f32 * scale) as i32 * if lower { 1 } else { -1 };
+        let (mut own, mut at) = (Rect::default(), Rect::default());
+        for &(h, _) in pages.iter().filter(|(_, page)| *page == PAGE_AI) {
+            unsafe {
+                GetWindowRect(hwnd(), &mut own);
+                GetWindowRect(h, &mut at);
+                SetWindowPos(h, 0, at.left - own.left, at.top - own.top + by, 0, 0, 0x0001 | 0x0004 | 0x0010); // NOSIZE | NOZORDER | NOACTIVATE
+            }
+        }
+    }
     for (h, page) in pages {
-        let shown = if page == PAGE_AI { tab != PAGE_EXPORT } else { page == tab };
+        let shown = match page {
+            PAGE_AI => tab != PAGE_EXPORT,
+            PAGE_HALVES => tab != 0,
+            page => page == tab,
+        };
         unsafe { ShowWindow(h, if shown { 5 } else { 0 }); }
     }
     // The way to the packs shows only while there is none (refresh).
@@ -733,7 +782,6 @@ pub fn refresh(view: &View) {
     enable(ID_EXPORT_FOLDER, !export.running);
     enable(ID_EXPORT_START, !export.running && !export.source.is_empty());
     enable(ID_EXPORT_STOP, export.running);
-    enable(ID_EXPORT_PAGES, !export.running);
     enable(ID_EXPORT_REDO, !export.running && export.motion == 2);
     enable(ID_EXPORT_OPEN, export.finished);
     // "読書中も作る" holds for the export too.
@@ -840,13 +888,16 @@ fn command(id: usize, code: u32) {
                     .map(|f| Change::Folder(f.display().to_string()))
             });
         }
-        ID_TO_AHEAD if clicked => show_export(false),
-        ID_TO_EXPORT if clicked => show_export(true),
-        ID_EXPORT_FILE if clicked => picker(|owner| {
-            crate::ai_preset_file::pick_book(owner).map(|f| Change::ExportSource(f.display().to_string()))
-        }),
+        ID_EXPORT_FILE if clicked => {
+            let folder = UI.with(|ui| ui.borrow().view.as_ref().map(|v| v.export.folder.clone())).unwrap_or_default();
+            picker(move |owner| crate::ai_preset_file::pick_book(owner, &folder).map(|f| Change::ExportSource(f.display().to_string())));
+        }
         ID_EXPORT_FOLDER if clicked => {
-            let initial = UI.with(|ui| ui.borrow().view.as_ref().map(|v| v.export.source.clone())).unwrap_or_default();
+            let initial = UI.with(|ui| {
+                let ui = ui.borrow();
+                let export = ui.view.as_ref().map(|v| &v.export)?;
+                Some(if std::path::Path::new(&export.source).is_dir() { export.source.clone() } else { export.folder.clone() })
+            }).unwrap_or_default();
             picker(move |owner| {
                 pick_folder(owner, &initial, tr("書き出す本の画像フォルダーを選んでください"))
                     .map(|f| Change::ExportSource(f.display().to_string()))
@@ -856,8 +907,7 @@ fn command(id: usize, code: u32) {
         ID_EXPORT_QUALITY if selected => push(Change::ExportQuality(combo_selection(ID_EXPORT_QUALITY).unwrap_or(0))),
         ID_EXPORT_LIMIT if selected => push(Change::ExportLimit(combo_selection(ID_EXPORT_LIMIT).unwrap_or(0))),
         ID_EXPORT_MOTION if selected => push(Change::ExportMotion(combo_selection(ID_EXPORT_MOTION).unwrap_or(0))),
-        ID_EXPORT_START if clicked => push(Change::ExportStart),
-        ID_EXPORT_PAGES if clicked => push(Change::ExportPages(get_check(ID_EXPORT_REDO))),
+        ID_EXPORT_START if clicked => push(Change::ExportStart(get_check(ID_EXPORT_REDO))),
         ID_EXPORT_STOP if clicked => push(Change::ExportStop),
         ID_EXPORT_OPEN if clicked => push(Change::ExportOpen),
         _ => {}
@@ -932,6 +982,14 @@ unsafe extern "system" fn proc_(hwnd: Handle, msg: u32, wp: usize, lp: isize) ->
                 0
             }
             0x0114 => { slider_move(lp); 0 }
+            0x004E => {
+                // WM_NOTIFY: TCN_SELCHANGE of the inner tabs
+                let h = &*(lp as *const NotifyHead);
+                if h.id == ID_HALVES && h.code == (-551i32) as u32 {
+                    show_export(SendMessageW(h.from, 0x130B, 0, 0) == 1); // TCM_GETCURSEL
+                }
+                0
+            }
             0x0138 | 0x0135 => {
                 // WM_CTLCOLORSTATIC / BTN: the window's own background.
                 SetBkMode(wp as Handle, 1);
@@ -944,6 +1002,7 @@ unsafe extern "system" fn proc_(hwnd: Handle, msg: u32, wp: usize, lp: isize) ->
                     ui.controls.clear();
                     ui.pages.clear();
                     ui.building = None;
+                    ui.lowered = false;
                     ui.view = None;
                     [std::mem::take(&mut ui.font), std::mem::take(&mut ui.bold)]
                 });

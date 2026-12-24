@@ -111,10 +111,11 @@ fn dialog(owner: isize, save: bool) -> Option<PathBuf> {
     (ok != 0 && path.is_absolute()).then_some(path)
 }
 
-/// The book to export: a zip or cbz.
-pub fn pick_book(owner: isize) -> Option<PathBuf> {
+/// The book to export: a zip or cbz, the picker opened at `folder`.
+pub fn pick_book(owner: isize, folder: &str) -> Option<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     let filter: Vec<u16> = "zip, cbz\0*.zip;*.cbz\0\0".encode_utf16().collect();
+    let start: Vec<u16> = folder.encode_utf16().chain(Some(0)).collect();
     let mut file = vec![0u16; 32_768];
     let mut init: FileDialog = unsafe { std::mem::zeroed() };
     init.size = std::mem::size_of::<FileDialog>() as u32;
@@ -123,6 +124,9 @@ pub fn pick_book(owner: isize) -> Option<PathBuf> {
     init.filter_index = 1;
     init.file = file.as_mut_ptr();
     init.file_len = file.len() as u32;
+    if !folder.is_empty() {
+        init.initial_dir = start.as_ptr();
+    }
     // DONTADDTORECENT | EXPLORER | FILEMUSTEXIST | PATHMUSTEXIST | NOCHANGEDIR
     init.flags = 0x0200_0000 | 0x0008_0000 | 0x1000 | 0x0800 | 0x0008;
     if unsafe { GetOpenFileNameW(&mut init) } == 0 {
