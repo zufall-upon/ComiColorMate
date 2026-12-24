@@ -493,6 +493,23 @@ impl Store {
             .and_then(|data| unpack_motion(&data)))
     }
 
+    /// The records of pages cut from the screen ("pagecut-height-files") whose files are
+    /// one of `files`, the last used first. None given: those of any page.
+    pub fn cut_motions(&self, files: &[String], variant: &str) -> Result<Vec<String>, String> {
+        let any = ["*".to_owned()];
+        let mut found: Vec<(i64, String)> = Vec::new();
+        for end in if files.is_empty() { &any[..] } else { files } {
+            let rows = self.texts("SELECT CAST(used || ' ' || page AS BLOB) FROM motion_cache WHERE page GLOB 'pagecut-*-' || ?1 AND variant GLOB ?2 ORDER BY used DESC LIMIT 8", &[end, variant])?;
+            found.extend(rows.iter().filter_map(|row| {
+                let row = String::from_utf8_lossy(row);
+                let (used, page) = row.split_once(' ')?;
+                Some((used.parse().ok()?, page.to_owned()))
+            }));
+        }
+        found.sort_by(|a, b| b.0.cmp(&a.0));
+        Ok(found.into_iter().map(|f| f.1).collect())
+    }
+
     pub fn put_motion(&self, page: &str, variant: &str, data: &[u8]) -> Result<(), String> {
         let packed = pack_motion(data)?;
         self.transaction(|| {

@@ -379,6 +379,23 @@ fn header_size(reader: &mut dyn Read) -> Result<(u32, u32), String> {
     }
 }
 
+/// A page as the reader shows it alone in a view this large, for its analysis.
+pub fn as_shown(page: &Frame, view: (u32, u32)) -> Frame {
+    let (w, h) = (f64::from(page.width), f64::from(page.height));
+    let fit = (f64::from(view.0) / w).min(f64::from(view.1) / h);
+    let (sw, sh) = (((w * fit).round() as u32).max(8), ((h * fit).round() as u32).max(8));
+    let whole = [Rect { x: 0., y: 0., w: f64::from(sw), h: f64::from(sh) }];
+    // Large pages are reduced first, as `decode` does.
+    if page.width.max(page.height) > EDGE {
+        let (lw, lh) = loaded_size(page.width, page.height);
+        if let Some(full) = image::ImageBuffer::<image::Rgb<u8>, &[u8]>::from_raw(page.width, page.height, &page.rgb[..]) {
+            let small = image::imageops::resize(&full, lw, lh, FilterType::Triangle);
+            return draw(sw, sh, [255; 3], &[&Frame { width: lw, height: lh, rgb: small.into_raw() }], &whole, true);
+        }
+    }
+    draw(sw, sh, [255; 3], &[page], &whole, true)
+}
+
 /// The size a page of this size is loaded at: `decode` reduces large ones to EDGE.
 pub fn loaded_size(width: u32, height: u32) -> (u32, u32) {
     if width.max(height) <= EDGE {
@@ -1104,6 +1121,16 @@ fn clipped_ahead_page(frame: &Frame, page: &Frame) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_page_is_analysed_as_large_as_it_is_shown() {
+        let page = |width: u32, height: u32| Frame { width, height, rgb: vec![90; (width * height * 3) as usize] };
+        let size = |f: Frame| (f.width, f.height);
+        assert_eq!(size(as_shown(&page(85, 120), (270, 168))), (119, 168));
+        assert_eq!(size(as_shown(&page(200, 100), (270, 168))), (270, 135));
+        let large = as_shown(&page(2000, 2000), (270, 168));
+        assert!(large.rgb.iter().all(|&v| v == 90) && size(large) == (168, 168));
+    }
 
     #[test]
     fn the_last_pages_of_each_book_are_remembered() {

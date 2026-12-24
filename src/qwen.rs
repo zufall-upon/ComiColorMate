@@ -72,6 +72,19 @@ fn ahead_cues(plan: &Plan) -> Vec<Cue> {
     cues
 }
 
+/// A page with those beside it in its book: NeeView's path and the page's size.
+pub type BookPage = (String, (u32, u32));
+
+/// The kinds of motion of these cues, for the log.
+pub fn kinds(cues: &[Cue]) -> String {
+    let names: Vec<_> = cues.iter().map(|c| match &c.effect.scene {
+        Some(s) => s.puppets.iter().map(|p| format!("{:?}{}", p.kind, p.also.map_or(String::new(), |a| format!("+{a:?}"))))
+            .chain(s.decals.iter().map(|d| format!("{:?}", d.kind))).collect::<Vec<_>>().join(","),
+        None => c.effect.kind().to_owned(),
+    }).collect();
+    if names.is_empty() { "なし".into() } else { names.join(" / ") }
+}
+
 /// One page to analyse on its own for the book export. Nothing is saved, cached,
 /// shown or taken from what the screen's analysis keeps.
 struct Solo {
@@ -108,6 +121,49 @@ pub struct Analyzer {
 }
 
 impl Analyzer {
+    /// The motion the reader saved for the first page, alone or in a spread with one of
+    /// `beside`, in the page's own pixels; whether it was a spread.
+    pub fn saved(&self, store: &crate::store::Store, lite: bool, page: &BookPage, beside: &[BookPage]) -> Option<(Vec<Cue>, bool)> {
+        let Choices { head, hip, shaft, lite: options } = self.choices;
+        let variant = plan_variant(head, shaft, hip, options);
+        let aspect = |p: &BookPage| f64::from(p.1 .0) / f64::from(p.1 .1.max(1));
+        // The files on screen from left to right, how far right the page starts and how
+        // wide it all is, both in heights.
+        let mut views = vec![(vec![page.0.clone()], 0., aspect(page))];
+        for other in beside {
+            let wide = aspect(page) + aspect(other);
+            views.push((vec![page.0.clone(), other.0.clone()], 0., wide));
+            views.push((vec![other.0.clone(), page.0.clone()], aspect(other), wide));
+        }
+        let ends: Vec<String> = views.iter().map(|v| cut_key(&v.0, 0)["pagecut-0-".len()..].to_owned()).collect();
+        for key in store.cut_motions(&ends, &variant).ok()? {
+            let Some(view) = ends.iter().position(|e| key.ends_with(e.as_str())).map(|i| &views[i]) else { continue };
+            let Some(height) = cut_height(&key) else { continue };
+            let Some(data) = store.peek_motion(&key, &variant).ok().flatten() else { continue };
+            let wide = (view.2 * f64::from(height)).ceil() as u32 + 8;
+            let Some(plan) = Plan::decode(&String::from_utf8_lossy(&data), key, if lite { LITE } else { 0 }, wide, height + 4)
+                .filter(|plan| plan.finished() && plan.reusable_across_rasters()) else { continue };
+            let seen = (view.1 * f64::from(height), 0., aspect(page) * f64::from(height), f64::from(height));
+            let here = |c: &Cue| {
+                let area = c.effect.area();
+                let middle = f64::from(area.x) + f64::from(area.w) / 2.;
+                (seen.0..seen.0 + seen.2).contains(&middle)
+            };
+            // One picture over both pages is read anew for the page alone.
+            let cues: Option<Vec<Cue>> = ahead_cues(&plan).iter().filter(|c| here(c)).map(|c| c.onto(seen, page.1)).collect();
+            if let Some(cues) = cues {
+                return Some((cues, view.0.len() > 1));
+            }
+        }
+        None
+    }
+
+    /// How large the reader's view is, from its last saved page (none: a usual one).
+    pub fn usual_view(store: &crate::store::Store) -> (u32, u32) {
+        let height = store.cut_motions(&[], "*").ok().and_then(|keys| cut_height(keys.first()?)).unwrap_or(1600);
+        (height * 16 / 10, height)
+    }
+
     /// `lite` picks the bundled CPU analysis, else the GPU pack on device `key`,
     /// as for the pages on screen.
     pub fn submit(&self, frame: Arc<Frame>, lite: bool, key: &str) -> mpsc::Receiver<Result<Vec<Cue>, SoloError>> {
@@ -256,6 +312,15 @@ fn cut_key(files: &[String], height: u32) -> String {
         f.replace('/', "\\").to_lowercase().hash(&mut h);
     }
     format!("pagecut-{height}-{:016x}", h.finish())
+}
+
+fn cut_height(key: &str) -> Option<u32> {
+    key.strip_prefix("pagecut-")?.split('-').next()?.parse().ok().filter(|h| (100..=20_000).contains(h))
+}
+
+/// The variant a page's plan is saved under.
+fn plan_variant(head: bool, shaft: bool, hip: bool, lite: crate::lite::Options) -> String {
+    format!("{}{}{}", motion_variant(head, shaft, hip), lite.tag(), if hip { "-hb2" } else { "" })
 }
 
 /// The record key of a screen read ahead: its book, files and capture size.
@@ -1787,14 +1852,13 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
             if !control.begin_panel(revision, page.generation) {
                 return Ok(());
             }
-            let base = motion_variant(head_bob_aggressive, page.shaft_bob_aggressive, hip_bob_aggressive);
             // Changed light values make results of their own; the defaults
             // share the GPU pack's record (its reading wins when present).
             // Both modes share the values and the record; a GPU reading
             // wins over a light one when both exist (see Plan::decode).
             // "-hb2": hip_bob moves every detected body (up and down unless it
             // lies), so readings made before that are not reused.
-            let variant = format!("{base}{}{}", page.lite.tag(), if hip_bob_aggressive { "-hb2" } else { "" });
+            let variant = plan_variant(head_bob_aggressive, page.shaft_bob_aggressive, hip_bob_aggressive, page.lite);
             let variant = variant.as_str();
             let key = page.exact.clone();
             let mut sign: Option<Vec<u8>> = None;
@@ -2233,6 +2297,35 @@ mod tests {
         assert!(recover_axis(current, &hits, panel, || None).is_none());
         let face = Plan::decode(&old.replace("ff 00", "ff 01"), "same".into(), 1, 140, 220).unwrap();
         assert!(recover_axis(current, &hits, panel, || Some(&face)).is_none());
+    }
+
+    #[test]
+    fn an_export_takes_the_motion_read_on_screen_alone_or_in_a_spread() {
+        let dir = std::env::temp_dir().join(format!("ccm-export-saved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = crate::store::Store::open(&dir.join("ComiColorMate.sqlite3")).unwrap();
+        let worker = Worker::new(&dir).unwrap();
+        let choices = Choices { head: true, hip: true, shaft: true, lite: Default::default() };
+        let mut analyzer = worker.analyzer();
+        analyzer.choices = choices;
+        let variant = plan_variant(true, true, true, choices.lite);
+        // The left page (100x200) and the right one (150x200), shown 400 px high.
+        let (left, right) = (("b\\2.png".to_owned(), (100, 200)), ("b\\1.png".to_owned(), (150, 200)));
+        let mask = "f".repeat(32);
+        let plan = format!("PANELS 10 10 180 380;210 10 280 380\nF 0 SCENE 0 0 160 200 | P hip_bob 0 100 160 100 4 4 {mask} {mask} 80 0 200 0\nF 1 NONE\nL 0 SCENE 0 0 160 200 | P hip_bob 0 100 160 100 4 4 {mask} {mask} 80 0 200 0\nL 1 NONE\nA 0 NONE\nA 1 NONE\n");
+        store.put_motion(&cut_key(&[left.0.clone(), right.0.clone()], 400), &variant, plan.as_bytes()).unwrap();
+        assert!(analyzer.saved(&store, true, &left, &[]).is_none(), "never shown alone");
+        let (cues, spread) = analyzer.saved(&store, true, &left, std::slice::from_ref(&right)).unwrap();
+        assert!(spread && cues.len() == 1);
+        let area = cues[0].effect.area();
+        assert_eq!((area.x, area.y, area.w, area.h), (5, 5, 80, 100));
+        let scene = cues[0].effect.scene.as_ref().unwrap();
+        assert_eq!((scene.puppets[0].rect.y, scene.puppets[0].rect.h, scene.puppets[0].pivot.0, scene.unit), (50, 50, 40, 500));
+        // The other page has none, and that is known too.
+        assert_eq!(analyzer.saved(&store, true, &right, std::slice::from_ref(&left)).unwrap(), (Vec::new(), true));
+        assert_eq!(Analyzer::usual_view(&store), (640, 400));
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

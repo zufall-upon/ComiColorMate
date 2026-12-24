@@ -125,6 +125,8 @@ struct PuppetRender {
     empty_body: bool,
     pivot: (f32, f32),
     scale: f32,
+    /// Scene::unit.
+    unit: f32,
     kind: Kind,
     also: Option<Kind>,
     delay: f32,
@@ -152,6 +154,8 @@ fn active_box(head: &[f32], body: &[f32], w: usize, h: usize) -> (usize, usize, 
 }
 
 struct DecalRender {
+    /// Scene::unit.
+    unit: f32,
     rect: (usize, usize, usize, usize),
     clean: Vec<u8>,
     sticker: Sticker,
@@ -365,7 +369,7 @@ impl SceneRender {
             let stick = p.stick.map(|geometry| {
                 let bar = StickGuard::new(geometry, p.rect, matches!(p.kind, Kind::IceBar | Kind::SlideBar));
                 if matches!(p.kind, Kind::IceBar | Kind::SlideBar) {
-                    soften_head_boundary(&mut head, rect.2, (24. * p.scale as f32 / 100.).min(0.28 * bar.length));
+                    soften_head_boundary(&mut head, rect.2, (24. * p.scale as f32 / 100. * scene.unit()).min(0.28 * bar.length));
                 } else {
                     sticks.push(bar);
                 }
@@ -403,6 +407,7 @@ impl SceneRender {
                 empty_body,
                 pivot: (p.pivot.0 as f32, p.pivot.1 as f32),
                 scale: p.scale as f32 / 100.,
+                unit: scene.unit(),
                 kind: p.kind,
                 also: p.also,
                 delay: p.delay.as_secs_f32(),
@@ -425,6 +430,7 @@ impl SceneRender {
                 }
             }
             decals.push(DecalRender {
+                unit: scene.unit(),
                 rect,
                 sticker,
                 fixed_pixels,
@@ -493,7 +499,7 @@ impl SceneRender {
             if !(0. ..length).contains(&local) {
                 continue;
             }
-            let mut scale = p.scale.min(crate::panel_motion::size_limit()) * weight;
+            let mut scale = p.scale.min(crate::panel_motion::size_limit()) * weight * p.unit;
             if kind == Kind::HipBob {
                 scale *= crate::panel_motion::mode_size(crate::panel_motion::HIP);
             }
@@ -563,7 +569,7 @@ impl SceneRender {
                 };
                 // The head travels along a held bar; a lower-body rig thrusts along it.
                 let mode = crate::panel_motion::mode_size(if p.empty_body { crate::panel_motion::SHAFT } else { crate::panel_motion::HEAD });
-                let travel = (24. * mode * p.scale.min(crate::panel_motion::size_limit())).min(0.28 * mode.min(1.4) * bar.length);
+                let travel = (24. * mode * p.scale.min(crate::panel_motion::size_limit()) * p.unit).min(0.28 * mode.min(1.4) * bar.length);
                 let advance = travel * ramp * motion_beat(phase, 0., 0.55, 1.);
                 // A slide bar is cut by the panel: the head travels along it and
                 // the visible part compresses toward the cut end, as for an ice bar.
@@ -619,7 +625,7 @@ impl SceneRender {
                 continue;
             }
             let (x, y, dw, _) = d.rect;
-            d.sticker.draw_over(&d.clean, pixels, width, d.rect, d.kind, local / length);
+            d.sticker.draw_over(&d.clean, pixels, width, d.rect, d.kind, local / length, d.unit);
             for &i in &d.fixed_pixels {
                 let dst = 4 * ((y + i / dw) * width + x + i % dw);
                 pixels[dst..dst + 4].copy_from_slice(&d.clean[4 * i..4 * i + 4]);
@@ -760,7 +766,7 @@ impl Sticker {
 
     /// Sample the lettering in its local crop and composite over this frame.
     fn draw_over(&self, clean: &[u8], pixels: &mut [u8], stride: usize,
-                 rect: (usize, usize, usize, usize), movement: Kind, t: f32) {
+                 rect: (usize, usize, usize, usize), movement: Kind, t: f32, unit: f32) {
         let (left, top, width, height) = rect;
         let size = width.min(height) as f32;
         let envelope = (PI * t).sin();
@@ -768,9 +774,9 @@ impl Sticker {
             // Grow, overshoot slightly, settle.
             Kind::Pop => (1. + 0.16 * envelope * (1. + 0.35 * (TAU * t).sin()), 0., 0.),
             // Two quick hops.
-            Kind::Hop => (1., 0., -(size * 0.10).clamp(3., 14.) * (TAU * t).sin().abs()),
+            Kind::Hop => (1., 0., -(size * 0.10).clamp(3. * unit, 14. * unit) * (TAU * t).sin().abs()),
             // A tremble that fades in and out (v0.4.0fix1: 2 swings, not 6 in 0.65 s).
-            Kind::Shake => (1., (size * 0.04).clamp(2., 5.) * (TAU * 2. * t).sin() * envelope, 0.),
+            Kind::Shake => (1., (size * 0.04).clamp(2. * unit, 5. * unit) * (TAU * 2. * t).sin() * envelope, 0.),
             _ => (1., 0., 0.),
         };
         let (cx, cy) = (width as f32 / 2., height as f32 / 2.);
@@ -1031,7 +1037,7 @@ impl Patch {
         if let Some(sticker) = &self.sticker {
             let (w, h) = (self.area.w as usize, self.area.h as usize);
             self.pixels.copy_from_slice(&self.clean);
-            sticker.draw_over(&self.clean, &mut self.pixels, w, (0, 0, w, h), cue.effect.movement, t);
+            sticker.draw_over(&self.clean, &mut self.pixels, w, (0, 0, w, h), cue.effect.movement, t, 1.);
             self.animated = true;
             return Some(self.rect());
         }

@@ -99,7 +99,7 @@ impl Kind {
 
 /// Coarse coverage of lettering over an effect area: row-major cells of
 /// equal size spanning the whole area, 0 or 255.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Shape {
     cols: u32,
     rows: u32,
@@ -217,6 +217,9 @@ pub struct Scene {
     pub faces: Vec<Area>,
     /// Per face: (tears, sweat) the tagger saw on it, whatever its expression.
     pub drops: Vec<(bool, bool)>,
+    /// How long a pixel of the picture it was read in is here, in thousandths (0: the
+    /// same). How far things move is given in those pixels.
+    pub unit: u32,
 }
 
 impl Scene {
@@ -322,6 +325,51 @@ impl Scene {
             }
         }
         (!scene.puppets.is_empty() || !scene.decals.is_empty()).then_some(scene)
+    }
+
+    pub fn unit(&self) -> f32 {
+        if self.unit == 0 { 1. } else { self.unit as f32 / 1000. }
+    }
+
+    /// The scene of an area `from` large as it is in one `to` large.
+    fn resized(&self, from: Area, to: Area) -> Self {
+        let (kx, ky) = (f64::from(to.w) / f64::from(from.w), f64::from(to.h) / f64::from(from.h));
+        let rect = |a: Area| {
+            let edge = |v: u32, k: f64, end: u32| ((f64::from(v) * k).round() as u32).min(end);
+            let (x, y) = (edge(a.x, kx, to.w.saturating_sub(2)), edge(a.y, ky, to.h.saturating_sub(2)));
+            Area { x, y, w: (edge(a.x + a.w, kx, to.w) - x).max(2), h: (edge(a.y + a.h, ky, to.h) - y).max(2) }
+        };
+        let point = |p: (i32, i32)| ((f64::from(p.0) * kx).round() as i32, (f64::from(p.1) * ky).round() as i32);
+        let puppets = self.puppets.iter().map(|p| {
+            let rect = rect(p.rect);
+            Puppet {
+                kind: p.kind,
+                rect,
+                head: p.head.clone(),
+                body: p.body.clone(),
+                pivot: point(p.pivot),
+                scale: p.scale,
+                delay: p.delay,
+                stick: p.stick.map(|s| {
+                    let mouth = point(s.mouth);
+                    let mouth = (mouth.0.min(rect.w as i32 - 1), mouth.1.min(rect.h as i32 - 1));
+                    let mut tip = point(s.tip);
+                    if tip == mouth {
+                        tip.1 += 1;
+                    }
+                    HeldStick { mouth, tip, radius: ((f64::from(s.radius) * ky).round() as u32).max(1) }
+                }),
+                also: p.also,
+            }
+        });
+        let decals = self.decals.iter().map(|d| Decal { kind: d.kind, rect: rect(d.rect), alpha: d.alpha.clone(), delay: d.delay });
+        Self {
+            puppets: puppets.collect(),
+            decals: decals.collect(),
+            faces: self.faces.iter().map(|f| rect(*f)).collect(),
+            drops: self.drops.clone(),
+            unit: ((f64::from(self.unit()) * (kx * ky).sqrt() * 1000.).round() as u32).max(1),
+        }
     }
 
     pub fn duration(&self) -> Duration {
@@ -438,6 +486,31 @@ impl Cue {
     pub fn with_scene(mut self, scene: Option<Arc<Scene>>) -> Self {
         self.effect.scene = scene;
         self
+    }
+    /// The cue on the page itself: it was read in a picture that showed the page at
+    /// `seen` (x, y, w, h), and the page is `page` large. None: it goes over the page's
+    /// edge, or is too small there.
+    pub fn onto(&self, seen: (f64, f64, f64, f64), page: (u32, u32)) -> Option<Self> {
+        let area = self.effect.area;
+        let over = (seen.0 - f64::from(area.x)).max(f64::from(area.x + area.w) - (seen.0 + seen.2));
+        if over > seen.2 * 0.01 + 4. {
+            return None;
+        }
+        let map = |a: Area| {
+            let edge = |v: u32, from: f64, long: f64, end: u32| ((f64::from(v) - from) * f64::from(end) / long).round().clamp(0., f64::from(end)) as u32;
+            let (x, y) = (edge(a.x, seen.0, seen.2, page.0), edge(a.y, seen.1, seen.3, page.1));
+            let (x1, y1) = (edge(a.x + a.w, seen.0, seen.2, page.0), edge(a.y + a.h, seen.1, seen.3, page.1));
+            Area { x, y, w: x1 - x, h: y1 - y }
+        };
+        let (panel, to) = (map(self.panel), map(area));
+        if to.w < 8 || to.h < 8 {
+            return None;
+        }
+        let mut cue = self.clone();
+        cue.panel = panel;
+        cue.effect.area = to;
+        cue.effect.scene = self.effect.scene.as_ref().map(|s| Arc::new(s.resized(area, to)));
+        Some(cue)
     }
     pub fn end(&self) -> Duration {
         self.delay + self.effect.duration()

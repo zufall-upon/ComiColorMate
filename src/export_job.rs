@@ -6,7 +6,7 @@
 use crate::export::{self, AiParts, Analyze, Colorize, Counts, Fault, Output, Pages, Shown, Source, Summary};
 use crate::i18n::{tr, trf};
 use crate::jobs::{ExportError, ExportReply, ExportRequest, ExportWork, Exporter};
-use crate::qwen::{Analyzer, SoloError};
+use crate::qwen::{Analyzer, BookPage, SoloError};
 use crate::{engine::Model, engine::MODEL_ID, layout, palette::Palette, panel_motion::Cue, panel_motion::Tuning, scene, store::Store, window::Frame};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -91,6 +91,8 @@ pub struct Params {
     /// Speed, size and AI playback of the motion, as when the export started.
     pub tuning: Tuning,
     pub db: PathBuf,
+    /// The reader's view, once it showed a page.
+    pub view: Option<(u32, u32)>,
     pub log: PathBuf,
     /// Holds the work folders of unfinished exports.
     pub work: PathBuf,
@@ -145,7 +147,9 @@ fn start(params: Params, exporter: Exporter, analyzer: Analyzer) -> Result<Task,
             };
             let motion: Option<Box<dyn Analyze + '_>> = params.motion.then(|| {
                 let ai = params.ai.as_ref().map(|choice| AiRun::new(&params, choice, &shared, &report));
-                let reading = Reading { analyzer, lite: params.lite, device: params.device.clone(), stop: &stopped, gate: &open, ai };
+                let store = Store::open(&params.db).ok();
+                let view = params.view.or_else(|| store.as_ref().map(Analyzer::usual_view));
+                let reading = Reading { analyzer, lite: params.lite, device: params.device.clone(), stop: &stopped, gate: &open, ai, view, pages: BookPages::new(&params.source), store, log: Some(&params.log) };
                 Box::new(reading) as Box<dyn Analyze + '_>
             });
             let done = run(&params, gpu, motion, &stopped, &mut |counts| {
@@ -243,6 +247,36 @@ struct Reading<'a> {
     stop: &'a AtomicBool,
     gate: &'a AtomicBool,
     ai: Option<AiRun<'a>>,
+    /// The size of the reader's view; pages are analysed as large as they are shown there.
+    view: Option<(u32, u32)>,
+    pages: BookPages,
+    /// Where the reader keeps the motion it read.
+    store: Option<Store>,
+    log: Option<&'a Path>,
+}
+
+/// The book's page names in order, to find the spreads a page was read in.
+struct BookPages {
+    book: PathBuf,
+    names: Vec<String>,
+    loader: crate::prefetch::Loader,
+}
+
+impl BookPages {
+    fn new(book: &Path) -> Self {
+        let names = Source::open(book).map(|s| s.names()).unwrap_or_default();
+        Self { book: book.to_owned(), names, loader: Default::default() }
+    }
+
+    /// The page and those before and after it, as the reader names them.
+    fn around(&mut self, name: &str, size: (u32, u32)) -> (BookPage, Vec<BookPage>) {
+        let path = |n: &str| self.book.join(n).to_string_lossy().replace('/', "\\");
+        let own = (path(name), size);
+        let at = self.names.iter().position(|n| n == name);
+        let beside: Vec<String> = at.into_iter().flat_map(|i| [i.checked_sub(1), Some(i + 1)]).flatten().filter_map(|i| self.names.get(i)).map(|n| path(n)).collect();
+        let beside = beside.into_iter().filter_map(|p| self.loader.dimensions(&p).ok().map(|size| (p, size))).collect();
+        (own, beside)
+    }
 }
 
 /// AI parts for the moving pages of an export, one page at a time.
@@ -364,11 +398,40 @@ impl Analyze for Reading<'_> {
         }
     }
 
-    fn cues(&mut self, page: Arc<Frame>) -> Result<Vec<Cue>, Fault> {
+    fn cues(&mut self, name: &str, page: Arc<Frame>) -> Result<Vec<Cue>, Fault> {
+        let size = (page.width, page.height);
+        let say = |how: &str, cues: &[Cue], log: Option<&Path>| {
+            if let Some(log) = log {
+                crate::record(log, &format!("書き出し: {name} の動き {how}: {}", crate::qwen::kinds(cues)));
+            }
+        };
+        if let Some(store) = &self.store {
+            let (own, beside) = self.pages.around(name, size);
+            if let Some((cues, spread)) = self.analyzer.saved(store, self.lite, &own, &beside) {
+                say(if spread { "読書中の保存（見開き）" } else { "読書中の保存" }, &cues, self.log);
+                return Ok(cues);
+            }
+        }
+        // What is found, and how far it moves, depends on how large the page is: as in
+        // the reader.
+        let shown = match self.view {
+            Some(view) => Arc::new(crate::prefetch::as_shown(&page, view)),
+            None => page,
+        };
+        let cues = self.read(&shown)?;
+        let seen = (0., 0., f64::from(shown.width), f64::from(shown.height));
+        let cues: Vec<Cue> = cues.iter().filter_map(|c| c.onto(seen, size)).collect();
+        say(&format!("新しく解析（{}x{}）", shown.width, shown.height), &cues, self.log);
+        Ok(cues)
+    }
+}
+
+impl Reading<'_> {
+    fn read(&mut self, page: &Arc<Frame>) -> Result<Vec<Cue>, Fault> {
         let stopped = || self.stop.load(Ordering::Acquire);
         loop {
             wait_turn(self.stop, self.gate)?;
-            let answer = self.analyzer.submit(Arc::clone(&page), self.lite, &self.device);
+            let answer = self.analyzer.submit(Arc::clone(page), self.lite, &self.device);
             let result = loop {
                 match answer.recv_timeout(Duration::from_millis(50)) {
                     Ok(result) => break result,
@@ -621,7 +684,7 @@ fn recipe(params: &Params) -> Result<String, String> {
         ));
     }
     Ok(format!(
-        "pages-4 {model} s{} q{} l{} {motion}\n{}",
+        "pages-5 {model} s{} q{} l{} {motion}\n{}",
         params.strength,
         params.quality,
         params.limit,
@@ -1034,6 +1097,7 @@ mod tests {
             sana: Default::default(),
             strength: 100,
             db: dir.join("test.sqlite3"),
+            view: None,
             log: dir.join("test.log"),
             work: dir.join("work"),
         }
@@ -1205,9 +1269,9 @@ mod tests {
         // No analysis models beside this folder: the worker cannot start them.
         let worker = crate::qwen::Worker::new(&data).unwrap();
         let (stop, gate) = (AtomicBool::new(false), AtomicBool::new(true));
-        let mut reading = Reading { analyzer: worker.analyzer(), lite: true, device: String::new(), stop: &stop, gate: &gate, ai: None };
+        let mut reading = Reading { analyzer: worker.analyzer(), lite: true, device: String::new(), stop: &stop, gate: &gate, ai: None, view: Some((300, 200)), pages: BookPages::new(&dir), store: None, log: None };
         let page = Arc::new(export::decode_page(&mono(120, 180, 1)).unwrap().unwrap());
-        assert!(matches!(reading.cues(Arc::clone(&page)), Err(Fault::Fatal(_))));
+        assert!(matches!(reading.cues("1.png", Arc::clone(&page)), Err(Fault::Fatal(_))));
         // Reading comes first: a closed gate holds the export, and a stop ends the wait.
         gate.store(false, Ordering::Release);
         std::thread::scope(|scope| {
@@ -1215,7 +1279,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(100));
                 stop.store(true, Ordering::Release);
             });
-            assert!(matches!(reading.cues(page), Err(Fault::Stopped)));
+            assert!(matches!(reading.cues("1.png", page), Err(Fault::Stopped)));
         });
         drop(reading);
         // Nothing of the reader's saved motion is made.

@@ -88,8 +88,9 @@ pub trait Colorize {
 
 /// Where the motion of a page comes from.
 pub trait Analyze {
-    /// The cues of one page on its own, in its pixels; empty: nothing moves.
-    fn cues(&mut self, page: Arc<Frame>) -> Result<Vec<Cue>, Fault>;
+    /// The cues of one page on its own, in its pixels; empty: nothing moves. `name`: its
+    /// name in the book.
+    fn cues(&mut self, name: &str, page: Arc<Frame>) -> Result<Vec<Cue>, Fault>;
     /// AI loop parts for the page, saved or made now, played over its cues.
     fn parts(&mut self, _page: &Shown, _cues: &[Cue]) -> Result<AiParts, Fault> {
         Ok(AiParts::default())
@@ -219,7 +220,7 @@ impl<C: Colorize> Render for Pages<'_, C> {
         };
         if let Some(motion) = &mut self.motion {
             // The reader analyses pages as they are, before coloring; so does this.
-            match motion.cues(Arc::clone(&page)) {
+            match motion.cues(name, Arc::clone(&page)) {
                 Ok(cues) => {
                     self.unanalyzed = 0;
                     let fits = width.max(height) <= webp::MAX_SIDE;
@@ -501,6 +502,11 @@ impl Source {
 
     pub fn len(&self) -> usize {
         self.pages.len()
+    }
+
+    /// The pages' names, in order.
+    pub fn names(&self) -> Vec<String> {
+        self.pages.iter().map(|p| p.name.clone()).collect()
     }
 
     pub fn read(&mut self, page: usize) -> Result<Vec<u8>, String> {
@@ -1144,7 +1150,7 @@ pub mod tests {
         fails: bool,
     }
     impl Analyze for Moves {
-        fn cues(&mut self, _: Arc<Frame>) -> Result<Vec<Cue>, Fault> {
+        fn cues(&mut self, _: &str, _: Arc<Frame>) -> Result<Vec<Cue>, Fault> {
             if self.fails {
                 return Err(Fault::Page("fake analysis failure".into()));
             }
@@ -1179,7 +1185,7 @@ pub mod tests {
         /// Another book's preset arrives while the second page is made.
         struct Retuned(usize);
         impl Analyze for Retuned {
-            fn cues(&mut self, _: Arc<Frame>) -> Result<Vec<Cue>, Fault> {
+            fn cues(&mut self, _: &str, _: Arc<Frame>) -> Result<Vec<Cue>, Fault> {
                 self.0 += 1;
                 if self.0 == 2 {
                     crate::panel_motion::set_speed(200);
@@ -1240,7 +1246,7 @@ pub mod tests {
             pub asked: Rc<Cell<usize>>,
         }
         impl Analyze for Stand {
-            fn cues(&mut self, _: Arc<Frame>) -> Result<Vec<Cue>, Fault> {
+            fn cues(&mut self, _: &str, _: Arc<Frame>) -> Result<Vec<Cue>, Fault> {
                 Ok(vec![cue()])
             }
             fn parts(&mut self, page: &Shown, cues: &[Cue]) -> Result<AiParts, Fault> {
@@ -1429,10 +1435,10 @@ pub mod tests {
         // Stops while the second page is drawn.
         struct StopsAt<'a>(Moves, &'a AtomicBool, usize);
         impl Analyze for StopsAt<'_> {
-            fn cues(&mut self, page: Arc<Frame>) -> Result<Vec<Cue>, Fault> {
+            fn cues(&mut self, name: &str, page: Arc<Frame>) -> Result<Vec<Cue>, Fault> {
                 self.2 += 1;
                 self.1.store(self.2 == 2, Ordering::Release);
-                self.0.cues(page)
+                self.0.cues(name, page)
             }
         }
         let motion = StopsAt(Moves { cues: cues(), fails: false }, &stop, 0);

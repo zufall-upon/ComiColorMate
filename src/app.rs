@@ -1431,6 +1431,7 @@ impl Reader {
             sana: self.platform.sana_options(),
             strength: self.platform.strength(),
             db: data.join("ComiColorMate.sqlite3"),
+            view: self.view_box,
             log: self.log.clone(),
             work: data.join("export"),
         };
