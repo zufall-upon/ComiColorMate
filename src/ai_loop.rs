@@ -2262,9 +2262,11 @@ impl PreviewSave {
                 if let Some(spot) = spot {
                     // By page too, for a book export.
                     cache.add_page_part(&spot.page, &variant, spot.rect, key)?;
-                    cache.index.put_motion(PLACED, &variant, b"1")?;
                 }
             }
+        }
+        if self.parts.iter().all(|part| part.3.is_some()) {
+            cache.index.put_motion(PLACED, &variant, b"1")?;
         }
         Ok(())
     }

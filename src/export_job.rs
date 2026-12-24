@@ -303,7 +303,9 @@ impl<'a> AiRun<'a> {
         let variant = choice.model.variant(choice.faces, choice.fast17);
         let chosen = choice.saved.map(|id| crate::ai_loop::saved_variant(variant, id));
         let keep = crate::ai_loop::Keep::new(&path, page.original, choice.redo, chosen);
-        let places = keep.rects(&self.data, &crate::ai_loop::tuned_variant(variant, choice.expression, choice.prompt.as_ref()));
+        let tuned = crate::ai_loop::tuned_variant(variant, choice.expression, choice.prompt.as_ref());
+        // With none made that way yet, where the others sit, as on screen.
+        let places = [tuned.as_str(), variant].iter().map(|v| keep.rects(&self.data, v)).find(|p| !p.is_empty()).unwrap_or_default();
         let drafts = crate::window::ai_drafts_from(&bgra, width, height, cues, whole, choice.faces, self.data.clone(), None, places);
         let job = crate::ai_loop::export(self.data.clone(), choice.model, choice.exe.clone(), choice.model.gpu_duty(choice.gentle), drafts, choice.fast17, choice.expression, choice.prompt.clone(), keep);
         self.gpu.busy.store(true, Ordering::Release);
