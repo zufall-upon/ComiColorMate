@@ -445,9 +445,12 @@ impl Cue {
     /// The loop period with the continuous pace: the motion and a rest that
     /// differs per panel, so the panels drift apart instead of pausing together.
     pub fn loop_period(&self) -> Duration {
-        self.effect.duration() + Duration::from_millis(350 + (self.panel_index as u64 * 173) % 650)
+        self.effect.duration() + SHORTEST_REST + Duration::from_millis((self.panel_index as u64 * 173) % 650)
     }
 }
+
+/// The shortest rest between two plays of a cue with the continuous pace.
+pub const SHORTEST_REST: Duration = Duration::from_millis(350);
 
 /// Whether two effects share more than a sliver: neighboring panel boxes
 /// often overlap by a few pixels, which must not cancel a whole panel.

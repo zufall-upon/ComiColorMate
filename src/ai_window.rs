@@ -200,7 +200,8 @@ pub enum Change {
     ExportLimit(usize),
     ExportMotion(usize),
     ExportStart,
-    ExportPages,
+    /// The pages on screen; true: their AI motion is made anew.
+    ExportPages(bool),
     ExportStop,
     ExportOpen,
 }
@@ -259,6 +260,7 @@ const ID_EXPORT_BAR: usize = 71;
 const ID_EXPORT_STATUS: usize = 72;
 const ID_EXPORT_MOTION: usize = 73;
 const ID_EXPORT_PAGES: usize = 74;
+const ID_EXPORT_REDO: usize = 75;
 /// The pages: AI生成, 作り置き, and the book export behind the latter's switch.
 const PAGE_AHEAD: usize = 1;
 const PAGE_EXPORT: usize = 2;
@@ -540,8 +542,10 @@ fn build(hwnd: Handle) {
     button(hwnd, tr("書き出す"), x0, 226, bw, ID_EXPORT_START);
     button(hwnd, tr("中止"), x0 + bw + 8, 226, bw, ID_EXPORT_STOP);
     button(hwnd, tr("保存先を開く"), x0 + 2 * (bw + 8), 226, bw, ID_EXPORT_OPEN);
-    button(hwnd, tr("表示中のページだけ書き出す"), x0, 254, full, ID_EXPORT_PAGES);
+    button(hwnd, tr("表示中のページだけ書き出す"), x0, 254, half, ID_EXPORT_PAGES);
     tip(ID_EXPORT_PAGES, tr("開いているページ（見開きは左右）を、本の隣の「名前 (color pages)」フォルダーに1枚ずつ書き出します。同じ名前があるときは番号を付けます"));
+    check(hwnd, tr("AIの動きを作り直す"), x0 + half + 8, 256, half, ID_EXPORT_REDO);
+    tip(ID_EXPORT_REDO, tr("表示中のページだけに効きます。保存済みのAIの動きを使わず、別の動きを作って保存します。次からの書き出しにも使い、読書中の表示は変えません"));
     progress_bar(284, ID_EXPORT_BAR);
     create(hwnd, "STATIC", "", 0, 0, x0, 298, full, 58, ID_EXPORT_STATUS);
     building(None);
@@ -730,6 +734,7 @@ pub fn refresh(view: &View) {
     enable(ID_EXPORT_START, !export.running && !export.source.is_empty());
     enable(ID_EXPORT_STOP, export.running);
     enable(ID_EXPORT_PAGES, !export.running);
+    enable(ID_EXPORT_REDO, !export.running && export.motion == 2);
     enable(ID_EXPORT_OPEN, export.finished);
     // "読書中も作る" holds for the export too.
     enable(ID_WHILE, true);
@@ -852,7 +857,7 @@ fn command(id: usize, code: u32) {
         ID_EXPORT_LIMIT if selected => push(Change::ExportLimit(combo_selection(ID_EXPORT_LIMIT).unwrap_or(0))),
         ID_EXPORT_MOTION if selected => push(Change::ExportMotion(combo_selection(ID_EXPORT_MOTION).unwrap_or(0))),
         ID_EXPORT_START if clicked => push(Change::ExportStart),
-        ID_EXPORT_PAGES if clicked => push(Change::ExportPages),
+        ID_EXPORT_PAGES if clicked => push(Change::ExportPages(get_check(ID_EXPORT_REDO))),
         ID_EXPORT_STOP if clicked => push(Change::ExportStop),
         ID_EXPORT_OPEN if clicked => push(Change::ExportOpen),
         _ => {}

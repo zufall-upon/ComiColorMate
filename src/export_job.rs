@@ -27,6 +27,8 @@ pub struct AiChoice {
     pub fast17: bool,
     pub expression: u8,
     pub prompt: Option<crate::ai_prompt::Context>,
+    /// Saved parts are not used but made anew (the pages on screen only).
+    pub redo: bool,
 }
 
 /// What the export's AI run and the app tell each other about the GPU: the app
@@ -261,7 +263,7 @@ impl<'a> AiRun<'a> {
         let whole = page.color_picture && crate::app::one_picture(&panels, width, height);
         let bgra: Vec<u8> = page.drawn.rgb.chunks_exact(3).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
         let drafts = crate::window::ai_drafts_from(&bgra, width, height, cues, whole, choice.faces, self.data.clone(), None);
-        let keep = crate::ai_loop::Keep::new(&self.data, &self.book.join(page.name), page.original);
+        let keep = crate::ai_loop::Keep::new(&self.data, &self.book.join(page.name), page.original, choice.redo);
         let job = crate::ai_loop::export(self.data.clone(), choice.model, choice.exe.clone(), choice.model.gpu_duty(choice.gentle), drafts, choice.fast17, choice.expression, choice.prompt.clone(), keep);
         self.gpu.busy.store(true, Ordering::Release);
         let collected = self.collect(&job, stop, gate);
@@ -578,7 +580,7 @@ fn recipe(params: &Params) -> Result<String, String> {
         ));
     }
     Ok(format!(
-        "pages-2 {model} s{} q{} l{} {motion}\n{}",
+        "pages-3 {model} s{} q{} l{} {motion}\n{}",
         params.strength,
         params.quality,
         params.limit,
@@ -694,7 +696,7 @@ impl Panel {
             self.loaded = true;
             self.source = store.setting("export_source").ok().flatten().unwrap_or_default();
             self.output = number("export_output", 0, 2);
-            self.quality = number("export_quality", 0, export::QUALITIES.len());
+            self.quality = number("export_quality", export::FIRST_QUALITY, export::QUALITIES.len());
             self.limit = number("export_limit", 0, export::LIMITS.len());
             self.motion = number("export_motion", 0, 3);
         }
@@ -1003,7 +1005,7 @@ mod tests {
         }).collect();
         assert_eq!(drafts.len(), 1);
         crate::ai_loop::save_part(&dir, &drafts[0], true, [30, 220, 30]);
-        let choice = AiChoice { model: crate::ai_loop::Model::AniSora, exe: dir.join("no-tool.exe"), faces: true, gentle: false, fast17: false, expression: 0, prompt: None };
+        let choice = AiChoice { model: crate::ai_loop::Model::AniSora, exe: dir.join("no-tool.exe"), faces: true, gentle: false, fast17: false, expression: 0, prompt: None, redo: false };
         let gpu = AiGpu::default();
         let told = std::cell::RefCell::new(Vec::new());
         let report = |done, planned| told.borrow_mut().push((done, planned));
@@ -1039,7 +1041,7 @@ mod tests {
         params.motion = true;
         params.analysis = "lite-000".into();
         let light = recipe(&params).unwrap();
-        params.ai = Some(AiChoice { model: crate::ai_loop::Model::AniSora, exe: dir.join("tool.exe"), faces: true, gentle: false, fast17: false, expression: 0, prompt: None });
+        params.ai = Some(AiChoice { model: crate::ai_loop::Model::AniSora, exe: dir.join("tool.exe"), faces: true, gentle: false, fast17: false, expression: 0, prompt: None, redo: false });
         let with_ai = recipe(&params).unwrap();
         assert_ne!(with_ai, light);
         // The GPU load changes how long a part takes, not the part.

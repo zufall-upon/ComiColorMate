@@ -1726,14 +1726,19 @@ pub struct Keep {
     /// The page in the two caches' indexes.
     own_page: String,
     reader_page: String,
+    /// The parts made anew for the page at the user's wish: these come first.
+    redone_page: String,
+    /// Make every part anew, from this noise; None: saved parts are taken.
+    redo: Option<u64>,
     /// The page's pixels per pixel of the page as the reader loads it.
     scale: f64,
     width: f64,
 }
 
 impl Keep {
-    /// `page`: the page's path as the reader names it; `original`: its picture.
-    pub fn new(data: &Path, page: &Path, original: &crate::window::Frame) -> Self {
+    /// `page`: the page's path as the reader names it; `original`: its picture;
+    /// `redo`: saved parts are not taken but made anew.
+    pub fn new(data: &Path, page: &Path, original: &crate::window::Frame, redo: bool) -> Self {
         use std::hash::{Hash, Hasher};
         let mut picture = std::collections::hash_map::DefaultHasher::new();
         (original.width, original.height, &original.rgb).hash(&mut picture);
@@ -1741,6 +1746,9 @@ impl Keep {
         Self {
             dir: data.join("export-ai"),
             own_page: format!("page/own-{:016x}", picture.finish()),
+            redone_page: format!("page/redone-{:016x}", picture.finish()),
+            // The same noise would make the same motion again.
+            redo: redo.then(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |t| t.as_millis() as u64 | 1)),
             reader_page: page_id(&page.to_string_lossy(), width, height),
             scale: f64::from(original.width) / f64::from(width),
             width: f64::from(original.width),
@@ -1752,9 +1760,13 @@ impl Keep {
         [(d.area.x as usize + d.rect.0) as f64, (d.area.y as usize + d.rect.1) as f64, d.rect.2 as f64, d.rect.3 as f64]
     }
 
-    /// A saved part of the draft: the export's own or the reader's, under the
-    /// draft's key, filed on the page at the same place, or of a near same draft.
-    fn find(&self, d: &Draft, key: &str, variant: &str, own: Option<&crate::ai_cache::Cache>, reader: Option<&crate::ai_cache::Cache>, db: Option<&crate::store::Store>) -> Option<Vec<u8>> {
+    /// A saved part of the draft, under its key, filed on the page at the same
+    /// place, or of a near same draft: one made anew for the export, else what the
+    /// reader shows on the page, else the export's own (`exact`: under the key).
+    fn find(&self, d: &Draft, key: &str, variant: &str, exact: Option<Vec<u8>>, own: Option<&crate::ai_cache::Cache>, reader: Option<&crate::ai_cache::Cache>, db: Option<&crate::store::Store>) -> Option<Vec<u8>> {
+        if self.redo.is_some() {
+            return None;
+        }
         // Frames made while the page showed uncolored would gray a colored page.
         let suits = |raw: &Vec<u8>| is_gray(&d.clean) || decode(raw).is_some_and(|(_, _, _, frames)| frames.first().is_some_and(|f| !is_gray(f)));
         let to = Self::at(d);
@@ -1764,11 +1776,13 @@ impl Keep {
             fit_raw(&c.peek(&from, variant)?, at, to)
         };
         let near = |c: &crate::ai_cache::Cache| c.peek(&cached_with(&c.index, d, key, variant, false)?.0, variant);
-        own.and_then(|c| filed(c, &self.own_page, 1.).or_else(|| near(c)))
+        own.and_then(|c| filed(c, &self.redone_page, 1.))
             .or_else(|| reader.and_then(|c| c.peek(key, variant)).filter(suits))
             .or_else(|| reader.and_then(|c| filed(c, &self.reader_page, self.scale)).filter(suits))
             .or_else(|| reader.and_then(near).filter(suits))
             .or_else(|| db.and_then(|s| cached_with(s, d, key, variant, false)).map(|found| found.1).filter(suits))
+            .or(exact)
+            .or_else(|| own.and_then(|c| filed(c, &self.own_page, 1.).or_else(|| near(c))))
             .filter(|raw| raw_layout(raw).is_some())
     }
 }
@@ -1850,7 +1864,9 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
             }
             if let Some(c) = &cache {
                 let filed = match &keep {
-                    Some(k) => c.keep(key, variant, raw, &look(d)).and_then(|()| c.add_page_part(&k.own_page, variant, Keep::at(d), key)),
+                    Some(k) => c.keep(key, variant, raw, &look(d))
+                        .and_then(|()| c.add_page_part(&k.own_page, variant, Keep::at(d), key))
+                        .and_then(|()| if k.redo.is_some() { c.add_page_part(&k.redone_page, variant, Keep::at(d), key) } else { Ok(()) }),
                     None => c.put(key, variant, raw, &look(d)).and_then(|()| match spot {
                         Some(s) => c.add_page_part(&s.page, variant, s.rect, key),
                         None => Ok(()),
@@ -1980,7 +1996,7 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
             }
             if let Some(k) = &keep {
                 // Nothing found is filed or linked anywhere.
-                match raw.or_else(|| k.find(&d, &key, variant, cache.as_ref(), reader.as_ref(), store.as_ref())) {
+                match k.find(&d, &key, variant, raw, cache.as_ref(), reader.as_ref(), store.as_ref()) {
                     Some(raw) => hits.push((n, d, raw)),
                     None => {
                         say(format!("AIループ: パーツ{n} 保存なし {key} rect={:?}", d.rect));
@@ -2105,7 +2121,7 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
                 }
                 let _ = std::fs::create_dir_all(&dir);
                 let _ = std::fs::remove_file(&stop_file);
-                match Server::spawn(&exe, model, &pack, &stop_file, faces, fast17, util, expression, prompt.as_ref(), warm.is_some()) {
+                match Server::spawn(&exe, model, &pack, &stop_file, faces, fast17, util, expression, prompt.as_ref(), warm.is_some(), keep.as_ref().and_then(|k| k.redo)) {
                     Ok(s) => server = Some((s, turn, lease)),
                     Err(e) => {
                         say(format!("AIループ: ツールを起動できません {e}"));
@@ -2382,12 +2398,13 @@ fn note_gpu_crash(pack: &Path, code: Option<i32>) {
 }
 
 impl Server {
-    fn spawn(exe: &Path, model: Model, pack: &Path, stop_file: &Path, faces: bool, fast17: bool, util: f32, expression: u8, prompt: Option<&crate::ai_prompt::Context>, warm: bool) -> Result<Self, String> {
+    fn spawn(exe: &Path, model: Model, pack: &Path, stop_file: &Path, faces: bool, fast17: bool, util: f32, expression: u8, prompt: Option<&crate::ai_prompt::Context>, warm: bool, seed: Option<u64>) -> Result<Self, String> {
         use std::io::BufRead;
         use std::os::windows::process::CommandExt;
         use std::process::Stdio;
         let mut command = std::process::Command::new(exe);
         if let Some(prompt) = prompt { command.arg("--ani-custom-text").arg(&prompt.path); }
+        if let Some(seed) = seed { command.arg("--seed").arg(seed.to_string()); }
         if warm { command.env("CCM_FFN_REUSE", "1"); }
         else { command.env_remove("CCM_FFN_REUSE"); }
         let mut child = command
@@ -2696,13 +2713,14 @@ mod tests {
             std::fs::OpenOptions::new().write(true).open(data.join("ai-cache").join(variant).join(name)).unwrap().set_modified(old).unwrap();
         }
         let before = files(&data);
-        let run = |drafts: Vec<Draft>| {
+        let run_with = |drafts: Vec<Draft>, redo: bool| {
             let (tx, rx) = mpsc::channel();
             tx.send(Drafting::Count(drafts.len(), false, String::new(), 0)).unwrap();
             drafts.into_iter().for_each(|d| tx.send(Drafting::Part(d)).unwrap());
             drop(tx);
-            export(data.clone(), model, data.join("worker-does-not-exist.exe"), 0.5, rx, false, 0, None, Keep::new(&data, &page, &original))
+            export(data.clone(), model, data.join("worker-does-not-exist.exe"), 0.5, rx, false, 0, None, Keep::new(&data, &page, &original, redo))
         };
+        let run = |drafts| run_with(drafts, false);
         // The parts found arrive, and whether the tool then waits for the GPU.
         let found = |job: &Job| {
             let mut found = Vec::new();
@@ -2735,7 +2753,7 @@ mod tests {
         // What an export made is found again by the next one, under the draft's key
         // and, when the colors came out a little otherwise, by its place on the page.
         let made = draft([160, 60, 200], 2400);
-        let keep = Keep::new(&data, &page, &original);
+        let keep = Keep::new(&data, &page, &original, false);
         let own = crate::ai_cache::Cache::open(&keep.dir).unwrap();
         own.keep(&key(&made), variant, &part([160, 60, 200]), &look(&made)).unwrap();
         own.add_page_part(&keep.own_page, variant, Keep::at(&made), &key(&made)).unwrap();
@@ -2744,6 +2762,18 @@ mod tests {
             let (parts, waits) = found(&job);
             assert_eq!((parts.len(), waits), (1, false));
         }
+        // What the reader shows goes before what an export made on its own ...
+        let seen = || draft([200, 90, 60], 100);
+        own.keep(&key(&seen()), variant, &part([60, 90, 200]), &look(&seen())).unwrap();
+        own.add_page_part(&keep.own_page, variant, Keep::at(&seen()), &key(&seen())).unwrap();
+        let taken = || keep.find(&seen(), &key(&seen()), variant, own.peek(&key(&seen()), variant), Some(&own), Some(&reader), None).unwrap();
+        let first = |raw: &[u8]| decode(raw).unwrap().3[0][..3].to_vec();
+        assert_eq!(first(&taken()), first(&reader.peek(&key(&seen()), variant).unwrap()));
+        assert_ne!(first(&taken()), first(&own.peek(&key(&seen()), variant).unwrap()));
+        // ... but not before a part made anew at the user's wish, which takes no saved one.
+        assert_eq!(found(&run_with(vec![seen()], true)), (Vec::new(), true));
+        own.add_page_part(&keep.redone_page, variant, Keep::at(&seen()), &key(&seen())).unwrap();
+        assert_eq!(first(&taken()), first(&own.peek(&key(&seen()), variant).unwrap()));
         assert_eq!(files(&data), before);
         drop((own, reader));
         let _ = std::fs::remove_dir_all(&data);

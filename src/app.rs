@@ -1365,7 +1365,7 @@ impl Reader {
     }
 
     /// `on_screen`: only the pages on screen, one file each.
-    fn start_export(&mut self, on_screen: bool) {
+    fn start_export(&mut self, on_screen: bool, redo: bool) {
         let (mut pages, mut source) = (Vec::new(), std::path::PathBuf::new());
         if on_screen {
             let Some(shown) = self.pages_on_screen() else {
@@ -1403,6 +1403,7 @@ impl Reader {
                 fast17: self.motion_profile.ai_fast17 && model.supports_fast17(&data),
                 expression,
                 prompt,
+                redo: on_screen && redo,
             });
         }
         let data = self.log.parent().unwrap().to_path_buf();
@@ -1749,8 +1750,8 @@ impl Reader {
                     self.error(e, Instant::now());
                 }
             }
-            Change::ExportStart => self.start_export(false),
-            Change::ExportPages => self.start_export(true),
+            Change::ExportStart => self.start_export(false, false),
+            Change::ExportPages(redo) => self.start_export(true, redo),
             Change::ExportStop => self.export.stop(),
             Change::ExportOpen => {
                 if let Some(path) = self.export.result().filter(|p| p.exists()) {

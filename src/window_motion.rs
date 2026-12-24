@@ -1553,7 +1553,9 @@ struct PageCue {
 
 /// A page's cues drawn off screen for the book export, looping without a seam:
 /// each cue moves at its own speed, and only its rests are lengthened or
-/// shortened so that it plays a whole number of times in `period`.
+/// shortened so that it plays a whole number of times in `period`. The longest
+/// motion decides that, with the shortest rest the reader has: a longer loop
+/// only makes the file larger.
 pub struct PageMotion {
     /// The page at rest, RGB.
     page: Vec<u8>,
@@ -1592,7 +1594,7 @@ impl PageMotion {
                 patch.ai.push(crate::ai_loop::Part { shown, ..part });
             }
         }
-        let period = drawn.iter().map(|(_, cue, _)| cue.loop_period()).max()?;
+        let period = drawn.iter().map(|(_, cue, _)| cue.effect.duration()).max()? + crate::panel_motion::SHORTEST_REST;
         let cues = drawn
             .into_iter()
             .map(|(_, cue, patch)| {

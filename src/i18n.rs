@@ -709,6 +709,8 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("着色した本の書き出し…", "Export colored book…", "导出上色书籍…"),
     ("軽い動き", "Light motion", "轻微动画"),
     ("軽い動き: 読書中と同じ解析で、動くページをくり返し動くWebPにします。動きの無いページは静止画です。AIあり: さらにAI生成補完のパーツを焼き込みます。1ページに数分かかることがあります", "Light motion: pages the reader's analysis finds moving become looping animated WebP; pages with no motion are still pictures. With AI: the AI generation parts are baked in too. A page can take minutes", "轻微动画：用与阅读时相同的分析，将会动的页面保存为循环播放的动画 WebP，没有动作的页面为静止图片。含AI：另外写入AI生成补全的部件。一页可能需要数分钟"),
+    ("AIの動きを作り直す", "Make new AI motion", "重新生成AI动作"),
+    ("表示中のページだけに効きます。保存済みのAIの動きを使わず、別の動きを作って保存します。次からの書き出しにも使い、読書中の表示は変えません", "For the pages on screen only. Makes other motion instead of using the saved AI motion, and saves it. Later exports use it too; what you see while reading does not change", "仅对当前显示的页面有效。不使用已保存的AI动作，而是生成新的动作并保存。之后的导出也会使用，阅读时的显示不变"),
     ("表示中のページだけ書き出す", "Export only the pages on screen", "仅导出当前显示的页面"),
     ("開いているページ（見開きは左右）を、本の隣の「名前 (color pages)」フォルダーに1枚ずつ書き出します。同じ名前があるときは番号を付けます", "Saves the open pages (both halves of a spread) one file each in a \"name (color pages)\" folder beside the book. A number is added when a name is taken", "将打开的页面（跨页为左右两页）逐个保存到书旁边的“名称 (color pages)”文件夹。名称已存在时会加编号"),
     ("表示中のページのファイルが分かりません。NeeView で本を開いてから使ってください。", "The files of the pages on screen are not known. Open a book in NeeView first.", "无法确定当前显示页面的文件。请先在 NeeView 中打开书。"),

@@ -32,6 +32,12 @@ const LOWEST_QUALITY: u8 = 40;
 const FRAME_MS: u32 = 80;
 /// WebP (and JPEG) quality choices, best first.
 pub const QUALITIES: [u8; 3] = [92, 85, 75];
+/// The one chosen at first.
+pub const FIRST_QUALITY: usize = 1;
+/// Blocks of a frame that differ from what is shown by no more than this, on
+/// average and at most (0-255), stay as shown: unseen, and much of a page's size.
+const HELD: (u32, u8) = (3, 24);
+const BLOCK: usize = 8;
 /// Largest size of one colored page in bytes; 0 is no limit.
 pub const LIMITS: [u64; 4] = [0, 2 << 20, 1 << 20, 512 << 10];
 
@@ -130,6 +136,35 @@ fn tries(quality: u8) -> [(u8, u32); 4] {
     [(quality, FRAME_MS), (quality.saturating_sub(20).max(LOWEST_QUALITY), FRAME_MS), (LOWEST_QUALITY, 120), (LOWEST_QUALITY, 200)]
 }
 
+/// Brings `shown` up to `frame`, but for the blocks that hardly differ (`HELD`).
+fn update(shown: &mut Vec<u8>, frame: &[u8], width: usize) {
+    if shown.len() != frame.len() {
+        shown.clear();
+        shown.extend_from_slice(frame);
+        return;
+    }
+    let row = width * 3;
+    for (shown, frame) in shown.chunks_mut(row * BLOCK).zip(frame.chunks(row * BLOCK)) {
+        for left in (0..row).step_by(BLOCK * 3) {
+            let right = (left + BLOCK * 3).min(row);
+            let (mut sum, mut most, mut count) = (0, 0, 0);
+            for (a, b) in shown.chunks(row).zip(frame.chunks(row)) {
+                for (a, b) in a[left..right].iter().zip(&b[left..right]) {
+                    let apart = a.abs_diff(*b);
+                    sum += u32::from(apart);
+                    most = most.max(apart);
+                    count += 1;
+                }
+            }
+            if sum > HELD.0 * count || most > HELD.1 {
+                for (a, b) in shown.chunks_mut(row).zip(frame.chunks(row)) {
+                    a[left..right].copy_from_slice(&b[left..right]);
+                }
+            }
+        }
+    }
+}
+
 enum Animated {
     Fits(Vec<u8>),
     TooLarge,
@@ -146,12 +181,14 @@ impl<C: Colorize> Pages<'_, C> {
             let count = ((length + frame_ms / 2) / frame_ms).max(2);
             let mut animation = webp::Animation::new(width, height, quality).map_err(Fault::Page)?;
             let mut moved = false;
+            let mut shown = Vec::new();
             for k in 0..count {
                 if self.stop.load(Ordering::Acquire) {
                     return Err(Fault::Stopped);
                 }
                 moved |= motion.frame(period * k / count, &mut picture);
-                animation.add(&picture, (u64::from(length) * u64::from(k) / u64::from(count)) as u32).map_err(Fault::Page)?;
+                update(&mut shown, &picture, width as usize);
+                animation.add(&shown, (u64::from(length) * u64::from(k) / u64::from(count)) as u32).map_err(Fault::Page)?;
                 // Leave the frame workers to the motion on screen in between, as the
                 // AI drafts do.
                 std::thread::sleep(std::time::Duration::from_millis(2));
@@ -1457,8 +1494,8 @@ pub mod tests {
         let (frames, loops) = webp::frames(&out[0].1);
         assert_eq!(loops, 0, "loops forever");
         assert!(frames.len() > 10);
-        // The longest cue decides the loop.
-        let period = cues().iter().map(|c| c.loop_period()).max().unwrap();
+        // The longest motion decides the loop, with the shortest rest.
+        let period = cues().iter().map(|c| c.effect.duration()).max().unwrap() + std::time::Duration::from_millis(350);
         assert_eq!(frames.last().unwrap().1 as u128, period.as_millis());
         // It starts and ends on the page at rest, so the seam does not show.
         let paper = (15 * 120 + 15) * 3;
@@ -1467,6 +1504,29 @@ pub mod tests {
         assert!(apart(&frames[0].0, &frames.last().unwrap().0) <= 2);
         assert!(frames.iter().any(|f| apart(&frames[0].0, &f.0) > 2), "something moves");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_blocks_that_visibly_differ_change_in_an_animation() {
+        // 20 x 10: blocks cut off at the right and the bottom too.
+        let first = vec![100u8; 20 * 10 * 3];
+        let mut shown = Vec::new();
+        update(&mut shown, &first, 20);
+        assert_eq!(shown, first);
+        let mut next: Vec<u8> = first.iter().map(|v| v + 2).collect();
+        let last = next.len() - 1;
+        next[last] = 200;
+        update(&mut shown, &next, 20);
+        for y in 0..10 {
+            for x in 0..60 {
+                let changed = y >= 8 && x >= 48;
+                assert_eq!(shown[y * 60 + x], if changed { next[y * 60 + x] } else { 100 }, "{x} {y}");
+            }
+        }
+        // Small steps do not add up unseen.
+        let more: Vec<u8> = first.iter().map(|v| v + 4).collect();
+        update(&mut shown, &more, 20);
+        assert_eq!(shown, more);
     }
 
     #[test]
