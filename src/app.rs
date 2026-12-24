@@ -2296,6 +2296,11 @@ impl Reader {
                     self.error(e, Instant::now());
                 }
             }
+            Change::Tab(tab) => {
+                if let Err(e) = self.settings.save_setting("settings_window_tab", &tab.to_string()) {
+                    self.error(e, Instant::now());
+                }
+            }
             Change::Profile(profile) => {
                 let (a, b) = (self.motion_profile.lite_options(), profile.lite_options());
                 if (a.face_score, a.body_score, a.face_in_body, a.head_up, a.auto_score) != (b.face_score, b.body_score, b.face_in_body, b.head_up, b.auto_score) {
@@ -4828,6 +4833,9 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         last_err: None,
     };
     app.load_motion_profile(true);
+    if let Some(tab) = app.settings.setting("settings_window_tab").ok().flatten().and_then(|v| v.trim().parse().ok()) {
+        crate::settings_window::start_tab(tab);
+    }
     if app.platform.settings_at_start() {
         let view = app.settings_view();
         crate::settings_window::open(view);

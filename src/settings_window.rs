@@ -282,6 +282,8 @@ pub enum Change {
     Position(i32, i32),
     /// Its height then (screen pixels, frame included).
     Height(i32),
+    /// Another tab is shown (index in TABS).
+    Tab(usize),
     /// Index in i18n::SETTINGS.
     Language(usize),
 }
@@ -367,7 +369,7 @@ const TAB_DATA: usize = 6;
 const TABS: [&str; 7] = ["この作品", "動き", "着色", "AI生成", "作り置き", "導入", "データ"];
 /// The tabs showing the AI window's pages (ai_window::embed): (tab, page).
 pub const AI_TABS: [(usize, usize); 2] = [(TAB_AI, 0), (TAB_AHEAD, 1)];
-/// The tab shown last, kept while the app runs.
+/// The tab shown last; the app saves it (Change::Tab) and gives it back (start_tab).
 static LAST_TAB: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(TAB_MOTION);
 /// Whether each "詳細設定" part (0 motion, 1 coloring) is open; kept while the app runs.
 static MORE: [std::sync::atomic::AtomicBool; 2] = [std::sync::atomic::AtomicBool::new(false), std::sync::atomic::AtomicBool::new(false)];
@@ -994,10 +996,22 @@ fn ctl(id: usize) -> Handle {
     UI.with(|ui| ui.borrow().controls.iter().find(|c| c.id == id).map_or(0, |c| c.hwnd))
 }
 
+/// The tab saved by an earlier run: the window opens on it.
+pub fn start_tab(tab: usize) {
+    if tab < TABS.len() {
+        LAST_TAB.store(tab, Ordering::Relaxed);
+    }
+}
+fn keep_tab(tab: usize) {
+    if LAST_TAB.swap(tab, Ordering::Relaxed) != tab {
+        push(Change::Tab(tab));
+    }
+}
+
 fn show_tab(tab: usize) {
     UI.with(|ui| {
         let mut ui = ui.borrow_mut();
-        LAST_TAB.store(tab, Ordering::Relaxed);
+        keep_tab(tab);
         ui.tab = tab;
         ui.offset = 0;
         layout(&mut ui);
@@ -1994,5 +2008,17 @@ mod tests {
             pump(100);
         }
         crate::i18n::set(crate::i18n::Lang::Ja);
+    }
+
+    #[test]
+    fn the_tab_shown_last_is_saved_once_and_opened_again() {
+        let saved = || take_changes().into_iter().filter_map(|c| if let Change::Tab(t) = c { Some(t) } else { None }).collect::<Vec<_>>();
+        start_tab(TAB_COLOR);
+        start_tab(TABS.len()); // from a version with more tabs
+        assert_eq!(LAST_TAB.load(Ordering::Relaxed), TAB_COLOR);
+        assert!(saved().is_empty());
+        keep_tab(TAB_DATA);
+        keep_tab(TAB_DATA);
+        assert_eq!(saved(), [TAB_DATA]);
     }
 }
