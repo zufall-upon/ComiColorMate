@@ -631,8 +631,6 @@ struct Reader {
     /// The motion held still since then: the GPU is lent to the AniSora tool
     /// (the app drawing beside it preceded a PC reset, NOTES 2026-12-18 15:40).
     motion_frozen: Option<Instant>,
-    /// What drawing one motion frame takes here lately, in ms (see motion_cost).
-    motion_cost: f32,
     /// The page (generation) that stays still until its AI parts saved on the page
     /// show, instead of first moving without them (see AI_HOLD_MAX).
     ai_hold: Option<u64>,
@@ -3511,7 +3509,6 @@ impl Reader {
                 }
                 let drawn = Instant::now();
                 self.platform.draw_motion(&play.cues, elapsed, 1.);
-                self.motion_cost = motion_cost(self.motion_cost, drawn.elapsed().as_secs_f32() * 1000.);
                 if drawn.elapsed() >= Duration::from_millis(40) {
                     crate::record(
                         &self.log,
@@ -4528,7 +4525,7 @@ impl Reader {
                     .is_some_and(|p| Instant::now() >= p.start)
                 {
                     let large = self.view.as_ref().is_some_and(|v| big_view(v.width, v.height));
-                    let period = motion_period(self.motion_profile.fps60, large, self.motion_cost);
+                    let period = motion_period(self.motion_profile.fps60, large);
                     let spent = u64::try_from(tick.elapsed().as_millis()).unwrap_or(u64::MAX);
                     period.saturating_sub(spent).max(4)
                 } else if self.view.as_ref().is_some_and(|v| v.kind == crate::browser::ReaderKind::NeeView)
@@ -4775,7 +4772,6 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         cache_bytes: (0, now - Duration::from_secs(60)),
         paused: false,
         motion_frozen: None,
-        motion_cost: f32::INFINITY,
         ai_hold: None,
         ai_ahead: None,
         ai_ahead_wait: None,
@@ -4841,20 +4837,20 @@ impl Scroll {
     }
 }
 
-/// The recent cost of a frame: a slower one counts at once, faster ones little by little.
-fn motion_cost(before: f32, now: f32) -> f32 {
-    if before.is_finite() && now < before { before + (now - before) * 0.1 } else { now }
-}
 /// Whether a view is big enough for its frames to take long (1920x1080 is).
 pub(crate) fn big_view(width: u32, height: u32) -> bool {
     u64::from(width) * u64::from(height) > 2_000_000
 }
-/// Milliseconds from one motion frame to the next. A big view keeps the smaller
-/// ones' pace while drawing takes at most 60 % of it, and falls back to the
-/// slower pace big views always had when it takes longer.
-pub(crate) fn motion_period(fps60: bool, large: bool, cost: f32) -> u64 {
-    let (pace, slow) = if fps60 { (16, 24) } else { (33, 40) };
-    if large { ((cost / 0.6).ceil() as u64).clamp(pace, slow) } else { pace }
+/// Milliseconds from one motion frame to the next. Big views stay slower however
+/// quickly their frames are made: painting them loads the GPU, and the graphics
+/// driver stopped answering once with a 2707x1683 view at the faster pace.
+pub(crate) fn motion_period(fps60: bool, large: bool) -> u64 {
+    match (fps60, large) {
+        (true, false) => 16,
+        (true, true) => 24,
+        (false, false) => 33,
+        (false, true) => 40,
+    }
 }
 /// The page itself when it is in color from the start: the colored half of a
 /// spread with one color page. None for black and white, blank and web pages.
@@ -4897,32 +4893,11 @@ mod scheduling_tests {
     }
 
     #[test]
-    fn a_big_view_moves_as_smoothly_as_drawing_allows() {
-        use super::{big_view, motion_cost, motion_period};
-        // Numbers only; sizes above 1920x1080 are drawn by big_view_motion_pace_with_permission.
+    fn a_big_view_keeps_its_slower_pace() {
+        use super::{big_view, motion_period};
         assert!(!big_view(1000, 2000) && big_view(1920, 1080) && big_view(3840, 2160));
-        for cost in 0..200 {
-            // However long a frame takes, a big view never gets fewer than before.
-            assert!(motion_period(false, true, cost as f32) <= 40 && motion_period(true, true, cost as f32) <= 24);
-        }
-        for cost in [0., 30., f32::INFINITY] {
-            assert_eq!((motion_period(false, false, cost), motion_period(true, false, cost)), (33, 16));
-        }
-        // Not measured yet, or too slow: the pace before.
-        for cost in [f32::INFINITY, 60., 25.] {
-            assert_eq!((motion_period(false, true, cost), motion_period(true, true, cost)), (40, 24));
-        }
-        assert_eq!((motion_period(false, true, 19.), motion_period(true, true, 9.)), (33, 16));
-        assert_eq!(motion_period(false, true, 22.), 37);
-        // One slow frame counts at once; quick ones win it back over about a second.
-        let mut cost = motion_cost(f32::INFINITY, 10.);
-        assert_eq!(cost, 10.);
-        cost = motion_cost(cost, 50.);
-        assert_eq!(cost, 50.);
-        for _ in 0..5 { cost = motion_cost(cost, 10.); }
-        assert!(cost > 25.);
-        for _ in 0..25 { cost = motion_cost(cost, 10.); }
-        assert!(cost < 12.);
+        assert_eq!((motion_period(false, false), motion_period(true, false)), (33, 16));
+        assert_eq!((motion_period(false, true), motion_period(true, true)), (40, 24));
     }
 
     #[test]

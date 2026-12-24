@@ -2093,10 +2093,9 @@ mod tests {
             for moving in [false, true] {
                 let [clear, warp, _, blend] = ai_frame_times(w, h, moving);
                 let cost = clear + warp + blend;
-                let period = |fps60| crate::app::motion_period(fps60, crate::app::big_view(w as u32, h as u32), cost);
-                println!("{w}x{h} moving={moving}: {cost:.1} ms a frame, one every {} ms (before 40), 60fps {} ms (before 24)",
+                let period = |fps60| crate::app::motion_period(fps60, crate::app::big_view(w as u32, h as u32));
+                println!("{w}x{h} moving={moving}: {cost:.1} ms a frame, one every {} ms, 60fps {} ms",
                     period(false), period(true));
-                assert!(period(false) <= 40 && period(true) <= 24);
             }
         }
     }
