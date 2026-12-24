@@ -171,7 +171,7 @@ impl Loader {
     /// Whether the page is a picture that plays by itself (animated WebP or GIF), told
     /// from its file. False when it is not known: a book read from its start each time.
     pub fn plays(&mut self, page: &str) -> bool {
-        may_play(page) && self.open(page, &|| true, |r| Ok(animated(&mut r.take(MAX_ENCODED)))).unwrap_or(false)
+        may_play(page) && !packed(page) && self.open(page, &|| true, |r| Ok(animated(&mut r.take(MAX_ENCODED)))).unwrap_or(false)
     }
     /// A file of a rar or 7z book, by its normalized name.
     fn unpacked(&mut self, archive: &Path, member: &str, wanted: &dyn Fn() -> bool) -> Result<&[u8], String> {
@@ -360,7 +360,7 @@ pub(crate) fn local_name(raw: &[u8]) -> String {
 /// Whether the page's name leaves it open that it plays by itself (Loader::plays).
 fn may_play(page: &str) -> bool {
     let kind = Path::new(page).extension().and_then(|e| e.to_str()).unwrap_or_default();
-    (kind.eq_ignore_ascii_case("webp") || kind.eq_ignore_ascii_case("gif")) && !packed(page)
+    kind.eq_ignore_ascii_case("webp") || kind.eq_ignore_ascii_case("gif")
 }
 
 /// The files being looked at (Loader::plays, on a thread) and where the answer comes.

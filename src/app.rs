@@ -154,12 +154,12 @@ fn restore_pages(log: &std::path::Path, book: &str, view: &View, frame: &crate::
     }
 }
 
-/// The page file NeeView's title names, which it shows after the book: "book (3/10) -
-/// 003.webp". NeeView names its pages itself only on a page turn, so the first page the
+/// The page files NeeView's title names, which it shows after the book: "book (3/10) -
+/// 003.webp", of a spread "008.webp | 009.webp". NeeView names its pages itself only on a page turn, so the first page the
 /// app finds is told from this. `books` are paths the book may have.
 fn titled_files(title: &str, books: &[String]) -> Vec<String> {
     title.match_indices(" - ").map(|(i, m)| title[i + m.len()..].trim()).filter(|name| !name.is_empty())
-        .flat_map(|name| books.iter().map(move |b| format!("{}\\{name}", b.trim_end_matches(['\\', '/']))))
+        .flat_map(|names| names.split(" | ").flat_map(|name| books.iter().map(move |b| format!("{}\\{}", b.trim_end_matches(['\\', '/']), name.trim()))))
         .collect()
 }
 fn reader_pages(pages: &crate::prefetch::Pages, view: &View, book: &str) -> bool {
@@ -648,9 +648,9 @@ struct Reader {
     /// (plays_check), and the window left alone for it: not even captured.
     plays: Option<Vec<String>>,
     plays_check: Option<crate::prefetch::PlaysCheck>,
-    /// The same for a page only the window's title names: the title looked at, its check
-    /// while it runs, and whether that page plays.
-    titled: (String, Option<crate::prefetch::PlaysCheck>, bool),
+    /// The same for a page only the window's title names: the title and the book looked
+    /// at, its check while it runs, and whether that page plays.
+    titled: ((String, String), Option<crate::prefetch::PlaysCheck>, bool),
     resting: Option<Resting>,
     /// When NeeView last named its pages.
     pages_at: Option<Instant>,
@@ -4468,19 +4468,25 @@ impl Reader {
     /// Looks whether the page named by NeeView's title plays by itself, while NeeView has
     /// not named its pages.
     fn check_title(&mut self, v: &View, now: Instant) {
-        if self.titled.0 != v.title {
-            self.titled = (v.title.clone(), None, false);
+        // The book's path may come after its title.
+        if self.titled.0.0 != v.title || self.titled.0.1 != self.book {
+            self.titled = ((v.title.clone(), self.book.clone()), None, false);
             let named = self.pages.as_ref().is_some_and(|p| reader_pages(p, v, &self.book));
             if v.kind == crate::browser::ReaderKind::NeeView && !named {
                 let mut books: Vec<String> = self.log.parent()
                     .map(|data| crate::prefetch::remembered(&data.join("neeview-pages.txt"))).unwrap_or_default()
                     .into_iter().filter(|p| pages_of_book(p, &self.book) && !p.book.is_empty()).map(|p| p.book).collect();
+                // Two books of one name: which one is up is not known yet.
+                if books.len() > 1 {
+                    books.clear();
+                }
                 books.extend(self.book.strip_prefix("book:").filter(|b| Path::new(b).is_absolute()).map(str::to_owned));
                 self.titled.1 = crate::prefetch::check_plays(&titled_files(&v.title, &books));
             }
         }
         if let Some(plays) = self.titled.1.as_ref().and_then(|(_, rx)| rx.try_recv().ok()) {
-            self.titled = (v.title.clone(), None, plays);
+            self.titled.1 = None;
+            self.titled.2 = plays;
             if self.candidate.is_some() && self.known_to_play(v) && self.gif.as_ref().is_none_or(|j| !j.capturing) {
                 self.invalidate("playing");
                 self.next_capture = now;
@@ -4489,7 +4495,7 @@ impl Reader {
     }
     /// Whether the reader shows a file known to play by itself.
     fn known_to_play(&self, v: &View) -> bool {
-        self.titled.2 && self.titled.0 == v.title || self.plays.as_ref().is_some_and(|files| self.pages.as_ref().is_some_and(|p| p.view == *files && reader_pages(p, v, &self.book)))
+        self.titled.2 && self.titled.0.0 == v.title && self.titled.0.1 == self.book || self.plays.as_ref().is_some_and(|files| self.pages.as_ref().is_some_and(|p| p.view == *files && reader_pages(p, v, &self.book)))
     }
     /// Colors one page ahead only when nothing else uses the GPU: the view has been
     /// still for PREFETCH_QUIET, its page was submitted, and the color worker and the
@@ -5661,6 +5667,7 @@ mod scheduling_tests {
         assert_eq!(titled_files("b.zip (3/9) - 003.webp", &books), ["Z:\\b.zip\\003.webp"]);
         // A name with the same dash in it: one of them is the file.
         assert_eq!(titled_files("b (3/9) - a - 3.gif", &books), ["Z:\\b.zip\\a - 3.gif", "Z:\\b.zip\\3.gif"]);
+        assert_eq!(titled_files("b (8 / 99) - 8.webp | 9.webp", &books), ["Z:\\b.zip\\8.webp", "Z:\\b.zip\\9.webp"]);
         assert!(titled_files("b.zip", &books).is_empty() && titled_files("b - 3.gif", &[]).is_empty());
     }
     #[test]
