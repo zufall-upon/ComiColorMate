@@ -425,6 +425,7 @@ fn eyes_in(bgra: &[u8], pw: usize, ph: usize, face: (usize, usize, usize, usize)
     let mut eyes = Vec::new();
     let mut shut = 0;
     let mut least_open = 1f32;
+    let mut least_under = 1f32;
     // The dark pixels' own centres (not held to the boxes), for the tilt check.
     let mut raw = Vec::new();
     for &(x0, y0, x1, y1) in boxes {
@@ -520,6 +521,22 @@ fn eyes_in(bgra: &[u8], pw: usize, ph: usize, face: (usize, usize, usize, usize)
         let rx = (0.52 * len).clamp(0.3 * w, 0.6 * w) + 1.;
         let ry = (0.55 * thick).clamp(0.2 * h, 0.55 * h).max(0.3 * rx) + 1. + if thick > len { 0.08 * thick } else { 0. };
         note.push_str(&format!("len {len:.0} thick {thick:.0} box {w:.0}x{h:.0} r {rx:.0}x{ry:.0}; "));
+        // Under an eye is cheek. As much dark there as a second eye's lashes: the box
+        // sits on the brow and fringe, and the eye itself is drawn (shut) under it.
+        let (mut under, mut seen) = (0u32, 0u32);
+        for i in 0..24 {
+            for j in 0..16 {
+                let (u, v) = ((i as f32 / 23. - 0.5) * 1.6 * rx, (1. + 1.2 * j as f32 / 15.) * ry);
+                let (x, y) = (ecx + u * cs - v * sn, ecy + u * sn + v * cs);
+                if x >= 0. && y >= 0. && (x as usize) < pw && (y as usize) < ph {
+                    seen += 1;
+                    under += u32::from(luma(x as usize, y as usize) < dark_limit);
+                }
+            }
+        }
+        let under = under as f32 / seen.max(1) as f32;
+        least_under = least_under.min(under);
+        note.push_str(&format!("under {under:.2} "));
         // Skin: the lid above the eye and the cheek under it, without lines,
         // hair or white; else the face's skin.
         let mut band_px: Vec<(u32, usize, usize)> = (0..9)
@@ -539,6 +556,12 @@ fn eyes_in(bgra: &[u8], pw: usize, ph: usize, face: (usize, usize, usize, usize)
     }
     if shut == 2 || least_open < 0.01 {
         *note += "-> no: eyes already drawn shut";
+        return Vec::new();
+    }
+    // The sample page's shut eyes 0.35 and 0.42; of 53 recorded blinks the lower of
+    // the two was 0.16 at most.
+    if least_under > 0.25 {
+        *note += "-> no: another drawing under both eyes";
         return Vec::new();
     }
     // The drawing's own tilt (recorded, not gated: NOTES step30).
@@ -3135,6 +3158,18 @@ mod tests {
         // Settings saved before the choice existed: the AI loop as it was.
         let old = crate::settings::MotionProfile::decode(&p.encode().replace(";ad=1", "")).unwrap();
         assert!(old.ai_loop && !old.ai_draft_only);
+    }
+
+    /// The smiling woman of the sample page: her eyes are drawn shut under the fringe, and
+    /// the finder's boxes (as it gave them on the colored page) sit on the brows above.
+    #[test]
+    fn brows_over_shut_eyes_are_not_taken_for_open_ones() {
+        let img = image::load_from_memory(include_bytes!("../docs/flower-shop-page.png")).unwrap().to_rgb8();
+        let (pw, ph) = (img.width() as usize, img.height() as usize);
+        let bgra: Vec<u8> = img.pixels().flat_map(|p| [p[2], p[1], p[0], 255]).collect();
+        let mut note = String::new();
+        let eyes = eyes_in(&bgra, pw, ph, (469, 1012, 262, 262), &[(516., 1085., 570., 1140.), (625., 1090., 704., 1149.)], &mut note);
+        assert!(eyes.is_empty() && note.contains("another drawing under"), "{note}");
     }
 
     #[test]
