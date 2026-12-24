@@ -25,16 +25,25 @@ pub fn doubled(page: &Luma) -> Option<(Luma, usize)> {
 pub fn single(mut d: Detections, width: usize) -> Detections {
     let w = width as f32;
     for list in [&mut d.faces, &mut d.bodies, &mut d.frames, &mut d.text] {
-        list.retain(|(_, b)| b[0] + b[2] >= 2. * w);
+        // On this copy, or over nearly all of both.
+        list.retain(|(_, b)| b[0] + b[2] >= 2. * w || (b[0] < 0.1 * w && b[2] > 1.9 * w));
         // Something seen across both copies is often there once more, on this one.
         let across: Vec<bool> = list.iter().map(|(_, b)| b[0] < 0.9 * w).collect();
         for (_, b) in list.iter_mut() {
             b[0] = (b[0] - w).max(0.);
             b[2] = (b[2] - w).min(w);
         }
-        let whole: Vec<[f32; 4]> = list.iter().zip(&across).filter(|(_, across)| !**across).map(|((_, b), _)| *b).collect();
-        let mut across = across.into_iter();
-        list.retain(|(_, b)| !across.next().unwrap_or(false) || !whole.iter().any(|o| overlap(b, o) > 0.5));
+        // The one that stays takes the higher score.
+        let mut gone = vec![false; list.len()];
+        for i in (0..list.len()).filter(|&i| across[i]) {
+            let (score, b) = list[i];
+            if let Some(j) = (0..list.len()).find(|&j| !across[j] && overlap(&b, &list[j].1) > 0.5) {
+                list[j].0 = list[j].0.max(score);
+                gone[i] = true;
+            }
+        }
+        let mut gone = gone.into_iter();
+        list.retain(|_| !gone.next().unwrap_or(false));
     }
     d
 }
@@ -95,13 +104,15 @@ mod tests {
         let found = Detections {
             faces: vec![(0.9, [2., 1., 4., 3.]), (0.9, [12., 1., 14., 3.])],
             bodies: vec![(0.8, [9.5, 0., 16., 6.]), (0.7, [4., 0., 20., 9.])],
-            frames: vec![(0.9, [0., 0., 20., 20.]), (0.8, [10., 0., 20., 20.])],
+            frames: vec![(0.9, [0., 0., 20., 20.]), (0.2, [10., 0., 20., 20.])],
+            text: vec![(0.6, [0., 0., 19.9, 5.]), (0.6, [3., 0., 14., 5.])],
             ..Default::default()
         };
         let back = single(found, 10);
         assert_eq!(back.faces, [(0.9, [2., 1., 4., 3.])], "once, from the second copy");
         assert_eq!(back.bodies, [(0.8, [0., 0., 6., 6.]), (0.7, [0., 0., 10., 9.])], "kept, cut at the page's edge");
-        assert_eq!(back.frames, [(0.8, [0., 0., 10., 20.])], "both copies in one frame, and this one alone");
+        assert_eq!(back.frames, [(0.9, [0., 0., 10., 20.])], "both copies in one, and this one alone: the surer score");
+        assert_eq!(back.text, [(0.6, [0., 0., 9.9, 5.])], "over both copies only; the other is on the first");
         assert!(doubled(&Luma { w: 6, h: 4, px: vec![0; 24] }).is_none(), "a wide picture");
         assert!(doubled(&Luma { w: 2, h: 12, px: vec![0; 24] }).is_none(), "a long strip");
     }
