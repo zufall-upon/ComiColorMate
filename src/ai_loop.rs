@@ -80,8 +80,9 @@ const TOOL_XFADE: usize = 4;
 /// The tool's clip frames, and its loop: the clip less the cross-faded frames.
 const TOOL_CLIP: usize = 41;
 const LOOP_MS: f64 = (TOOL_CLIP - TOOL_XFADE) as f64 * 1000. / TOOL_FPS as f64;
-/// Moving parts finished per page, largest first.
-pub const MAX_PARTS: usize = 4;
+/// Moving parts given to the tool at a time. All parts of a page are made; more at once
+/// was never measured, and the first ones would come out later.
+const BATCH: usize = 4;
 /// Drawn blinks in the drafts: off, the eye finding mistook brows, hair and
 /// shut eyes for eyes (NOTES step12); blinking is left to the AI.
 pub const BLINK: bool = true;
@@ -2144,12 +2145,13 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
                 }
             }
             let started = std::time::Instant::now();
-            let count = todo.len();
+            let left = todo.len();
+            let count = left.min(BATCH);
             let mut handled = Vec::new();
             let mut gone = false;
-            let r = run_batch(&mut server.as_mut().unwrap().0, &dir, &ckpt_dir, &todo, &stop, &gpu, &stop_file, &|fraction| {
+            let r = run_batch(&mut server.as_mut().unwrap().0, &dir, &ckpt_dir, &todo[..count], &stop, &gpu, &stop_file, &|fraction| {
                 // Retries have fewer parts and can start from a checkpoint.
-                let p = (total.saturating_sub(count) as f32 + count as f32 * fraction) / total.max(1) as f32;
+                let p = (total.saturating_sub(left) as f32 + count as f32 * fraction) / total.max(1) as f32;
                 meter.fetch_max((p * 1000.) as u32, Ordering::Relaxed);
             }, &mut |j, res| {
                 let (n, d, key) = &todo[j];
@@ -2181,11 +2183,13 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
             }
             handled.sort_unstable();
             handled.dedup();
+            let answered = handled.len() == count;
             for j in handled.into_iter().rev() {
                 todo.remove(j);
             }
             match r {
-                Ok(()) if todo.is_empty() => {}
+                // The next ones follow.
+                Ok(()) if answered => {}
                 Ok(()) => {
                     say(format!("AIループ: 残り{}個 ツールから結果が来ません", todo.len()));
                     break;

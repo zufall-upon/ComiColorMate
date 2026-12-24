@@ -1656,7 +1656,7 @@ impl PageMotion {
 
 /// Experimental AI loop: draws the moving parts of the page's rigged cues
 /// off screen on a thread, `FRAMES` frames `FRAME_MS` apart, each cue
-/// looping from its start. The largest `MAX_PARTS` parts are drafted;
+/// looping from its start. Every part found is drafted;
 /// `whole`, for each cue (a CG moving as one panel): its whole picture as one part;
 /// `faces`: a square around each face instead (the bodies keep the app's motion),
 /// overlapping squares as one. Saved parts never change the requested mode.
@@ -1667,7 +1667,7 @@ impl PageMotion {
 /// same for the page of a book export, already looked up.
 pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole: &[bool], faces: bool, data: std::path::PathBuf,
                       snap: Option<crate::ai_loop::ScreenFiles>, places: Vec<[f64; 4]>) -> std::sync::mpsc::Receiver<crate::ai_loop::Drafting> {
-    use crate::ai_loop::{Draft, Drafting, FRAMES, MAX_PARTS};
+    use crate::ai_loop::{Draft, Drafting, FRAMES};
     // Page-sized drafts: at most one waits for the AI loop job.
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let jobs: Vec<_> = cues
@@ -1687,7 +1687,7 @@ pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole:
     let whole = whole.to_vec();
     std::thread::spawn(move || {
         let whole = |cue: usize| whole.get(cue).copied().unwrap_or(false);
-        // The rigs and their moving boxes first, then only the largest parts are drawn.
+        // The rigs and their moving boxes first, then the parts are drawn.
         let mut rigged = Vec::new();
         let mut ranked = Vec::new();
         let mut ranked_faces = Vec::new();
@@ -1755,9 +1755,7 @@ pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole:
             }
         }
         ranked.sort_by_key(|&(_, r)| std::cmp::Reverse(r.2 * r.3));
-        ranked.truncate(MAX_PARTS);
         ranked_faces.sort_by_key(|&(_, r)| std::cmp::Reverse(r.2 * r.3));
-        ranked_faces.truncate(MAX_PARTS);
         // Rects of the parts made for these pages before, taken by the drafts near them.
         let (saved, saved_faces) = snap.as_ref().map(|sf| crate::ai_loop::saved_rects(sf, &data)).unwrap_or_default();
         let snapped = |list: &mut Vec<(usize, (usize, usize, usize, usize))>, saved: &[[f64; 4]], face: bool| -> usize {
@@ -1988,7 +1986,7 @@ impl Platform {
 
     /// Experimental AI loop: draws the moving parts of the page's rigged cues
     /// off screen on a thread, `FRAMES` frames `FRAME_MS` apart, each cue
-    /// looping from its start. The largest `MAX_PARTS` parts are drafted;
+    /// looping from its start. Every part found is drafted;
     /// `whole`, for each cue (a CG moving as one panel): its whole picture as one part;
     /// `faces`: a square around each face instead (the bodies keep the app's motion),
     /// overlapping squares as one. Saved parts never change the requested mode.
@@ -2281,6 +2279,23 @@ mod tests {
         let (empty,note)=run(true,"");
         assert!(empty.is_empty());
         assert!(note.contains("検出できなかった"));
+    }
+
+    #[test]
+    fn every_part_found_is_drafted() {
+        use crate::ai_loop::Drafting;
+        // Two pages of three panels each, one face in every panel.
+        let (w, h) = (400u32, 480u32);
+        let bgra = [74, 137, 184, 255].repeat((w * h) as usize);
+        let cues: Vec<Cue> = (0..6).map(|i| {
+            let area = Area { x: i % 2 * 200, y: i / 2 * 160, w: 192, h: 128 };
+            let scene = Scene::parse("P calm 0 0 192 128 1 1 ff ff 96 64 100 0 | F 60 40 24 24", 192, 128).unwrap();
+            Cue::grounded(area, area, "calm").unwrap().with_scene(Some(std::sync::Arc::new(scene)))
+        }).collect();
+        let rx = ai_drafts_from(&bgra, w, h, &cues, &[false; 6], true, std::path::PathBuf::new(), None, Vec::new());
+        assert!(matches!(rx.recv().unwrap(), Drafting::Count(6, true, _, _)));
+        let made: Vec<_> = rx.iter().map(|m| match m { Drafting::Part(d) => d.cue, _ => panic!("unexpected message") }).collect();
+        assert_eq!(made, [0, 1, 2, 3, 4, 5]);
     }
 
     #[test]
