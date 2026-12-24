@@ -559,7 +559,7 @@ fn build(hwnd: Handle) {
     tip(ID_EXPORT_QUALITY, tr("解像度はどれも元のページと同じです。高画質と標準の動きは毎秒約30コマ、小さめは約12コマで、いちばん軽くなります"));
     label(hwnd, tr("上限/ページ"), x0 + 204, 183, 72);
     combo(hwnd, x0 + 278, 183, full - 278, ID_EXPORT_LIMIT, &[tr("なし"), "2MB", "1MB", "512KB"]);
-    tip(ID_EXPORT_LIMIT, tr("超えるページは画質を下げます。解像度は下げません。動くページはコマ数も減らし、それでも超えるときは静止画にします"));
+    tip(ID_EXPORT_LIMIT, tr("超えるページは画質を下げます。解像度は下げません。動くページは先にコマ数を減らし、それでも超えるときは静止画にします"));
     label(hwnd, tr("保存の形"), x0, 209, 104);
     combo(hwnd, x0 + 108, 209, full - 108, ID_EXPORT_OUTPUT, &[tr("1冊にまとめる（zip）"), tr("ページごとの画像（フォルダー）")]);
     tip(ID_EXPORT_OUTPUT, tr("元の本と同じ場所に「名前 (color)」で作ります。同じ名前があるときは番号を付けます"));

@@ -146,10 +146,10 @@ impl Analyzer {
             let seen = (view.1 * f64::from(height), 0., aspect(page) * f64::from(height), f64::from(height));
             let here = |c: &Cue| {
                 let area = c.effect.area();
-                let middle = f64::from(area.x) + f64::from(area.w) / 2.;
-                (seen.0..seen.0 + seen.2).contains(&middle)
+                let (x, right) = (f64::from(area.x), f64::from(area.x + area.w));
+                right.min(seen.0 + seen.2) - x.max(seen.0) > crate::panel_motion::over_edge(seen.2)
             };
-            // One picture over both pages is read anew for the page alone.
+            // One picture over both pages is on each of them, and read anew for each alone.
             let cues: Option<Vec<Cue>> = ahead_cues(&plan).iter().filter(|c| here(c)).map(|c| c.onto(seen, page.1)).collect();
             if let Some(cues) = cues {
                 return Some((cues, view.0.len() > 1));
@@ -245,7 +245,7 @@ const CUT_LIMIT: Duration = Duration::from_secs(2);
 
 /// Where NeeView's page files sit on a screen: laid out as NeeView does
 /// (prefetch::page_union) and checked by drawing them against the screen (either
-/// order, on the pages only). None keeps the whole screen: no margin, or files that
+/// order, on the pages only). None keeps the whole screen: files that
 /// do not load or do not match (zoomed or scrolled, another reader). What shows in
 /// the margins (the desktop behind a see-through background) then no longer changes
 /// the analysis, and the screens drawn off screen (read-ahead, folder prebuild) are
@@ -266,8 +266,12 @@ fn page_cut(frame: &Frame, views: &[String], loader: &mut crate::prefetch::Loade
     let x1 = rects.iter().map(|r| r.0 + r.2).fold(0., f64::max);
     let y1 = rects.iter().map(|r| r.1 + r.3).fold(0., f64::max);
     let cut = (x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32);
-    // No margin to leave out: the whole screen is the cut.
-    Ok((cut.2 + 4 < frame.width || cut.3 + 4 < frame.height).then(|| (cut, order.iter().map(|&i| views[i].clone()).collect())))
+    Ok(Some((cut, order.iter().map(|&i| views[i].clone()).collect())))
+}
+
+/// Whether the screen shows more than the pages.
+fn has_margin(frame: &Frame, cut: (u32, u32, u32, u32)) -> bool {
+    cut.2 + 4 < frame.width || cut.3 + 4 < frame.height
 }
 
 /// The events of a page analysed on its pages' cut, put back onto the whole screen:
@@ -1581,6 +1585,8 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
             let cut = page_cut(&p.frame, &p.views, &mut loader,
                 &|| started.elapsed() < CUT_LIMIT && control.wanted(revision, p.generation));
             match cut {
+                // The whole screen is the cut; it is still filed by its pages.
+                Ok(Some((cut, files))) if !has_margin(&p.frame, cut) => alias = Some((files, cut.3)),
                 Ok(Some((cut, files))) => {
                     if cut.2 + 4 < p.frame.width {
                         page_height = Some(cut.3);
@@ -2324,6 +2330,11 @@ mod tests {
         // The other page has none, and that is known too.
         assert_eq!(analyzer.saved(&store, true, &right, std::slice::from_ref(&left)).unwrap(), (Vec::new(), true));
         assert_eq!(Analyzer::usual_view(&store), (640, 400));
+        // One picture over both is nobody's: each page is read anew.
+        let both = format!("PANELS 0 0 500 400\nF 0 SCENE 100 0 380 200 | P hip_bob 0 0 380 200 4 4 {mask} {mask} 80 0 200 0\nL 0 SCENE 100 0 380 200 | P hip_bob 0 0 380 200 4 4 {mask} {mask} 80 0 200 0\nA 0 NONE\n");
+        store.put_motion(&cut_key(&[left.0.clone(), right.0.clone()], 400), &variant, both.as_bytes()).unwrap();
+        assert!(analyzer.saved(&store, true, &left, std::slice::from_ref(&right)).is_none());
+        assert!(analyzer.saved(&store, true, &right, std::slice::from_ref(&left)).is_none());
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -708,7 +708,7 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("画質", "Quality", "画质"),
     ("高画質", "High", "高"),
     ("小さめ", "Smaller files", "文件较小"),
-    ("超えるページは画質を下げます。解像度は下げません。動くページはコマ数も減らし、それでも超えるときは静止画にします", "Lowers the quality of a larger page, never its resolution. A moving page also gets fewer frames, and is saved still if it still does not fit", "超出上限的页面降低画质，不降低分辨率。会动的页面还会减少帧数，仍超出时保存为静止图片"),
+    ("超えるページは画質を下げます。解像度は下げません。動くページは先にコマ数を減らし、それでも超えるときは静止画にします", "Lowers the quality of a larger page, never its resolution. A moving page gets fewer frames first, and is saved still if it still does not fit", "超出上限的页面降低画质，不降低分辨率。会动的页面先减少帧数，仍超出时保存为静止图片"),
     ("書き出す", "Export", "导出"),
     ("中止", "Stop", "中止"),
     ("書き出す本の画像フォルダーを選んでください", "Choose the image folder of the book to export", "请选择要导出的书的图片文件夹"),

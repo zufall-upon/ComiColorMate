@@ -430,6 +430,11 @@ impl Effect {
     }
 }
 
+/// How far a cue may go over the edge of a page this wide and still be of that page.
+pub fn over_edge(width: f64) -> f64 {
+    width * 0.01 + 4.
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cue {
     pub effect: Effect,
@@ -493,7 +498,7 @@ impl Cue {
     pub fn onto(&self, seen: (f64, f64, f64, f64), page: (u32, u32)) -> Option<Self> {
         let area = self.effect.area;
         let over = (seen.0 - f64::from(area.x)).max(f64::from(area.x + area.w) - (seen.0 + seen.2));
-        if over > seen.2 * 0.01 + 4. {
+        if over > over_edge(seen.2) {
             return None;
         }
         let map = |a: Area| {

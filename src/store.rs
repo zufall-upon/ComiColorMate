@@ -499,7 +499,7 @@ impl Store {
         let any = ["*".to_owned()];
         let mut found: Vec<(i64, String)> = Vec::new();
         for end in if files.is_empty() { &any[..] } else { files } {
-            let rows = self.texts("SELECT CAST(used || ' ' || page AS BLOB) FROM motion_cache WHERE page GLOB 'pagecut-*-' || ?1 AND variant GLOB ?2 ORDER BY used DESC LIMIT 8", &[end, variant])?;
+            let rows = self.texts("SELECT CAST(used || ' ' || page AS BLOB) FROM motion_cache WHERE page>='pagecut-' AND page<'pagecut.' AND page GLOB 'pagecut-*-' || ?1 AND variant GLOB ?2 ORDER BY +used DESC LIMIT 8", &[end, variant])?;
             found.extend(rows.iter().filter_map(|row| {
                 let row = String::from_utf8_lossy(row);
                 let (used, page) = row.split_once(' ')?;
