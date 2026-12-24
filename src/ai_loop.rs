@@ -1289,7 +1289,7 @@ pub struct ScreenFiles {
     pub background: [u8; 3],
     /// Step 2 check: the page's cues and modes (whole, faces), to draw the
     /// drafts again from the screen drawn off screen and compare them.
-    pub check: Option<(Vec<crate::panel_motion::Cue>, bool, bool)>,
+    pub check: Option<(Vec<crate::panel_motion::Cue>, Vec<bool>, bool)>,
     /// The screen's capture before coloring (what the motion analysis read): the
     /// pages drawn gray from their files are compared with it, not with the colored
     /// drafts (colored, the luma differs about 20 and nothing matched).
@@ -1298,7 +1298,7 @@ pub struct ScreenFiles {
 
 /// Step 2 check of the prebuild: drafts drawn from the screen drawn off screen
 /// against the drafts of the screen shown (count, rects, luma at the best shift).
-fn check_drafts(p: &Placed, cues: &[crate::panel_motion::Cue], whole: bool, faces: bool, data: &Path, shown: &[Draft]) -> String {
+fn check_drafts(p: &Placed, cues: &[crate::panel_motion::Cue], whole: &[bool], faces: bool, data: &Path, shown: &[Draft]) -> String {
     let d = &p.drawn;
     let bgra: Vec<u8> = d.rgb.chunks_exact(3).flat_map(|c| [c[2], c[1], c[0], 255]).collect();
     let rx = crate::window::ai_drafts_from(&bgra, d.width, d.height, cues, whole, faces, data.to_path_buf(), None, Vec::new());
@@ -1409,7 +1409,8 @@ fn page_id(path: &str, width: u32, height: u32) -> String {
 pub struct Prebuild {
     pub screen: ScreenFiles,
     pub cues: Vec<crate::panel_motion::Cue>,
-    pub whole: bool,
+    /// For each cue (window::ai_drafts_from).
+    pub whole: Vec<bool>,
     pub faces: bool,
     pub colored: Option<Vec<Option<Arc<crate::prefetch::Prepared>>>>,
 }
@@ -1442,7 +1443,7 @@ fn prebuild_drafts(p: Prebuild, data: PathBuf) -> Result<(mpsc::Receiver<Draftin
     let rects = crate::prefetch::page_rects(sf.width, sf.height, &refs);
     let pages = frames.iter().zip(&sf.files).zip(rects).map(|((f, path), r)| (page_id(path, f.width, f.height), r.0, r.1, r.2 / f64::from(f.width), r.2)).collect();
     let bgra: Vec<u8> = drawn.rgb.chunks_exact(3).flat_map(|c| [c[2], c[1], c[0], 255]).collect();
-    let rx = crate::window::ai_drafts_from(&bgra, drawn.width, drawn.height, &p.cues, p.whole, p.faces, data, None, Vec::new());
+    let rx = crate::window::ai_drafts_from(&bgra, drawn.width, drawn.height, &p.cues, &p.whole, p.faces, data, None, Vec::new());
     Ok((rx, Placed { drawn, pages, fit: (0, 0, 0.), shown: None }))
 }
 
@@ -1982,7 +1983,7 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
                         p.pages.iter().map(|q| format!("{:.1},{:.1} 幅{:.1}", q.1, q.2, q.4)).collect::<Vec<_>>()));
                     if let Some((cues, whole, faces)) = &sf.check {
                         let t = std::time::Instant::now();
-                        let report = check_drafts(&p, cues, *whole, *faces, &data, &waiting);
+                        let report = check_drafts(&p, cues, whole, *faces, &data, &waiting);
                         say(format!("AIループ: ②確認 {report} {:.2}秒", t.elapsed().as_secs_f32()));
                     }
                     Some(p)

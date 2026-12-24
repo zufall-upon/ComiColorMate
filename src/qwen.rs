@@ -32,6 +32,30 @@ pub enum Event {
     /// A screen not read ahead (its files cannot be drawn like the screen), for the meter;
     /// true: a screen of the folder prebuild.
     AheadSkipped(bool),
+    /// Where the page files sit on the screen of this generation, when they are known.
+    Places(u64, Vec<Place>),
+}
+
+/// Where a page file sits on the screen, and whether it is a colour picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Place {
+    pub area: Area,
+    pub color: bool,
+}
+
+/// The places of the pages on the screen, from their cut, their `parts` of it
+/// (page_parts) and `colors`, in the same order.
+fn placed(cut: (u32, u32, u32, u32), parts: &[Area], colors: &[bool]) -> Vec<Place> {
+    match colors {
+        [color] => vec![Place { area: Area { x: cut.0, y: cut.1, w: cut.2, h: cut.3 }, color: *color }],
+        _ if parts.len() == colors.len() => parts.iter().zip(colors)
+            .map(|(a, &color)| Place { area: Area { x: a.x + cut.0, y: a.y + cut.1, ..*a }, color }).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn color_page(f: &Frame) -> bool {
+    crate::scene::inspect(f.width, f.height, &f.rgb).is_some_and(|i| i.is_color)
 }
 
 /// A screen read ahead from its page files with its motion ready: the files in
@@ -47,6 +71,8 @@ pub struct AheadScreen {
     pub cues: Vec<Cue>,
     /// Asked by the folder prebuild (Ahead::batch).
     pub batch: bool,
+    /// Where its pages sit on the screen.
+    pub places: Vec<Place>,
 }
 
 /// A plan's cues as the app keeps them on screen: a later scene of a panel
@@ -235,6 +261,7 @@ struct Ready {
     at: (u32, u32),
     /// Where each page sits on that cut (page_parts).
     parts: Vec<Area>,
+    places: Vec<Place>,
 }
 
 /// A plan's cues as the screen plays them, from the pages' cut at `at` on it.
@@ -253,7 +280,7 @@ const CUT_LIMIT: Duration = Duration::from_secs(2);
 /// the analysis, and the screens drawn off screen (read-ahead, folder prebuild) are
 /// analysed on the same cut (NOTES P3b hits).
 /// Reading the files ends when `wanted` says no.
-fn page_cut(frame: &Frame, views: &[String], loader: &mut crate::prefetch::Loader, wanted: &dyn Fn() -> bool) -> Result<Option<((u32, u32, u32, u32), Vec<String>, Vec<Area>)>, f64> {
+fn page_cut(frame: &Frame, views: &[String], loader: &mut crate::prefetch::Loader, wanted: &dyn Fn() -> bool) -> Result<Option<((u32, u32, u32, u32), Vec<String>, Vec<Area>, Vec<Place>)>, f64> {
     if views.is_empty() || views.len() > 2 {
         return Ok(None);
     }
@@ -268,7 +295,10 @@ fn page_cut(frame: &Frame, views: &[String], loader: &mut crate::prefetch::Loade
     let x1 = rects.iter().map(|r| r.0 + r.2).fold(0., f64::max);
     let y1 = rects.iter().map(|r| r.1 + r.3).fold(0., f64::max);
     let cut = (x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32);
-    Ok(Some((cut, order.iter().map(|&i| views[i].clone()).collect(), page_parts(&rects, cut))))
+    let parts = page_parts(&rects, cut);
+    let colors: Vec<bool> = order.iter().map(|&i| color_page(&files[i])).collect();
+    let places = placed(cut, &parts, &colors);
+    Ok(Some((cut, order.iter().map(|&i| views[i].clone()).collect(), parts, places)))
 }
 
 /// Where the two page files of a spread sit on their cut; none for one file, which is
@@ -1642,11 +1672,13 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                 &|| started.elapsed() < CUT_LIMIT && control.wanted(revision, p.generation));
             match cut {
                 // The whole screen is the cut; it is still filed by its pages.
-                Ok(Some((cut, files, parts))) if !has_margin(&p.frame, cut) => {
+                Ok(Some((cut, files, parts, places))) if !has_margin(&p.frame, cut) => {
+                    let _ = out.send(Event::Places(p.generation, places));
                     alias = Some((files, cut.3));
                     p.parts = parts.into_iter().map(|a| Area { x: a.x + cut.0, y: a.y + cut.1, ..a }).collect();
                 }
-                Ok(Some((cut, files, parts))) => {
+                Ok(Some((cut, files, parts, places))) => {
+                    let _ = out.send(Event::Places(p.generation, places));
                     p.parts = parts;
                     if cut.2 + 4 < p.frame.width {
                         page_height = Some(cut.3);
@@ -1778,10 +1810,10 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                 }
                 let started = Instant::now();
                 // A screen left unfinished goes on from its characters.
-                let (frame, sketch, cells, plan, at, parts) = match earlier.and_then(|i| ready.remove(i)) {
-                    Some(Ready { frame: Some(frame), sketch, cells, plan, at, parts, .. }) => {
+                let (frame, sketch, cells, plan, at, parts, places) = match earlier.and_then(|i| ready.remove(i)) {
+                    Some(Ready { frame: Some(frame), sketch, cells, plan, at, parts, places, .. }) => {
                         crate::record(&log, &format!("動き: 先読み解析を再開 {names:?}"));
-                        (frame, sketch, cells, Some(plan), at, parts)
+                        (frame, sketch, cells, Some(plan), at, parts, places)
                     }
                     _ => {
                         let mut files = Vec::new();
@@ -1811,6 +1843,7 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                         let cells = crate::prefetch::page_cells(frame.width, frame.height, &refs);
                         let at = (cut.0, cut.1);
                         let parts = page_parts(&crate::prefetch::page_rects(ahead.width, ahead.height, &refs), cut);
+                        let places = placed(cut, &parts, &files.iter().map(color_page).collect::<Vec<_>>());
                         drop(files);
                         let sketch = crate::prefetch::sketch(&frame);
                         if store.is_none() {
@@ -1826,14 +1859,14 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                         if let Some(plan) = saved {
                             crate::record(&log, &format!("動き: 先読み（保存から） {names:?} panels={}", plan.panels.len()));
                             let _ = out.send(Event::Ahead(AheadScreen { pages: ahead.pages.clone(), width: ahead.width, height: ahead.height,
-                                background: ahead.background, illustration: ahead.illustration, cues: moved_cues(&plan, at), batch: ahead.batch }));
+                                background: ahead.background, illustration: ahead.illustration, cues: moved_cues(&plan, at), batch: ahead.batch, places: places.clone() }));
                             ready.push_front(Ready { key, frame: None, sketch, cells, width: frame.width, height: frame.height,
-                                                     variant, adapter, plan, at, parts });
+                                                     variant, adapter, plan, at, parts, places });
                             ready.truncate(crate::prefetch::MAX_NEXT);
                             return Ok(());
                         }
                         crate::record(&log, &format!("動き: 先読み解析を開始 {names:?}"));
-                        (Arc::new(frame), sketch, cells, None, at, parts)
+                        (Arc::new(frame), sketch, cells, None, at, parts, places)
                     }
                 };
                 if session.is_none() {
@@ -1883,7 +1916,7 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                     crate::record(&log, &format!("動き: 先読み解析 完了 {names:?} panels={} {:.2}秒",
                                                  plan.panels.len(), started.elapsed().as_secs_f64()));
                     let _ = out.send(Event::Ahead(AheadScreen { pages: ahead.pages.clone(), width: ahead.width, height: ahead.height,
-                        background: ahead.background, illustration: ahead.illustration, cues: moved_cues(&plan, at), batch: ahead.batch }));
+                        background: ahead.background, illustration: ahead.illustration, cues: moved_cues(&plan, at), batch: ahead.batch, places: places.clone() }));
                 } else if !plan.panels.is_empty() && plan.faces.len() == plan.panels.len() {
                     crate::record(&log, &format!("動き: 先読み解析を中断（ページが変わった・体の動きまで済み） {names:?} {:.2}秒",
                                                  started.elapsed().as_secs_f64()));
@@ -1907,6 +1940,7 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                     plan,
                     at,
                     parts,
+                    places,
                 });
                 ready.truncate(crate::prefetch::MAX_NEXT);
                 // Unfinished screens hold their drawn screen (about 13 MB each): keep a few.
@@ -2585,7 +2619,7 @@ mod tests {
         let files = vec![path.to_string_lossy().into_owned()];
         let frame = Frame { width: 160, height: 100, rgb: page.into_raw() };
         let shown = Arc::new(crate::prefetch::render(200, 100, [0; 3], &[&frame]));
-        let (cut, _, _) = page_cut(&shown, &files, &mut crate::prefetch::Loader::default(), &|| true).unwrap().unwrap();
+        let (cut, _, _, _) = page_cut(&shown, &files, &mut crate::prefetch::Loader::default(), &|| true).unwrap().unwrap();
         assert_eq!(cut, (20, 0, 160, 100));
         let exact = scene::pixel_key(160, 100, &crate::prefetch::crop(&shown, cut).rgb);
         let alias = cut_key(&files, 100);
@@ -2598,6 +2632,7 @@ mod tests {
         worker.control.state.lock().unwrap().adapter = Some(7);
         worker.submit_page(0, shown, false, "shown", "book", Instant::now(), files, (200, 0));
         let receive = || worker.events.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(matches!(receive(), Event::Places(0, p) if p.len() == 1 && p[0].area == Area { x: 20, y: 0, w: 160, h: 100 }));
         assert!(matches!(receive(), Event::Panel(0, c) if c.panel.x == 20));
         assert!(matches!(receive(), Event::Complete(0)));
         assert_eq!(db.peek_motion(&alias, variant).unwrap().unwrap(), positive);
@@ -2728,6 +2763,7 @@ mod tests {
                 Event::Judged(_) => "Judged".to_owned(),
                 Event::Ahead(_) => "Ahead".to_owned(),
                 Event::AheadSkipped(_) => "AheadSkipped".to_owned(),
+                Event::Places(..) => "Places".to_owned(),
             };
             assert!(matches!(got, Event::Panel(g, ref cue) if g == generation && cue.effect.kind() == expected), "step {i} gen {generation} head {head} shaft {shaft} hip {hip}: expected Panel({generation}, {expected}), got {seen}");
             assert!(matches!(receive(), Event::Complete(g) if g == generation));

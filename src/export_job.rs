@@ -330,7 +330,7 @@ impl<'a> AiRun<'a> {
         wait_turn(stop, gate)?;
         let path = self.book.join(page.name);
         let (choice, blend) = self.page_choice(&path);
-        let whole = page.color_picture && crate::app::one_picture(&panels, width, height);
+        let whole = vec![page.color_picture && crate::app::one_picture(&panels, width, height); cues.len()];
         let bgra: Vec<u8> = page.drawn.rgb.chunks_exact(3).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
         let variant = choice.model.variant(choice.faces, choice.fast17);
         let chosen = choice.saved.map(|id| crate::ai_loop::saved_variant(variant, id));
@@ -338,7 +338,7 @@ impl<'a> AiRun<'a> {
         let tuned = crate::ai_loop::tuned_variant(variant, choice.expression, choice.prompt.as_ref());
         // With none made that way yet, where the others sit, as on screen.
         let places = [tuned.as_str(), variant].iter().map(|v| keep.rects(&self.data, v)).find(|p| !p.is_empty()).unwrap_or_default();
-        let drafts = crate::window::ai_drafts_from(&bgra, width, height, cues, whole, choice.faces, self.data.clone(), None, places);
+        let drafts = crate::window::ai_drafts_from(&bgra, width, height, cues, &whole, choice.faces, self.data.clone(), None, places);
         let job = crate::ai_loop::export(self.data.clone(), choice.model, choice.exe.clone(), choice.model.gpu_duty(choice.gentle), drafts, choice.fast17, choice.expression, choice.prompt.clone(), keep);
         self.gpu.busy.store(true, Ordering::Release);
         let collected = self.collect(&job, stop, gate);
@@ -1115,7 +1115,7 @@ mod tests {
         let cue = rigged::cue();
         // The part the reader made before, for the face square of this page.
         let bgra: Vec<u8> = drawn.rgb.chunks_exact(3).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
-        let drafts = crate::window::ai_drafts_from(&bgra, 120, 180, std::slice::from_ref(&cue), false, true, dir.clone(), None, Vec::new());
+        let drafts = crate::window::ai_drafts_from(&bgra, 120, 180, std::slice::from_ref(&cue), &[false], true, dir.clone(), None, Vec::new());
         let drafts: Vec<_> = drafts.iter().filter_map(|d| match d {
             crate::ai_loop::Drafting::Part(d) => Some(d),
             crate::ai_loop::Drafting::Count(..) => None,

@@ -1657,7 +1657,7 @@ impl PageMotion {
 /// Experimental AI loop: draws the moving parts of the page's rigged cues
 /// off screen on a thread, `FRAMES` frames `FRAME_MS` apart, each cue
 /// looping from its start. The largest `MAX_PARTS` parts are drafted;
-/// `whole` (a CG moving as one panel): its whole picture as one part;
+/// `whole`, for each cue (a CG moving as one panel): its whole picture as one part;
 /// `faces`: a square around each face instead (the bodies keep the app's motion),
 /// overlapping squares as one. Saved parts never change the requested mode.
 /// Drawn from `bgra` (`width` x `height`): the screen, or one drawn off screen from page files.
@@ -1665,7 +1665,7 @@ impl PageMotion {
 /// `snap`: the screen's page files; parts made for those pages before (off screen) give
 /// the drafts their rects (ai_loop::snap_rect) in the requested mode only. `places`: the
 /// same for the page of a book export, already looked up.
-pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole: bool, faces: bool, data: std::path::PathBuf,
+pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole: &[bool], faces: bool, data: std::path::PathBuf,
                       snap: Option<crate::ai_loop::ScreenFiles>, places: Vec<[f64; 4]>) -> std::sync::mpsc::Receiver<crate::ai_loop::Drafting> {
     use crate::ai_loop::{Draft, Drafting, FRAMES, MAX_PARTS};
     // Page-sized drafts: at most one waits for the AI loop job.
@@ -1684,7 +1684,9 @@ pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole:
         .collect();
     // A book export draws with its own speed and sizes, on every thread here.
     let fixed = crate::panel_motion::Tuning::fixed();
+    let whole = whole.to_vec();
     std::thread::spawn(move || {
+        let whole = |cue: usize| whole.get(cue).copied().unwrap_or(false);
         // The rigs and their moving boxes first, then only the largest parts are drawn.
         let mut rigged = Vec::new();
         let mut ranked = Vec::new();
@@ -1730,11 +1732,11 @@ pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole:
                 }
             }
             // Only collect full panels when they were requested.
-            if whole && !faces {
+            if whole(i) && !faces {
                 // A CG: the whole picture as one part.
                 ranked.push((rigged.len(), (0, 0, pw, ph)));
             }
-            for b in patch.scene.as_ref().map(|s| s.warp.clone()).unwrap_or_default().into_iter().filter(|_| !whole && !faces) {
+            for b in patch.scene.as_ref().map(|s| s.warp.clone()).unwrap_or_default().into_iter().filter(|_| !whole(i) && !faces) {
                 if let Some(r) = crate::ai_loop::fit_rect(b, pw, ph) {
                     ranked.push((rigged.len(), r));
                 }
@@ -1814,7 +1816,7 @@ pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole:
             };
             let mut parts: Vec<Draft> = rects
                 .iter()
-                .map(|&r| Draft { cue: *i, area: patch.area, rect: r, clean: rgb(&patch.clean, r), frames: Vec::with_capacity(FRAMES), eyes: eyes.len(), mouths: mouths.len(), eye_rects: eyes.iter().map(|e| (e.x, e.y, e.w, e.h)).collect(), whole: whole && !faces })
+                .map(|&r| Draft { cue: *i, area: patch.area, rect: r, clean: rgb(&patch.clean, r), frames: Vec::with_capacity(FRAMES), eyes: eyes.len(), mouths: mouths.len(), eye_rects: eyes.iter().map(|e| (e.x, e.y, e.w, e.h)).collect(), whole: whole(*i) && !faces })
                 .collect();
             for k in 0..FRAMES {
                 // A blink or an open mouth: the warp reads from a page with the
@@ -1987,10 +1989,10 @@ impl Platform {
     /// Experimental AI loop: draws the moving parts of the page's rigged cues
     /// off screen on a thread, `FRAMES` frames `FRAME_MS` apart, each cue
     /// looping from its start. The largest `MAX_PARTS` parts are drafted;
-    /// `whole` (a CG moving as one panel): its whole picture as one part;
+    /// `whole`, for each cue (a CG moving as one panel): its whole picture as one part;
     /// `faces`: a square around each face instead (the bodies keep the app's motion),
     /// overlapping squares as one. Saved parts never change the requested mode.
-    pub fn ai_drafts(&self, cues: &[Cue], whole: bool, faces: bool, data: std::path::PathBuf, snap: Option<crate::ai_loop::ScreenFiles>) -> std::sync::mpsc::Receiver<crate::ai_loop::Drafting> {
+    pub fn ai_drafts(&self, cues: &[Cue], whole: &[bool], faces: bool, data: std::path::PathBuf, snap: Option<crate::ai_loop::ScreenFiles>) -> std::sync::mpsc::Receiver<crate::ai_loop::Drafting> {
         let width = u32::try_from(self.surface.info.width).unwrap_or(0);
         ai_drafts_from(&self.surface.bgra, width, self.surface.info.height.unsigned_abs(), cues, whole, faces, data, snap, Vec::new())
     }
@@ -2260,7 +2262,7 @@ mod tests {
             let spec=format!("P calm 0 0 192 128 1 1 ff ff 96 64 100 0{boxes}");
             let motion=Scene::parse(&spec, area.w,area.h).unwrap();
             let cue=Cue::grounded(area,area,"calm").unwrap().with_scene(Some(std::sync::Arc::new(motion)));
-            let rx=ai_drafts_from(&bgra,area.w,area.h,&[cue],true,faces,std::path::PathBuf::new(),None,Vec::new());
+            let rx=ai_drafts_from(&bgra,area.w,area.h,&[cue],&[true],faces,std::path::PathBuf::new(),None,Vec::new());
             let Drafting::Count(n,chosen,note,_)=rx.recv().unwrap() else { panic!("missing count") };
             assert_eq!(chosen,faces);
             let rects=rx.iter().map(|m| match m {

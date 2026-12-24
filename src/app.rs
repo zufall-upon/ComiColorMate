@@ -90,6 +90,28 @@ pub(crate) fn one_picture(panels: &[Area], page_w: u32, page_h: u32) -> bool {
     u64::from(x1.saturating_sub(x0)) * u64::from(y1.saturating_sub(y0)) * 100 >= u64::from(page_w) * u64::from(page_h) * 60
 }
 
+/// The cues the AI makes as whole pictures: those of a colour page that moves as one
+/// picture (one_picture), each page by itself, as a book export does. Without `places`
+/// (another viewer, a browser) the screen counts as one page, a picture if `picture`.
+fn whole_cues(cues: &[crate::panel_motion::Cue], places: &[crate::qwen::Place], picture: bool, width: u32, height: u32) -> Vec<bool> {
+    let screen = [crate::qwen::Place { area: Area { x: 0, y: 0, w: width, h: height }, color: picture }];
+    let places = if places.is_empty() { &screen[..] } else { places };
+    let mut whole = vec![false; cues.len()];
+    for p in places.iter().filter(|p| p.color) {
+        let on = |c: &crate::panel_motion::Cue| {
+            let (x, y) = (c.panel.x + c.panel.w / 2, c.panel.y + c.panel.h / 2);
+            places.len() < 2 || (p.area.x..p.area.x + p.area.w).contains(&x) && (p.area.y..p.area.y + p.area.h).contains(&y)
+        };
+        let panels: Vec<Area> = cues.iter().filter(|c| c.effect.scene.is_some() && on(c))
+            .map(|c| Area { x: c.panel.x.saturating_sub(p.area.x), y: c.panel.y.saturating_sub(p.area.y), ..c.panel }).collect();
+        if one_picture(&panels, p.area.w, p.area.h) {
+            for (w, c) in whole.iter_mut().zip(cues) {
+                *w |= on(c);
+            }
+        }
+    }
+    whole
+}
 fn count_turn(neeview: bool, same_turn: bool, elapsed: Option<Duration>) -> bool {
     // A CLI page event, new title or submitted page breaks this group.
     // Do not slide the deadline on every transition frame.
@@ -460,7 +482,7 @@ struct AiAhead {
     cues: Vec<crate::panel_motion::Cue>,
     /// (expression, prompt, saved preview) the parts were looked up with.
     tuning: (u8, Option<u64>, Option<u64>),
-    whole: bool,
+    whole: Vec<bool>,
     faces: bool,
     job: Option<crate::ai_loop::Job>,
     planned: Option<usize>,
@@ -738,6 +760,8 @@ struct Reader {
     motion_screen: Option<(u32, u32, [u8; 3], bool)>,
     /// The capture (before coloring) the page's motion was analysed from, by generation.
     motion_capture: Option<(u64, Arc<Frame>)>,
+    /// Where the page files sit on the screen of this generation (qwen::Event::Places).
+    page_places: Option<(u64, Vec<crate::qwen::Place>)>,
     /// The generation whose late AI start was logged.
     ai_wait_logged: u64,
     /// How many following pages to color and read ahead (setting "prefetch_pages").
@@ -1009,12 +1033,10 @@ impl Reader {
         // A colour picture moving as one panel (a CG): the whole picture goes
         // to the AI at once instead of its moving parts. The panel finder may
         // split a wide CG into two panels that overlap or touch.
-        let whole = {
-            let panels: Vec<_> = play.cues.iter().filter(|c| c.effect.scene.is_some()).map(|c| c.panel).collect();
-            // A browser page in colour is a picture only where one was found: the rest may be a form.
-            let browser = self.view.as_ref().is_some_and(|v| v.kind.is_browser());
-            (c.illustration || c.scene.is_color && !browser) && one_picture(&panels, c.area.w, c.area.h)
-        };
+        // A browser page in colour is a picture only where one was found: the rest may be a form.
+        let browser = self.view.as_ref().is_some_and(|v| v.kind.is_browser());
+        let places = self.page_places.as_ref().filter(|(g, _)| *g == self.generation).map_or(&[][..], |(_, p)| p);
+        let whole = whole_cues(&play.cues, places, c.illustration || c.scene.is_color && !browser, c.area.w, c.area.h);
         let draft_only = self.motion_profile.ai_draft_only;
         let fresh = self.ai_rerun.take() == Some(self.generation);
         // A choice made before the files were kept with it.
@@ -1027,11 +1049,11 @@ impl Reader {
             }
         }
         let faces = if fresh && self.ai_binding_mode != 0 { self.ai_binding_mode == 1 } else { self.page_motion_profile().ai_faces };
-        if !fresh && !draft_only && self.use_ai_ahead(whole, faces) {
+        if !fresh && !draft_only && self.use_ai_ahead(&whole, faces) {
             return;
         }
         let Some(play) = &self.playback else { return };
-        crate::record(&self.log, &format!("AIループ: 開始 gen={} cues={} ページ表示から{:.1}秒{}{}{}", self.generation, play.cues.len(), self.page_changed.elapsed().as_secs_f32(), if whole { " 1枚絵まるごと" } else { "" }, if draft_only { " 下絵のみ" } else { "" }, if faces { " 顔のみ" } else { "" }));
+        crate::record(&self.log, &format!("AIループ: 開始 gen={} cues={} ページ表示から{:.1}秒{}{}{}", self.generation, play.cues.len(), self.page_changed.elapsed().as_secs_f32(), if whole.contains(&true) { " 1枚絵まるごと" } else { "" }, if draft_only { " 下絵のみ" } else { "" }, if faces { " 顔のみ" } else { "" }));
         let exe = if draft_only { None } else { crate::ai_loop::exe(&data) };
         if !draft_only && exe.is_none() {
             crate::record(&self.log, "AIループ: ComiColorMate-AiLoop.exe がありません（ComiColorMate-data\\ai-pack）。下絵のみで動かします");
@@ -1058,7 +1080,7 @@ impl Reader {
         if fresh || exe.is_none() {
             self.ai_hold = None;
         }
-        let job = Some(crate::ai_loop::start(data.clone(), model, exe, self.platform.ai_drafts(&cues, whole, faces, data, screen.clone()), model.gpu_duty(self.motion_profile.ai_gentle), screen, fast17, fresh, expression, prompt.clone(), if fresh { None } else { self.ai_saved_preview }));
+        let job = Some(crate::ai_loop::start(data.clone(), model, exe, self.platform.ai_drafts(&cues, &whole, faces, data, screen.clone()), model.gpu_duty(self.motion_profile.ai_gentle), screen, fast17, fresh, expression, prompt.clone(), if fresh { None } else { self.ai_saved_preview }));
         let preview_choice = fresh.then_some((expression, prompt.map(|p| p.id)));
         self.ai_loop = Some(AiLoopRun { job, draft_only, faces, fresh, preview_choice, replay_base, ..AiLoopRun::idle(self.generation, play.cues.len()) });
     }
@@ -1119,7 +1141,7 @@ impl Reader {
         } else {
             None
         };
-        let whole = screen.illustration && one_picture(&panels, screen.width, screen.height);
+        let whole = whole_cues(&screen.cues, &screen.places, screen.illustration, screen.width, screen.height);
         let faces = self.page_motion_profile().ai_faces;
         let prompt = self.effective_prompt();
         let tuning = (self.ai_bound_expression, prompt.as_ref().map(|p| p.id), self.ai_saved_preview);
@@ -1127,7 +1149,7 @@ impl Reader {
         let job = crate::ai_loop::ahead(data, model, exe, crate::ai_loop::Prebuild {
             screen: crate::ai_loop::ScreenFiles { fast17, files: screen.pages.clone(), width: screen.width, height: screen.height, view: (screen.width, 0), background: screen.background, check: None, capture: None },
             cues: screen.cues.clone(),
-            whole,
+            whole: whole.clone(),
             faces,
             colored,
         }, tuning.0, prompt);
@@ -1136,7 +1158,7 @@ impl Reader {
 
     /// The page shown is the screen finished ahead, with the same cues (moved alike, as
     /// NeeView may place the page a little apart): its parts start now, no drafting.
-    fn use_ai_ahead(&mut self, whole: bool, faces: bool) -> bool {
+    fn use_ai_ahead(&mut self, whole: &[bool], faces: bool) -> bool {
         let (Some(ahead), Some(pages), Some(play)) = (self.ai_ahead.as_ref(), self.pages.as_ref(), self.playback.as_ref()) else { return false };
         if pages.view != ahead.pages {
             return false;
@@ -2304,12 +2326,12 @@ impl Reader {
             }
             return;
         }
-        let whole = screen.illustration && one_picture(&panels, screen.width, screen.height);
+        let whole = whole_cues(&screen.cues, &screen.places, screen.illustration, screen.width, screen.height);
         let faces = self.motion_profile.ai_faces;
         if first_screen.is_some() {
             crate::record(&self.log, &format!("AI先読み: 次の1画面を優先 {names:?}（遠方の着色{}・解析{}を保留）", self.prefetch_queue.len(), self.motion_queue.len()));
         }
-        crate::record(&self.log, &format!("AI作り置き: 開始 {names:?}{}{} 残り{}画面", if whole { " 1枚絵まるごと" } else { "" }, if faces { " 顔のみ" } else { "" }, self.prebuild_queue.len()));
+        crate::record(&self.log, &format!("AI作り置き: 開始 {names:?}{}{} 残り{}画面", if whole.contains(&true) { " 1枚絵まるごと" } else { "" }, if faces { " 顔のみ" } else { "" }, self.prebuild_queue.len()));
         let fast17 = self.motion_profile.ai_fast17 && model.supports_fast17(&data);
         let job = crate::ai_loop::prebuild(
             data,
@@ -4068,6 +4090,7 @@ impl Reader {
                     }
                 }
                 crate::qwen::Event::AheadSkipped(true) => self.batch_skipped(),
+                crate::qwen::Event::Places(gen, places) if gen == self.generation => self.page_places = Some((gen, places)),
                 crate::qwen::Event::AheadSkipped(false) => self.ahead_skipped = Some(Instant::now()),
                 crate::qwen::Event::Probe(id, manga) => {
                     self.platform.finish_probe(id as isize, manga);
@@ -5072,6 +5095,7 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         motion_span: 1,
         motion_screen: None,
         motion_capture: None,
+        page_places: None,
         ai_wait_logged: 0,
         prefetch_pages,
         script_outdated: false,
@@ -5377,6 +5401,33 @@ mod scheduling_tests {
         let half = preview.strength(resolved + Duration::from_millis(32), true);
         assert!(half > 0.25 && half < 0.30);
         assert_eq!(preview.strength(resolved + Duration::from_millis(66), true), 0.);
+    }
+    #[test]
+    fn a_colour_page_is_one_picture_whatever_is_beside_it() {
+        use crate::qwen::Place;
+        let a = |x, y, w, h| Area { x, y, w, h };
+        let cue = |p: Area| {
+            let scene = crate::panel_motion::Scene::parse("P calm 0 0 48 32 1 1 ff ff 24 16 100 0", 48, 32).unwrap();
+            crate::panel_motion::Cue::grounded(p, a(p.x, p.y, 48, 32), "sway").unwrap().with_scene(Some(Arc::new(scene)))
+        };
+        // On a screen with margins: a picture on the right, three panels on the left.
+        let (left, right) = (a(100, 0, 1200, 1680), a(1300, 0, 1200, 1680));
+        let picture = cue(a(1302, 2, 1190, 1670));
+        let comic = [cue(a(110, 10, 1100, 500)), cue(a(110, 560, 1100, 500)), cue(a(110, 1110, 1100, 500))];
+        let place = |area, color| Place { area, color };
+        let mut both = vec![picture.clone()];
+        both.extend(comic.iter().cloned());
+        assert_eq!(whole_cues(&both, &[place(left, true), place(right, true)], true, 2590, 1680), [true, false, false, false]);
+        assert_eq!(whole_cues(&both, &[place(left, true), place(right, false)], true, 2590, 1680), [false; 4], "a black and white page");
+        assert_eq!(whole_cues(&both[..1], &[place(right, true)], false, 2590, 1680), [true], "alone, the margins do not count");
+        // Two pictures side by side: each is one, also when their panels touch.
+        let two = [picture, cue(a(102, 2, 1190, 1670))];
+        assert_eq!(whole_cues(&two, &[place(left, true), place(right, true)], true, 2590, 1680), [true, true]);
+        assert_eq!(whole_cues(&two[1..], &[place(left, false), place(right, true)], true, 2590, 1680), [false]);
+        // Files unknown: the screen, as before.
+        assert_eq!(whole_cues(&both, &[], true, 2590, 1680), [false; 4]);
+        assert_eq!(whole_cues(&two, &[], true, 2590, 1680), [true, true]);
+        assert_eq!(whole_cues(&two, &[], false, 2590, 1680), [false, false]);
     }
     #[test]
     fn a_wide_cg_split_into_two_touching_panels_is_one_picture() {
