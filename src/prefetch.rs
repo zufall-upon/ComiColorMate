@@ -171,9 +171,7 @@ impl Loader {
     /// Whether the page is a picture that plays by itself (animated WebP or GIF), told
     /// from its file. False when it is not known: a book read from its start each time.
     pub fn plays(&mut self, page: &str) -> bool {
-        let kind = Path::new(page).extension().and_then(|e| e.to_str()).unwrap_or_default();
-        (kind.eq_ignore_ascii_case("webp") || kind.eq_ignore_ascii_case("gif")) && !packed(page)
-            && self.open(page, &|| true, |r| Ok(animated(r))).unwrap_or(false)
+        may_play(page) && self.open(page, &|| true, |r| Ok(animated(&mut r.take(MAX_ENCODED)))).unwrap_or(false)
     }
     /// A file of a rar or 7z book, by its normalized name.
     fn unpacked(&mut self, archive: &Path, member: &str, wanted: &dyn Fn() -> bool) -> Result<&[u8], String> {
@@ -357,6 +355,29 @@ pub(crate) fn local_name(raw: &[u8]) -> String {
         }
     }
     String::from_utf8_lossy(raw).into_owned()
+}
+
+/// Whether the page's name leaves it open that it plays by itself (Loader::plays).
+fn may_play(page: &str) -> bool {
+    let kind = Path::new(page).extension().and_then(|e| e.to_str()).unwrap_or_default();
+    (kind.eq_ignore_ascii_case("webp") || kind.eq_ignore_ascii_case("gif")) && !packed(page)
+}
+
+/// The files being looked at (Loader::plays, on a thread) and where the answer comes.
+pub type PlaysCheck = (Vec<String>, std::sync::mpsc::Receiver<bool>);
+
+/// Starts looking whether one of the pages plays by itself; None when none can.
+pub fn check_plays(view: &[String]) -> Option<PlaysCheck> {
+    if !view.iter().any(|p| may_play(p)) {
+        return None;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let files = view.to_vec();
+    std::thread::spawn(move || {
+        let mut loader = Loader::default();
+        let _ = tx.send(files.iter().any(|p| loader.plays(p)));
+    });
+    Some((view.to_vec(), rx))
 }
 
 /// Whether a WebP says it is animated, or a GIF has a second picture. Reads no further
@@ -1212,6 +1233,10 @@ mod tests {
         let mut loader = Loader::default();
         let seen = ["a.webp", "b.webp", "c.GIF", "none.webp"].map(|n| loader.plays(&dir.join(n).display().to_string()));
         assert_eq!(seen, [true, false, true, false]);
+        let view = ["b.webp", "a.webp"].map(|n| dir.join(n).display().to_string());
+        let (files, answer) = check_plays(&view).unwrap();
+        assert!(files == view && answer.recv().unwrap());
+        assert!(check_plays(&[dir.join("1.jpg").display().to_string()]).is_none());
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]

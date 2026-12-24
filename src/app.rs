@@ -288,6 +288,24 @@ impl Playing {
         self.on
     }
 }
+/// The window left alone while its page plays by itself, and its title then.
+struct Resting {
+    window: isize,
+    title: String,
+}
+impl Resting {
+    /// A page turn is named by NeeView about when the title changes.
+    const NAMED: Duration = Duration::from_secs(2);
+
+    /// Whether the window still shows that page: another title without NeeView naming
+    /// pages is another page it did not tell about.
+    fn holds(&mut self, window: isize, title: &str, named: Option<Duration>) -> bool {
+        if self.title != title && named.is_some_and(|ago| ago < Self::NAMED) {
+            self.title = title.to_owned();
+        }
+        self.window == window && self.title == title
+    }
+}
 /// Heights of the reader's own bars at the top and the bottom of one window, as far
 /// as its pages have shown them.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -621,8 +639,10 @@ struct Reader {
     /// The files on screen when one of them plays by itself, told from the file
     /// (plays_check), and the window left alone for it: not even captured.
     plays: Option<Vec<String>>,
-    plays_check: Option<(Vec<String>, std::sync::mpsc::Receiver<bool>)>,
-    resting: Option<isize>,
+    plays_check: Option<crate::prefetch::PlaysCheck>,
+    resting: Option<Resting>,
+    /// When NeeView last named its pages.
+    pages_at: Option<Instant>,
     gif_path: Option<std::path::PathBuf>,
     installer: Option<(crate::installer::Pack, std::process::Child, crate::install_progress::Tracker)>,
     settings: crate::store::Store,
@@ -3473,11 +3493,24 @@ impl Reader {
         }
         if let Some(plays) = self.plays_check.as_ref().and_then(|(_, rx)| rx.try_recv().ok()) {
             self.plays = self.plays_check.take().map(|(files, _)| files).filter(|_| plays);
+            // Its page may have been taken up already; the next picture finds it known.
+            if self.candidate.is_some() && self.known_to_play(&v) && self.gif.as_ref().is_none_or(|j| !j.capturing) {
+                self.invalidate("playing");
+                self.next_capture = now;
+            }
         }
-        if self.resting == Some(v.hwnd) && self.known_to_play(&v) {
-            return;
+        if let Some(mut rest) = self.resting.take() {
+            if self.known_to_play(&v) {
+                if rest.holds(v.hwnd, &v.title, self.pages_at.map(|t| now.duration_since(t))) {
+                    self.resting = Some(rest);
+                    return;
+                }
+                // Another window shows the same page, or another page is up unnamed.
+                if rest.title != v.title {
+                    self.plays = None;
+                }
+            }
         }
-        self.resting = None;
         if self.capture_resume.is_some_and(|resume| now < resume) {
             return;
         }
@@ -3559,10 +3592,10 @@ impl Reader {
                     if self.known_to_play(&v) && self.gif.as_ref().is_none_or(|j| !j.capturing) {
                         crate::record(&self.log, "動く画像のページなので、着色と動きを休む");
                         self.invalidate("playing");
-                        self.platform.status(tr("待機中（再生中の絵が止まるのを待っています）"));
+                        self.platform.status(tr("待機中（動く画像のページなので休んでいます）"));
                         self.platform.suspend_capture();
                         self.playing = Playing::default();
-                        self.resting = Some(v.hwnd);
+                        self.resting = Some(Resting { window: v.hwnd, title: v.title.clone() });
                         return;
                     }
                     if self.playing.on {
@@ -3824,6 +3857,8 @@ impl Reader {
                     self.motion_capture = Some((self.generation, Arc::clone(&frame)));
                     if self.pages.as_ref().is_none_or(|p| !reader_pages(p, &v, &self.book)) {
                         if let Some(p) = restore_pages(&self.log, &self.book, &v, &frame, &mut self.pages_tried) {
+                            self.plays = None;
+                            self.plays_check = crate::prefetch::check_plays(&p.view);
                             self.pages = Some(p);
                         }
                     }
@@ -4413,14 +4448,9 @@ impl Reader {
         if self.pages.as_ref().is_none_or(|p| p.view != pages.view) {
             self.plays = None;
             self.resting = None;
-            let (tx, rx) = std::sync::mpsc::channel();
-            let view = pages.view.clone();
-            self.plays_check = Some((view.clone(), rx));
-            std::thread::spawn(move || {
-                let mut loader = crate::prefetch::Loader::default();
-                let _ = tx.send(view.iter().any(|p| loader.plays(p)));
-            });
+            self.plays_check = crate::prefetch::check_plays(&pages.view);
         }
+        self.pages_at = Some(Instant::now());
         self.pages = Some(pages);
     }
     /// Whether the reader shows a file known to play by itself.
@@ -5110,6 +5140,7 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         plays: None,
         plays_check: None,
         resting: None,
+        pages_at: None,
         gif_path: None,
         installer: None,
         settings,
@@ -5589,6 +5620,19 @@ mod scheduling_tests {
         assert!((0..40).any(|i| p.changed("b.gif", at(60000 + i * 100))));
         assert!(!p.goes_on("c.jpg", 1, at(64000)));
     }
+    #[test]
+    fn a_window_left_alone_is_looked_at_again_when_another_page_is_up() {
+        let mut rest = Resting { window: 1, title: "a (1/9)".into() };
+        let ago = |ms| Some(Duration::from_millis(ms));
+        assert!(rest.holds(1, "a (1/9)", ago(60_000)));
+        assert!(!rest.holds(2, "a (1/9)", ago(60_000)), "another window");
+        // The title follows the pages NeeView just named.
+        assert!(rest.holds(1, "a (2/9)", ago(300)) && rest.holds(1, "a (2/9)", ago(9_000)));
+        // Another book's cover, not named.
+        assert!(!rest.holds(1, "b (1/20)", ago(9_000)));
+        assert!(!rest.holds(1, "b (1/20)", None));
+    }
+
     #[test]
     fn a_playing_page_is_told_from_a_still_one_without_the_bars() {
         let f = |bar: u8, page: u8| crate::window::Frame { width: 5, height: 7, rgb: [vec![bar; 15], vec![9; 74], vec![page], vec![bar; 15]].concat() };
