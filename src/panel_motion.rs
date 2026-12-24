@@ -602,6 +602,7 @@ pub struct Tuning {
     pub mode_sizes: [u32; 3],
     pub ai_fast: bool,
     pub ai_blend: u8,
+    pub ai_few: bool,
 }
 
 thread_local!(static FIXED: Cell<Option<Tuning>> = const { Cell::new(None) });
@@ -610,13 +611,14 @@ impl Tuning {
     /// What this thread draws with.
     pub fn current() -> Self {
         Self::fixed().unwrap_or_else(|| {
-            let (ai_fast, ai_blend) = crate::window::ai_look();
+            let (ai_fast, ai_blend, ai_few) = crate::window::ai_look();
             Self {
                 speed: SPEED.load(Ordering::Relaxed),
                 size_limit: SIZE_LIMIT.load(Ordering::Relaxed),
                 mode_sizes: [HEAD, SHAFT, HIP].map(|mode| MODE_SIZE[mode].load(Ordering::Relaxed)),
                 ai_fast,
                 ai_blend,
+                ai_few,
             }
         })
     }

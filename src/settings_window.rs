@@ -220,6 +220,8 @@ pub struct View {
     pub height: Option<i32>,
     /// Index in i18n::SETTINGS.
     pub language: usize,
+    /// Index in look::THEMES.
+    pub theme: usize,
 }
 
 /// Where the open book's colors come from.
@@ -287,6 +289,8 @@ pub enum Change {
     Tab(usize),
     /// Index in i18n::SETTINGS.
     Language(usize),
+    /// Index in look::THEMES.
+    Theme(usize),
 }
 
 static HWND: AtomicIsize = AtomicIsize::new(0);
@@ -433,6 +437,7 @@ const ID_DET_VALUE: usize = 245; // ..250
 const ID_DET_RESET: usize = 230;
 const ID_DET_LABEL: usize = 250; // ..255
 const ID_LANG: usize = 420;
+const ID_THEME: usize = 421;
 const ID_MODEL: usize = 300;
 const ID_STRENGTH: usize = 301;
 const ID_DEVICE: usize = 302;
@@ -564,6 +569,8 @@ pub fn open(view: View) {
             return;
         }
         HWND.store(hwnd, Ordering::Relaxed);
+        look::follow();
+        look::frame(hwnd);
         build(hwnd);
         // Made for CLIENT_H: the remembered height may differ.
         resized(h - frame_h);
@@ -638,6 +645,7 @@ pub(crate) fn tooltip(parent: Handle, control: Handle, text: &str) {
         unsafe {
             SendMessageW(tip, 0x0418, 0, 320); // TTM_SETMAXTIPWIDTH
         }
+        look::dress(tip);
         UI.with(|ui| ui.borrow_mut().tip = tip);
         tip
     };
@@ -666,6 +674,21 @@ pub fn close() {
             DestroyWindow(h);
         }
     }
+}
+
+/// Light or dark was chosen, here or in Windows: the open window follows.
+pub fn recolor() {
+    let h = hwnd();
+    if h == 0 || !look::follow() {
+        return;
+    }
+    look::frame(h);
+    let (controls, tip) = UI.with(|ui| ui.try_borrow().map_or_else(|_| Default::default(), |ui| (ui.controls.iter().map(|c| c.hwnd).collect::<Vec<_>>(), ui.tip)));
+    for control in controls.into_iter().chain(Some(tip).filter(|t| *t != 0)) {
+        look::dress(control);
+    }
+    crate::ai_window::dress();
+    unsafe { RedrawWindow(h, std::ptr::null(), 0, 0x1 | 0x4 | 0x80); } // INVALIDATE | ERASE | ALLCHILDREN
 }
 
 /// Keeps the window above the color overlay when the overlay is raised.
@@ -709,6 +732,7 @@ fn create(parent: Handle, class: &str, text: &str, style: u32, x: i32, y: i32, w
         if hwnd != 0 {
             unsafe {
                 SendMessageW(hwnd, 0x0030, ui.font as usize, 1); // WM_SETFONT
+                look::dress(hwnd);
                 // The wheel scrolls the tab, not the value under the pointer.
                 if class_name == "COMBOBOX" || class_name == "msctls_trackbar32" {
                     SetWindowSubclass(hwnd, wheel_to_parent, 1, 0);
@@ -1012,6 +1036,8 @@ fn build(hwnd: Handle) {
     // Also in the tray menu, under a name every language can read.
     heading(hwnd, "表示言語 / Language / 显示语言", 566, t);
     combo(hwnd, x0, 592, 200, ID_LANG, t);
+    heading(hwnd, tr("設定画面の色"), 626, t);
+    combo(hwnd, x0, 652, 200, ID_THEME, t);
 
     // データ
     let t = TAB_DATA;
@@ -1509,6 +1535,7 @@ pub fn refresh(view: &View) {
         let mut names = vec![tr("Windowsに合わせる").to_owned()];
         names.extend(crate::i18n::NATIVE.map(str::to_owned));
         fill_combo(ID_LANG, &names, view.language);
+        fill_combo(ID_THEME, &[tr("自動（Windowsに合わせる）"), tr("ライト"), tr("ダーク")].map(str::to_owned), view.theme);
     }
 
     // この作品の色の基準
@@ -1638,6 +1665,11 @@ fn command(id: usize, code: u32) {
                 name = trf("プリセット{}", &[&(view.presets.len() + 1)]);
             }
             push(if id == ID_PRESET_NEW { Change::NewPreset(name) } else { Change::RenamePreset(name) });
+        }
+        ID_THEME if selected => {
+            if let Some(i) = combo_selection(ID_THEME).filter(|i| *i != view.theme) {
+                push(Change::Theme(i));
+            }
         }
         ID_LANG if selected => {
             let i = unsafe { SendMessageW(ctl(ID_LANG), 0x0147, 0, 0) }; // CB_GETCURSEL
@@ -1859,6 +1891,15 @@ unsafe extern "system" fn proc_(hwnd: Handle, msg: u32, wp: usize, lp: isize) ->
                 let unsaved = UI.with(|ui| ui.try_borrow().is_ok_and(|ui| ui.view.as_ref().is_some_and(|v| v.preset_changed)));
                 look::text_color(wp as Handle, tone(look::id_of(lp), unsaved))
             }
+            0x0133 | 0x0134 => {
+                // WM_CTLCOLOREDIT / LISTBOX
+                look::field_color(wp as Handle).unwrap_or_else(|| DefWindowProcW(hwnd, msg, wp, lp))
+            }
+            0x001A => {
+                // WM_SETTINGCHANGE: Windows went light or dark
+                recolor();
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
             0x0014 => {
                 // WM_ERASEBKGND
                 let strip = UI.with(|ui| ui.try_borrow().map_or(0, |ui| ui.strip));
@@ -1921,7 +1962,7 @@ mod tests {
     fn control_ids_do_not_share_a_number() {
         // (first id, how many in a row). Two controls on one id lose their settings:
         // hip_bob_aggressive and the language list were left empty in v0.5.0.
-        let ids = [(ID_SCROLL, 1), (ID_TARGET, 2), (ID_AI_WINDOW, 1), (ID_SUMMARY, 1), (ID_TAB, 1), (ID_BOOK, 1), (ID_PRESET, 1), (ID_COLOR_ON, 1), (ID_MOTION_ON, 1), (ID_PRESET_STATE, 1), (ID_PRESET_SAVE, 6), (ID_LIST, 1), (ID_DELETE_BOOK, 1), (ID_PICK, 1), (ID_PICK_UNDO, 1), (ID_PICK_STATE, 1), (ID_GIF, 1), (ID_MP4, 1), (ID_MP4_LENGTH, 1), (ID_WEBP, 1), (ID_GIF_OPEN, 1), (ID_GIF_STATE, 1), (ID_ENGINE, 1), (ID_FREQ, 1), (ID_SIZE, 1), (ID_SPEED, 1), (ID_SPEED_VALUE, 1), (ID_EXPR, 1), (ID_SFX, 1), (ID_FPS60, 1), (ID_MODE, 3), (ID_MODE_SIZE, 3), (ID_DET, 5), (ID_DET_VALUE, 5), (ID_DET_RESET, 1), (ID_DET_LABEL, 5), (ID_LANG, 1), (ID_MODEL, 1), (ID_STRENGTH, 1), (ID_DEVICE, 1), (ID_WEB, 1), (ID_GENERIC, 1), (ID_SANA, 5), (ID_LITE_STATE, 1), (ID_GPU_STATE, 1), (ID_GPU_BTN, 1), (ID_SANA_STATE, 1), (ID_SANA_BTN, 1), (ID_NEEVIEW, 1), (ID_GPU_BAR, 1), (ID_GPU_DETAIL, 1), (ID_SANA_BAR, 1), (ID_SANA_DETAIL, 1), (ID_AI_STATE, 1), (ID_AI_BTN, 1), (ID_AI_BAR, 1), (ID_AI_DETAIL, 1), (ID_FAST_STATE, 2), (ID_CACHE_STATE, 1), (ID_CLEAR_BOOK, 1), (ID_CLEAR_ALL, 1), (ID_CLEAR_ALL_YES, 1), (ID_CLEAR_ALL_NO, 1), (ID_CACHE_NOTE, 1), (ID_CACHE_RESULT, 1), (ID_OPEN_LOG, 1), (ID_LOG_NOTE, 1), (ID_PREFETCH, 1), (ID_PREFETCH_NOTE, 1), (ID_PREFETCH_WARN, 1), (ID_NEEVIEW_NOTE, 1), (ID_MORE, 2), (ID_SANA_HEAD, 1)];
+        let ids = [(ID_SCROLL, 1), (ID_TARGET, 2), (ID_AI_WINDOW, 1), (ID_SUMMARY, 1), (ID_TAB, 1), (ID_BOOK, 1), (ID_PRESET, 1), (ID_COLOR_ON, 1), (ID_MOTION_ON, 1), (ID_PRESET_STATE, 1), (ID_PRESET_SAVE, 6), (ID_LIST, 1), (ID_DELETE_BOOK, 1), (ID_PICK, 1), (ID_PICK_UNDO, 1), (ID_PICK_STATE, 1), (ID_GIF, 1), (ID_MP4, 1), (ID_MP4_LENGTH, 1), (ID_WEBP, 1), (ID_GIF_OPEN, 1), (ID_GIF_STATE, 1), (ID_ENGINE, 1), (ID_FREQ, 1), (ID_SIZE, 1), (ID_SPEED, 1), (ID_SPEED_VALUE, 1), (ID_EXPR, 1), (ID_SFX, 1), (ID_FPS60, 1), (ID_MODE, 3), (ID_MODE_SIZE, 3), (ID_DET, 5), (ID_DET_VALUE, 5), (ID_DET_RESET, 1), (ID_DET_LABEL, 5), (ID_LANG, 2), (ID_MODEL, 1), (ID_STRENGTH, 1), (ID_DEVICE, 1), (ID_WEB, 1), (ID_GENERIC, 1), (ID_SANA, 5), (ID_LITE_STATE, 1), (ID_GPU_STATE, 1), (ID_GPU_BTN, 1), (ID_SANA_STATE, 1), (ID_SANA_BTN, 1), (ID_NEEVIEW, 1), (ID_GPU_BAR, 1), (ID_GPU_DETAIL, 1), (ID_SANA_BAR, 1), (ID_SANA_DETAIL, 1), (ID_AI_STATE, 1), (ID_AI_BTN, 1), (ID_AI_BAR, 1), (ID_AI_DETAIL, 1), (ID_FAST_STATE, 2), (ID_CACHE_STATE, 1), (ID_CLEAR_BOOK, 1), (ID_CLEAR_ALL, 1), (ID_CLEAR_ALL_YES, 1), (ID_CLEAR_ALL_NO, 1), (ID_CACHE_NOTE, 1), (ID_CACHE_RESULT, 1), (ID_OPEN_LOG, 1), (ID_LOG_NOTE, 1), (ID_PREFETCH, 1), (ID_PREFETCH_NOTE, 1), (ID_PREFETCH_WARN, 1), (ID_NEEVIEW_NOTE, 1), (ID_MORE, 2), (ID_SANA_HEAD, 1)];
         let mut used = std::collections::HashSet::new();
         for (first, count) in ids {
             for id in first..first + count {
@@ -1973,12 +2014,14 @@ mod tests {
             position: Some((40, 40)),
             height: None,
             language: 0,
+            theme: 0,
         }
     }
 
     /// CCM_SHOT_DIR=<folder> cargo test draws_every_tab -- --ignored: a PNG of each tab in
     /// each language, to look at after a change (cut or overlapping text). CCM_SHOT_H: the
-    /// window's height; CCM_SHOT_SCALE: 1.5 for 150%.
+    /// window's height; CCM_SHOT_SCALE: 1.5 for 150%;
+    /// CCM_SHOT_DARK: 0 light, 1 dark, whatever Windows is.
     #[test]
     #[ignore]
     fn draws_every_tab() {

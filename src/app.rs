@@ -243,6 +243,7 @@ fn apply_profile_to(
     platform.set_motion_size(profile.size);
     crate::panel_motion::set_speed(profile.speed);
     crate::window::set_ai_fast(profile.ai_fast);
+    crate::window::set_ai_few(profile.ai_few);
     for (mode, size) in profile.mode_sizes.iter().enumerate() {
         crate::panel_motion::set_mode_size(mode, *size);
     }
@@ -1667,6 +1668,10 @@ impl Reader {
                 profile.ai_gentle = on;
                 self.handle_profile_change(crate::settings_window::Change::Profile(profile));
             }
+            Change::Few(on) => {
+                profile.ai_few = on;
+                self.handle_profile_change(crate::settings_window::Change::Profile(profile));
+            }
             Change::Blend(percent) => {
                 self.ai_tuning.blend = percent;
                 crate::window::set_ai_blend(percent);
@@ -1978,6 +1983,7 @@ impl Reader {
                 && fresh_run.is_some_and(|r| r.finished && r.preview_save.is_some())).then_some(self.generation),
             mode,
             gentle: p.ai_gentle,
+            few: p.ai_few,
             fast: p.ai_fast,
             tuning: self.ai_tuning,
             binding_mode: self.ai_binding_mode,
@@ -2606,7 +2612,7 @@ impl Reader {
             || previous.lite_options() != profile.lite_options();
         crate::record(&self.log, &format!("動きの設定 {}", profile.encode()));
         if analysis || was_on != self.platform.motion_enabled() || previous.speed != profile.speed
-            || previous.ai_fast17 != profile.ai_fast17
+            || previous.ai_fast17 != profile.ai_fast17 || previous.ai_few != profile.ai_few
             || previous.ai_loop != profile.ai_loop || previous.ai_draft_only != profile.ai_draft_only
             || previous.ai_faces != profile.ai_faces
             || previous.mode_sizes != profile.mode_sizes || previous.size != profile.size
@@ -2636,6 +2642,14 @@ impl Reader {
         let book = self.profiles.key().and_then(crate::settings::book_preset_key);
         match change {
             Change::Language(i) => self.set_language(i),
+            Change::Theme(i) => {
+                let Some(value) = crate::look::THEMES.get(i) else { return };
+                if let Err(e) = self.settings.save_setting("ui_theme", value) {
+                    self.error(e, Instant::now());
+                }
+                crate::look::set_theme(i);
+                crate::settings_window::recolor();
+            }
             Change::Position(x, y) => {
                 if let Err(e) = self.settings.save_setting("settings_window_pos", &format!("{x},{y}")) {
                     self.error(e, Instant::now());
@@ -2888,6 +2902,7 @@ impl Reader {
             can_clear_book: self.cache_clear.is_none() && self.cache_target.is_some(),
             cache_busy: self.cache_clear.is_some(),
             language: self.language,
+            theme: self.settings.setting("ui_theme").ok().flatten().and_then(|v| crate::look::THEMES.iter().position(|t| *t == v)).unwrap_or(0),
             position: self.settings.setting("settings_window_pos").ok().flatten().and_then(|v| {
                 let (x, y) = v.split_once(',')?;
                 Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
@@ -5076,6 +5091,8 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         .unwrap_or_default();
     let defaults = Profiles::load_defaults(&settings)?;
     let language = settings.setting("ui_language")?.unwrap_or_default();
+    let theme = settings.setting("ui_theme")?.unwrap_or_default();
+    crate::look::set_theme(crate::look::THEMES.iter().position(|t| *t == theme).unwrap_or(0));
     crate::i18n::set(crate::i18n::choose(Some(&language)));
     let mut platform = Platform::new(
         compare_display,

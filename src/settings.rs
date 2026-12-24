@@ -85,6 +85,8 @@ pub struct MotionProfile {
     pub ai_fast: bool,
     /// Wan 17-frame sampling with motion interpolation (independent of playback speed).
     pub ai_fast17: bool,
+    /// With `ai_loop`: only the largest parts of a screen are made (ai_loop::FEW).
+    pub ai_few: bool,
     /// Play the motion at about 60 fps; off plays it at about 30 fps.
     pub fps60: bool,
 }
@@ -113,6 +115,7 @@ impl Default for MotionProfile {
             ai_gentle: false,
             ai_fast: false,
             ai_fast17: true,
+            ai_few: false,
             ai_draft_only: false,
             fps60: true,
         }
@@ -167,7 +170,7 @@ impl MotionProfile {
     pub fn encode(&self) -> String {
         let m = |i: usize| self.modes[i].code();
         format!(
-            "v2;e={};f={};s={};sp={};x={};sfx={};h={}{};sh={}{};hp={}{};fs={};fb={};bs={};hu={};as={};ai={};fp={};ad={};af={};ag={};a2={};w17={}",
+            "v2;e={};f={};s={};sp={};x={};sfx={};h={}{};sh={}{};hp={}{};fs={};fb={};bs={};hu={};as={};ai={};fp={};ad={};af={};ag={};a2={};w17={};n4={}",
             if self.auto_engine { "auto" } else if self.lite { "lite" } else { "gpu" },
             self.frequency,
             self.size,
@@ -191,7 +194,8 @@ impl MotionProfile {
             u8::from(self.ai_faces),
             u8::from(self.ai_gentle),
             u8::from(self.ai_fast),
-            u8::from(self.ai_fast17)
+            u8::from(self.ai_fast17),
+            u8::from(self.ai_few)
         )
     }
 
@@ -240,6 +244,7 @@ impl MotionProfile {
                 "af" => p.ai_faces = v == "1",
                 "ag" => p.ai_gentle = v == "1",
                 "w17" => p.ai_fast17 = v == "1",
+                "n4" => p.ai_few = v == "1",
                 "a2" => p.ai_fast = v == "1",
                 _ => {}
             }

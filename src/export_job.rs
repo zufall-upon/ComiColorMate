@@ -677,6 +677,10 @@ fn recipe(params: &Params) -> Result<String, String> {
     if let Some(ai) = params.ai.as_ref().filter(|_| params.motion) {
         let prompt = ai.prompt.as_ref().map_or(0, |p| p.id);
         let t = &params.tuning;
+        // Left out for all parts: an export stopped before there was a choice goes on.
+        if t.ai_few {
+            motion += " few";
+        }
         motion.push_str(&format!(
             " ai-{}-f{}-e{}-p{prompt:016x}-b{}-x{}-w{}{}-c{}",
             ai.model.id(), u8::from(ai.faces), ai.expression, t.ai_blend, u8::from(t.ai_fast), u8::from(ai.fast17), if ai.redo { "-anew" } else { "" },

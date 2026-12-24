@@ -83,6 +83,8 @@ const LOOP_MS: f64 = (TOOL_CLIP - TOOL_XFADE) as f64 * 1000. / TOOL_FPS as f64;
 /// Moving parts given to the tool at a time. All parts of a page are made; more at once
 /// was never measured, and the first ones would come out later.
 const BATCH: usize = 4;
+/// How many parts of a screen are made when only the largest are wanted.
+pub const FEW: usize = 4;
 /// Drawn blinks in the drafts: off, the eye finding mistook brows, hair and
 /// shut eyes for eyes (NOTES step12); blinking is left to the AI.
 pub const BLINK: bool = true;

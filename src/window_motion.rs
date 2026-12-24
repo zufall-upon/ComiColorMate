@@ -868,9 +868,16 @@ static AI_BLEND: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(
 pub fn set_ai_blend(percent: u8) {
     AI_BLEND.store(percent.min(100), std::sync::atomic::Ordering::Relaxed);
 }
-/// (double speed, blend percent) as the app last set them (panel_motion::Tuning).
-pub fn ai_look() -> (bool, u8) {
-    (AI_FAST.load(std::sync::atomic::Ordering::Relaxed), AI_BLEND.load(std::sync::atomic::Ordering::Relaxed))
+/// Only the largest parts are made (settings::MotionProfile::ai_few).
+static AI_FEW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn set_ai_few(on: bool) {
+    AI_FEW.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+/// (double speed, blend percent, only the largest) as the app last set them
+/// (panel_motion::Tuning).
+pub fn ai_look() -> (bool, u8, bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (AI_FAST.load(Relaxed), AI_BLEND.load(Relaxed), AI_FEW.load(Relaxed))
 }
 fn smooth(s: f32) -> f32 {
     let s = s.clamp(0., 1.);
@@ -1656,7 +1663,7 @@ impl PageMotion {
 
 /// Experimental AI loop: draws the moving parts of the page's rigged cues
 /// off screen on a thread, `FRAMES` frames `FRAME_MS` apart, each cue
-/// looping from its start. Every part found is drafted;
+/// looping from its start. Every part found is drafted, or the largest (Tuning::ai_few);
 /// `whole`, for each cue (a CG moving as one panel): its whole picture as one part;
 /// `faces`: a square around each face instead (the bodies keep the app's motion),
 /// overlapping squares as one. Saved parts never change the requested mode.
@@ -1685,6 +1692,7 @@ pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole:
     // A book export draws with its own speed and sizes, on every thread here.
     let fixed = crate::panel_motion::Tuning::fixed();
     let whole = whole.to_vec();
+    let most = if crate::panel_motion::Tuning::current().ai_few { crate::ai_loop::FEW } else { usize::MAX };
     std::thread::spawn(move || {
         let whole = |cue: usize| whole.get(cue).copied().unwrap_or(false);
         // The rigs and their moving boxes first, then the parts are drawn.
@@ -1755,7 +1763,9 @@ pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole:
             }
         }
         ranked.sort_by_key(|&(_, r)| std::cmp::Reverse(r.2 * r.3));
+        ranked.truncate(most);
         ranked_faces.sort_by_key(|&(_, r)| std::cmp::Reverse(r.2 * r.3));
+        ranked_faces.truncate(most);
         // Rects of the parts made for these pages before, taken by the drafts near them.
         let (saved, saved_faces) = snap.as_ref().map(|sf| crate::ai_loop::saved_rects(sf, &data)).unwrap_or_default();
         let snapped = |list: &mut Vec<(usize, (usize, usize, usize, usize))>, saved: &[[f64; 4]], face: bool| -> usize {
@@ -1986,7 +1996,7 @@ impl Platform {
 
     /// Experimental AI loop: draws the moving parts of the page's rigged cues
     /// off screen on a thread, `FRAMES` frames `FRAME_MS` apart, each cue
-    /// looping from its start. Every part found is drafted;
+    /// looping from its start. Every part found is drafted, or the largest (Tuning::ai_few);
     /// `whole`, for each cue (a CG moving as one panel): its whole picture as one part;
     /// `faces`: a square around each face instead (the bodies keep the app's motion),
     /// overlapping squares as one. Saved parts never change the requested mode.
@@ -2296,6 +2306,11 @@ mod tests {
         assert!(matches!(rx.recv().unwrap(), Drafting::Count(6, true, _, _)));
         let made: Vec<_> = rx.iter().map(|m| match m { Drafting::Part(d) => d.cue, _ => panic!("unexpected message") }).collect();
         assert_eq!(made, [0, 1, 2, 3, 4, 5]);
+        // Or the four largest only.
+        let _few = crate::panel_motion::Tuning { ai_few: true, ..crate::panel_motion::Tuning::current() }.apply();
+        let rx = ai_drafts_from(&bgra, w, h, &cues, &[false; 6], true, std::path::PathBuf::new(), None, Vec::new());
+        assert!(matches!(rx.recv().unwrap(), Drafting::Count(4, true, _, _)));
+        assert_eq!(rx.iter().count(), 4);
     }
 
     #[test]
