@@ -2,6 +2,7 @@
 //! by every platform. Only `session.run` differs: DirectML or CPU on Windows,
 //! CPU (XNNPACK) or NNAPI on Android. Mirrors inference.py PeopleDetector.
 use crate::frame::Luma;
+use crate::img::{Filter, Plane};
 use crate::Detections;
 
 /// Pages this many times taller than wide are read beside themselves (`doubled`).
@@ -21,31 +22,70 @@ pub fn doubled(page: &Luma) -> Option<(Luma, usize)> {
     Some((Luma { w: 2 * w, h, px }, w))
 }
 
-/// What was found on the second page of `doubled`, back on the page.
+/// What was found on both pages of `doubled`, back on the one page `width` wide. The
+/// same thing seen on both keeps the surer reading: the two often differ by 0.05 to 0.1.
 pub fn single(mut d: Detections, width: usize) -> Detections {
+    struct Seen { score: f32, area: [f32; 4], second: bool, cut: bool, twice: bool }
     let w = width as f32;
     for list in [&mut d.faces, &mut d.bodies, &mut d.frames, &mut d.text] {
-        // On this copy, or over nearly all of both.
-        list.retain(|(_, b)| b[0] + b[2] >= 2. * w || (b[0] < 0.1 * w && b[2] > 1.9 * w));
-        // Something seen across both copies is often there once more, on this one.
-        let across: Vec<bool> = list.iter().map(|(_, b)| b[0] < 0.9 * w).collect();
-        for (_, b) in list.iter_mut() {
-            b[0] = (b[0] - w).max(0.);
-            b[2] = (b[2] - w).min(w);
-        }
-        // The one that stays takes the higher score.
-        let mut gone = vec![false; list.len()];
-        for i in (0..list.len()).filter(|&i| across[i]) {
-            let (score, b) = list[i];
-            if let Some(j) = (0..list.len()).find(|&j| !across[j] && overlap(&b, &list[j].1) > 0.5) {
-                list[j].0 = list[j].0.max(score);
-                gone[i] = true;
+        list.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut kept: Vec<Seen> = Vec::new();
+        for (score, b) in list.drain(..) {
+            let second = b[0] + b[2] >= 2. * w;
+            let left = if second { w } else { 0. };
+            // Reaches well over the seam: only its part on this page is known.
+            let cut = if second { b[0] < 0.9 * w } else { b[2] > 1.1 * w };
+            let area = [(b[0] - left).max(0.), b[1], (b[2] - left).min(w), b[3]];
+            let same = kept.iter_mut().find(|k| (cut || k.cut || (k.second != second && !k.twice)) && overlap(&k.area, &area) > 0.5);
+            match same {
+                Some(k) => {
+                    k.twice |= k.second != second;
+                    if k.cut && !cut {
+                        (k.area, k.cut) = (area, false);
+                    }
+                }
+                None => kept.push(Seen { score, area, second, cut, twice: false }),
             }
         }
-        let mut gone = gone.into_iter();
-        list.retain(|_| !gone.next().unwrap_or(false));
+        list.extend(kept.into_iter().map(|k| (k.score, k.area)));
     }
     d
+}
+
+/// People between these scores are looked at once more (`halves`).
+const UNSURE: std::ops::Range<f32> = 0.2..0.45;
+
+/// Someone was found, but not surely.
+pub fn unsure(d: &Detections) -> bool {
+    d.faces.iter().chain(&d.bodies).any(|(s, _)| UNSURE.contains(s))
+}
+
+/// The upper and the lower part of a tall page side by side (they share a tenth), and
+/// where the lower one starts. Small people are larger here: three bodies 0.38, 0.35,
+/// 0.43 in `doubled` got 0.49, 0.55, 0.56.
+pub fn halves(page: &Luma) -> (Luma, usize) {
+    let (w, part) = (page.w, (page.h * 11).div_ceil(20));
+    let below = page.h - part;
+    let row = |y: usize| &page.px[y * w..][..w];
+    let px = (0..part).flat_map(|y| [row(y), row(y + below)]).flatten().copied().collect();
+    (Luma { w: 2 * w, h: part, px }, below)
+}
+
+/// Raises the scores of what `first` has by what `halves` showed there. Nothing is
+/// added: people cut in two by the parts would come as people of their own.
+pub fn surer(first: &mut Detections, parts: &Detections, width: usize, below: usize) {
+    let (w, down) = (width as f32, below as f32);
+    for (list, more) in [(&mut first.faces, &parts.faces), (&mut first.bodies, &parts.bodies)] {
+        for (score, b) in more {
+            let (left, top) = if b[0] + b[2] >= 2. * w { (w, down) } else { (0., 0.) };
+            let area = [(b[0] - left).max(0.), b[1] + top, (b[2] - left).min(w), b[3] + top];
+            let same = list.iter_mut().map(|e| (overlap(&e.1, &area), e)).filter(|(o, _)| *o > 0.5).max_by(|a, b| a.0.total_cmp(&b.0));
+            if let Some((_, e)) = same {
+                e.0 = e.0.max(*score);
+            }
+        }
+        list.sort_by(|a, b| b.0.total_cmp(&a.0));
+    }
 }
 
 /// Intersection over union.
@@ -58,8 +98,11 @@ fn overlap(a: &[f32; 4], b: &[f32; 4]) -> f32 {
 /// NCHW float input (1, 3, size, size): luminance in all three channels,
 /// stretched to a square like the GPU pack, scaled to 0..1.
 pub fn input(page: &Luma, size: usize) -> Vec<f32> {
-    let small = page.resize(size, size);
-    let plane: Vec<f32> = small.px.iter().map(|&v| v as f32 / 255.).collect();
+    // Averages what it shrinks (PIL's bilinear), as the model was trained: picking
+    // pixels instead broke thin lines and cost people their scores.
+    let full = Plane { w: page.w, h: page.h, v: page.px.iter().map(|&v| f32::from(v)).collect() };
+    let small = full.resize(size, size, Filter::Bilinear, None, true);
+    let plane: Vec<f32> = small.v.iter().map(|v| v / 255.).collect();
     let mut out = Vec::with_capacity(3 * size * size);
     for _ in 0..3 {
         out.extend_from_slice(&plane);
@@ -96,23 +139,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unsure_people_take_the_score_of_the_halves() {
+        let page = Luma { w: 1, h: 20, px: (0..20).collect() };
+        let (pair, below) = halves(&page);
+        assert_eq!((pair.w, pair.h, below), (2, 11, 9));
+        assert_eq!((&pair.px[..2], &pair.px[20..]), (&[0, 9][..], &[10, 19][..]));
+        let mut found = Detections { faces: vec![(0.5, [1., 1., 3., 3.])], bodies: vec![(0.4, [0., 0., 8., 6.]), (0.3, [0., 12., 8., 20.])], ..Default::default() };
+        assert!(unsure(&found));
+        let parts = Detections { faces: vec![(0.2, [1., 1., 3., 3.])], bodies: vec![(0.6, [10., 3., 18., 11.]), (0.9, [0., 8., 3., 11.])], ..Default::default() };
+        surer(&mut found, &parts, 10, 9);
+        assert_eq!(found.faces, [(0.5, [1., 1., 3., 3.])], "never lower");
+        assert_eq!(found.bodies, [(0.6, [0., 12., 8., 20.]), (0.4, [0., 0., 8., 6.])], "the lower one is surer, and nothing new");
+        found.bodies.clear();
+        assert!(!unsure(&found));
+    }
+
+    #[test]
     fn a_tall_page_is_read_beside_itself_and_its_boxes_come_back() {
         let page = Luma { w: 2, h: 3, px: vec![1, 2, 3, 4, 5, 6] };
         let (pair, left) = doubled(&page).unwrap();
         assert_eq!((pair.w, pair.h, left), (4, 3, 2));
         assert_eq!(pair.px, [1, 2, 1, 2, 3, 4, 3, 4, 5, 6, 5, 6]);
         let found = Detections {
-            faces: vec![(0.9, [2., 1., 4., 3.]), (0.9, [12., 1., 14., 3.])],
-            bodies: vec![(0.8, [9.5, 0., 16., 6.]), (0.7, [4., 0., 20., 9.])],
-            frames: vec![(0.9, [0., 0., 20., 20.]), (0.2, [10., 0., 20., 20.])],
-            text: vec![(0.6, [0., 0., 19.9, 5.]), (0.6, [3., 0., 14., 5.])],
-            ..Default::default()
+            faces: vec![(0.3, [12., 1., 14., 3.]), (0.4, [2., 1., 4., 3.]), (0.2, [5., 5., 7., 7.])],
+            bodies: vec![(0.8, [10., 0., 16., 6.]), (0.7, [10., 0., 15., 6.]), (0.6, [0., 0., 6., 6.])],
+            frames: vec![(0.9, [0., 0., 20., 20.]), (0.2, [10., 1., 20., 20.])],
+            text: vec![(0.6, [0., 0., 19.9, 5.])],
         };
         let back = single(found, 10);
-        assert_eq!(back.faces, [(0.9, [2., 1., 4., 3.])], "once, from the second copy");
-        assert_eq!(back.bodies, [(0.8, [0., 0., 6., 6.]), (0.7, [0., 0., 10., 9.])], "kept, cut at the page's edge");
-        assert_eq!(back.frames, [(0.9, [0., 0., 10., 20.])], "both copies in one, and this one alone: the surer score");
-        assert_eq!(back.text, [(0.6, [0., 0., 9.9, 5.])], "over both copies only; the other is on the first");
+        assert_eq!(back.faces, [(0.4, [2., 1., 4., 3.]), (0.2, [5., 5., 7., 7.])], "the surer of both copies, and what one alone shows");
+        assert_eq!(back.bodies, [(0.8, [0., 0., 6., 6.]), (0.7, [0., 0., 5., 6.])], "two people close together stay two");
+        assert_eq!(back.frames, [(0.9, [0., 1., 10., 20.])], "both copies in one, and this one alone: one frame, uncut");
+        assert_eq!(back.text, [(0.6, [0., 0., 10., 5.])], "over both copies only");
         assert!(doubled(&Luma { w: 6, h: 4, px: vec![0; 24] }).is_none(), "a wide picture");
         assert!(doubled(&Luma { w: 2, h: 12, px: vec![0; 24] }).is_none(), "a long strip");
     }
