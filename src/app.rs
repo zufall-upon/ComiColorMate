@@ -1368,7 +1368,12 @@ impl Reader {
 
     fn export_view(&mut self) -> crate::export_job::View {
         let waiting = if self.export.running() { self.export_wait() } else { None };
-        self.export.load(&self.settings, &self.book);
+        let shown = match (self.platform.motion_enabled(), self.motion_profile.ai_loop && !self.motion_profile.ai_draft_only) {
+            (false, _) => 0,
+            (true, false) => 1,
+            (true, true) => if self.motion_profile.ai_faces { 2 } else { 3 },
+        };
+        self.export.load(&self.settings, &self.book, shown);
         self.export.view(waiting)
     }
 
@@ -1416,7 +1421,7 @@ impl Reader {
             } else {
                 tuning.ai_blend = self.ai_tuning_free.blend;
                 let prompt = self.ai_prompt_active.and_then(|id| crate::ai_prompt::context(&data, id));
-                (self.motion_profile.ai_faces, self.ai_tuning_free.expression, prompt)
+                (self.export.faces(), self.ai_tuning_free.expression, prompt)
             };
             ai = Some(crate::export_job::AiChoice {
                 model,

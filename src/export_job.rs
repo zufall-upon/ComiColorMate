@@ -26,6 +26,9 @@ pub fn page_choice_key(salt: u64, page: &str) -> String {
     format!("ai_tuning_binding_v1_file_{:016x}", h.finish())
 }
 
+/// How many choices there are for the motion (`View::motion`).
+const MOTIONS: usize = 4;
+
 /// Changes with every change of a page's choices.
 pub const PAGE_CHOICES: &str = "ai_page_choices";
 
@@ -691,7 +694,7 @@ pub struct View {
     pub output: usize,
     pub quality: usize,
     pub limit: usize,
-    /// 0 none, 1 the light motion, 2 with AI parts too.
+    /// 0 none, 1 the light motion, with AI parts too: 2 the faces, 3 body and faces.
     pub motion: usize,
     pub running: bool,
     /// Per mille.
@@ -713,6 +716,8 @@ pub struct Panel {
     quality: usize,
     limit: usize,
     motion: usize,
+    /// No motion was chosen yet: it follows the reader's.
+    motion_open: bool,
     /// The export running or last run is of the pages on screen only.
     single: bool,
     task: Option<Task>,
@@ -731,8 +736,9 @@ pub struct Panel {
 }
 
 impl Panel {
-    /// The choices as last used; with no book chosen yet, the one being read.
-    pub fn load(&mut self, store: &Store, reading: &str) {
+    /// The choices as last used; with no book chosen yet, the one being read, and
+    /// with no motion chosen yet, `shown`: the one that is read with.
+    pub fn load(&mut self, store: &Store, reading: &str, shown: usize) {
         let number = |key: &str, default: usize, count: usize| {
             store.setting(key).ok().flatten().and_then(|v| v.parse().ok()).filter(|&v| v < count).unwrap_or(default)
         };
@@ -743,7 +749,12 @@ impl Panel {
             self.output = number("export_output", 0, 2);
             self.quality = number("export_quality", export::FIRST_QUALITY, export::QUALITIES.len());
             self.limit = number("export_limit", 0, export::LIMITS.len());
-            self.motion = number("export_motion", 0, 3);
+            // MOTIONS: not chosen yet.
+            self.motion = number("export_motion", MOTIONS, MOTIONS);
+            self.motion_open = self.motion == MOTIONS;
+        }
+        if self.motion_open && self.task.is_none() {
+            self.motion = shown.min(MOTIONS - 1);
         }
         if let Some(folder) = reading.strip_prefix("book:").and_then(|p| Path::new(p).parent()) {
             self.near = folder.display().to_string();
@@ -781,7 +792,10 @@ impl Panel {
         let (field, count) = match key {
             "export_output" => (&mut self.output, 2),
             "export_quality" => (&mut self.quality, export::QUALITIES.len()),
-            "export_motion" => (&mut self.motion, 3),
+            "export_motion" => {
+                self.motion_open = false;
+                (&mut self.motion, MOTIONS)
+            }
             _ => (&mut self.limit, export::LIMITS.len()),
         };
         *field = value.min(count - 1);
@@ -794,6 +808,11 @@ impl Panel {
 
     /// The next export bakes AI parts in: the app says which, or why it cannot.
     pub fn wants_ai(&self) -> bool {
+        self.motion >= 2
+    }
+
+    /// Those are made for the faces only.
+    pub fn faces(&self) -> bool {
         self.motion == 2
     }
 
@@ -1087,6 +1106,24 @@ mod tests {
         later.join().unwrap();
         // A page without a scene to move has no AI parts, and none are asked for.
         assert_eq!(ai.parts(&shown, &export::tests::cues(), &stop, &gate).unwrap().planned, 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_motion_follows_the_reader_until_one_is_chosen() {
+        let dir = folder("motion-choice");
+        let store = Store::open(&dir.join("settings.sqlite3")).unwrap();
+        let mut panel = Panel::default();
+        for (shown, ai, faces) in [(1, false, false), (2, true, true), (3, true, false)] {
+            panel.load(&store, "", shown);
+            assert_eq!((panel.view(None).motion, panel.wants_ai(), panel.faces()), (shown, ai, faces));
+        }
+        panel.choose(&store, "export_motion", 2).unwrap();
+        for mut panel in [panel, Panel::default()] {
+            panel.load(&store, "", 3);
+            assert_eq!(panel.view(None).motion, 2);
+        }
+        drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -552,8 +552,8 @@ fn build(hwnd: Handle) {
     heading(hwnd, tr("2. 仕上がりを選ぶ"), 133);
     // What each choice gives is in its name; the hover text has the details.
     label(hwnd, tr("動き"), x0, 157, 104);
-    combo(hwnd, x0 + 108, 157, full - 108, ID_EXPORT_MOTION, &[tr("なし（静止画だけ）"), tr("軽い動き（AIなし・早い）"), tr("AIの動き（1ページ数分）")]);
-    tip(ID_EXPORT_MOTION, tr("軽い動き: 読書中と同じ解析で、動くページをくり返し動くWebPにします。動きの無いページは静止画です。AIの動き: 読書中に作ったAIの動きを入れ、無いページは新しく作ります"));
+    combo(hwnd, x0 + 108, 157, full - 108, ID_EXPORT_MOTION, &[tr("なし（静止画だけ）"), tr("軽い動き（AIなし・早い）"), tr("AIの動き・顔のみ（1ページ数分）"), tr("AIの動き・体と顔（もっと長い）")]);
+    tip(ID_EXPORT_MOTION, tr("軽い動き: 読書中と同じ解析で、動くページをくり返し動くWebPにします。動きの無いページは静止画です。AIの動き: 読書中に作ったAIの動きを入れ、無いページは新しく作ります。顔のみは、体を軽い動きのままにします。ページごとに範囲や動きを選んであるときは、そのページだけそちらを使います"));
     label(hwnd, tr("画質"), x0, 183, 104);
     combo(hwnd, x0 + 108, 183, 84, ID_EXPORT_QUALITY, &[tr("高画質"), tr("標準"), tr("小さめ")]);
     tip(ID_EXPORT_QUALITY, tr("解像度はどれも元のページと同じです。小さめがいちばん軽くなります"));
@@ -782,7 +782,7 @@ pub fn refresh(view: &View) {
     enable(ID_EXPORT_FOLDER, !export.running);
     enable(ID_EXPORT_START, !export.running && !export.source.is_empty());
     enable(ID_EXPORT_STOP, export.running);
-    enable(ID_EXPORT_REDO, !export.running && export.motion == 2);
+    enable(ID_EXPORT_REDO, !export.running && export.motion >= 2);
     enable(ID_EXPORT_OPEN, export.finished);
     // "読書中も作る" holds for the export too.
     enable(ID_WHILE, true);
