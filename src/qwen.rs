@@ -1232,6 +1232,49 @@ fn emit(out: &mpsc::Sender<Event>, generation: u64, index: usize, panel: Area, h
     }
 }
 
+/// The places read on their own on a screen, right page first: its two pages, or all of it.
+fn places(frame: &Frame, parts: &[Area]) -> Vec<Area> {
+    if parts.len() < 2 {
+        return vec![Area::full(frame)];
+    }
+    let mut parts = parts.to_vec();
+    parts.sort_by_key(|a| std::cmp::Reverse(a.x));
+    parts
+}
+
+/// The panels of the page at `at`, of those `detected` on the screen; what the page
+/// beside it has does not count. And the percentage they cover, when that is too little.
+fn panels_at(frame: &Frame, at: Area, detected: &[Area], illustration: bool) -> (Vec<Area>, Option<u64>) {
+    let size = |list: &[Area]| -> u64 { list.iter().map(|a| u64::from(a.w) * u64::from(a.h)).sum() };
+    let page = size(&[at]).max(1);
+    let here: Vec<Area> = detected.iter().copied()
+        .filter(|a| (at.x..at.x + at.w).contains(&(a.x + a.w / 2)) && (at.y..at.y + at.h).contains(&(a.y + a.h / 2)))
+        .collect();
+    // A few small boxes (a barcode, a logo) on a page shown edge to edge, such as a
+    // cover alone, are no panels: the fallbacks below see the whole page.
+    let few = (!here.is_empty() && size(&here) * 10 < page).then(|| size(&here) * 100 / page);
+    if !here.is_empty() && few.is_none() {
+        return (here, None);
+    }
+    if illustration {
+        return (vec![at], few);
+    }
+    // Gutters are only looked for where the detector could not find panels. They may
+    // find the same small box (a cover alone): then the whole page.
+    let found: Vec<Area> = if at == Area::full(frame) {
+        reading_panels(frame)
+    } else {
+        reading_panels(&at.extract(frame)).into_iter().map(|a| Area { x: a.x + at.x, y: a.y + at.y, ..a }).collect()
+    };
+    (if size(&found) * 10 < page { vec![at] } else { found }, few)
+}
+
+/// Filed apart from a reading of the same screen as one picture (its files unknown then).
+const PER_PAGE: &str = "-pages";
+
+fn screen_key(exact: &str, parts: &[Area]) -> String {
+    if parts.len() < 2 { exact.to_owned() } else { format!("{exact}{PER_PAGE}") }
+}
 fn scan(
     page: &Page,
     plan: &mut Plan,
@@ -1288,28 +1331,17 @@ fn scan(
             return Ok(());
         }
         analysed = session.answers_whole_page();
-        let mut detected = page_panels(&reply, &page.frame)
+        let detected = page_panels(&reply, &page.frame)
             .ok_or_else(|| crate::i18n::trf("アニメ解析のページ応答が不正です: {}", &[&reply]))?;
-        // A few small boxes (a barcode, a logo) on a page shown edge to edge, such as a
-        // cover alone, are no panels: the fallbacks below see the whole page.
-        let covered: u64 = detected.iter().map(|a| u64::from(a.w) * u64::from(a.h)).sum();
-        let page_area = u64::from(page.frame.width) * u64::from(page.frame.height);
-        if !detected.is_empty() && covered * 10 < page_area {
-            crate::record(log, &format!("動き: コマがページの{}%だけなので見つからない扱い gen={generation}", covered * 100 / page_area.max(1)));
-            detected.clear();
-        }
         // The page detector finds panels that gutter analysis of the screen misses.
         if plan.panels.is_empty() {
-            // Scanning the full raster for gutters is only needed if the GPU
-            // detector could not find panels on this page.
-            plan.panels = if page.illustration && detected.is_empty() {
-                vec![Area::full(&page.frame)]
-            } else if detected.is_empty() {
-                // The gutters may find the same small box (a cover alone): then the whole page.
-                let found = reading_panels(&page.frame);
-                let covered: u64 = found.iter().map(|a| u64::from(a.w) * u64::from(a.h)).sum();
-                if covered * 10 < page_area { vec![Area::full(&page.frame)] } else { found }
-            } else { detected };
+            for at in places(&page.frame, &page.parts) {
+                let (mut found, few) = panels_at(&page.frame, at, &detected, page.illustration);
+                if let Some(percent) = few {
+                    crate::record(log, &format!("動き: コマがページの{percent}%だけなので見つからない扱い gen={generation}"));
+                }
+                plan.panels.append(&mut found);
+            }
             if let Some(one) = overlapping_halves(&plan.panels, page.frame.width, page.frame.height) {
                 crate::record(log, &format!("動き: 重なった2コマを1コマにしました（1枚絵） gen={generation}"));
                 plan.panels = vec![one];
@@ -1334,8 +1366,8 @@ fn scan(
             else {
                 return Ok(());
             };
-            if hits.is_empty() && page.illustration && panel == Area::full(&page.frame) {
-                if let Some(idle) = crate::illustration::idle_scene(&page.frame) {
+            if hits.is_empty() && page.illustration && places(&page.frame, &page.parts).contains(&panel) {
+                if let Some(idle) = crate::illustration::idle_scene(&panel.extract(&page.frame)) {
                     hits = parse_hits(&idle, panel)?;
                     line = idle;
                     crate::record(log, &format!("illustration idle gen={generation}"));
@@ -1627,7 +1659,8 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                     p.exact = crate::scene::pixel_key(frame.width, frame.height, &frame.rgb);
                     p.frame = frame;
                 }
-                Ok(None) => {}
+                Ok(None) if p.views.is_empty() || !control.wanted(revision, p.generation) => {}
+                Ok(None) => crate::record(&log, &format!("動き: 画面全体で解析（ページのファイルを読めないか時間切れ、{}枚） gen={}", p.views.len(), p.generation)),
                 Err(d) if d < 256. => crate::record(&log, &format!("動き: 画面全体で解析（ページのファイルが画面に見つからない 差 平均{d:.1}、上限{}） gen={}",
                     crate::prefetch::LOCATE_LIMIT, p.generation)),
                 Err(_) => crate::record(&log, &format!("動き: 画面全体で解析（ページのファイルが画面より大きい） gen={}", p.generation)),
@@ -1897,7 +1930,7 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
             // lies), so readings made before that are not reused.
             let variant = plan_variant(head_bob_aggressive, page.shaft_bob_aggressive, hip_bob_aggressive, page.lite);
             let variant = variant.as_str();
-            let key = page.exact.clone();
+            let key = screen_key(&page.exact, &page.parts);
             let mut sign: Option<Vec<u8>> = None;
             let mut nearest: Option<(f32, u8)> = None;
             // An unfinished screen read ahead goes on in the screen it was drawn as.
@@ -1959,6 +1992,7 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                         if let Some(s) = store.as_ref() {
                             let mut found: Vec<_> = s.similar_pages(&page.book, &key).unwrap_or_default()
                                 .into_iter()
+                                .filter(|(other, _)| other.ends_with(PER_PAGE) == (page.parts.len() > 1))
                                 .filter_map(|(other, saved)| {
                                     let d = crate::scene::sign_distance(&sig, &saved)?;
                                     if best.is_none_or(|b| d.0 < b.0) { best = Some(d); }
@@ -2038,7 +2072,7 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
             }
             // A negative plan from an earlier version (or another reader) may
             // have missed a non-human subject. Keep one record per raster.
-            if page.illustration && plan.finished()
+            if page.illustration && page.parts.len() < 2 && plan.finished()
                 && plan.faces.iter().chain(&plan.finals).chain(&plan.answers).all(Vec::is_empty)
             {
                 if let Some(idle) = crate::illustration::idle_scene(&page.frame) {
@@ -2210,6 +2244,29 @@ mod tests {
         assert!(!person.faces[0].is_empty() && person.persisted);
     }
 
+    #[test]
+    fn a_page_keeps_its_panels_whatever_is_beside_it() {
+        let a = |x, y, w, h| Area { x, y, w, h };
+        let mut screen = Frame { width: 800, height: 600, rgb: vec![255; 800 * 600 * 3] };
+        for (i, px) in screen.rgb.chunks_exact_mut(3).enumerate() {
+            let (x, y) = (i % 800, i / 800);
+            if x >= 400 { px.fill((x * 7 + y * 3) as u8); }
+        }
+        let parts = [a(0, 0, 400, 600), a(400, 0, 400, 600)];
+        assert_eq!(places(&screen, &parts), [parts[1], parts[0]], "the right page first");
+        assert_eq!(places(&screen, &[]), [Area::full(&screen)]);
+        // A small box alone is no panel, and not either beside a full page.
+        let small = a(20, 20, 100, 100);
+        let alone = Frame { width: 400, height: 600, rgb: parts[0].extract(&screen).rgb };
+        let (single, few) = panels_at(&alone, Area::full(&alone), &[small], false);
+        assert_eq!(few, Some(4));
+        assert_eq!(panels_at(&screen, parts[0], &[small, parts[1]], false), (single, few));
+        assert_eq!(panels_at(&screen, parts[1], &[small, parts[1]], false), (vec![parts[1]], None));
+        assert_eq!(panels_at(&screen, parts[1], &[small], true), (vec![parts[1]], None), "a picture without panels");
+        // One picture's plan is not taken for the two pages'.
+        assert_eq!(screen_key("k", &[]), "k");
+        assert_ne!(screen_key("k", &parts), "k");
+    }
     #[test]
     fn overlapping_halves_of_one_picture_become_one_panel() {
         let a = |x, y, w, h| Area { x, y, w, h };
