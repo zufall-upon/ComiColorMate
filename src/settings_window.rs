@@ -215,8 +215,6 @@ pub struct View {
     pub gif_busy: bool,
     /// The recording's progress or result, shown under its buttons.
     pub gif_message: String,
-    /// An export runs: of a book, or of the pages on screen.
-    pub pages_busy: bool,
     /// Where the window was last left (screen pixels, top left).
     pub position: Option<(i32, i32)>,
     /// Its height when last left (screen pixels, frame included).
@@ -270,8 +268,8 @@ pub enum Change {
     ClearCache(bool),
     /// Record the page on screen as a GIF.
     RecordGif,
-    /// Save the pages on screen as animated WebP files.
-    SavePages,
+    /// The same as an animated WebP.
+    RecordWebp,
     /// The same as an MP4; index in gif_record::MP4_SECONDS.
     RecordMp4(usize),
     Mp4Length(usize),
@@ -820,14 +818,13 @@ fn build(hwnd: Handle) {
     tooltip(hwnd, ctl(ID_PRESET_NEW), tr("いまの設定に名前を付けて新しいプリセットを作り、この作品で使います"));
     heading(hwnd, tr("読んでいるページを動画で保存（着色と動きごと）"), 374, t);
     button(hwnd, tr("GIFに保存"), x0, 400, 88, ID_GIF, t);
-    button(hwnd, tr("MP4に保存"), x0 + 94, 400, 88, ID_MP4, t);
-    combo(hwnd, x0 + 184, 401, 66, ID_MP4_LENGTH, t);
-    button(hwnd, tr("保存先を開く"), x0 + 256, 400, 104, ID_GIF_OPEN, t);
+    button(hwnd, tr("WebPに保存"), x0 + 94, 400, 88, ID_WEBP, t);
+    button(hwnd, tr("MP4に保存"), x0 + 188, 400, 88, ID_MP4, t);
+    combo(hwnd, x0 + 278, 401, 66, ID_MP4_LENGTH, t);
+    button(hwnd, tr("保存先を開く"), x0, 430, 104, ID_GIF_OPEN, t);
     tooltip(hwnd, ctl(ID_GIF), tr("6秒のくり返す画像。貼り付けるだけで動きます"));
+    tooltip(hwnd, ctl(ID_WEBP), tr("6秒のくり返す画像。GIFより色がきれいです"));
     tooltip(hwnd, ctl(ID_MP4), tr("右で選んだ長さの動画。GIFよりなめらかで色もきれいです（音はありません）"));
-    button(hwnd, tr("WebPに保存"), x0, 430, 88, ID_WEBP, t);
-    label(hwnd, tr("画面ではなく、本のページを元の大きさで保存"), x0 + 96, 433, full - 96, t);
-    tooltip(hwnd, ctl(ID_WEBP), tr("開いているページ（見開きは左右）を、いまの着色と動きのまま、本の隣の「名前 (color pages)」フォルダーに1枚ずつ保存します。書き出した本のページの差し替えにも使えます"));
     create(hwnd, "STATIC", "", 0, x0, 462, full, 52, ID_GIF_STATE, t);
     heading(hwnd, tr("プリセットを使っている作品"), 519, t);
     create(hwnd, "LISTBOX", "", 0x00010000 | 0x00200000 | 0x00800000 | 1 | 0x100, x0, 545, full, 92, ID_LIST, t);
@@ -1486,7 +1483,7 @@ pub fn refresh(view: &View) {
     // GIF
     enable(ID_GIF, !view.gif_busy);
     enable(ID_MP4, !view.gif_busy);
-    enable(ID_WEBP, !view.gif_busy && !view.pages_busy);
+    enable(ID_WEBP, !view.gif_busy);
     if first {
         let lengths: Vec<String> = crate::gif_record::MP4_SECONDS.iter().map(|n| trf("{}秒", &[n])).collect();
         fill_combo(ID_MP4_LENGTH, &lengths, view.mp4_length);
@@ -1712,7 +1709,7 @@ fn command(id: usize, code: u32) {
         ID_PICK if clicked => push(Change::PickColors(true)),
         ID_PICK_UNDO if clicked => push(Change::PickColors(false)),
         ID_GIF if clicked => push(Change::RecordGif),
-        ID_WEBP if clicked => push(Change::SavePages),
+        ID_WEBP if clicked => push(Change::RecordWebp),
         ID_MP4 if clicked => push(Change::RecordMp4(combo_selection(ID_MP4_LENGTH).unwrap_or(view.mp4_length))),
         ID_MP4_LENGTH if selected => {
             if let Some(i) = combo_selection(ID_MP4_LENGTH) {
@@ -1928,7 +1925,6 @@ mod tests {
             mp4_length: 1,
             gif_busy: false,
             gif_message: String::new(),
-            pages_busy: false,
             position: Some((40, 40)),
             height: None,
             language: 0,

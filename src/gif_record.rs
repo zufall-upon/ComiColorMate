@@ -1,4 +1,4 @@
-//! "Save the page on screen as a GIF": records the reader's page area with
+//! "Save the page on screen as a GIF" (or an animated WebP): records the reader's page area with
 //! its colors and motion for a few seconds and writes a looping GIF to
 //! Videos\ComiColorMate. Works for any followed viewer or browser and needs
 //! no FFmpeg. Capture runs on its own thread; encoding follows it there.
@@ -8,6 +8,8 @@ pub const SECONDS: u32 = 6;
 pub const FPS: u32 = 12;
 /// Longest side of the GIF.
 pub const MAX_SIDE: usize = 1200;
+/// Quality of the WebP, which is recorded as the GIF is.
+const WEBP_QUALITY: u8 = 85;
 /// Lengths an MP4 can have, in seconds, and its frames per second.
 pub const MP4_SECONDS: [u32; 3] = [6, 15, 30];
 pub const MP4_FPS: u32 = 30;
@@ -153,6 +155,16 @@ pub fn encode(clip: &Clip) -> Result<Vec<u8>, String> {
         }
     }
     Ok(out)
+}
+
+/// The same recording as an endless animated WebP, in full color.
+pub fn encode_webp(clip: &Clip) -> Result<Vec<u8>, String> {
+    let at = |frame: usize| (frame * 1000 / FPS as usize) as u32;
+    let mut animation = crate::webp::Animation::new(clip.width as u32, clip.height as u32, WEBP_QUALITY)?;
+    for (i, frame) in clip.frames.iter().enumerate() {
+        animation.add(frame, at(i))?;
+    }
+    animation.finish(at(clip.frames.len()))
 }
 
 #[cfg(windows)]
@@ -342,17 +354,18 @@ mod platform {
         if moved { Ok(()) } else { Err(still()) }
     }
 
-    /// Records screen pixels (x, y, w, h) for `SECONDS`, then writes the GIF.
+    /// Records screen pixels (x, y, w, h) for `SECONDS`, then writes the GIF, or the
+    /// WebP.
     /// `stop` ends the capture early with an error (the page changed).
-    pub fn start(area: (i32, i32, u32, u32), stop: Arc<AtomicBool>, tx: Sender<Progress>) {
+    pub fn start(area: (i32, i32, u32, u32), webp: bool, stop: Arc<AtomicBool>, tx: Sender<Progress>) {
         std::thread::spawn(move || {
             let result = record(area, &stop, &tx).and_then(|clip| {
                 let _ = tx.send(Progress::Encoding);
                 if !moves(&clip) {
                     return Err(still());
                 }
-                let data = encode(&clip)?;
-                let path = free_path("gif")?;
+                let data = if webp { encode_webp(&clip) } else { encode(&clip) }?;
+                let path = free_path(if webp { "webp" } else { "gif" })?;
                 std::fs::write(&path, data).map_err(|e| e.to_string())?;
                 Ok(path)
             });
@@ -439,6 +452,15 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_webp_plays_as_long_as_the_recording() {
+        let (width, height) = (64, 48);
+        let frames = (0..FPS as usize).map(|i| vec![(i * 20) as u8; width * height * 3]).collect();
+        let bytes = encode_webp(&Clip { width, height, frames }).unwrap();
+        let (frames, loops) = crate::webp::frames(&bytes);
+        assert_eq!((frames.len(), frames.last().unwrap().1, loops), (FPS as usize, 1000, 0));
+    }
 
     #[test]
     fn shrinks_to_the_longest_side() {

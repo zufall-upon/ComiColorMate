@@ -597,8 +597,6 @@ struct Reader {
     bars: Bars,
     playing: Playing,
     gif_path: Option<std::path::PathBuf>,
-    /// What the GIF part of the settings window tells of is the pages saved last.
-    page_shown: bool,
     installer: Option<(crate::installer::Pack, std::process::Child, crate::install_progress::Tracker)>,
     settings: crate::store::Store,
     platform: Platform,
@@ -1338,9 +1336,6 @@ impl Reader {
         if !self.export.running() {
             // Parts made for it show on screen the next time, not the ones in memory.
             self.replay_cache.0.clear();
-            if let Some(path) = self.export.result().filter(|_| self.page_shown) {
-                self.gif_path = Some(path.to_path_buf());
-            }
         }
         self.lend_to_export(free);
     }
@@ -1377,74 +1372,47 @@ impl Reader {
         self.export.view(waiting)
     }
 
-    /// The files of the pages on screen, as the reader last named them, and their book.
-    fn pages_on_screen(&self) -> Option<(Vec<String>, std::path::PathBuf)> {
-        use std::path::Path;
+    /// The files of the pages on screen, as the reader last named them.
+    fn pages_on_screen(&self) -> Option<Vec<String>> {
         let view = self.view.as_ref()?;
-        let pages = self.pages.as_ref().filter(|p| !p.view.is_empty() && reader_pages(p, view, &self.book))?;
-        let book = [pages.book.as_str(), self.book.strip_prefix("book:").unwrap_or_default()]
-            .into_iter()
-            .map(Path::new)
-            .find(|p| p.is_absolute() && p.exists())
-            .or_else(|| Path::new(&pages.view[0]).ancestors().skip(1).find(|a| a.exists()))?;
-        Some((pages.view.clone(), book.to_path_buf()))
+        self.pages.as_ref().filter(|p| !p.view.is_empty() && reader_pages(p, view, &self.book)).map(|p| p.view.clone())
     }
 
-    /// `on_screen`: only the pages on screen, one file each.
-    fn start_export(&mut self, on_screen: bool, redo: bool) {
-        self.page_shown = on_screen;
-        let (mut pages, mut source) = (Vec::new(), std::path::PathBuf::new());
-        if on_screen {
-            let Some(shown) = self.pages_on_screen() else {
-                self.export.refuse(crate::i18n::tr("表示中のページのファイルが分かりません。NeeView で本を開いてから使ってください。"));
-                return;
-            };
-            (pages, source) = shown;
-        }
+    fn start_export(&mut self, redo: bool) {
         let mut tuning = crate::panel_motion::Tuning::current();
-        // The pages on screen as NeeView shows them.
-        let motion = on_screen && self.platform.motion_enabled();
-        let mut ai = None;
-        let wants = if on_screen { motion && self.motion_profile.ai_loop && !self.motion_profile.ai_draft_only } else { self.export.wants_ai() };
-        let model = self.ai_model();
-        if let (true, false, Err(why)) = (wants, on_screen, &model) {
-            self.export.refuse(why);
-            return;
-        }
         let data = self.log.parent().unwrap().to_path_buf();
-        // Without the pack the pages on screen play without AI there too.
-        if let (true, Ok(model), Some(exe)) = (wants, model, crate::ai_loop::exe(&data)) {
-            // The pages on screen as they play now; a whole book with each page's own
-            // choices, else those of pages that have none.
-            let (faces, expression, prompt) = if on_screen {
-                (self.page_motion_profile().ai_faces, self.ai_bound_expression, self.effective_prompt())
-            } else {
-                tuning.ai_blend = self.ai_tuning_free.blend;
-                let prompt = self.ai_prompt_active.and_then(|id| crate::ai_prompt::context(&data, id));
-                (self.export.faces(), self.ai_tuning_free.expression, prompt)
+        let mut ai = None;
+        if self.export.wants_ai() {
+            let model = match self.ai_model() {
+                Ok(model) => model,
+                Err(why) => {
+                    self.export.refuse(why);
+                    return;
+                }
             };
+            let Some(exe) = crate::ai_loop::exe(&data) else { return };
+            // Each page's own choices, else these.
+            tuning.ai_blend = self.ai_tuning_free.blend;
             ai = Some(crate::export_job::AiChoice {
                 model,
                 exe,
-                faces,
+                faces: self.export.faces(),
                 gentle: self.motion_profile.ai_gentle,
                 fast17: self.motion_profile.ai_fast17 && model.supports_fast17(&data),
-                expression,
-                prompt,
+                expression: self.ai_tuning_free.expression,
+                prompt: self.ai_prompt_active.and_then(|id| crate::ai_prompt::context(&data, id)),
                 redo,
-                saved: if on_screen { self.ai_saved_preview } else { None },
-                pages: (!on_screen).then_some(self.ai_binding_salt),
+                saved: None,
+                pages: Some(self.ai_binding_salt),
             });
         }
-        let data = self.log.parent().unwrap().to_path_buf();
         let lite = self.platform.motion_lite();
         let params = crate::export_job::Params {
-            source,
+            source: Default::default(),
             ai,
             tuning,
             output: crate::export::Output::Book,
-            pages,
-            motion,
+            motion: false,
             lite,
             // What decides an animated page: the analysis and its values, and how
             // fast and how far things move.
@@ -1527,7 +1495,7 @@ impl Reader {
         let (tx, done) = std::sync::mpsc::channel();
         std::thread::spawn(move || { let _ = tx.send(preview.persist(&data, id)); });
         self.ai_save_status = Some("このページに保存中…");
-        let pages = self.pages_on_screen().map(|(pages, _)| pages).unwrap_or_default();
+        let pages = self.pages_on_screen().unwrap_or_default();
         self.ai_save_task = Some(PagePreviewTask { generation, key, previous, id, binding, pages, done });
     }
 
@@ -1724,7 +1692,7 @@ impl Reader {
                         };
                         match result {
                             Ok(()) => {
-                                if let Some((pages, _)) = self.pages_on_screen() {
+                                if let Some(pages) = self.pages_on_screen() {
                                     let value = self.settings.setting(&key).ok().flatten();
                                     self.note_page_choice(&pages, value.as_deref(), false);
                                 }
@@ -1817,7 +1785,7 @@ impl Reader {
                     self.error(e, Instant::now());
                 }
             }
-            Change::ExportStart(redo) => self.start_export(false, redo),
+            Change::ExportStart(redo) => self.start_export(redo),
             Change::ExportStop => self.export.stop(),
             Change::ExportOpen => {
                 if let Some(path) = self.export.result().filter(|p| p.exists()) {
@@ -2696,11 +2664,11 @@ impl Reader {
                 }
             }
             Change::PickColors(on) => self.pick_colors(on),
-            Change::SavePages => self.start_export(true, false),
-            Change::RecordGif => self.start_gif(None),
+            Change::RecordGif => self.start_gif(Take::Gif),
+            Change::RecordWebp => self.start_gif(Take::Webp),
             Change::RecordMp4(i) => {
                 if let Some(&seconds) = crate::gif_record::MP4_SECONDS.get(i) {
-                    self.start_gif(Some(seconds));
+                    self.start_gif(Take::Mp4(seconds));
                 }
             }
             Change::Mp4Length(i) => {
@@ -2871,8 +2839,7 @@ impl Reader {
             mp4_length: self.settings.setting("mp4_seconds").ok().flatten()
                 .and_then(|v| crate::gif_record::MP4_SECONDS.iter().position(|s| s.to_string() == v)).unwrap_or(0),
             gif_busy: self.gif.is_some(),
-            gif_message: if self.page_shown { self.export_view().status } else { self.gif_message.clone() },
-            pages_busy: self.export.running(),
+            gif_message: self.gif_message.clone(),
         }
     }
     /// Whether the open book's colors can be taken from the page on screen, and
@@ -2922,14 +2889,13 @@ impl Reader {
         self.next_capture = Instant::now();
     }
     /// Records the page on screen (colors and motion included) for a few
-    /// seconds and saves a GIF, or an MP4 of this many seconds. The colors are normally hidden from screen
+    /// seconds and saves a GIF, a WebP or an MP4. The colors are normally hidden from screen
     /// capture; they are shown to it only while this records, and the settings
     /// window is hidden from it instead.
-    fn start_gif(&mut self, mp4: Option<u32>) {
+    fn start_gif(&mut self, take: Take) {
         if self.gif.is_some() {
             return;
         }
-        self.page_shown = false;
         let Some(v) = self.view.as_ref().filter(|_| !self.paused) else {
             self.gif_message = tr("読んでいる画面が見つかりません。漫画を手前に表示してから押してください。").into();
             return;
@@ -2951,11 +2917,11 @@ impl Reader {
         self.platform.set_recordable(true);
         crate::gif_record::exclude_from_capture(crate::settings_window::hwnd(), true);
             crate::gif_record::exclude_from_capture(crate::ai_window::hwnd(), true);
-        match mp4 {
-            Some(seconds) => crate::gif_record::start_mp4(area, seconds, stop.clone(), tx),
-            None => crate::gif_record::start(area, stop.clone(), tx),
+        match take {
+            Take::Mp4(seconds) => crate::gif_record::start_mp4(area, seconds, stop.clone(), tx),
+            Take::Gif | Take::Webp => crate::gif_record::start(area, take == Take::Webp, stop.clone(), tx),
         }
-        let job = GifJob { rx, stop, window, capturing: true, mp4 };
+        let job = GifJob { rx, stop, window, capturing: true, take };
         self.gif_message = trf("録画中… {}/{}秒", &[&0, &job.seconds()]);
         crate::record(&self.log, &format!("{}録画開始 {}x{} {}秒", job.name(), area.2, area.3, job.seconds()));
         self.gif = Some(job);
@@ -5080,7 +5046,6 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         bars: Bars::default(),
         playing: Playing::default(),
         gif_path: None,
-        page_shown: false,
         installer: None,
         settings,
         platform,
@@ -5559,6 +5524,15 @@ mod scheduling_tests {
     }
 }
 
+/// What the page on screen is recorded as.
+#[derive(Clone, Copy, PartialEq)]
+enum Take {
+    Gif,
+    Webp,
+    /// This many seconds.
+    Mp4(u32),
+}
+
 struct GifJob {
     rx: std::sync::mpsc::Receiver<crate::gif_record::Progress>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -5566,14 +5540,17 @@ struct GifJob {
     window: (i32, i32, u32, u32),
     /// Still taking pictures (the colors are visible to capture meanwhile).
     capturing: bool,
-    /// An MP4 of this many seconds; None: a GIF.
-    mp4: Option<u32>,
+    take: Take,
 }
 impl GifJob {
     fn seconds(&self) -> u32 {
-        self.mp4.unwrap_or(crate::gif_record::SECONDS)
+        if let Take::Mp4(seconds) = self.take { seconds } else { crate::gif_record::SECONDS }
     }
     fn name(&self) -> &'static str {
-        if self.mp4.is_some() { "MP4" } else { "GIF" }
+        match self.take {
+            Take::Gif => "GIF",
+            Take::Webp => "WebP",
+            Take::Mp4(_) => "MP4",
+        }
     }
 }

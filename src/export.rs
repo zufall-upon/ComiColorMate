@@ -1,6 +1,5 @@
 //! Colored book export: a new .zip, or a folder of page files, made from a zip,
-//! cbz or image folder, and single pages of a book as files of their own. The
-//! original is only read. Finished pages wait in a work folder, so a stopped
+//! cbz or image folder. The original is only read. Finished pages wait in a work folder, so a stopped
 //! export goes on where it was, and the result gets its final name only when it
 //! is complete. How a page is drawn is a `Render`, how it is colored a
 //! `Colorize`, where its motion comes from an `Analyze`: all can be replaced
@@ -786,130 +785,17 @@ pub fn run(
     Ok(Summary { counts, path })
 }
 
-/// A single page to export: its name in the book, whether another page differs
-/// from it only by the extension, and its file.
-struct Single {
-    name: String,
-    shared: bool,
-    bytes: Vec<u8>,
-}
-
-/// The pages at `paths` (NeeView's page paths) of `book`, named as the export of
-/// the whole book names them.
-fn singles(book: &Path, paths: &[String]) -> Result<Vec<Single>, String> {
-    let normal = |p: &str| p.replace('\\', "/").to_lowercase();
-    let mut loader = crate::prefetch::Loader::default();
-    let mut singles = Vec::new();
-    for path in paths {
-        let file = Path::new(path);
-        // The book the page is read from: the given one when the page is its own
-        // file or member, else the folder the page lies in (a subfolder).
-        let own = normal(path).strip_prefix(&format!("{}/", normal(&book.to_string_lossy()).trim_end_matches('/'))).map(str::to_owned);
-        let archive = book.is_file() && book.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("zip") || e.eq_ignore_ascii_case("cbz"));
-        let found = match own {
-            Some(member) if archive || (book.is_dir() && !member.contains('/')) => Some((book.to_path_buf(), member)),
-            _ if file.is_file() => file.parent().map(|p| (p.to_path_buf(), file.file_name().unwrap_or_default().to_string_lossy().into_owned())),
-            _ => None,
-        };
-        let single = match found {
-            Some((root, member)) => {
-                let mut source = Source::open(&root)?;
-                let wanted = safe_name(&member).to_lowercase();
-                let index = source
-                    .pages
-                    .iter()
-                    .position(|p| p.name.to_lowercase() == wanted)
-                    .ok_or_else(|| crate::i18n::tr("表示中のページのファイルが見つかりません。").to_owned())?;
-                let name = source.pages[index].name.clone();
-                let shared = source.pages.iter().filter(|p| stem_of(&p.name) == stem_of(&name)).count() > 1;
-                Single { shared, bytes: source.read(index)?, name }
-            }
-            // A page of a rar or 7z book, by its file name.
-            None => {
-                let name = safe_name(file.file_name().and_then(|n| n.to_str()).unwrap_or("page"));
-                Single { shared: false, bytes: loader.bytes(path)?, name }
-            }
-        };
-        singles.push(single);
-    }
-    Ok(singles)
-}
-
-/// Writes `bytes` in `folder` as `name`, or with a number when that exists.
-fn write_new(folder: &Path, name: &str, bytes: &[u8]) -> Result<String, String> {
-    let error = |e: std::io::Error| e.to_string();
-    let part = folder.join(format!("ccm-page-{}.part", std::process::id()));
-    let mut taken = HashSet::new();
-    for _ in 0..1000 {
-        let name = free_name(name, |n| taken.contains(n));
-        taken.insert(name.to_lowercase());
-        let target = folder.join(&name);
-        if target.exists() {
-            continue;
-        }
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).map_err(error)?;
-        }
-        fs::write(&part, bytes).map_err(error)?;
-        match rename_new(&part, &target) {
-            Ok(()) => return Ok(name),
-            Err(_) if target.exists() => {}
-            Err(e) => {
-                let _ = fs::remove_file(&part);
-                return Err(error(e));
-            }
-        }
-    }
-    let _ = fs::remove_file(&part);
-    Err("no free name for the page".into())
-}
-
-/// Exports the pages on screen as one file each into a folder beside the book,
-/// under the names the export of the whole book gives them. Nothing is replaced.
-pub fn run_pages(
-    book: &Path,
-    paths: &[String],
-    render: &mut dyn Render,
-    stop: &AtomicBool,
-    told: &mut dyn FnMut(Counts),
-) -> Result<Summary, Fault> {
-    let _fixed = Tuning::current().apply();
-    let stopped = || if stop.load(Ordering::Acquire) { Err(Fault::Stopped) } else { Ok(()) };
-    let singles = singles(book, paths).map_err(Fault::Fatal)?;
-    let folder = beside(book, " pages").map_err(Fault::Fatal)?;
-    let mut counts = Counts { total: singles.len(), ..Counts::default() };
-    told(counts);
-    for single in singles {
-        stopped()?;
-        let (kind, flags, drawn) = match render.render(&single.name, &single.bytes) {
-            Ok(drawn) => (drawn.kind(), drawn.flags(), drawn.page),
-            Err(Fault::Page(_) | Fault::Colorizer(_)) => ('f', 0, None),
-            Err(other) => return Err(other),
-        };
-        stopped()?;
-        let (name, bytes) = match drawn {
-            Some((extension, bytes)) => (drawn_name(&single.name, extension, single.shared), bytes),
-            None => (single.name, single.bytes),
-        };
-        fs::create_dir_all(&folder).map_err(|e| Fault::Fatal(e.to_string()))?;
-        let name = write_new(&folder, &name, &bytes).map_err(Fault::Fatal)?;
-        counts.add(&Record { kind, flags, length: bytes.len() as u64, name });
-        told(counts);
-    }
-    Ok(Summary { counts, path: folder })
-}
-
-/// The folder beside the book that carries its name: "name (color)" + `suffix`.
-fn beside(book: &Path, suffix: &str) -> Result<PathBuf, String> {
+/// The path beside the book that carries its name: "name (color)".
+fn beside(book: &Path) -> Result<PathBuf, String> {
     let folder = book.parent().ok_or("the book has no parent folder")?;
     let stem = if book.is_dir() { book.file_name() } else { book.file_stem() };
-    Ok(folder.join(format!("{} (color{suffix})", stem.map(|s| s.to_string_lossy()).unwrap_or_else(|| "book".into()))))
+    Ok(folder.join(format!("{} (color)", stem.map(|s| s.to_string_lossy()).unwrap_or_else(|| "book".into()))))
 }
 
 /// Puts the finished pages beside the book under a name nothing else has.
 fn finish(book: &Path, output: Output, pages: &Path, names: &[String], stop: &AtomicBool) -> Result<PathBuf, Fault> {
     let fatal = |e: std::io::Error| Fault::Fatal(e.to_string());
-    let named = beside(book, "").map_err(Fault::Fatal)?;
+    let named = beside(book).map_err(Fault::Fatal)?;
     let folder = named.parent().ok_or_else(|| Fault::Fatal("the book has no parent folder".into()))?;
     let stem = named.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let extension = match output {
@@ -1548,39 +1434,4 @@ pub mod tests {
         assert_eq!((done.counts.moving, render.colorize.calls), (2, 1));
         fs::remove_dir_all(dir).unwrap();
     }
-
-    #[test]
-    fn pages_on_screen_are_saved_one_by_one_under_their_names_in_the_book() {
-        let dir = folder("singles");
-        let source = dir.join("sample.cbz");
-        let (first, second) = (mono(120, 180, 1), color(120, 180));
-        book(&source, &[("a/001.png", &first), ("a/001.jpg", &second), ("a/002.png", &second)]);
-        let go = AtomicBool::new(false);
-        let shown = |names: &[&str]| names.iter().map(|n| format!("{}\\{n}", source.display())).collect::<Vec<_>>();
-        let spread = shown(&["a\\001.png", "A\\002.PNG"]);
-        let mut render = Pages { colorize: Fake::default(), quality: 90, limit: 0, motion: None, stop: &go, unanalyzed: 0, ai_failures: 0 };
-        let done = run_pages(&source, &spread, &mut render, &go, &mut |_| {}).unwrap();
-        assert_eq!((done.counts.total, done.counts.colored, done.counts.kept), (2, 1, 1));
-        assert_eq!(done.path, dir.join("sample (color pages)"));
-        // The names are those of the whole book's export.
-        let whole = export(&dir, &source, Output::Book, Fake::default(), &go, "r").0.unwrap();
-        let names: Vec<String> = members(&whole.path).into_iter().map(|m| m.0).collect();
-        assert_eq!(names, ["a/001.png.webp", "a/001.jpg", "a/002.png"]);
-        assert_eq!(listed(&done.path.join("a")), ["001.png.webp", "002.png"]);
-        assert!(fs::read(done.path.join("a/002.png")).unwrap() == second);
-        // Again, moving: nothing is replaced.
-        let kept = fs::read(done.path.join("a/001.png.webp")).unwrap();
-        run_pages(&source, &spread, &mut moving(0, false, &go), &go, &mut |_| {}).unwrap();
-        assert_eq!(listed(&done.path.join("a")), ["001.png (2).webp", "001.png.webp", "002.png", "002.webp"]);
-        assert!(fs::read(done.path.join("a/001.png.webp")).unwrap() == kept);
-        assert!(webp::frames(&fs::read(done.path.join("a/002.webp")).unwrap()).0.len() > 1);
-        // A folder book's page, and a page that is not in the book.
-        let folder_book = dir.join("loose");
-        fs::create_dir(&folder_book).unwrap();
-        fs::write(folder_book.join("7.png"), &first).unwrap();
-        let page = vec![folder_book.join("7.png").display().to_string()];
-        let done = run_pages(&folder_book, &page, &mut moving(0, false, &go), &go, &mut |_| {}).unwrap();
-        assert_eq!((done.path, listed(&dir.join("loose (color pages)"))), (dir.join("loose (color pages)"), vec!["7.webp".to_owned()]));
-        assert!(run_pages(&source, &shown(&["a\\009.png"]), &mut moving(0, false, &go), &go, &mut |_| {}).is_err());
-        fs::remove_dir_all(dir).unwrap();
-    }}
+}

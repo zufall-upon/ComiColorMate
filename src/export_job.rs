@@ -1,5 +1,5 @@
 //! The book export on the settings window: its choices, the thread that runs
-//! `export::run` (or `run_pages` for the pages on screen), coloring through the
+//! `export::run`, coloring through the
 //! worker and motion through the reader's analysis. Saved colors are only read;
 //! colors an export has to work out itself stay in its work folder.
 
@@ -74,8 +74,6 @@ impl AiGpu {
 pub struct Params {
     pub source: PathBuf,
     pub output: Output,
-    /// The pages on screen to export alone (NeeView's page paths); empty: the whole book.
-    pub pages: Vec<String>,
     /// Pages with motion become animations.
     pub motion: bool,
     /// The reader's analysis: the bundled CPU one, else the GPU pack; and its choices.
@@ -457,7 +455,6 @@ impl Colors {
 
 /// The book's first page in color, as the reader would learn from it.
 fn first_color_page(path: &Path, stop: &AtomicBool) -> Result<Option<Frame>, Fault> {
-    // A rar or 7z book (only single pages of it are exported) is not searched.
     let Ok(mut source) = Source::open(path) else { return Ok(None) };
     for index in 0..source.len() {
         if stop.load(Ordering::Acquire) {
@@ -639,22 +636,9 @@ fn run<P: Paint>(
     stop: &AtomicBool,
     told: &mut dyn FnMut(Counts),
 ) -> Result<Summary, Fault> {
-    let mut work = export::work_folder(&params.work, &params.source);
-    let single = !params.pages.is_empty();
-    if single {
-        // The pages on screen are few: worked out anew each time, apart from the
-        // book's unfinished export.
-        work.set_extension("pages");
-        let _ = std::fs::remove_dir_all(&work);
-        std::fs::create_dir_all(&work).map_err(|e| Fault::Fatal(e.to_string()))?;
-    }
+    let work = export::work_folder(&params.work, &params.source);
     let colorize = BookColors { params, paint, stop, work: work.clone(), colors: None };
     let mut render = Pages { colorize, quality: params.quality, limit: params.limit, motion, stop, unanalyzed: 0, ai_failures: 0 };
-    if single {
-        let done = export::run_pages(&params.source, &params.pages, &mut render, stop, told);
-        let _ = std::fs::remove_dir_all(&work);
-        return done;
-    }
     let mut source = Source::open(&params.source).map_err(Fault::Fatal)?;
     let recipe = recipe(params).map_err(Fault::Fatal)?;
     export::run(&mut source, params.output, &work, &recipe, &mut render, stop, told)
@@ -727,8 +711,6 @@ pub struct Panel {
     motion: usize,
     /// No motion was chosen yet: it follows the reader's.
     motion_open: bool,
-    /// The export running or last run is of the pages on screen only.
-    single: bool,
     task: Option<Task>,
     stopping: bool,
     counts: Counts,
@@ -845,25 +827,18 @@ impl Panel {
         }
     }
 
-    /// The parameters' choices are filled in; the app adds what it knows. With
-    /// `pages` in the parameters only those pages of their book are exported.
+    /// The parameters' choices are filled in; the app adds what it knows.
     pub fn begin(&mut self, store: &Store, mut params: Params, exporter: Exporter, analyzer: Analyzer) {
-        let single = !params.pages.is_empty();
-        if self.task.is_some() || (!single && self.source.is_empty()) {
+        if self.task.is_some() || self.source.is_empty() {
             return;
         }
-        if !single {
-            // The suggested book is remembered once it is used.
-            let _ = store.save_setting("export_source", &self.source);
-            params.source = PathBuf::from(&self.source);
-        }
+        // The suggested book is remembered once it is used.
+        let _ = store.save_setting("export_source", &self.source);
+        params.source = PathBuf::from(&self.source);
         params.output = if self.output == 1 { Output::Files } else { Output::Book };
-        // The pages on screen go out as they play there.
-        if !single {
-            params.motion = self.motion >= 1;
-            if !self.wants_ai() {
-                params.ai = None;
-            }
+        params.motion = self.motion >= 1;
+        if !self.wants_ai() {
+            params.ai = None;
         }
         self.part_seconds = params.ai.as_ref().map(|ai| ai.model.part_seconds(ai.faces, ai.gentle, ai.fast17));
         self.page_ai = None;
@@ -872,11 +847,10 @@ impl Panel {
         self.ticked = None;
         params.quality = export::QUALITIES[self.quality];
         params.limit = export::LIMITS[self.limit];
-        self.single = single;
         self.counts = Counts::default();
         self.result = None;
         self.stopping = false;
-        crate::record(&params.log, &format!("書き出し: 開始 画質{} 上限{} 動き{} 表示中のページ{}", params.quality, params.limit, params.motion, params.pages.len()));
+        crate::record(&params.log, &format!("書き出し: 開始 画質{} 上限{} 動き{}", params.quality, params.limit, params.motion));
         match start(params, exporter, analyzer) {
             Ok(task) => {
                 self.task = Some(task);
@@ -900,7 +874,7 @@ impl Panel {
         }
     }
 
-    /// Says why the pages on screen cannot be exported.
+    /// Says why the export cannot start.
     pub fn refuse(&mut self, why: &str) {
         if self.task.is_none() {
             self.message = why.to_owned();
@@ -943,11 +917,7 @@ impl Panel {
                     self.result = Some(summary.path);
                 }
                 Err(Fault::Stopped) => {
-                    self.message = if self.single {
-                        trf("中止しました（{}/{}ページ済み）。", &[&made, &total])
-                    } else {
-                        trf("中止しました（{}/{}ページ済み）。もう一度「書き出す」を押すと続きから作ります。", &[&made, &total])
-                    };
+                    self.message = trf("中止しました（{}/{}ページ済み）。もう一度「書き出す」を押すと続きから作ります。", &[&made, &total]);
                     crate::record(log, &format!("書き出し: 中止 {}", counted(&self.counts)));
                 }
                 Err(Fault::Page(e) | Fault::Colorizer(e) | Fault::Fatal(e)) => {
@@ -1052,7 +1022,6 @@ mod tests {
         Params {
             source: dir.join("sample.zip"),
             output: Output::Book,
-            pages: Vec::new(),
             motion: false,
             ai: None,
             tuning: Tuning::current(),
@@ -1225,25 +1194,6 @@ mod tests {
         };
         let (full, half) = (blue(100), blue(45));
         assert!(half > full.saturating_add(40), "{full} {half}");
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn pages_on_screen_take_the_books_colors_and_leave_the_books_export_alone() {
-        let dir = folder("on-screen");
-        let mut params = params(&dir);
-        book(&params.source, &[("p1.png", &mono(120, 180, 1)), ("p2.png", &mono(120, 180, 2)), ("p3.png", &color(120, 180))]);
-        let unfinished = export::work_folder(&params.work, &params.source);
-        std::fs::create_dir_all(&unfinished).unwrap();
-        std::fs::write(unfinished.join("done.tsv"), "kept").unwrap();
-        params.pages = vec![format!("{}\\p2.png", params.source.display())];
-        let go = AtomicBool::new(false);
-        let mut fake = Fake::default();
-        let done = run(&params, &mut fake, None, &go, &mut |_| {}).unwrap();
-        assert_eq!(fake.painted, vec![Some(b"from the book".to_vec())]);
-        assert_eq!(done.path, dir.join("sample (color pages)"));
-        assert!(export::decode_page(&std::fs::read(done.path.join("p2.webp")).unwrap()).unwrap().is_some());
-        assert_eq!(std::fs::read_to_string(unfinished.join("done.tsv")).unwrap(), "kept");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
