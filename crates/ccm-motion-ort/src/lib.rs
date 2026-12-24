@@ -140,9 +140,8 @@ impl PeopleDetector for RtDetr {
     }
     fn detect(&mut self, page: &Luma) -> Result<Detections, String> {
         const Q: usize = 300;
-        let framed = rtdetr::framed(page);
-        let (shown, width) = (framed.as_ref().map_or(page, |(square, _)| square), page.w);
-        let page = shown;
+        let doubled = rtdetr::doubled(page);
+        let page = doubled.as_ref().map_or(page, |(pair, _)| pair);
         let images = rtdetr::input(page, self.size);
         let sizes = rtdetr::target_size(page).to_vec();
         let (mut labels, mut boxes, mut scores) = (vec![0i64; Q], vec![0f32; Q * 4], vec![0f32; Q]);
@@ -161,8 +160,8 @@ impl PeopleDetector for RtDetr {
             )
         })?;
         let found = rtdetr::decode(&labels, &boxes, &scores, self.threshold);
-        Ok(match framed {
-            Some((_, left)) => rtdetr::unframed(found, left, width),
+        Ok(match doubled {
+            Some((_, width)) => rtdetr::single(found, width),
             None => found,
         })
     }

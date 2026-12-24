@@ -4,38 +4,48 @@
 use crate::frame::Luma;
 use crate::Detections;
 
-/// Pages up to this many times taller than wide are framed on a square (`framed`).
-const TALLEST: f32 = 1.6;
+/// Pages this many times taller than wide are read beside themselves (`doubled`).
+const TALL: std::ops::RangeInclusive<f32> = 1.1..=2.3;
 
-/// A page taller than wide on a white square, and how far it sits from its left edge.
-/// Stretched to the model's square instead, a page alone looked wider than it is and
-/// its people scored lower (a body 0.44, on the square 0.58; the same page beside
-/// another 0.89). Wide pages and long strips stay stretched (None), which scored better
-/// or keeps their people large enough.
-pub fn framed(page: &Luma) -> Option<(Luma, usize)> {
+/// A page taller than wide twice, side by side, and where the second one starts.
+/// The model knows open books: a page alone, stretched to its square or on a white
+/// one, scores its people lower (three bodies 0.38, 0.36, 0.32; beside itself 0.60,
+/// 0.56, 0.53; beside its real neighbour 0.67, 0.63, 0.46). Its own copy keeps the
+/// neighbour out of the result. Wide pages and long strips stay stretched (None).
+pub fn doubled(page: &Luma) -> Option<(Luma, usize)> {
     let (w, h) = (page.w, page.h);
-    if w == 0 || w >= h || h as f32 > w as f32 * TALLEST {
+    if w == 0 || !TALL.contains(&(h as f32 / w as f32)) {
         return None;
     }
-    let left = (h - w) / 2;
-    let mut px = vec![255; h * h];
-    for (to, from) in px.chunks_exact_mut(h).zip(page.px.chunks_exact(w)) {
-        to[left..left + w].copy_from_slice(from);
-    }
-    Some((Luma { w: h, h, px }, left))
+    let px = page.px.chunks_exact(w).flat_map(|row| [row, row]).flatten().copied().collect();
+    Some((Luma { w: 2 * w, h, px }, w))
 }
 
-/// What was found on the square of `framed`, back on the page `width` wide.
-pub fn unframed(mut d: Detections, left: usize, width: usize) -> Detections {
+/// What was found on the second page of `doubled`, back on the page.
+pub fn single(mut d: Detections, width: usize) -> Detections {
+    let w = width as f32;
     for list in [&mut d.faces, &mut d.bodies, &mut d.frames, &mut d.text] {
+        list.retain(|(_, b)| b[0] + b[2] >= 2. * w);
+        // Something seen across both copies is often there once more, on this one.
+        let across: Vec<bool> = list.iter().map(|(_, b)| b[0] < 0.9 * w).collect();
         for (_, b) in list.iter_mut() {
-            b[0] = (b[0] - left as f32).max(0.);
-            b[2] = (b[2] - left as f32).min(width as f32);
+            b[0] = (b[0] - w).max(0.);
+            b[2] = (b[2] - w).min(w);
         }
-        list.retain(|(_, b)| b[2] - b[0] >= 1.);
+        let whole: Vec<[f32; 4]> = list.iter().zip(&across).filter(|(_, across)| !**across).map(|((_, b), _)| *b).collect();
+        let mut across = across.into_iter();
+        list.retain(|(_, b)| !across.next().unwrap_or(false) || !whole.iter().any(|o| overlap(b, o) > 0.5));
     }
     d
 }
+
+/// Intersection over union.
+fn overlap(a: &[f32; 4], b: &[f32; 4]) -> f32 {
+    let area = |r: &[f32; 4]| (r[2] - r[0]).max(0.) * (r[3] - r[1]).max(0.);
+    let both = area(&[a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])]);
+    both / (area(a) + area(b) - both).max(1e-6)
+}
+
 /// NCHW float input (1, 3, size, size): luminance in all three channels,
 /// stretched to a square like the GPU pack, scaled to 0..1.
 pub fn input(page: &Luma, size: usize) -> Vec<f32> {
@@ -77,16 +87,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_tall_page_sits_on_a_white_square_and_its_boxes_come_back() {
-        let page = Luma { w: 4, h: 6, px: vec![7; 24] };
-        let (square, left) = framed(&page).unwrap();
-        assert_eq!((square.w, square.h, left), (6, 6, 1));
-        assert_eq!(square.px[..6], [255, 7, 7, 7, 7, 255]);
-        let found = Detections { faces: vec![(0.9, [2., 1., 4., 3.])], bodies: vec![(0.8, [0., 0., 6., 6.]), (0.4, [5.5, 0., 6., 6.])], ..Default::default() };
-        let back = unframed(found, left, page.w);
-        assert_eq!(back.faces, [(0.9, [1., 1., 3., 3.])]);
-        assert_eq!(back.bodies, [(0.8, [0., 0., 4., 6.])], "what is only on the margin is no person");
-        assert!(framed(&Luma { w: 6, h: 4, px: vec![0; 24] }).is_none(), "a wide picture");
-        assert!(framed(&Luma { w: 2, h: 12, px: vec![0; 24] }).is_none(), "a long strip");
+    fn a_tall_page_is_read_beside_itself_and_its_boxes_come_back() {
+        let page = Luma { w: 2, h: 3, px: vec![1, 2, 3, 4, 5, 6] };
+        let (pair, left) = doubled(&page).unwrap();
+        assert_eq!((pair.w, pair.h, left), (4, 3, 2));
+        assert_eq!(pair.px, [1, 2, 1, 2, 3, 4, 3, 4, 5, 6, 5, 6]);
+        let found = Detections {
+            faces: vec![(0.9, [2., 1., 4., 3.]), (0.9, [12., 1., 14., 3.])],
+            bodies: vec![(0.8, [9.5, 0., 16., 6.]), (0.7, [4., 0., 20., 9.])],
+            frames: vec![(0.9, [0., 0., 20., 20.]), (0.8, [10., 0., 20., 20.])],
+            ..Default::default()
+        };
+        let back = single(found, 10);
+        assert_eq!(back.faces, [(0.9, [2., 1., 4., 3.])], "once, from the second copy");
+        assert_eq!(back.bodies, [(0.8, [0., 0., 6., 6.]), (0.7, [0., 0., 10., 9.])], "kept, cut at the page's edge");
+        assert_eq!(back.frames, [(0.8, [0., 0., 10., 20.])], "both copies in one frame, and this one alone");
+        assert!(doubled(&Luma { w: 6, h: 4, px: vec![0; 24] }).is_none(), "a wide picture");
+        assert!(doubled(&Luma { w: 2, h: 12, px: vec![0; 24] }).is_none(), "a long strip");
     }
 }
