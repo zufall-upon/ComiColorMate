@@ -121,7 +121,7 @@ fn setting(store: &Store, key: &str) -> Option<String> {
     store.setting(key).ok().flatten()
 }
 
-fn lang_code() -> &'static str {
+pub fn lang_code() -> &'static str {
     match crate::i18n::lang() {
         Lang::Ja => "ja",
         Lang::En => "en",

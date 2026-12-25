@@ -4,19 +4,26 @@ NeeView から ComiColorMate を操作するスクリプト
 1. 本体または追加ZIPをすべて展開し、Install-NeeView.cmd をダブルクリックします。
 2. 普段使う ComiColorMate.exe を選びます。NeeViewのスクリプトフォルダーを確認し、「登録する」を押します。
    空欄なら、NeeViewの「オプション → スクリプト フォルダーを開く」で表示される場所を選んでください。
-3. NeeViewの設定でスクリプトを有効にして、本を開くかページをめくります。
+3. NeeViewの「オプション → 設定」の「スクリプト」で「スクリプトを使用する」をオンにして、本を開き直します（ページをめくるだけでもかまいません）。
+   この先の手順は、登録の画面の「登録後の手順を見る」でいつでも見られます。
 4. NeeView 46.3では「ファイル → 外部アプリで開く」の「ComiColorMate 再開」で起動できます。
    同じ場所に「ComiColorMate 一時停止」「ComiColorMate 終了」もあります。
-   40.8では、コマンド設定から「ComiColorMate 一時停止／再開」などにキーを割り当てます。
+   40.8にはこのメニューがないため、下のキーで使います。
+
+おすすめ：キーひとつで使う「裏方モード」
+NeeViewの「コマンド設定」で「ComiColorMate 一時停止／再開」にキーを割り当てます。一覧に出てこない場合はNeeViewを起動し直します。
+そのキーでComiColorMateが起動し、NeeViewの漫画だけに色と動きをつけます。もう一度押すと一時停止し、NeeViewを閉じると自動で終了します（作り置きの途中なら、終わってから終了します）。
+ブラウザの漫画でも使うときは、ComiColorMate.exe を直接起動してください。
 
 ページの先読みも一緒に設定されます。既存のキー割り当てや独自のページ変更イベントを引き続き使えます。
 ComiColorMate.exe を移動したときは、新しい場所を選んでもう一度「登録する」を押してください。
 
 Quick setup: extract the entire add-on ZIP, open Install-NeeView.cmd, select your existing
-ComiColorMate.exe and NeeView script folder, then click Install. Enable scripts in NeeView
-settings and open a book or turn a page. In NeeView 46.3, open the File menu's external-app
-submenu and choose 再開 (Resume), 一時停止 (Pause) or 終了 (Quit). In 40.8, use Command Settings
-to assign a shortcut. Page prefetch is configured at the same time.
+ComiColorMate.exe and NeeView script folder, then click Register. In NeeView, open Option → Settings, turn on "Use scripts"
+on the Script page and open the book again. Recommended: in "Edit commands", give a key to
+"ComiColorMate 一時停止／再開" (pause / resume). The key starts ComiColorMate for NeeView only, pauses it
+when pressed again, and the app exits by itself when you close NeeView. NeeView 46.3 also has 再開 (Resume),
+一時停止 (Pause) and 終了 (Quit) in File → Open in external app. Page prefetch is configured at the same time.
 
 NeeViewのキーで、着色と動きをGIF・WebP・MP4に保存する
 
@@ -35,7 +42,7 @@ GIFとWebPは6秒、MP4は設定の「この作品」タブで選んだ秒数で
 
 Save the page with a key in NeeView
 
-Run Install-NeeView.cmd, enable scripts, then search for 動きを in Command Settings and assign keys to the GIF, WebP or MP4 command. With ComiColorMate running and the page in front, press the key. The file is saved in Videos\ComiColorMate and shown in Explorer. No other software or restart is needed. If you registered the older GIF command, click Install again: your shortcut stays, and an edited script is left as it is.
+Run Install-NeeView.cmd, turn on "Use scripts", then search for 動きを in "Edit commands" and assign keys to the GIF, WebP or MP4 command. With ComiColorMate running and the page in front, press the key. The file is saved in Videos\ComiColorMate and shown in Explorer. No other software or restart is needed. If you registered the older GIF command, click Register again: your shortcut stays, and an edited script is left as it is.
 
 ComiColorMate.exe は、起動中の ComiColorMate を次のコマンドで操作できます。
 すでに起動中ならコマンドを送って終了します。未起動から起動する操作では、本体の準備を待ってから送信します。
@@ -59,7 +66,7 @@ ComiColorMate を起動します（このとき toggle は再開として扱い�
 終了コードは、0 が送信成功、2 が送信先なし、または起動・送信失敗、3 が未知のコマンドです。
 
 手動でショートカットを登録する場合
-1. NeeView の設定で、スクリプトを有効にします。
+1. NeeView の設定の「スクリプト」で、「スクリプトを使用する」をオンにします。
 2. NeeView のメニュー「スクリプト フォルダーを開く」で開いたフォルダーに、ComiColorMate- で始まる .nvjs をコピーします。
 3. コピーした .nvjs をメモ帳で開き、exe の行を ComiColorMate.exe の場所に書き換えます。
    フォルダーの区切りは / で書きます。例: var exe = "C:/Tools/ComiColorMate/ComiColorMate.exe"

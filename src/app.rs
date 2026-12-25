@@ -3383,6 +3383,7 @@ impl Reader {
         let started = std::process::Command::new(ps)
             .args(["-NoLogo", "-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-File"])
             .arg(&script)
+            .args(["-Language", crate::app_update::lang_code()])
             .current_dir(app)
             .creation_flags(0x0800_0000)
             .spawn();

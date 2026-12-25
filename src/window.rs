@@ -1416,7 +1416,7 @@ impl Platform {
         self.menu.motion_pace = pace.min(crate::panel_motion::PACES.len() as u8 - 1);
     }
     /// The calling program's mode: only its windows, no notifications, the
-    /// application icon in the tray instead of the dog, and its name in the tip.
+    /// and its name in the tray icon's tip.
     pub fn set_only_exe(&mut self, exe: Option<String>) {
         self.only_exe = exe.map(|e| e.to_ascii_lowercase());
         let mut data = self.icon();
