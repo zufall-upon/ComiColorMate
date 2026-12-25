@@ -358,6 +358,8 @@ struct Candidate {
     motion_after: Option<Instant>,
     motion_paper: Option<Arc<Frame>>,
     pending_motion: Option<Arc<Frame>>,
+    /// This page moved once before (another window was in front since), so it rests.
+    motion_held: bool,
     preview: Option<Preview>,
     waiting_cues: Vec<crate::panel_motion::Cue>,
     scan_complete: bool,
@@ -642,6 +644,8 @@ struct Reader {
     cache_message: String,
     /// A GIF being recorded from the settings window, and what to show for it.
     gif: Option<GifJob>,
+    /// A recording that waits for the page to move again: what, by a key, since when.
+    gif_wait: Option<(Take, bool, Instant)>,
     gif_message: String,
     bars: Bars,
     playing: Playing,
@@ -2796,11 +2800,11 @@ impl Reader {
                 }
             }
             Change::PickColors(on) => self.pick_colors(on),
-            Change::RecordGif => self.start_gif(Take::Gif),
-            Change::RecordWebp => self.start_gif(Take::Webp),
+            Change::RecordGif => self.start_gif(Take::Gif, false),
+            Change::RecordWebp => self.start_gif(Take::Webp, false),
             Change::RecordMp4(i) => {
                 if let Some(&seconds) = crate::gif_record::MP4_SECONDS.get(i) {
-                    self.start_gif(Take::Mp4(seconds));
+                    self.start_gif(Take::Mp4(seconds), false);
                 }
             }
             Change::Mp4Length(i) => {
@@ -2972,7 +2976,7 @@ impl Reader {
             cache_message: self.cache_message.clone(),
             colors: self.colors_view(),
             mp4_length: self.mp4_length(),
-            gif_busy: self.gif.is_some(),
+            gif_busy: self.gif.is_some() || self.gif_wait.is_some(),
             gif_message: self.gif_message.clone(),
         }
     }
@@ -3026,10 +3030,29 @@ impl Reader {
     /// seconds and saves a GIF, a WebP or an MP4. The colors are normally hidden from screen
     /// capture; they are shown to it only while this records, and the settings
     /// window is hidden from it instead.
-    fn start_gif(&mut self, take: Take) {
-        if self.gif.is_some() {
+    fn start_gif(&mut self, take: Take, by_key: bool) {
+        if self.gif.is_some() || self.gif_wait.is_some() {
             return;
         }
+        // The page had moved before and is shown at rest: show it anew first, and
+        // record when it moves (see poll_gif).
+        if !self.paused && self.platform.motion_enabled() && self.view.is_some()
+            && self.candidate.as_ref().is_some_and(|c| c.motion_held)
+        {
+            self.last_motion_scene = None;
+            self.invalidate("recording");
+            self.platform.suspend_capture();
+            self.next_capture = Instant::now();
+            self.gif_wait = Some((take, by_key, Instant::now()));
+            return;
+        }
+        self.record_gif(take, by_key);
+        if self.gif.is_none() && by_key {
+            crate::record(&self.log, "キーでの保存: 読んでいる画面なし");
+            self.platform.answer(&self.gif_message);
+        }
+    }
+    fn record_gif(&mut self, take: Take, by_key: bool) {
         let Some(v) = self.view.as_ref().filter(|_| !self.paused) else {
             self.gif_message = tr("読んでいる画面が見つかりません。漫画を手前に表示してから押してください。").into();
             return;
@@ -3051,11 +3074,12 @@ impl Reader {
         self.platform.set_recordable(true);
         crate::gif_record::exclude_from_capture(crate::settings_window::hwnd(), true);
         crate::gif_record::exclude_from_capture(crate::ai_window::hwnd(), true);
+        crate::gif_record::exclude_from_capture(crate::welcome::hwnd(), true);
         match take {
             Take::Mp4(seconds) => crate::gif_record::start_mp4(area, seconds, stop.clone(), tx),
             Take::Gif | Take::Webp => crate::gif_record::start(area, take == Take::Webp, stop.clone(), tx),
         }
-        let job = GifJob { rx, stop, window, capturing: true, take, by_key: false };
+        let job = GifJob { rx, stop, window, capturing: true, take, by_key };
         self.gif_message = trf("録画中… {}/{}秒", &[&0, &job.seconds()]);
         crate::record(&self.log, &format!("{}録画開始 {}x{} {}秒", job.name(), area.2, area.3, job.seconds()));
         self.gif = Some(job);
@@ -3064,21 +3088,11 @@ impl Reader {
     /// may be looking at the settings window, so the file is shown in Explorer
     /// and a failure is told by the tray icon.
     fn save_by_key(&mut self, save: crate::window::Save) {
-        if self.gif.is_some() {
-            return;
-        }
         self.start_gif(match save {
             crate::window::Save::Gif => Take::Gif,
             crate::window::Save::Webp => Take::Webp,
             crate::window::Save::Mp4 => Take::Mp4(crate::gif_record::MP4_SECONDS[self.mp4_length()]),
-        });
-        match &mut self.gif {
-            Some(job) => job.by_key = true,
-            None => {
-                crate::record(&self.log, "キーでの保存: 読んでいる画面なし");
-                self.platform.answer(&self.gif_message);
-            }
-        }
+        }, true);
     }
     /// The chosen MP4 length (index in gif_record::MP4_SECONDS).
     fn mp4_length(&self) -> usize {
@@ -3126,10 +3140,21 @@ impl Reader {
             self.platform.set_recordable(false);
             crate::gif_record::exclude_from_capture(crate::settings_window::hwnd(), false);
             crate::gif_record::exclude_from_capture(crate::ai_window::hwnd(), false);
+            crate::gif_record::exclude_from_capture(crate::welcome::hwnd(), false);
         }
     }
     fn poll_gif(&mut self) {
         use crate::gif_record::Progress;
+        if let Some((take, by_key, since)) = self.gif_wait {
+            // Nothing found to move, or a page still being read: record what there is.
+            if self.playback.is_some() || since.elapsed() > Duration::from_secs(5) {
+                self.gif_wait = None;
+                if let Some(c) = &mut self.candidate {
+                    c.motion_held = false;
+                }
+                self.start_gif(take, by_key);
+            }
+        }
         if self.gif.as_ref().is_some_and(|j| j.capturing) {
             self.move_for_recording();
         }
@@ -3888,6 +3913,7 @@ impl Reader {
                                 motion_after: None,
                                 motion_paper: None,
                                 pending_motion: None,
+                    motion_held: false,
                                 preview: None,
                                 waiting_cues: Vec::new(),
                                 scan_complete: false,
@@ -3974,6 +4000,7 @@ impl Reader {
                         if motion_enabled {
                             c.pending_motion = Some(Arc::clone(&frame));
                         }
+                        c.motion_held = motion_allowed && !motion_enabled;
                         if needs_color {
                             self.worker.submit(Job {
                                 model: self.platform.model(),
@@ -5371,6 +5398,7 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         language: crate::i18n::SETTINGS.iter().position(|s| *s == language).unwrap_or(0),
         cache_message: String::new(),
         gif: None,
+        gif_wait: None,
         gif_message: String::new(),
         bars: Bars::default(),
         playing: Playing::default(),
