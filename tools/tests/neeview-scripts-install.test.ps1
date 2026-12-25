@@ -13,6 +13,17 @@ $gif = 'ComiColorMate-RecordGif.nvjs'
 $old = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'old-RecordGif.nvjs'), $utf8)
 
 function Check([bool]$ok, [string]$what) { if (!$ok) { throw "FAILED: $what" }; "ok  $what" }
+# The app opens the dialog with Windows PowerShell, which reads a file without a BOM in
+# the system's code page: Japanese text then breaks the script before its first line runs.
+foreach ($name in 'install-neeview.ps1','neeview-profile.ps1','neeview-scripts-install.ps1') {
+    $path = Join-Path $root "tools/$name"
+    $bytes = [IO.File]::ReadAllBytes($path)
+    $marked = $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF
+    Check ($marked -or !($bytes -gt 127)) "${name}: a BOM, or ASCII only"
+    $tokens = $null; $problems = $null
+    [void][Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$problems)
+    Check ($problems.Count -eq 0) "${name}: parses"
+}
 function Register([string]$name, $existing) {
     $dir = Join-Path $work $name
     $null = [IO.Directory]::CreateDirectory($dir)

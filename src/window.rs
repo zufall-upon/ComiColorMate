@@ -2189,7 +2189,8 @@ impl Platform {
     /// programs keep their own use of it. Also ends a comparison when the key
     /// (or the reader) is gone.
     pub fn follow_compare_key(&mut self, view: Option<&View>) {
-        let on = view.is_some_and(|v| is_front(v.hwnd));
+        // Not is_front: started for NeeView it also holds while another program is in front.
+        let on = view.is_some_and(|v| foreground() == v.hwnd);
         if on != self.compare_key {
             self.compare_key = on;
             unsafe {
