@@ -6,9 +6,9 @@
 
 ![オリジナル漫画『鉢植えの新入り』をNeeViewで開いたときのアニメーション / Animation of the original manga "The New Arrival in a Pot" in NeeView / 在 NeeView 中打开原创漫画《花盆里的新来客》时的动画](docs/animation-demo.gif)
 
-**ダウンロード / Download / 下载 · v0.6.0**
+**ダウンロード / Download / 下载 · v0.6.1**
 
-- [ComiColorMate v0.6.0 Windows x64 ポータブル版（着色＋軽量アニメ / Portable: coloring + light animation / 便携版：上色＋轻量动画）](https://github.com/zufall-upon/ComiColorMate/releases/download/v0.6.0/ComiColorMate-v0.6.0-windows-x64.zip)
+- [ComiColorMate v0.6.1 Windows x64 ポータブル版（着色＋軽量アニメ / Portable: coloring + light animation / 便携版：上色＋轻量动画）](https://github.com/zufall-upon/ComiColorMate/releases/download/v0.6.1/ComiColorMate-v0.6.1-windows-x64.zip)
 - [変更点・前の版 / What's new and older versions / 更新内容与旧版本](https://github.com/zufall-upon/ComiColorMate/releases)
 - [Android版（ComittoNxX-CCMver） / Android version / Android 版](https://github.com/zufall-upon/ComittoNxX-CCMver-oss)
 
@@ -23,7 +23,7 @@ AI生成補完（試験的）では、画像から動画を作るAI（Index-AniS
 ### 使い方
 
 1. ZIPを展開して `ComiColorMate.exe` を起動します。通知領域に犬のアイコンが出ます。`motion-lite` フォルダーはexeの隣に置いたままにしてください。
-2. NeeViewか対応ブラウザで白黒ページを開くと色がつき、コマが動きます。オフラインで使えます。
+2. NeeViewか対応ブラウザで白黒ページを開くと色がつき、コマが動きます。オフラインでも使えます（ネットにつながるときは、新しい版をGitHubに自動で確かめます）。
 3. GPUでより細かく動かしたいときは、設定の「導入」タブでGPUパックをダウンロードし、「着色」タブの「使うGPU・CPU」でGPUを選びます。
 4. AI生成補完を使うときは、設定の「導入」タブでAI生成補完パック（約11.4 GB）をダウンロードし、通知領域メニューの「AI生成補完・作り置き…」でオンにします。専用VRAMが13GB以上のGPUが必要です。動きのパーツをAI（Index-AniSora）が裏で作り、できたものは保存されて次からすぐ表示されます。同じ画面からフォルダーの本をまとめて作り置きすることもできます。専用VRAMが16GB以上なら、「導入」タブの「高速版にする」で速くなります（試験的）。
 
@@ -47,7 +47,9 @@ NeeViewへの登録（ページ送り・メニュー・先読み・GIF録画）�
 
 ### 更新するとき
 
-アプリを終了し、新しいZIPを使用中のフォルダーに上書きします。導入済みのモデルと作り置きは、そのまま使えます。版ごとの変更点と、更新のあとに必要な操作は [Releases](https://github.com/zufall-upon/ComiColorMate/releases) に書いています。
+設定の「データ」タブの「更新」で、「更新する」→「再起動して更新」を押します。「この版はスキップ」「前の版に戻す」も同じ欄です。新しい版の自動確認は最初からオンで、GitHubに接続します（チェックを外すか、起動引数 `--no-update-check` で止められます）。NeeViewだけを対象に起動しているときは、差し替えるだけで起動し直しません。
+
+v0.6.0以前にはこの機能がないので、アプリを終了し、新しいZIPを使用中のフォルダーに上書きします。導入済みのモデルと作り置きは、そのまま使えます。手で前の版に戻すには、アプリを終了し、`ComiColorMate-data\update\backup-v{前の版}\` の中身をフォルダーに上書きします。くわしくは[詳しい説明](docs/details-ja.md#旧版から更新する)、版ごとの変更点は [Releases](https://github.com/zufall-upon/ComiColorMate/releases) をご覧ください。
 
 ## English
 
@@ -58,7 +60,7 @@ The AI animation (experimental) runs an image-to-video model (Index-AniSora V3.1
 ### Getting started
 
 1. Extract the ZIP and run `ComiColorMate.exe`. A dog icon appears in the notification area. Keep the `motion-lite` folder next to the EXE.
-2. Open a black-and-white page in NeeView or a supported browser. It is colored and its panels move. No internet connection is needed.
+2. Open a black-and-white page in NeeView or a supported browser. It is colored and its panels move. It works offline (when online, it automatically asks GitHub for new versions).
 3. For finer GPU motion, download the GPU pack on the Setup tab in Settings, then choose your GPU under GPU / CPU on the Coloring tab.
 4. For AI generation, download the AI generation pack (about 11.4 GB) on the Setup tab in Settings, then turn it on in "AI generation and make-ahead…" in the notification area menu. It needs a GPU with 13 GB or more of dedicated VRAM. The AI (Index-AniSora) makes the moving parts in the background; finished parts are saved and show at once next time. The same window can also make them ahead for the books in a folder. With 16 GB or more of dedicated VRAM, "Make faster" on the Setup tab speeds it up (experimental).
 
@@ -82,7 +84,9 @@ To add page turning, the menu, prefetch and GIF recording to NeeView, use Regist
 
 ### Updating
 
-Exit the app and extract the new ZIP over your existing folder. Installed models and animations made ahead are kept. What changed in each version, and any step needed after updating, is on the [Releases](https://github.com/zufall-upon/ComiColorMate/releases) page.
+On the Data tab in Settings, under Updates, press "Update", then "Restart and update". "Skip this version" and "Go back to v…" are there too. The automatic check for new versions is on by default and connects to GitHub (untick it, or start with `--no-update-check`). When started for NeeView only, the files are swapped and the app is not restarted.
+
+v0.6.0 and earlier do not have this: exit the app and extract the new ZIP over your existing folder. Installed models and animations made ahead are kept. To go back by hand, exit the app and copy the contents of `ComiColorMate-data\update\backup-v{previous version}\` over the folder. What changed in each version is on the [Releases](https://github.com/zufall-upon/ComiColorMate/releases) page.
 
 ## 简体中文
 
@@ -93,7 +97,7 @@ AI 动画补全（实验性）在 Windows 上通过 DirectML 运行图生视频�
 ### 使用方法
 
 1. 解压 ZIP 并运行 `ComiColorMate.exe`。通知区域会出现小狗图标。请把 `motion-lite` 文件夹保留在 exe 旁边。
-2. 在 NeeView 或支持的浏览器中打开黑白页面，即可上色并让分格动起来。无需联网。
+2. 在 NeeView 或支持的浏览器中打开黑白页面，即可上色并让分格动起来。可离线使用（联网时会自动向 GitHub 检查新版本）。
 3. 想用 GPU 获得更细致的动画时，在设置的"安装"标签页下载 GPU 包，再在"上色"标签页的"使用的GPU/CPU"中选择 GPU。
 4. 使用 AI 生成补全时，在设置的"安装"标签页下载 AI 生成补全包（约 11.4 GB），再在通知区域菜单的"AI生成补全・预先生成…"中开启。需要专用显存 13GB 以上的 GPU。AI（Index-AniSora）会在后台生成动作部件，完成后会保存，下次立即显示。在同一窗口中还可以为文件夹中的书预先生成。专用显存 16GB 以上时，可在"安装"标签页按"启用加速版"提速（实验性）。
 
@@ -117,7 +121,9 @@ AI 动画补全（实验性）在 Windows 上通过 DirectML 运行图生视频�
 
 ### 更新
 
-退出程序后，将新的 ZIP 解压覆盖到正在使用的文件夹。已安装的模型和预先生成的动画会保留。各版本的更新内容以及更新后需要的操作，请见 [Releases](https://github.com/zufall-upon/ComiColorMate/releases)。
+在设置的"数据"标签页的"更新"中，按"更新"，再按"重启并更新"。"跳过此版本"和"恢复到 v…"也在同一处。新版本的自动检查默认开启，并会连接 GitHub（取消勾选，或使用启动参数 `--no-update-check` 即可关闭）。仅针对 NeeView 启动时，只替换文件，不会重新启动程序。
+
+v0.6.0 及更早版本没有此功能：请退出程序后，将新的 ZIP 解压覆盖到正在使用的文件夹。已安装的模型和预先生成的动画会保留。手动恢复旧版本时，请退出程序，将 `ComiColorMate-data\update\backup-v{旧版本}\` 中的内容覆盖到程序文件夹。各版本的更新内容请见 [Releases](https://github.com/zufall-upon/ComiColorMate/releases)。
 
 ## 作例 / Examples / 示例
 

@@ -228,7 +228,7 @@ pub fn undo(data: &Path) -> Result<(), String> {
     if dir.exists() { remove(&dir) } else { Ok(()) }
 }
 
-fn hex(b: &[u8]) -> String {
+pub(crate) fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
@@ -238,7 +238,7 @@ fn sha256(data: &[u8]) -> [u8; 32] {
     h.finish()
 }
 
-struct Sha256 {
+pub(crate) struct Sha256 {
     state: [u32; 8],
     buf: Vec<u8>,
     len: u64,
@@ -256,7 +256,7 @@ impl Sha256 {
         0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
     ];
 
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             state: [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19],
             buf: Vec::with_capacity(64),
@@ -264,7 +264,7 @@ impl Sha256 {
         }
     }
 
-    fn update(&mut self, mut data: &[u8]) {
+    pub(crate) fn update(&mut self, mut data: &[u8]) {
         self.len += data.len() as u64;
         if !self.buf.is_empty() {
             let take = (64 - self.buf.len()).min(data.len());
@@ -308,7 +308,7 @@ impl Sha256 {
         }
     }
 
-    fn finish(mut self) -> [u8; 32] {
+    pub(crate) fn finish(mut self) -> [u8; 32] {
         let bits = self.len * 8;
         let mut tail = vec![0x80u8];
         while (self.buf.len() + tail.len()) % 64 != 56 {

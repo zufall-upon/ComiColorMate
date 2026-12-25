@@ -4,15 +4,21 @@ members = [".", "crates/ccm-motion-core", "crates/ccm-motion-ort"]
 
 [package]
 name = "comicolormate"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2021"
 license = "MIT"
 publish = false
 build = "build.rs"
+default-run = "ComiColorMate"
 
 [[bin]]
 name = "ComiColorMate"
 path = "src/main.rs"
+
+# Swaps the files of an update while the app is not running (src/update.rs).
+[[bin]]
+name = "ComiColorMate-Updater"
+path = "src/updater.rs"
 
 [dependencies]
 ccm-motion-core = { path = "crates/ccm-motion-core" }

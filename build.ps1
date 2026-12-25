@@ -63,6 +63,7 @@ try {
     & cargo build --locked --release --target $target --target-dir $buildDir
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" }
     $built = Join-Path $buildDir "$target/release/ComiColorMate.exe"
+    $updater = Join-Path $buildDir "$target/release/ComiColorMate-Updater.exe"
     $temp = Join-Path ([IO.Path]::GetTempPath()) ("ComiColorMate-build-" + [Guid]::NewGuid())
     [void][IO.Directory]::CreateDirectory($temp)
     try {
@@ -76,8 +77,9 @@ try {
         }
         [void][IO.Directory]::CreateDirectory($dist)
         Copy-Item -LiteralPath $built -Destination (Join-Path $dist 'ComiColorMate.exe') -Force
+        Copy-Item -LiteralPath $updater -Destination (Join-Path $dist 'ComiColorMate-Updater.exe') -Force
     } finally {
         Remove-Item -LiteralPath $temp -Force -Recurse
     }
 } finally { Pop-Location }
-Write-Host "Built $dist\ComiColorMate.exe"
+Write-Host "Built $dist\ComiColorMate.exe and ComiColorMate-Updater.exe"

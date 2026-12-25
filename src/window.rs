@@ -338,6 +338,8 @@ const CLEAR_TITLE_CACHE: usize = 50;
 const CLEAR_ALL_CACHE: usize = 51;
 /// "AI generation": opens the AI window (its mode and the folder prebuild).
 const PREBUILD_FOLDER: usize = 52;
+/// "新しい版があります…": the data tab of the settings window.
+const NEW_VERSION: usize = 55;
 const EXPORT_BOOK: usize = 54;
 /// "起動時に設定画面も開く" (a check in the tray menu).
 const SETTINGS_AT_START: usize = 53;
@@ -587,6 +589,10 @@ pub struct Events {
     /// The tray's colored book export.
     pub export_book: bool,
     pub register_neeview: bool,
+    /// The settings window's "更新" buttons, in order.
+    pub update: Vec<crate::app_update::Action>,
+    /// The tray's new version line: the settings window on "更新".
+    pub open_update: bool,
     /// Motion profile edits from the settings window, in order.
     pub profile: Vec<crate::settings_window::Change>,
     /// A tray request awaiting confirmation. False means the selected title only.
@@ -890,6 +896,8 @@ struct TrayState {
     lite_ready: bool,
     can_clear_title: bool,
     installing: Option<crate::installer::Pack>,
+    /// A new version the menu and the tip name.
+    update: Option<String>,
     strength: u8,
     has_sana: bool,
     sana: crate::engine::sana::Options,
@@ -960,6 +968,9 @@ fn tray_menu(state: &TrayState) -> Handle {
             AppendMenuW(menu, 0x800, 0, null());
             AppendMenuW(menu, 1, 0, utf16(&state.status).as_ptr());
             AppendMenuW(menu, 0x800, 0, null());
+            if let Some(version) = &state.update {
+                AppendMenuW(menu, 0, NEW_VERSION, utf16(&crate::i18n::trf("新しい版 v{} があります…", &[version])).as_ptr());
+            }
             AppendMenuW(menu, 0, SETTINGS, utf16(crate::i18n::tr("設定…")).as_ptr());
             AppendMenuW(menu, 0, PREBUILD_FOLDER, utf16(crate::i18n::tr("AI生成補完・作り置き…")).as_ptr());
             AppendMenuW(menu, 0, EXPORT_BOOK, utf16(crate::i18n::tr("着色した本の書き出し…")).as_ptr());
@@ -1156,6 +1167,7 @@ impl Platform {
                 lite_ready: false,
                 can_clear_title: false,
                 installing: None,
+                update: None,
                 strength,
                 has_sana,
                 sana,
@@ -1396,7 +1408,31 @@ impl Platform {
         }
     }
     fn tip(&self) -> String {
-        format!("{} ｜ {}", self.tray_name(), crate::i18n::tr("クリック：設定"))
+        format!("{} ｜ {}", self.tip_name(), crate::i18n::tr("クリック：設定"))
+    }
+    /// The name in the tip, with the new version when there is one.
+    fn tip_name(&self) -> String {
+        match &self.menu.update {
+            Some(version) => format!("{} ｜ {}", self.tray_name(), crate::i18n::trf("新しい版 v{}", &[version])),
+            None => self.tray_name(),
+        }
+    }
+    /// A new version the tray names (None: none), in its tip and menu.
+    pub fn set_update(&mut self, version: Option<&str>) {
+        if self.menu.update.as_deref() == version {
+            return;
+        }
+        self.menu.update = version.map(str::to_owned);
+        let mut data = self.icon();
+        data.flags = 4; // NIF_TIP
+        write_wide(&mut data.tip, &self.tip());
+        unsafe {
+            Shell_NotifyIconW(1, &mut data);
+        }
+    }
+    /// Whether notify shows anything: not in the caller's mode.
+    pub fn notifies(&self) -> bool {
+        self.only_exe.is_none()
     }
     /// After a language change: the menu is built when opened, the tip now.
     pub fn set_language(&mut self, i: usize) {
@@ -1488,7 +1524,7 @@ impl Platform {
         self.menu.status = text.into();
         let mut icon = self.icon();
         icon.flags = 4;
-        write_wide(&mut icon.tip, &format!("{} ｜ {text}", self.tray_name()));
+        write_wide(&mut icon.tip, &format!("{} ｜ {text}", self.tip_name()));
         unsafe {
             Shell_NotifyIconW(1, &mut icon);
         }
@@ -1586,6 +1622,7 @@ impl Platform {
                     MENU_CLOSED => events.menu_closed = true,
                     SETTINGS => events.open_settings = true,
                     PREBUILD_FOLDER => events.prebuild_folder = true,
+                    NEW_VERSION => events.open_update = true,
                     EXPORT_BOOK => events.export_book = true,
                     SETTINGS_AT_START => events.toggle_settings_at_start = true,
                     id if (STRENGTH_FIRST..STRENGTH_FIRST + crate::app::STRENGTHS.len())
@@ -1657,6 +1694,7 @@ impl Platform {
                 Change::Install(pack) => events.install = Some(pack),
                 Change::Uninstall(pack) => events.uninstall = Some(pack),
                 Change::RegisterNeeView => events.register_neeview = true,
+                Change::Update(action) => events.update.push(action),
                 Change::ClearCache(all) => {
                     if all || self.menu.can_clear_title {
                         events.clear_cache = Some(all);
@@ -2251,6 +2289,7 @@ mod tests {
             lite_ready: true,
             can_clear_title: false,
             installing: None,
+            update: None,
             strength: 45,
             has_sana: true,
             sana: Default::default(),
@@ -2286,12 +2325,19 @@ mod tests {
             assert_eq!(motion & 1 != 0, !state.lite_ready);
             assert_eq!(motion & MF_CHECKED != 0, state.lite_ready && state.motion_enabled);
             assert_ne!(unsafe { GetMenuState(menu, SETTINGS as u32, 0) }, u32::MAX);
+            assert_eq!(unsafe { GetMenuState(menu, NEW_VERSION as u32, 0) }, u32::MAX);
             assert_ne!(unsafe { GetMenuState(menu, EXPORT_BOOK as u32, 0) }, u32::MAX);
             assert_ne!(unsafe { GetMenuState(menu, QUIT as u32, 0) }, u32::MAX);
             assert_eq!(unsafe { GetMenuState(menu, HEAD_BOB as u32, 0) }, u32::MAX);
             unsafe {
                 DestroyMenu(menu);
             }
+        }
+        state.update = Some("9.9.9".into());
+        let menu = tray_menu(&state);
+        assert_ne!(unsafe { GetMenuState(menu, NEW_VERSION as u32, 0) }, u32::MAX);
+        unsafe {
+            DestroyMenu(menu);
         }
     }
     #[test]

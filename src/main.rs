@@ -77,6 +77,14 @@ mod webp;
 #[cfg(windows)]
 mod tar_archive;
 #[cfg(windows)]
+mod app_update;
+#[cfg(windows)]
+mod update;
+// Some of it is only for the updater.
+#[cfg(windows)]
+#[allow(dead_code)]
+mod update_swap;
+#[cfg(windows)]
 mod window;
 
 #[cfg(not(windows))]

@@ -805,6 +805,8 @@ struct Reader {
     prefetch_pages: usize,
     /// NeeView's page script is older than this version and sends fewer pages.
     script_outdated: bool,
+    /// "更新": checks, the download, and what the tray names.
+    updates: crate::app_update::Updates,
     /// When the view last changed (see invalidate).
     page_changed: Instant,
     capture_resume: Option<Instant>,
@@ -1347,6 +1349,51 @@ impl Reader {
         crate::settings_window::select_tab(crate::settings_window::AI_TABS[1].0);
         self.settings_view_at = Instant::now();
         self.ai_pages_opened();
+    }
+
+    /// The tray's new version line: the settings window on "更新".
+    fn open_update_page(&mut self) {
+        let view = self.settings_view();
+        crate::settings_window::open(view);
+        crate::settings_window::select_tab(crate::settings_window::TAB_DATA);
+        self.settings_view_at = Instant::now();
+        self.ai_pages_opened();
+    }
+
+    /// Work that restarting for an update would break.
+    fn update_busy(&self) -> Option<crate::app_update::Busy> {
+        use crate::app_update::Busy;
+        let making_ahead = self.batch.is_some()
+            || self.batch_pick.is_some()
+            || self.prebuild.is_some()
+            || self.ai_ahead.as_ref().is_some_and(|a| !a.finished);
+        if making_ahead {
+            Some(Busy::MakeAhead)
+        } else if self.export.running() {
+            Some(Busy::Export)
+        } else if self.installer.is_some() {
+            Some(Busy::Install)
+        } else if self.fast_task.is_some() {
+            Some(Busy::FastPack)
+        } else {
+            None
+        }
+    }
+
+    /// "更新": its buttons, the checks and the download. True: the updater was
+    /// started and the app must quit.
+    fn poll_update(&mut self, actions: Vec<crate::app_update::Action>) -> bool {
+        for action in actions {
+            let busy = self.update_busy();
+            if self.updates.act(action, &self.settings, busy) {
+                return true;
+            }
+        }
+        if let Some(news) = self.updates.poll(&self.settings, self.platform.notifies()) {
+            self.platform.notify(&news);
+        }
+        self.platform.set_update(self.updates.announced());
+        false
     }
 
     /// Why no export page can be colored now: reading and the AI come first, as
@@ -2904,6 +2951,7 @@ impl Reader {
             fast,
             prefetch_pages: PREFETCH_PAGES.iter().position(|n| *n == self.prefetch_pages).unwrap_or(1),
             script_outdated: self.script_outdated,
+            update: self.updates.view(self.update_busy()),
             can_clear_book: self.cache_clear.is_none() && self.cache_target.is_some(),
             cache_busy: self.cache_clear.is_some(),
             language: self.language,
@@ -4694,6 +4742,14 @@ impl Reader {
                 continue;
             }
             self.poll_install(events.install);
+            if self.poll_update(events.update) {
+                crate::record(&self.log, "更新のため終了");
+                closing = true;
+                continue;
+            }
+            if events.open_update {
+                self.open_update_page();
+            }
             if let Some(pack) = events.uninstall {
                 self.uninstall(pack);
             }
@@ -5099,6 +5155,11 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
     let theme = settings.setting("ui_theme")?.unwrap_or_default();
     crate::look::set_theme(crate::look::THEMES.iter().position(|t| *t == theme).unwrap_or(0));
     crate::i18n::set(crate::i18n::choose(Some(&language)));
+    // Before anything is started: undoing a half-done update ends this process.
+    let recovery = crate::app_update::recover_at_start(data, &settings, &data.join("ComiColorMate.log"));
+    if recovery == crate::app_update::Recovery::Quit {
+        return Ok(());
+    }
     let mut platform = Platform::new(
         compare_display,
         &key,
@@ -5190,7 +5251,13 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         .and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|n| PREFETCH_PAGES.contains(n))
         .unwrap_or(4);
+    let no_update_check = std::env::args().any(|a| a == "--no-update-check");
+    let mut updates = crate::app_update::Updates::new(data, &log, &settings, no_update_check);
+    if recovery == crate::app_update::Recovery::GaveUp {
+        updates.gave_up();
+    }
     let mut app = Reader {
+        updates,
         cache_clear: None,
         cache_quiet: false,
         language: crate::i18n::SETTINGS.iter().position(|s| *s == language).unwrap_or(0),
@@ -5328,6 +5395,11 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
             crate::record(&log, &format!("高速版のグラフ更新: {e}"));
         }
     });
+    if recovery == crate::app_update::Recovery::GaveUp {
+        app.platform.notify(crate::app_update::not_recovered());
+    }
+    // Started: a waiting updater keeps this version.
+    crate::update::write_ok(data);
     app.run();
     crate::record(&app.log, "終了");
     Ok(())

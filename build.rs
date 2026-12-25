@@ -36,6 +36,12 @@ fn main() -> io::Result<()> {
     println!("cargo:rerun-if-changed=app-assets/app.res");
     println!("cargo:rerun-if-changed=portable-assets");
     let win = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
+    // The updater gets none of the app's resources, only a manifest of its own
+    // (asInvoker): no administrator prompt because of its name.
+    if win && env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-arg-bin=ComiColorMate-Updater=/MANIFEST:EMBED");
+        println!("cargo:rustc-link-arg-bin=ComiColorMate-Updater=/MANIFESTUAC:level='asInvoker' uiAccess='false'");
+    }
     let root = Path::new("portable-assets");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let mut index = fs::File::create(out.join("assets.rs"))?;
@@ -82,12 +88,12 @@ fn main() -> io::Result<()> {
                 .arg(&object)
                 .status()?;
             assert!(status.success(), "windres failed");
-            println!("cargo:rustc-link-arg={}", object.display());
+            println!("cargo:rustc-link-arg-bin=ComiColorMate={}", object.display());
         } else {
-            println!("cargo:rustc-link-arg={}", dest.display());
+            println!("cargo:rustc-link-arg-bin=ComiColorMate={}", dest.display());
         }
         if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
-            println!("cargo:rustc-link-arg=/MANIFEST:NO");
+            println!("cargo:rustc-link-arg-bin=ComiColorMate=/MANIFEST:NO");
         }
     }
     writeln!(index, "];")

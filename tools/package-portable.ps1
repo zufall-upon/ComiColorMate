@@ -42,6 +42,8 @@ if ($NeeViewSetupOnly) {
     $files['README.txt'] = Join-Path $root 'neeview-scripts/README.txt'
 } else {
     $files['ComiColorMate.exe'] = $exe.FullName
+    # Swaps the files of a later update; the app refuses a ZIP without it.
+    $files['ComiColorMate-Updater.exe'] = (Get-Item -LiteralPath (Join-Path $exe.DirectoryName 'ComiColorMate-Updater.exe') -ErrorAction Stop).FullName
     # The AI generation tool (its models come separately as the AniSora pack).
     $files['ComiColorMate-AiLoop.exe'] = (Get-Item -LiteralPath $WorkerExe).FullName
     # Keep the original installed pack unchanged. The worker reads this update

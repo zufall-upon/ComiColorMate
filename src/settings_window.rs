@@ -2,6 +2,7 @@
 //! and motion keep running while it is open, and every change applies at
 //! once. The window only shows a `View` the app hands it and queues `Change`s
 //! that the app's loop takes on its next poll.
+use crate::app_update::Action;
 use crate::look::{self, Role, Tone};
 use crate::i18n::{tr, trf};
 use crate::settings::{Mode, MotionProfile, FREQUENCIES, SPEEDS};
@@ -214,6 +215,8 @@ pub struct View {
     pub gif_busy: bool,
     /// The recording's progress or result, shown under its buttons.
     pub gif_message: String,
+    /// "更新" on the data tab.
+    pub update: crate::app_update::View,
     /// Where the window was last left (screen pixels, top left).
     pub position: Option<(i32, i32)>,
     /// Its height when last left (screen pixels, frame included).
@@ -265,6 +268,8 @@ pub enum Change {
     Install(crate::installer::Pack),
     Uninstall(crate::installer::Pack),
     RegisterNeeView,
+    /// A button or check box of "更新".
+    Update(crate::app_update::Action),
     /// Confirmed in this window: true = every book.
     ClearCache(bool),
     /// Record the page on screen as a GIF.
@@ -335,6 +340,9 @@ struct Ui {
     frame: (i32, i32),
     /// Controls made from now on go in this "詳細設定" part.
     building_more: Option<usize>,
+    /// The first control under "更新" on the data tab, and where that group starts.
+    data_rest: usize,
+    data_top: i32,
 }
 
 thread_local! {
@@ -372,7 +380,7 @@ const TAB_COLOR: usize = 2;
 const TAB_AI: usize = 3;
 const TAB_AHEAD: usize = 4;
 pub const TAB_SETUP: usize = 5;
-const TAB_DATA: usize = 6;
+pub const TAB_DATA: usize = 6;
 const TABS: [&str; 7] = ["この作品", "動き", "着色", "AI生成", "作り置き", "導入", "データ"];
 /// The tabs showing the AI window's pages (ai_window::embed): (tab, page).
 pub const AI_TABS: [(usize, usize); 2] = [(TAB_AI, 0), (TAB_AHEAD, 1)];
@@ -475,6 +483,21 @@ const ID_PREFETCH_WARN: usize = 511;
 const ID_NEEVIEW_NOTE: usize = 512;
 const ID_MORE: usize = 520;
 const ID_SANA_HEAD: usize = 522;
+const ID_UPDATE_VERSION: usize = 600;
+const ID_UPDATE_CHECK: usize = 601;
+const ID_UPDATE_AUTO: usize = 602;
+const ID_UPDATE_NOTE: usize = 603;
+const ID_UPDATE_STATE: usize = 604;
+const ID_UPDATE_GO: usize = 605;
+const ID_UPDATE_SKIP: usize = 606;
+const ID_UPDATE_PAGE: usize = 607;
+const ID_UPDATE_BAR: usize = 608;
+const ID_UPDATE_DETAIL: usize = 609;
+const ID_UPDATE_RESTORE: usize = 610;
+const ID_UPDATE_NV_WARN: usize = 611;
+const ID_UPDATE_NEEVIEW: usize = 612;
+/// Where the data tab's other groups are built; they move down under "更新".
+const DATA_REST: i32 = 38;
 const ID_LABEL: usize = 900;
 
 /// Detection sliders: label, range, and the profile field.
@@ -779,8 +802,8 @@ fn tone(id: usize, unsaved: bool) -> Tone {
         ID_SUMMARY => Tone::Top,
         ID_TARGET if unsaved => Tone::TopWarn,
         ID_TARGET => Tone::TopNote,
-        ID_PREFETCH_WARN => Tone::Warn,
-        ID_PICK_STATE | ID_PRESET_STATE | ID_NEEVIEW_NOTE | ID_PREFETCH_NOTE | ID_CACHE_NOTE | ID_LOG_NOTE => Tone::Note,
+        ID_PREFETCH_WARN | ID_UPDATE_NV_WARN => Tone::Warn,
+        ID_PICK_STATE | ID_PRESET_STATE | ID_NEEVIEW_NOTE | ID_PREFETCH_NOTE | ID_CACHE_NOTE | ID_LOG_NOTE | ID_UPDATE_NOTE => Tone::Note,
         _ => look::part(id).unwrap_or(Tone::Text),
     }
 }
@@ -1041,7 +1064,27 @@ fn build(hwnd: Handle) {
 
     // データ
     let t = TAB_DATA;
-    heading(hwnd, tr("保存した着色と動き"), 38, t);
+    // "更新": what is below the check box is placed by stack_update.
+    heading(hwnd, tr("更新"), 38, t);
+    create(hwnd, "STATIC", "", 0, x0, 70, 224, 18, ID_UPDATE_VERSION, t);
+    button(hwnd, tr("今すぐ確かめる"), CLIENT_W - 148, 66, 128, ID_UPDATE_CHECK, t);
+    check(hwnd, tr("新しい版を自動で確かめる"), x0, 96, 176, ID_UPDATE_AUTO, t);
+    create(hwnd, "STATIC", tr("確かめるときGitHubに接続します"), 0, x0 + 180, 99, full - 180, 18, ID_UPDATE_NOTE, t);
+    create(hwnd, "STATIC", "", 0, x0, 124, full, 36, ID_UPDATE_STATE, t);
+    button(hwnd, "", x0, 164, 134, ID_UPDATE_GO, t);
+    button(hwnd, tr("この版はスキップ"), x0 + 138, 164, 122, ID_UPDATE_SKIP, t);
+    button(hwnd, tr("Releasesを開く"), x0 + 264, 164, 96, ID_UPDATE_PAGE, t);
+    progress_bar(hwnd, x0, 166, full, ID_UPDATE_BAR, t);
+    create(hwnd, "STATIC", "", 0, x0, 180, full, 18, ID_UPDATE_DETAIL, t);
+    button(hwnd, "", x0, 198, 220, ID_UPDATE_RESTORE, t);
+    create(hwnd, "STATIC", tr("NeeViewのスクリプトが古い版です。"), 0, x0, 232, full, 18, ID_UPDATE_NV_WARN, t);
+    button(hwnd, tr("NeeViewに登録し直す"), x0, 254, 220, ID_UPDATE_NEEVIEW, t);
+    UI.with(|ui| {
+        let mut ui = ui.borrow_mut();
+        ui.data_rest = ui.controls.len();
+        ui.data_top = DATA_REST;
+    });
+    heading(hwnd, tr("保存した着色と動き"), DATA_REST, t);
     create(hwnd, "STATIC", "", 0, x0, 66, full, 18, ID_CACHE_STATE, t);
     create(hwnd, "STATIC", tr(NOTE), 0, x0, 88, full, 36, ID_CACHE_NOTE, t);
     button(hwnd, tr("この作品の保存データを消す"), x0, 128, 220, ID_CLEAR_BOOK, t);
@@ -1145,6 +1188,65 @@ fn show(id: usize, on: bool) {
             ui.hidden.push(id);
         }
         layout(&mut ui);
+    });
+}
+
+/// The data tab: "更新" shows only what applies now, and the other groups follow
+/// right under it.
+fn stack_update(view: &View) {
+    UI.with(|ui| {
+        let mut ui = ui.borrow_mut();
+        let u = &view.update;
+        let mut moved = false;
+        // (controls in one row, shown, the first one's height, room to the next row)
+        let state_h = 18 * (u.text.lines().count() as i32 + 1).min(4);
+        let rows: [(&[usize], bool, i32, i32); 7] = [
+            (&[ID_UPDATE_STATE], !u.text.is_empty(), state_h, state_h + 4),
+            (&[ID_UPDATE_GO, ID_UPDATE_SKIP, ID_UPDATE_PAGE], u.go.is_some(), 26, 34),
+            (&[ID_UPDATE_BAR], u.progress.is_some(), 10, 14),
+            (&[ID_UPDATE_DETAIL], u.progress.is_some(), 18, 24),
+            (&[ID_UPDATE_RESTORE], u.previous.is_some(), 26, 34),
+            (&[ID_UPDATE_NV_WARN], view.script_outdated, 18, 22),
+            (&[ID_UPDATE_NEEVIEW], view.script_outdated, 26, 34),
+        ];
+        let mut y = 124;
+        for (ids, on, h, room) in rows {
+            for &id in ids {
+                if ui.hidden.contains(&id) == on {
+                    moved = true;
+                    ui.hidden.retain(|x| *x != id);
+                    if !on {
+                        ui.hidden.push(id);
+                    }
+                }
+                let scale = ui.scale;
+                let Some(c) = ui.controls.iter_mut().find(|c| c.id == id).filter(|_| on) else { continue };
+                if c.y != y + TOP || c.h != h {
+                    moved = true;
+                    if c.h != h {
+                        let width = (CLIENT_W - 40) as f32;
+                        unsafe { SetWindowPos(c.hwnd, 0, 0, 0, (width * scale) as i32, (h as f32 * scale) as i32, 0x0002 | 0x0004 | 0x0010) }; // NOMOVE | NOZORDER | NOACTIVATE
+                    }
+                    (c.y, c.h) = (y + TOP, h);
+                }
+            }
+            if on {
+                y += room;
+            }
+        }
+        let top = y + 10;
+        let by = top - ui.data_top;
+        if by != 0 {
+            moved = true;
+            ui.data_top = top;
+            let first = ui.data_rest;
+            for c in ui.controls.iter_mut().skip(first).filter(|c| c.tab == TAB_DATA) {
+                c.y += by;
+            }
+        }
+        if moved {
+            layout(&mut ui);
+        }
     });
 }
 
@@ -1574,6 +1676,26 @@ pub fn refresh(view: &View) {
     show(ID_PREFETCH_WARN, view.script_outdated);
     show(ID_NEEVIEW_NOTE, !view.script_outdated);
 
+    // 更新
+    let update = &view.update;
+    set_text(ID_UPDATE_VERSION, &trf("今の版: v{}", &[&env!("CARGO_PKG_VERSION")]));
+    set_check(ID_UPDATE_AUTO, update.auto);
+    enable(ID_UPDATE_CHECK, !update.busy);
+    set_text(ID_UPDATE_STATE, &update.text);
+    if let Some((action, on)) = update.go {
+        set_text(ID_UPDATE_GO, tr(if action == Action::Restart { "再起動して更新" } else { "更新する" }));
+        enable(ID_UPDATE_GO, on);
+    }
+    if let Some((text, permille)) = &update.progress {
+        set_text(ID_UPDATE_DETAIL, text);
+        set_bar(ID_UPDATE_BAR, *permille);
+    }
+    if let Some((text, on)) = &update.previous {
+        set_text(ID_UPDATE_RESTORE, text);
+        enable(ID_UPDATE_RESTORE, *on);
+    }
+    stack_update(view);
+
     UI.with(|ui| {
         let mut ui = ui.borrow_mut();
         ui.view = Some(view.clone());
@@ -1781,7 +1903,17 @@ fn command(id: usize, code: u32) {
                 push(Change::Install(Pack::AiLoop));
             }
         }
-        ID_NEEVIEW if clicked => push(Change::RegisterNeeView),
+        ID_NEEVIEW | ID_UPDATE_NEEVIEW if clicked => push(Change::RegisterNeeView),
+        ID_UPDATE_CHECK if clicked => push(Change::Update(Action::Check)),
+        ID_UPDATE_AUTO if clicked => push(Change::Update(Action::Auto(get_check(ID_UPDATE_AUTO)))),
+        ID_UPDATE_GO if clicked => {
+            if let Some((action, _)) = view.update.go {
+                push(Change::Update(action));
+            }
+        }
+        ID_UPDATE_SKIP if clicked => push(Change::Update(Action::Skip)),
+        ID_UPDATE_PAGE if clicked => push(Change::Update(Action::OpenPage)),
+        ID_UPDATE_RESTORE if clicked => push(Change::Update(Action::Restore)),
         ID_PICK if clicked => push(Change::PickColors(true)),
         ID_PICK_UNDO if clicked => push(Change::PickColors(false)),
         ID_GIF if clicked => push(Change::RecordGif),
@@ -1962,7 +2094,7 @@ mod tests {
     fn control_ids_do_not_share_a_number() {
         // (first id, how many in a row). Two controls on one id lose their settings:
         // hip_bob_aggressive and the language list were left empty in v0.5.0.
-        let ids = [(ID_SCROLL, 1), (ID_TARGET, 2), (ID_AI_WINDOW, 1), (ID_SUMMARY, 1), (ID_TAB, 1), (ID_BOOK, 1), (ID_PRESET, 1), (ID_COLOR_ON, 1), (ID_MOTION_ON, 1), (ID_PRESET_STATE, 1), (ID_PRESET_SAVE, 6), (ID_LIST, 1), (ID_DELETE_BOOK, 1), (ID_PICK, 1), (ID_PICK_UNDO, 1), (ID_PICK_STATE, 1), (ID_GIF, 1), (ID_MP4, 1), (ID_MP4_LENGTH, 1), (ID_WEBP, 1), (ID_GIF_OPEN, 1), (ID_GIF_STATE, 1), (ID_ENGINE, 1), (ID_FREQ, 1), (ID_SIZE, 1), (ID_SPEED, 1), (ID_SPEED_VALUE, 1), (ID_EXPR, 1), (ID_SFX, 1), (ID_FPS60, 1), (ID_MODE, 3), (ID_MODE_SIZE, 3), (ID_DET, 5), (ID_DET_VALUE, 5), (ID_DET_RESET, 1), (ID_DET_LABEL, 5), (ID_LANG, 2), (ID_MODEL, 1), (ID_STRENGTH, 1), (ID_DEVICE, 1), (ID_WEB, 1), (ID_GENERIC, 1), (ID_SANA, 5), (ID_LITE_STATE, 1), (ID_GPU_STATE, 1), (ID_GPU_BTN, 1), (ID_SANA_STATE, 1), (ID_SANA_BTN, 1), (ID_NEEVIEW, 1), (ID_GPU_BAR, 1), (ID_GPU_DETAIL, 1), (ID_SANA_BAR, 1), (ID_SANA_DETAIL, 1), (ID_AI_STATE, 1), (ID_AI_BTN, 1), (ID_AI_BAR, 1), (ID_AI_DETAIL, 1), (ID_FAST_STATE, 2), (ID_CACHE_STATE, 1), (ID_CLEAR_BOOK, 1), (ID_CLEAR_ALL, 1), (ID_CLEAR_ALL_YES, 1), (ID_CLEAR_ALL_NO, 1), (ID_CACHE_NOTE, 1), (ID_CACHE_RESULT, 1), (ID_OPEN_LOG, 1), (ID_LOG_NOTE, 1), (ID_PREFETCH, 1), (ID_PREFETCH_NOTE, 1), (ID_PREFETCH_WARN, 1), (ID_NEEVIEW_NOTE, 1), (ID_MORE, 2), (ID_SANA_HEAD, 1)];
+        let ids = [(ID_SCROLL, 1), (ID_TARGET, 2), (ID_AI_WINDOW, 1), (ID_SUMMARY, 1), (ID_TAB, 1), (ID_BOOK, 1), (ID_PRESET, 1), (ID_COLOR_ON, 1), (ID_MOTION_ON, 1), (ID_PRESET_STATE, 1), (ID_PRESET_SAVE, 6), (ID_LIST, 1), (ID_DELETE_BOOK, 1), (ID_PICK, 1), (ID_PICK_UNDO, 1), (ID_PICK_STATE, 1), (ID_GIF, 1), (ID_MP4, 1), (ID_MP4_LENGTH, 1), (ID_WEBP, 1), (ID_GIF_OPEN, 1), (ID_GIF_STATE, 1), (ID_ENGINE, 1), (ID_FREQ, 1), (ID_SIZE, 1), (ID_SPEED, 1), (ID_SPEED_VALUE, 1), (ID_EXPR, 1), (ID_SFX, 1), (ID_FPS60, 1), (ID_MODE, 3), (ID_MODE_SIZE, 3), (ID_DET, 5), (ID_DET_VALUE, 5), (ID_DET_RESET, 1), (ID_DET_LABEL, 5), (ID_LANG, 2), (ID_MODEL, 1), (ID_STRENGTH, 1), (ID_DEVICE, 1), (ID_WEB, 1), (ID_GENERIC, 1), (ID_SANA, 5), (ID_LITE_STATE, 1), (ID_GPU_STATE, 1), (ID_GPU_BTN, 1), (ID_SANA_STATE, 1), (ID_SANA_BTN, 1), (ID_NEEVIEW, 1), (ID_GPU_BAR, 1), (ID_GPU_DETAIL, 1), (ID_SANA_BAR, 1), (ID_SANA_DETAIL, 1), (ID_AI_STATE, 1), (ID_AI_BTN, 1), (ID_AI_BAR, 1), (ID_AI_DETAIL, 1), (ID_FAST_STATE, 2), (ID_CACHE_STATE, 1), (ID_CLEAR_BOOK, 1), (ID_CLEAR_ALL, 1), (ID_CLEAR_ALL_YES, 1), (ID_CLEAR_ALL_NO, 1), (ID_CACHE_NOTE, 1), (ID_CACHE_RESULT, 1), (ID_OPEN_LOG, 1), (ID_LOG_NOTE, 1), (ID_PREFETCH, 1), (ID_PREFETCH_NOTE, 1), (ID_PREFETCH_WARN, 1), (ID_NEEVIEW_NOTE, 1), (ID_MORE, 2), (ID_SANA_HEAD, 1), (ID_UPDATE_VERSION, 1), (ID_UPDATE_CHECK, 1), (ID_UPDATE_AUTO, 1), (ID_UPDATE_NOTE, 1), (ID_UPDATE_STATE, 1), (ID_UPDATE_GO, 1), (ID_UPDATE_SKIP, 1), (ID_UPDATE_PAGE, 1), (ID_UPDATE_BAR, 1), (ID_UPDATE_DETAIL, 1), (ID_UPDATE_RESTORE, 1), (ID_UPDATE_NV_WARN, 1), (ID_UPDATE_NEEVIEW, 1)];
         let mut used = std::collections::HashSet::new();
         for (first, count) in ids {
             for id in first..first + count {
@@ -2011,6 +2143,7 @@ mod tests {
             mp4_length: 1,
             gif_busy: false,
             gif_message: String::new(),
+            update: crate::app_update::View { auto: true, ..Default::default() },
             position: Some((40, 40)),
             height: None,
             language: 0,
@@ -2106,6 +2239,23 @@ mod tests {
                     toggle_more(part);
                 }
             }
+            // "更新" with something to say, then NeeView's old script too.
+            let data = dir.join("sample-data");
+            std::fs::create_dir_all(&data).unwrap();
+            show_tab(TAB_DATA);
+            for name in ["available", "downloading", "blocked", "failed", "offline"] {
+                let update = crate::app_update::sample(name, &data);
+                refresh(&View { height, update, script_outdated: name == "blocked", ..sample() });
+                pump(250);
+                shot(format!("{code}-update-{name}.png"));
+                if name == "blocked" {
+                    scroll_tab(0, Some(i32::MAX));
+                    pump(250);
+                    shot(format!("{code}-update-{name}-end.png"));
+                    scroll_tab(0, Some(0));
+                }
+            }
+            refresh(&View { height, ..sample() });
             show_tab(TAB_AHEAD);
             crate::ai_window::show_export(true);
             let book = crate::export_job::View { source: "D:\\comics\\a book.zip".into(), motion: 2, quality: 2, ..Default::default() };
