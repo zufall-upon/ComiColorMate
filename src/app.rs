@@ -830,6 +830,10 @@ impl Reader {
         self.qwen.configure(self.platform.motion_enabled(), &self.platform.device().key, self.platform.motion_lite());
         self.last_motion_scene = None;
         self.invalidate("reader modes");
+        if self.view.is_some() {
+            // A still window has no new frame to give; ask for the page again.
+            self.platform.suspend_capture();
+        }
         self.next_capture = Instant::now();
     }
     fn select_profile(&mut self, view: &View, now: Instant) -> bool {
