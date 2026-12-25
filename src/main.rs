@@ -210,7 +210,7 @@ fn run() -> Result<(), String> {
     fs::create_dir_all(&data)
         .map_err(|e| crate::i18n::trf("exeの隣に書き込める場所が必要です。\n{}: {}", &[&data.display(), &e]))?;
     let args: Vec<String> = std::env::args().skip(1).collect();
-    // `--command=on|off|toggle|color-*|motion-*|quit` controls the running
+    // `--command=on|off|toggle|color-*|motion-*|save-*|quit` controls the running
     // instance and exits: 0 sent, 2 not running, 3 unknown command. No dialog,
     // because NeeView scripts run it (neeview-scripts/).
     #[cfg(windows)]

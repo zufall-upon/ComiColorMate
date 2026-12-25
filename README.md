@@ -37,13 +37,14 @@ AI生成補完（試験的）では、画像から動画を作るAI（Index-AniS
 | 設定（この作品・動き・着色・AI生成・作り置き・導入・データ） | アイコンを左クリック（右クリック →「設定…」でも可） |
 | 表示言語 | アイコンを右クリック →「言語 / Language / 语言」 |
 | 別のビューアを対象にする・解除する | そのウィンドウを手前にして `Ctrl + Alt + Shift + C` |
+| 元の絵と見比べる | 漫画を手前にして `Ctrl + Alt + X` を押している間、元の絵を表示。離すと戻る |
 | 作品の色の基準を選ぶ | カラーページを表示して、設定の「この作品」タブ →「このページの色で読む」 |
-| 読んでいるページを動画で保存 | 設定の「この作品」タブ →「GIFに保存」「WebPに保存」「MP4に保存」 |
+| 読んでいるページを動画で保存 | 設定の「この作品」タブ →「GIFに保存」「WebPに保存」「MP4に保存」。NeeViewではキーにも割り当て可 |
 | 着色した本を書き出す（動くWebP・AIの動き入りも） | アイコンを右クリック →「着色した本の書き出し…」 |
 | 保存データを消す | 設定の「データ」タブ |
 | 終了 | アイコンを右クリック →「終了」 |
 
-NeeViewへの登録（ページ送り・メニュー・先読み・GIF録画）は、設定の「導入」タブの「NeeViewに登録…」から行えます。詳しくは同梱の `はじめに.html` と [詳しい説明](docs/details-ja.md) をご覧ください。
+NeeViewへの登録（ページ送り・メニュー・先読み・動画の保存）は、設定の「導入」タブの「NeeViewに登録…」から行えます。詳しくは同梱の `はじめに.html` と [詳しい説明](docs/details-ja.md) をご覧ください。
 
 ### 更新するとき
 
@@ -74,13 +75,14 @@ Color and animation are turned on or off for all books at once. To skip one book
 | Settings (this title, motion, coloring, AI, make ahead, setup, data) | Left-click the icon (or right-click → Settings…) |
 | Language | Right-click the icon → 言語 / Language / 语言 |
 | Follow another viewer, or stop following it | Bring its window to the front and press `Ctrl + Alt + Shift + C` |
+| Compare with the original | Hold `Ctrl + Alt + X` with the manga in front; let go to return |
 | Choose the colors a book follows | Show a color page, then This title tab in Settings → Use this page's colors |
-| Save the page on screen moving | This title tab in Settings → Save GIF, Save WebP or Save MP4 |
+| Save the page on screen moving | This title tab in Settings → Save GIF, Save WebP or Save MP4. NeeView can also do it with a key |
 | Export a colored book (also with motion or AI motion) | Right-click the icon → Export colored book… |
 | Clear saved data | The Data tab in Settings |
 | Exit | Right-click the icon → Exit |
 
-To add page turning, the menu, prefetch and GIF recording to NeeView, use Register… on the Setup tab. See the bundled `はじめに.html` (Japanese, English and Chinese) and the [detailed guide (Japanese)](docs/details-ja.md).
+To add page turning, the menu, prefetch and saving with a key to NeeView, use Register… on the Setup tab. See the bundled `はじめに.html` (Japanese, English and Chinese) and the [detailed guide (Japanese)](docs/details-ja.md).
 
 ### Updating
 
@@ -111,13 +113,14 @@ AI 动画补全（实验性）在 Windows 上通过 DirectML 运行图生视频�
 | 设置（此作品、动画、上色、AI生成、预先生成、安装、数据） | 左键单击图标（或右键单击 →"设置…"） |
 | 显示语言 | 右键单击图标 →"言語 / Language / 语言" |
 | 跟随或取消跟随其他阅读器 | 将其窗口置于前台并按 `Ctrl + Alt + Shift + C` |
+| 与原图对比 | 漫画在前台时按住 `Ctrl + Alt + X` 显示原图，松开即恢复 |
 | 选择作品的配色基准 | 显示彩色页，然后在设置的"此作品"标签页 →"使用本页的配色" |
-| 将正在阅读的页面保存为动态文件 | 设置的"此作品"标签页 →"保存 GIF"、"保存 WebP"或"保存 MP4" |
+| 将正在阅读的页面保存为动态文件 | 设置的"此作品"标签页 →"保存 GIF"、"保存 WebP"或"保存 MP4"。在 NeeView 中也可分配按键 |
 | 导出上色书籍（也可带动画或 AI 动作） | 右键单击图标 →"导出上色书籍…" |
 | 删除保存数据 | 设置的"数据"标签页 |
 | 退出 | 右键单击图标 →"退出" |
 
-如需在 NeeView 中注册翻页、菜单、预读和 GIF 录制，请使用设置"安装"标签页中的"注册…"。详见附带的 `はじめに.html`（日语、英语、中文）和[详细说明（日语）](docs/details-ja.md)。
+如需在 NeeView 中注册翻页、菜单、预读和按键保存动画，请使用设置"安装"标签页中的"注册…"。详见附带的 `はじめに.html`（日语、英语、中文）和[详细说明（日语）](docs/details-ja.md)。
 
 ### 更新
 

@@ -18,29 +18,24 @@ settings and open a book or turn a page. In NeeView 46.3, open the File menu's e
 submenu and choose 再開 (Resume), 一時停止 (Pause) or 終了 (Quit). In 40.8, use Command Settings
 to assign a shortcut. Page prefetch is configured at the same time.
 
-NeeViewからComiColorMateの動きをGIFに保存する
+NeeViewのキーで、着色と動きをGIF・WebP・MP4に保存する
 
-準備
+1. かんたん登録（または下の手動登録）を済ませ、NeeViewでスクリプトを有効にします。
+2. 設定のコマンド一覧で「動きを」を検索し、使うものにキーを割り当てます。一覧に出てこない場合はNeeViewを起動し直します。
+   ComiColorMate 表示中の動きをGIFに保存 ／ WebPに保存 ／ MP4に保存
+3. ComiColorMateを起動し、録りたいページを手前にしたままキーを押します。
 
-1. WindowsでNeeViewとComiColorMateを起動し、録りたいページで着色やアニメが見えることを確認します。
-2. NeeViewの「スクリプト フォルダーを開く」で表示される場所に、次の3ファイルを一緒にコピーします。かんたん登録を済ませた場合はこの手順を省けます。
-   neeview-scripts 内の ComiColorMate-RecordGif.nvjs、Record-ComiColorMateGif.ps1、Start-ComiColorMateRecording.ps1
-   同名のファイルをカスタマイズした場合は、変更内容を控えてから手動で更新してください。
-3. NeeViewでスクリプトを有効にし、設定のコマンド一覧で「GIF」を検索して「ComiColorMate 表示中の動きをGIFに保存」を選び、お好みのキーを割り当てます。一覧に出てこない場合はNeeViewを起動し直します。
-4. Windows用の ffmpeg.exe を用意します。録画コマンドを初めて使うときに場所を選べます。同じフォルダーに置いた場合やPATHに登録済みの場合は自動で見つけます。
-   Windows版FFmpegの入手先 https://ffmpeg.org/download.html#build-windows
+GIFとWebPは6秒、MP4は設定の「この作品」タブで選んだ秒数です。保存先はWindowsの「ビデオ」内の ComiColorMate フォルダーで、終わるとエクスプローラーで選択されます。
+録画中はウィンドウを動かさないでください。ページの上に重なった通知なども映ります。
+ほかのソフトや録画用の再起動は不要です。ComiColorMate が起動していないときは何もしません。
 
-録画
+以前のGIF録画を登録済みの方へ
+「登録する」をもう一度押すと、キーの割り当てを残したまま新しい方法に変わります。スクリプトを書き換えていた場合は置き換えません。
+そのあと残る Record-ComiColorMateGif.ps1 と Start-ComiColorMateRecording.ps1 は削除してかまいません。
 
-録りたいページを手前にしたまま、割り当てたキーを押します。通常のComiColorMateは効果を画面キャプチャから除外します。録画用に起動し直すか聞かれたら「はい」を選びます。NeeViewは開いたままです。以後、同じ起動中はキーを押すだけで録画できます。
+Save the page with a key in NeeView
 
-漫画の表示領域を6秒間、毎秒12コマ、長辺最大800ピクセルで録画します。保存先はWindowsの「ビデオ」内の ComiColorMate フォルダーです。完了すると保存したGIFがエクスプローラーで選択されます。
-
-録画中は同じページとウィンドウ位置を保ってください。表示領域には画面に重なる通知なども映ります。画面の変化がなければ保存せず知らせます。そのときはトレイの「動きをリピート」をオンにして、動きが見えるところで試してください。録画用に起動している間はOBSの「画面キャプチャ」にも効果が映ります。普段の方法でComiColorMateを起動し直すと通常の状態に戻ります。
-
-Screen recording from NeeView
-
-Run Install-NeeView.cmd or copy ComiColorMate-RecordGif.nvjs and the two .ps1 files from neeview-scripts into your NeeView script folder. Enable scripts and search for “GIF” in Command Settings and bind the recording command to a key. Start ComiColorMate, open the page in NeeView, then press the key. If prompted, select your Windows ffmpeg.exe and allow ComiColorMate to restart for capture. Keep NeeView in front until the GIF is saved in Videos\ComiColorMate. The add-on uses the visible screen region, including any windows or notifications covering it.
+Run Install-NeeView.cmd, enable scripts, then search for 動きを in Command Settings and assign keys to the GIF, WebP or MP4 command. With ComiColorMate running and the page in front, press the key. The file is saved in Videos\ComiColorMate and shown in Explorer. No other software or restart is needed. If you registered the older GIF command, click Install again: your shortcut stays, and an edited script is left as it is.
 
 ComiColorMate.exe は、起動中の ComiColorMate を次のコマンドで操作できます。
 すでに起動中ならコマンドを送って終了します。未起動から起動する操作では、本体の準備を待ってから送信します。
@@ -50,13 +45,14 @@ ComiColorMate.exe は、起動中の ComiColorMate を次のコマンドで操�
   ComiColorMate.exe --command=toggle         一時停止と再開を切り替え
   ComiColorMate.exe --command=color-on       着色だけオン（color-off / color-toggle も使えます）
   ComiColorMate.exe --command=motion-on      アニメーションだけオン（motion-off / motion-toggle も使えます）
+  ComiColorMate.exe --command=save-gif       表示中のページを着色と動きごと保存（save-webp / save-mp4 も使えます）
   ComiColorMate.exe --command=quit           ComiColorMate を終了
 
 on / off / toggle は作品ごとの設定を変えません。白黒指定でアニメーションだけの作品は、再開後もそのままです。
 一時停止は保存されず、ComiColorMate を起動し直すと有効な状態から始まります。
 color-* / motion-* は、トレイの「自動着色」「アニメーション」と同じく、表示中の作品の各設定を変えて保存します。
 ComiColorMate が起動していないときは、on / toggle / color-on / color-toggle / motion-on / motion-toggle で
-ComiColorMate を起動します（このとき toggle は再開として扱います）。color-on などは起動後にその作品の設定を変えます。off 系と quit は何もしません。
+ComiColorMate を起動します（このとき toggle は再開として扱います）。color-on などは起動後にその作品の設定を変えます。off 系・save 系と quit は何もしません。
 この方法で起動した ComiColorMate は、コマンドを呼び出したアプリ（NeeView から呼べば NeeView）だけを対象にし、
 ブラウザやほかのアプリには反応しません。コマンドプロンプトなどから手で打ったときは絞り込みません。
 （設定は変わりません。普通に起動したときは、これまでどおりです。）
@@ -64,7 +60,7 @@ ComiColorMate を起動します（このとき toggle は再開として扱い�
 
 手動でショートカットを登録する場合
 1. NeeView の設定で、スクリプトを有効にします。
-2. NeeView のメニュー「スクリプト フォルダーを開く」で開いたフォルダーに、ComiColorMate- で始まる4本の .nvjs をコピーします。
+2. NeeView のメニュー「スクリプト フォルダーを開く」で開いたフォルダーに、ComiColorMate- で始まる .nvjs をコピーします。
 3. コピーした .nvjs をメモ帳で開き、exe の行を ComiColorMate.exe の場所に書き換えます。
    フォルダーの区切りは / で書きます。例: var exe = "C:/Tools/ComiColorMate/ComiColorMate.exe"
    \ を1つだけで書くと消えてしまい、「指定されたファイルが見つかりません」になります（使うときは \\ と2つ重ねます）。

@@ -169,6 +169,7 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("新しい版 v{} があります…", "New version v{}…", "有新版本 v{}…"),
     // Tray
     ("自動着色", "Auto color", "自动上色"),
+    ("見比べ（押している間、元の絵）", "Compare (hold to see the original)", "对比（按住时显示原图）"),
     ("アニメーション（軽量）", "Animation (light)", "动画（轻量）"),
     ("アニメーション（高品質）", "Animation (high quality)", "动画（高质量）"),
     ("アニメーション（軽量モデルなし）", "Animation (light models missing)", "动画（缺少轻量模型）"),

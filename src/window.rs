@@ -12,7 +12,7 @@ mod capture;
 mod wgc;
 
 use crate::{app::FadeTime, browser::ReaderKind, engine::Model};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
@@ -170,6 +170,7 @@ unsafe extern "system" {
     fn FindWindowW(class: *const u16, name: *const u16) -> Handle;
     fn RegisterHotKey(hwnd: Handle, id: i32, modifiers: u32, key: u32) -> Bool;
     fn UnregisterHotKey(hwnd: Handle, id: i32) -> Bool;
+    fn GetAsyncKeyState(key: i32) -> i16;
     fn RegisterWindowMessageW(name: *const u16) -> u32;
     fn GetForegroundWindow() -> Handle;
     fn GetWindowThreadProcessId(hwnd: Handle, pid: *mut u32) -> u32;
@@ -325,6 +326,11 @@ const ALL_TOGGLE: usize = 16;
 const HEAD_BOB: usize = 17;
 const SHAFT_BOB: usize = 18;
 const HIP_BOB: usize = 19;
+/// Ctrl+Alt+X is held: the original page shows until it is let go.
+const COMPARE: usize = 56;
+const SAVE_GIF: usize = 57;
+const SAVE_WEBP: usize = 58;
+const SAVE_MP4: usize = 59;
 const TRAY_CLASS: &str = "ComiColorMate.Tray";
 const HOTKEY_MODIFIERS: u32 = 0x4000 | 0x0001 | 0x0002;
 const GWLP_USERDATA: i32 = -21;
@@ -557,7 +563,16 @@ pub fn instance_running() -> bool {
 /// as a tray action, like its menu and hotkey. Ok(false) when none is running.
 /// NeeView scripts call this (neeview-scripts/), so it never shows a dialog.
 pub fn send_command(name: &str) -> Result<bool, String> {
-    let action = match name {
+    let action = command_action(name).ok_or_else(|| format!("unknown command: {name}"))?;
+    let class = utf16(TRAY_CLASS);
+    unsafe {
+        let tray = FindWindowW(class.as_ptr(), class.as_ptr());
+        Ok(tray != 0 && PostMessageW(tray, WM_USER_ACTION, action, 0) != 0)
+    }
+}
+
+fn command_action(name: &str) -> Option<usize> {
+    Some(match name {
         "on" => ALL_ON,
         "off" => ALL_OFF,
         "toggle" => ALL_TOGGLE,
@@ -567,13 +582,37 @@ pub fn send_command(name: &str) -> Result<bool, String> {
         "motion-on" => MOTION_ON,
         "motion-off" => MOTION_OFF,
         "motion-toggle" => MOTION,
+        "save-gif" => SAVE_GIF,
+        "save-webp" => SAVE_WEBP,
+        "save-mp4" => SAVE_MP4,
         "quit" => QUIT,
-        _ => return Err(format!("unknown command: {name}")),
-    };
-    let class = utf16(TRAY_CLASS);
-    unsafe {
-        let tray = FindWindowW(class.as_ptr(), class.as_ptr());
-        Ok(tray != 0 && PostMessageW(tray, WM_USER_ACTION, action, 0) != 0)
+        _ => return None,
+    })
+}
+
+/// A file the page on screen is saved to by a command (a key in NeeView).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Save {
+    Gif,
+    Webp,
+    Mp4,
+}
+
+/// The overlay's opacity while the original page is compared: it stays clear
+/// whatever the fades ask for, and then takes the last opacity asked for.
+#[derive(Default)]
+struct Compare {
+    wanted: Cell<u8>,
+    held: Cell<bool>,
+}
+impl Compare {
+    fn shown(&self, alpha: u8) -> u8 {
+        self.wanted.set(alpha);
+        if self.held.get() { 0 } else { alpha }
+    }
+    /// The opacity to show from now on, if this changes anything.
+    fn hold(&self, on: bool) -> Option<u8> {
+        (self.held.replace(on) != on).then(|| if on { 0 } else { self.wanted.get() })
     }
 }
 
@@ -627,6 +666,8 @@ pub struct Events {
     /// Pause (true) or resume the whole app without touching any book's modes.
     pub set_paused: Option<bool>,
     pub toggle_paused: bool,
+    /// Save the page on screen (colors and motion) to a file.
+    pub save: Option<Save>,
     /// A page list from NeeView's OnPageChanged script (see crate::prefetch).
     pub pages: Option<String>,
 }
@@ -965,6 +1006,8 @@ fn tray_menu(state: &TrayState) -> Handle {
                 }))
                 .as_ptr(),
             );
+            // Only tells the key: it works while it is held down.
+            AppendMenuW(menu, 1, 0, utf16(&format!("{}\tCtrl+Alt+X", crate::i18n::tr("見比べ（押している間、元の絵）"))).as_ptr());
             AppendMenuW(menu, 0x800, 0, null());
             AppendMenuW(menu, 1, 0, utf16(&state.status).as_ptr());
             AppendMenuW(menu, 0x800, 0, null());
@@ -1121,6 +1164,9 @@ pub struct Platform {
     probes: RefCell<Vec<(Handle, Option<bool>, std::time::Instant)>>,
     /// The colors are hidden from screen capture (not --verify-display).
     excluded: bool,
+    compare: Compare,
+    /// Ctrl+Alt+X was asked for (only with a reader in front).
+    compare_key: bool,
 }
 impl Platform {
     pub fn new(
@@ -1192,6 +1238,8 @@ impl Platform {
             tray,
             overlay,
             excluded: !compare_display,
+            compare: Compare::default(),
+            compare_key: false,
             color_owner: 0,
             scrolled: None,
             surface: Box::new(Surface::new()),
@@ -1543,6 +1591,10 @@ impl Platform {
         if self.only_exe.is_some() {
             return; // The caller's mode works in the background (the log keeps the text).
         }
+        self.answer(message);
+    }
+    /// Tells the result of something just asked for by a key, in every mode.
+    pub fn answer(&self, message: &str) {
         let mut data = self.icon();
         data.flags = 0x10;
         data.info_flags = 1;
@@ -1607,6 +1659,10 @@ impl Platform {
                     MOTION_ON | MOTION_OFF => events.set_motion = Some(msg.wparam == MOTION_ON),
                     ALL_ON | ALL_OFF => events.set_paused = Some(msg.wparam == ALL_OFF),
                     ALL_TOGGLE => events.toggle_paused = !events.toggle_paused,
+                    COMPARE => self.hold_compare(true),
+                    SAVE_GIF => events.save = Some(Save::Gif),
+                    SAVE_WEBP => events.save = Some(Save::Webp),
+                    SAVE_MP4 => events.save = Some(Save::Mp4),
                     MOTION_REPEAT => events.toggle_motion_repeat = !events.toggle_motion_repeat,
                     HEAD_BOB => events.toggle_head_bob = !events.toggle_head_bob,
                     SHAFT_BOB => events.toggle_shaft_bob = !events.toggle_shaft_bob,
@@ -2129,7 +2185,34 @@ impl Platform {
         self.surface.motion = Default::default();
         self.surface.gauge = None;
     }
+    /// Ctrl+Alt+X belongs to this app only while a reader is in front, so other
+    /// programs keep their own use of it. Also ends a comparison when the key
+    /// (or the reader) is gone.
+    pub fn follow_compare_key(&mut self, view: Option<&View>) {
+        let on = view.is_some_and(|v| is_front(v.hwnd));
+        if on != self.compare_key {
+            self.compare_key = on;
+            unsafe {
+                if on {
+                    // Taken by another program: it keeps it, and nothing is compared.
+                    RegisterHotKey(self.tray, COMPARE as i32, HOTKEY_MODIFIERS, 'X' as u32);
+                } else {
+                    UnregisterHotKey(self.tray, COMPARE as i32);
+                }
+            }
+        }
+        let down = |key: i32| unsafe { GetAsyncKeyState(key) } < 0;
+        if self.compare.held.get() && !(on && down('X' as i32) && down(0x11) && down(0x12)) {
+            self.hold_compare(false);
+        }
+    }
+    fn hold_compare(&self, on: bool) {
+        if let Some(alpha) = self.compare.hold(on) {
+            unsafe { SetLayeredWindowAttributes(self.overlay, 0, alpha, 2) };
+        }
+    }
     pub fn set_opacity(&self, alpha: u8) -> Result<(), String> {
+        let alpha = self.compare.shown(alpha);
         if unsafe { SetLayeredWindowAttributes(self.overlay, 0, alpha, 2) } == 0 {
             return Err(std::io::Error::last_os_error().to_string());
         }
@@ -2208,6 +2291,33 @@ impl Drop for Platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn commands_from_scripts_have_their_own_actions() {
+        let names = ["on", "off", "toggle", "color-on", "color-off", "color-toggle", "motion-on", "motion-off",
+            "motion-toggle", "save-gif", "save-webp", "save-mp4", "quit"];
+        let actions: std::collections::HashSet<usize> = names.iter().map(|n| command_action(n).expect(n)).collect();
+        assert_eq!(actions.len(), names.len());
+        // The tray's own entries and the compare key are not among them.
+        for id in [COMPARE, NEW_VERSION, EXPORT_BOOK, SETTINGS_AT_START, PREBUILD_FOLDER, SETTINGS] {
+            assert!(!actions.contains(&id));
+        }
+        assert_eq!(command_action("save"), None);
+    }
+
+    #[test]
+    fn comparing_hides_the_colors_and_returns_to_the_latest_opacity() {
+        let compare = Compare::default();
+        assert_eq!(compare.shown(255), 255);
+        assert_eq!(compare.hold(true), Some(0));
+        assert_eq!(compare.hold(true), None);
+        // A fade that goes on meanwhile stays unseen.
+        assert_eq!(compare.shown(120), 0);
+        assert_eq!(compare.shown(200), 0);
+        assert_eq!(compare.hold(false), Some(200));
+        assert_eq!(compare.hold(false), None);
+        assert_eq!(compare.shown(210), 210);
+    }
 
     #[test]
     fn reader_paint_distinguishes_unchanged_blank_and_unavailable_pages() {

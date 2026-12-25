@@ -1,0 +1,23 @@
+// @name ComiColorMate 表示中の動きをGIFに保存
+// @description 表示中のページを数秒間録画して、着色と動きを含むGIFを保存します。
+// FFmpeg の場所を指定する場合は、例のように / で区切ってください。
+// 例: var ffmpegPath = "C:/Tools/FFmpeg/bin/ffmpeg.exe";
+var ffmpegPath = "";
+
+(function () {
+    var scriptPath = String(nv.ScriptPath || "");
+    var lastSlash = Math.max(scriptPath.lastIndexOf("\\"), scriptPath.lastIndexOf("/"));
+    if (lastSlash < 0) {
+        throw new Error("録画スクリプトの場所を取得できませんでした。");
+    }
+    var worker = scriptPath.slice(0, lastSlash + 1) + "Record-ComiColorMateGif.ps1";
+    var args = '-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + worker + '"';
+    if (ffmpegPath) {
+        if (/["\r\n]/.test(ffmpegPath) || !/\.exe$/i.test(ffmpegPath)) {
+            throw new Error("ffmpegPath には ffmpeg.exe のフルパスを指定してください。");
+        }
+        args += ' -FFmpegPath "' + ffmpegPath + '"';
+    }
+    // A visible console takes focus from NeeView, which pauses its overlay.
+    system("conhost.exe", "--headless powershell.exe " + args);
+})();

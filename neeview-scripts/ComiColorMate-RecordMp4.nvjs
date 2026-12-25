@@ -1,0 +1,7 @@
+// @name ComiColorMate 表示中の動きをMP4に保存
+// @description 表示中のページを、着色と動きごとMP4に保存します。長さは設定の「この作品」タブで選んだ秒数です。
+//
+// ComiColorMate.exe の場所に合わせて、下の exe を書き換えてください。
+// フォルダーの区切りは / で書きます（\ を使うときは \\ と2つ重ねます）。
+var exe = "C:/Tools/ComiColorMate/ComiColorMate.exe"
+system(exe, "--command=save-mp4")

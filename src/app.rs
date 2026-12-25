@@ -2963,8 +2963,7 @@ impl Reader {
             height: self.settings.setting("settings_window_h").ok().flatten().and_then(|v| v.trim().parse().ok()),
             cache_message: self.cache_message.clone(),
             colors: self.colors_view(),
-            mp4_length: self.settings.setting("mp4_seconds").ok().flatten()
-                .and_then(|v| crate::gif_record::MP4_SECONDS.iter().position(|s| s.to_string() == v)).unwrap_or(0),
+            mp4_length: self.mp4_length(),
             gif_busy: self.gif.is_some(),
             gif_message: self.gif_message.clone(),
         }
@@ -3043,15 +3042,40 @@ impl Reader {
         let (tx, rx) = std::sync::mpsc::channel();
         self.platform.set_recordable(true);
         crate::gif_record::exclude_from_capture(crate::settings_window::hwnd(), true);
-            crate::gif_record::exclude_from_capture(crate::ai_window::hwnd(), true);
+        crate::gif_record::exclude_from_capture(crate::ai_window::hwnd(), true);
         match take {
             Take::Mp4(seconds) => crate::gif_record::start_mp4(area, seconds, stop.clone(), tx),
             Take::Gif | Take::Webp => crate::gif_record::start(area, take == Take::Webp, stop.clone(), tx),
         }
-        let job = GifJob { rx, stop, window, capturing: true, take };
+        let job = GifJob { rx, stop, window, capturing: true, take, by_key: false };
         self.gif_message = trf("録画中… {}/{}秒", &[&0, &job.seconds()]);
         crate::record(&self.log, &format!("{}録画開始 {}x{} {}秒", job.name(), area.2, area.3, job.seconds()));
         self.gif = Some(job);
+    }
+    /// The same from a key in NeeView (`--command=save-gif` and so on). Nobody
+    /// may be looking at the settings window, so the file is shown in Explorer
+    /// and a failure is told by the tray icon.
+    fn save_by_key(&mut self, save: crate::window::Save) {
+        if self.gif.is_some() {
+            return;
+        }
+        self.start_gif(match save {
+            crate::window::Save::Gif => Take::Gif,
+            crate::window::Save::Webp => Take::Webp,
+            crate::window::Save::Mp4 => Take::Mp4(crate::gif_record::MP4_SECONDS[self.mp4_length()]),
+        });
+        match &mut self.gif {
+            Some(job) => job.by_key = true,
+            None => {
+                crate::record(&self.log, "キーでの保存: 読んでいる画面なし");
+                self.platform.answer(&self.gif_message);
+            }
+        }
+    }
+    /// The chosen MP4 length (index in gif_record::MP4_SECONDS).
+    fn mp4_length(&self) -> usize {
+        self.settings.setting("mp4_seconds").ok().flatten()
+            .and_then(|v| crate::gif_record::MP4_SECONDS.iter().position(|s| s.to_string() == v)).unwrap_or(0)
     }
     fn end_gif_capture(&mut self) {
         if let Some(job) = self.gif.as_mut().filter(|j| j.capturing) {
@@ -3082,16 +3106,22 @@ impl Reader {
         }
         if let Some(result) = done {
             self.end_gif_capture();
-            let kind = self.gif.take().map_or("GIF", |job| job.name());
+            let (kind, by_key) = self.gif.take().map_or(("GIF", false), |job| (job.name(), job.by_key));
             match result {
                 Ok(path) => {
                     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                     self.gif_message = trf("保存しました: {}", &[&name]);
                     crate::record(&self.log, &format!("{kind}保存 {}", path.display()));
+                    if by_key {
+                        crate::gif_record::reveal(&path);
+                    }
                     self.gif_path = Some(path);
                 }
                 Err(e) => {
                     self.gif_message = trf("{}を保存できませんでした: {}", &[&kind, &e]);
+                    if by_key {
+                        self.platform.answer(&self.gif_message);
+                    }
                     crate::record(&self.log, &format!("{kind}保存失敗 {e}"));
                 }
             }
@@ -4710,6 +4740,7 @@ impl Reader {
         loop {
             self.platform.set_can_clear_title(self.cache_clear.is_none() && self.cache_target.is_some());
             let events = self.platform.poll(self.color_enabled);
+            self.platform.follow_compare_key(self.view.as_ref());
             let mut caller_gone = !closing && self.platform.caller_exited();
             let batch_on = self.batch.is_some() || self.batch_pick.is_some() || self.export.running();
             // A restarted reader takes over (looked for every 2 s while the batch runs).
@@ -4786,6 +4817,9 @@ impl Reader {
                 let view = self.settings_view();
                 crate::settings_window::refresh(&view);
                 self.settings_view_at = Instant::now();
+            }
+            if let Some(save) = events.save {
+                self.save_by_key(save);
             }
             self.poll_gif();
             self.update_meter();
@@ -5822,6 +5856,8 @@ struct GifJob {
     /// Still taking pictures (the colors are visible to capture meanwhile).
     capturing: bool,
     take: Take,
+    /// Started by a command and not in the settings window.
+    by_key: bool,
 }
 impl GifJob {
     fn seconds(&self) -> u32 {

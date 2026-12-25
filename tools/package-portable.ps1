@@ -34,7 +34,7 @@ foreach ($relative in @('LICENSE','Install-NeeView.cmd','tools/install-neeview.p
     $files[$relative] = Join-Path $root $relative
 }
 foreach ($name in @('ComiColorMate-On.nvjs', 'ComiColorMate-Off.nvjs', 'ComiColorMate-Toggle.nvjs', 'ComiColorMate-Quit.nvjs', 'OnPageChanged.nvjs', 'ComiColorMateMenu.nvjs',
-                    'ComiColorMate-RecordGif.nvjs', 'Record-ComiColorMateGif.ps1', 'Start-ComiColorMateRecording.ps1', 'OnBookLoaded.nvjs')) {
+                    'ComiColorMate-RecordGif.nvjs', 'ComiColorMate-RecordWebp.nvjs', 'ComiColorMate-RecordMp4.nvjs', 'OnBookLoaded.nvjs')) {
     $relative = "neeview-scripts/$name"
     $files[$relative] = Join-Path $root $relative
 }
@@ -82,6 +82,8 @@ if ($NeeViewSetupOnly) {
         $files[$relative] = Join-Path $root $relative
     }
     foreach ($guide in (Get-ChildItem -LiteralPath $root -File -Filter '*.html')) {
+        # Its heading names the version (v0.6.0 went out with 0.5.0 in it).
+        if (![IO.File]::ReadAllText($guide.FullName).Contains("portable $ReleaseVersion<")) { throw "$($guide.Name) does not name version $ReleaseVersion." }
         $files[$guide.Name] = $guide.FullName
     }
     foreach ($image in (Get-ChildItem -LiteralPath (Join-Path $root 'docs') -File)) {

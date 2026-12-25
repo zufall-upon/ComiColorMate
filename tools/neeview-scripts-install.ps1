@@ -53,8 +53,19 @@ function Install-ComiNeeViewScripts {
             $changes.Add([pscustomobject]@{ Name=$name; Old=$old; New=$new; Replaced=$false })
         }
     }
+    # Up to v0.6.0 the GIF command ran FFmpeg through two .ps1 files. An unedited
+    # one (its FFmpeg path aside) is replaced; the file name keeps its shortcut.
+    # The .ps1 files are left there: an edited command may still use them.
+    function Test-OldRecorder([string]$s) {
+        $s = $s.TrimStart([char]0xfeff).Replace("`r`n","`n")
+        $s = [regex]::Replace($s, '(?m)^[ \t]*var[ \t]+ffmpegPath[ \t]*=[^\n]*\n?', '')
+        $s = [regex]::Replace($s, '\A(?:(?:[ \t]*//[^\n]*)?[ \t]*\n)*', '').Trim()
+        return (Script-Hash $s) -ceq 'c72cba23f876d8677eeb555ace95f7fb2cdcf5c5bd5949dde1a780b6af84cf0d'
+    }
+    $gifReady = $true
     foreach ($name in 'ComiColorMate-On.nvjs','ComiColorMate-Off.nvjs','ComiColorMate-Toggle.nvjs',
-                        'ComiColorMate-Quit.nvjs','ComiColorMateMenu.nvjs') {
+                        'ComiColorMate-Quit.nvjs','ComiColorMateMenu.nvjs',
+                        'ComiColorMate-RecordGif.nvjs','ComiColorMate-RecordWebp.nvjs','ComiColorMate-RecordMp4.nvjs') {
         $template = Read-Script (Join-Path $source $name)
         if (!$template) { throw "Missing template: $name" }
         $header = Script-Header $template
@@ -65,7 +76,17 @@ function Install-ComiNeeViewScripts {
             $header = Script-Header $old
             # Newer templates may update a previously installed command, but
             # never replace a command whose executable statements were edited.
-            if ($previous -cne $code -and $header.TrimStart([char]0xfeff) -cnotmatch "(?m)^// ComiColorMate command $(Script-Hash $previous)\r?$") {
+            $known = $previous -ceq $code -or
+                $header.TrimStart([char]0xfeff) -cmatch "(?m)^// ComiColorMate command $(Script-Hash $previous)\r?$"
+            if (!$known -and $name -ceq 'ComiColorMate-RecordGif.nvjs' -and (Test-OldRecorder $old)) {
+                $header = [regex]::Replace($header, '(?m)^//[^\r\n]*FFmpeg[^\r\n]*\r?\n', '', 'IgnoreCase')
+                $known = $true
+            }
+            if (!$known -and $name -clike 'ComiColorMate-Record*') {
+                $gifReady = $false # An edited recorder goes on working as it is.
+                continue
+            }
+            if (!$known) {
                 throw "A custom command already uses this name. Existing file preserved: $name"
             }
             if ($previous -ceq $code) { $template = $old }
@@ -73,25 +94,6 @@ function Install-ComiNeeViewScripts {
         $header = [regex]::Replace($header, '(?m)(?<=^|\uFEFF)// ComiColorMate command [0-9a-f]{64}\r?\n', '')
         $statements = $template.Substring((Script-Header $template).Length)
         Add-Change $name $old ($header + "// ComiColorMate command $(Script-Hash $code)`r`n" + (Set-Exe $statements))
-    }
-
-    # These three scripts work as a unit. They take no application path and
-    # the .ps1 files need their UTF-8 BOM for Windows PowerShell 5.1.
-    $gifReady = $true
-    $gifFiles = [ordered]@{}
-    foreach ($name in 'Record-ComiColorMateGif.ps1','Start-ComiColorMateRecording.ps1','ComiColorMate-RecordGif.nvjs') {
-        $template = Read-Script (Join-Path $source $name)
-        if (!$template) { throw "Missing template: $name" }
-        $old = Read-Script (Join-Path $dir $name)
-        if ($null -eq $old) {
-            $gifFiles[$name] = $template
-        } elseif ($old.Replace("`r`n","`n") -cne $template.Replace("`r`n","`n")) {
-            # Preserve custom shortcuts, FFmpeg paths, and hand-edited helpers.
-            $gifReady = $false
-        }
-    }
-    if ($gifReady) {
-        foreach ($name in $gifFiles.Keys) { Add-Change $name $null $gifFiles[$name] }
     }
 
     $event = 'OnPageChanged.nvjs'

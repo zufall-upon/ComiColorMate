@@ -1,4 +1,4 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param([string]$AppDirectory, [string]$ScriptDirectory)
 
 $ErrorActionPreference = 'Stop'
@@ -88,9 +88,9 @@ try {
             $message += [Environment]::NewLine + (T 'NeeView 46.3 では「ファイル → 外部アプリで開く」から操作できます。40.8 では「コマンド設定」でキーを割り当ててください。' 'In NeeView 46.3 use File → Open in external app. In 40.8 assign a shortcut in Command Settings.')
             $message += [Environment]::NewLine
             if ($result.GifReady) {
-                $message += T 'GIF録画は「コマンド設定」で「GIF」を検索し、キーを割り当てます。録画には別途 ffmpeg.exe が必要です。' 'To record GIFs, search for GIF in Command Settings and assign a key. Recording requires a separate ffmpeg.exe.'
+                $message += T '着色と動きをGIF・WebP・MP4に保存するには、「コマンド設定」で「動きを」を検索し、キーを割り当てます。' 'To save the page as a GIF, WebP or MP4, search for 動きを in Command Settings and assign a key.'
             } else {
-                $message += T '既存のGIF録画スクリプトに変更があるため、録画用の3ファイルは更新していません。手動で更新する場合は README.txt をご覧ください。' 'Existing GIF scripts differ. All three recorder files were left untouched. See README.txt for manual setup.'
+                $message += T '変更された録画スクリプトがあるため、そのファイルは更新していません。詳しくは README.txt をご覧ください。' 'An edited recording script was left untouched. See README.txt.'
             }
             [void][Windows.Forms.MessageBox]::Show($form, ($result.ScriptDirectory + [Environment]::NewLine + [Environment]::NewLine + $message), $title, 'OK', 'Information')
             $form.Close()
