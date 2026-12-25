@@ -177,7 +177,13 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("覚えておくと便利なこと", "Good to know", "常用操作"),
     ("着色のオン・オフ：Ctrl + Alt + C", "Color on or off: Ctrl + Alt + C", "开启或关闭上色：Ctrl + Alt + C"),
     ("元の絵と見比べる：Ctrl + Alt + X を押している間", "See the original: hold Ctrl + Alt + X", "查看原图：按住 Ctrl + Alt + X"),
-    ("設定：画面の右下（通知領域）にある犬のアイコンを左クリック", "Settings: left-click the dog icon at the bottom right (notification area)", "设置：左键单击屏幕右下角（通知区域）的小狗图标"),
+    ("設定：タスクトレイにある ComiColorMate のアイコンを左クリック", "Settings: left-click the ComiColorMate icon in the system tray", "设置：左键单击系统托盘中的 ComiColorMate 图标"),
+    ("起動時に設定画面も開く：同じアイコンを右クリックしてオン・オフ", "Open settings at startup: right-click the same icon to turn on or off", "启动时同时打开设置：右键单击同一图标可开启或关闭"),
+    ("アイコンが見えないときは、時計の近くの「∧」を押すと出ます。", "If you do not see the icon, press \"∧\" near the clock.", "如果看不到图标，请按时钟旁边的“∧”。"),
+    ("color|オフ", "Off", "关闭"),
+    ("color|ふつう", "Normal", "普通"),
+    ("color|濃いめ", "Strong", "较浓"),
+    ("color|いちばん濃い", "Strongest", "最浓"),
     ("終了：同じアイコンを右クリック →「終了」", "Exit: right-click the same icon → Exit", "退出：右键单击同一图标 →“退出”"),
     ("はじめる", "Start", "开始"),
     // Tray
@@ -384,7 +390,7 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("消せませんでした: {}", "Could not clear: {}", "无法删除：{}"),
     ("キャッシュ処理中です。", "The cache is busy.", "缓存处理中。"),
     ("{}秒", "{} s", "{}秒"),
-    ("ComiColorMate はすでに起動しています。タスクトレイから操作できます。", "ComiColorMate is already running. Use its icon in the notification area.", "ComiColorMate 已在运行。可从任务栏通知区域操作。"),
+    ("ComiColorMate はすでに起動しています。タスクトレイから操作できます。", "ComiColorMate is already running. Use its icon in the system tray.", "ComiColorMate 已在运行。可从系统托盘操作。"),
     ("exeの隣に書き込める場所が必要です。\n{}: {}", "A writable folder next to the exe is required.\n{}: {}", "exe旁边需要可写入的文件夹。\n{}：{}"),
     // Packs and downloads
     ("アニメモデル", "Animation model", "动画模型"),

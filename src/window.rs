@@ -1493,8 +1493,7 @@ impl Platform {
         }
     }
     fn tray_image(&self) -> Handle {
-        // 102 is the tray dog; the caller's mode shows the application icon (101).
-        let id = if self.only_exe.is_some() { 101usize } else { 102 };
+        let id = 101usize; // the application's icon
         unsafe {
             // Choose the small icon at the shell's size. LR_SHARED keeps it available
             // when Explorer restarts and asks applications to register again.

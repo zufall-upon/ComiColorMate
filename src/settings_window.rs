@@ -296,8 +296,8 @@ pub enum Change {
     Language(usize),
     /// Index in look::THEMES.
     Theme(usize),
-    /// The first start's window: started with a motion (index in welcome::MOTIONS), or closed.
-    Welcome(Option<usize>),
+    /// The first start's window: started with these choices, or closed.
+    Welcome(Option<crate::welcome::Choice>),
 }
 
 static HWND: AtomicIsize = AtomicIsize::new(0);

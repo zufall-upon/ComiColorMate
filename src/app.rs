@@ -3326,24 +3326,52 @@ impl Reader {
             opacity.unwrap_or(0.),
         );
     }
+    fn change_strength(&mut self, strength: u8, redraw: bool) {
+        let saved = if self.book_preset.is_some() {
+            Ok(())
+        } else {
+            self.settings.save_setting("strength_percent", &strength.to_string())
+        };
+        match saved {
+            Ok(()) => {
+                self.platform.set_strength(strength);
+                // Preblended surfaces bake strength into their pixels.
+                // Re-present the cached page even for a direct menu command.
+                if redraw {
+                    self.invalidate("color strength");
+                    if self.view.is_some() {
+                        self.platform.suspend_capture(); // a still page gives no new frame
+                    }
+                    self.next_capture = Instant::now();
+                }
+                crate::record(&self.log, &format!("着色の濃さ {strength}%"));
+            }
+            Err(e) => self.error(e, Instant::now()),
+        }
+    }
     /// The first start's window is done with. A choice is for every book; closing
     /// the window leaves everything as it is.
-    fn welcomed(&mut self, choice: Option<usize>) {
+    fn welcomed(&mut self, choice: Option<crate::welcome::Choice>) {
         if let Err(e) = self.settings.save_setting(crate::welcome::KEY, "0") {
             self.error(e, Instant::now());
         }
-        let Some(motion) = choice else { return };
+        let Some(crate::welcome::Choice { color, motion }) = choice else { return };
+        if let Some(&strength) = color.checked_sub(1).and_then(|i| STRENGTHS.get(i)) {
+            if strength != self.platform.strength() {
+                self.change_strength(strength, true);
+            }
+        }
         if let Some(size) = motion.checked_sub(1) {
             let mut profile = self.motion_profile;
             profile.size = size as u8;
             self.handle_profile_change(crate::settings_window::Change::Profile(profile));
         }
-        let modes = Modes { motion: motion > 0, ..self.profiles.defaults() };
+        let modes = Modes { color: color > 0, motion: motion > 0 };
         match self.profiles.save(&self.settings, modes) {
             Ok(()) => self.apply_modes(self.profiles.effective()),
             Err(e) => self.error(e, Instant::now()),
         }
-        crate::record(&self.log, &format!("初回の窓: 動き {motion}（0=オフ 1=控えめ 2=ふつう）"));
+        crate::record(&self.log, &format!("初回の窓: 着色 {color}（0=オフ 1から濃さの順） 動き {motion}（0=オフ 1=控えめ 2=ふつう）"));
     }
     fn register_neeview(&mut self) {
         let data = self.log.parent().unwrap().to_path_buf();
@@ -5130,24 +5158,7 @@ impl Reader {
                 }
             }
             if let Some(strength) = events.strength.filter(|s| *s != self.platform.strength()) {
-                let saved = if self.book_preset.is_some() {
-                    Ok(())
-                } else {
-                    self.settings.save_setting("strength_percent", &strength.to_string())
-                };
-                match saved {
-                    Ok(()) => {
-                        self.platform.set_strength(strength);
-                        // Preblended surfaces bake strength into their pixels.
-                        // Re-present the cached page even for a direct menu command.
-                        if !events.menu_closed {
-                            self.invalidate("color strength");
-                            self.next_capture = Instant::now();
-                        }
-                        crate::record(&self.log, &format!("着色の濃さ {strength}%"));
-                    }
-                    Err(e) => self.error(e, Instant::now()),
-                }
+                self.change_strength(strength, !events.menu_closed);
             }
             if let Some((field, id)) = events.sana_option {
                 let mut options = self.platform.sana_options();

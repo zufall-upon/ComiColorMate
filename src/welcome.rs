@@ -10,8 +10,17 @@ type Handle = isize;
 type Bool = i32;
 type Lresult = isize;
 
+/// The coloring: off, or app::STRENGTHS in order.
+pub const COLORS: [&str; 4] = ["color|オフ", "color|ふつう", "color|濃いめ", "color|いちばん濃い"];
 /// How much the panels move: off, or the first sizes of the settings window.
 pub const MOTIONS: [&str; 3] = ["motion|オフ", crate::settings_window::SIZE_NAMES[0], crate::settings_window::SIZE_NAMES[1]];
+
+/// What was chosen: indices in COLORS and MOTIONS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Choice {
+    pub color: usize,
+    pub motion: usize,
+}
 
 /// Setting "welcome": the window is still to be shown ("1") or was closed ("0").
 pub const KEY: &str = "welcome";
@@ -73,7 +82,7 @@ unsafe extern "system" {
 }
 
 const W: i32 = 452;
-const H: i32 = 372;
+const H: i32 = 448;
 /// The dark strip at the top.
 const STRIP: i32 = 58;
 const ID_TITLE: usize = 10;
@@ -82,11 +91,13 @@ const ID_LANG: usize = 20;
 const ID_MOTION: usize = 21;
 const ID_NEEVIEW: usize = 22;
 const ID_START: usize = 23;
+const ID_COLOR: usize = 24;
 const ID_TEXT: usize = 30;
 
 static HWND: AtomicIsize = AtomicIsize::new(0);
 static FONTS: [AtomicIsize; 2] = [AtomicIsize::new(0), AtomicIsize::new(0)];
 /// Kept while the window is made again in another language.
+static COLOR: AtomicUsize = AtomicUsize::new(1);
 static MOTION: AtomicUsize = AtomicUsize::new(2);
 
 pub fn hwnd() -> Handle {
@@ -190,23 +201,28 @@ fn build(window: Handle, language: usize, s: f32) {
     let mut languages = vec![tr("Windowsに合わせる").to_owned()];
     languages.extend(crate::i18n::NATIVE.map(str::to_owned));
     combo(73, ID_LANG, &languages, language);
-    create("STATIC", tr("コマの動き"), 0, x, 111, 136, 18, ID_TEXT);
+    create("STATIC", tr("着色"), 0, x, 111, 136, 18, ID_TEXT);
+    let colors: Vec<String> = COLORS.iter().map(|c| tr(c).to_owned()).collect();
+    combo(107, ID_COLOR, &colors, COLOR.load(Ordering::Relaxed));
+    create("STATIC", tr("コマの動き"), 0, x, 145, 136, 18, ID_TEXT);
     let motions: Vec<String> = MOTIONS.iter().map(|m| tr(m).to_owned()).collect();
-    combo(107, ID_MOTION, &motions, MOTION.load(Ordering::Relaxed));
-    create("STATIC", tr("NeeViewを使う人"), 0, x, 146, 136, 18, ID_TEXT);
-    create("BUTTON", tr("NeeViewに登録…"), 0x0001_0000, 160, 141, 140, 26, ID_NEEVIEW);
-    create("STATIC", tr("先のページの準備や、キーでの操作が使えるようになります。"), 0, 160, 171, W - 172, 34, look::ID_NOTE);
+    combo(141, ID_MOTION, &motions, MOTION.load(Ordering::Relaxed));
+    create("STATIC", tr("NeeViewを使う人"), 0, x, 180, 136, 18, ID_TEXT);
+    create("BUTTON", tr("NeeViewに登録…"), 0x0001_0000, 160, 175, 140, 26, ID_NEEVIEW);
+    create("STATIC", tr("先のページの準備や、キーでの操作が使えるようになります。"), 0, 160, 205, W - 172, 34, look::ID_NOTE);
 
-    create("STATIC", "", 0, x, 212, 4, 21, look::ID_BAR);
-    create("STATIC", &format!(" {}", tr("覚えておくと便利なこと")), 0x200, x + 4, 212, full - 4, 21, look::ID_HEAD);
+    create("STATIC", "", 0, x, 246, 4, 21, look::ID_BAR);
+    create("STATIC", &format!(" {}", tr("覚えておくと便利なこと")), 0x200, x + 4, 246, full - 4, 21, look::ID_HEAD);
     for (i, line) in [
         tr("着色のオン・オフ：Ctrl + Alt + C"),
         tr("元の絵と見比べる：Ctrl + Alt + X を押している間"),
-        tr("設定：画面の右下（通知領域）にある犬のアイコンを左クリック"),
+        tr("設定：タスクトレイにある ComiColorMate のアイコンを左クリック"),
+        tr("起動時に設定画面も開く：同じアイコンを右クリックしてオン・オフ"),
         tr("終了：同じアイコンを右クリック →「終了」"),
     ].iter().enumerate() {
-        create("STATIC", line, 0, x, 240 + 20 * i as i32, full, 18, ID_TEXT);
+        create("STATIC", line, 0, x, 274 + 20 * i as i32, full, 18, ID_TEXT);
     }
+    create("STATIC", tr("アイコンが見えないときは、時計の近くの「∧」を押すと出ます。"), 0, x, 376, full, 18, look::ID_NOTE);
     create("BUTTON", tr("はじめる"), 0x0001_0000, W - 20 - 120, H - 42, 120, 28, ID_START);
 }
 
@@ -222,10 +238,11 @@ unsafe extern "system" fn proc_(window: Handle, msg: u32, wp: usize, lp: isize) 
                 // WM_COMMAND: a button pressed (0) or a line chosen (CBN_SELCHANGE, 1)
                 match (wp & 0xffff, wp >> 16) {
                     (ID_LANG, 1) => push(Change::Language(selected(ID_LANG))),
+                    (ID_COLOR, 1) => COLOR.store(selected(ID_COLOR), Ordering::Relaxed),
                     (ID_MOTION, 1) => MOTION.store(selected(ID_MOTION), Ordering::Relaxed),
                     (ID_NEEVIEW, 0) => push(Change::RegisterNeeView),
                     (ID_START, 0) => {
-                        push(Change::Welcome(Some(selected(ID_MOTION))));
+                        push(Change::Welcome(Some(Choice { color: selected(ID_COLOR), motion: selected(ID_MOTION) })));
                         DestroyWindow(window);
                     }
                     _ => {}
@@ -283,7 +300,11 @@ mod tests {
     }
 
     #[test]
-    fn its_motions_are_off_and_the_sizes_in_order() {
+    fn its_choices_are_off_and_the_settings_in_order() {
+        assert_eq!(COLORS.len(), 1 + crate::app::STRENGTHS.len());
+        for name in COLORS {
+            assert_ne!(crate::i18n::in_lang(crate::i18n::Lang::En, name), crate::i18n::in_lang(crate::i18n::Lang::Ja, name));
+        }
         assert_eq!(MOTIONS.len(), 3);
         for (i, name) in MOTIONS.iter().enumerate() {
             // Each has a translation of its own.
