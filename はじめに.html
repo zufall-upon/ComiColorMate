@@ -46,7 +46,7 @@
 <p><strong>お試しの実験機能です。</strong>保存の仕組みは今後の版で変わることがあり、そのときは作り置きしたパーツが使えなくなって、作り直しになることがあります。要望や不具合は、なるべく<a href="https://github.com/zufall-upon/ComiColorMate/issues">GitHubのIssues</a>に書いてください（GitHubのアカウントが必要です）。</p>
 <h3>NeeView</h3>
 <p>「導入」タブの「NeeViewに登録…」で、ページ送り・メニュー（再開・一時停止・終了）・先読み・動画の保存（GIF・WebP・MP4）を登録します。そのあとNeeViewの「オプション → 設定」の「スクリプト」で「スクリプトを使用する」をオンにし、本を開き直してください。</p>
-<p>おすすめは、同じ設定の「コマンド設定」で「ComiColorMate 一時停止／再開」にキーを割り当てる使い方です。そのキーひとつで、ComiColorMateがNeeViewだけを対象にした裏方モードで起動し、もう一度押すと一時停止、NeeViewを閉じると自動で終了します。「動きを」を検索してキーを割り当てると、読んでいるページを動画に保存できます。<a href="neeview-scripts/README.txt">登録手順とコマンド一覧</a></p>
+<p>おすすめは、同じ設定の「コマンド設定」で「ComiColorMate 一時停止／再開」にキーを割り当てる使い方です。そのキーひとつで、ComiColorMateがNeeViewだけを対象にした裏方モードで起動し、もう一度押すと一時停止、NeeViewを閉じると自動で終了します。ComiColorMateがすでに動いているときは裏方モードにならないので、先に終了してください（タスクトレイのアイコンを右クリック →「終了」）。「動きを」を検索してキーを割り当てると、読んでいるページを動画に保存できます。<a href="neeview-scripts/README.txt">登録手順とコマンド一覧</a></p>
 <h3>元の絵と見比べる</h3>
 <p>漫画を手前にして <code>Ctrl + Alt + X</code> を押している間、着色と動きを隠して元の絵を見せます。離すと戻ります。</p>
 <h3>動画で保存</h3>
@@ -91,7 +91,7 @@
 <p><strong>This is an experimental trial feature.</strong> How parts are saved may change in later versions; parts made ahead may then no longer be used and have to be made again. Please post requests and problems to <a href="https://github.com/zufall-upon/ComiColorMate/issues">GitHub Issues</a> where you can (a GitHub account is needed).</p>
 <h3>NeeView</h3>
 <p>Use Register… on the Setup tab to add page turning, a menu (resume, pause, exit), prefetch and saving (GIF, WebP and MP4) to NeeView, then open Option → Settings in NeeView, turn on "Use scripts" on the Script page and open the book again.</p>
-<p>Recommended: in the same settings, open "Edit commands" and give a key to ComiColorMate 一時停止／再開 (pause / resume). That one key starts ComiColorMate in the background for NeeView only, pauses it when pressed again, and the app exits by itself when you close NeeView. Search for 動きを and assign a key to save the page on screen as a video. <a href="neeview-scripts/README.txt">Setup steps and commands (Japanese)</a></p>
+<p>Recommended: in the same settings, open "Edit commands" and give a key to ComiColorMate 一時停止／再開 (pause / resume). That one key starts ComiColorMate in the background for NeeView only, pauses it when pressed again, and the app exits by itself when you close NeeView. This works only when ComiColorMate is not running yet, so exit it first if it is (right-click its icon in the system tray → Exit). Search for 動きを and assign a key to save the page on screen as a video. <a href="neeview-scripts/README.txt">Setup steps and commands (Japanese)</a></p>
 <h3>Compare with the original</h3>
 <p>Hold <code>Ctrl + Alt + X</code> with the manga in front to hide the colors and motion. Let go to bring them back.</p>
 <h3>Save a moving page</h3>
@@ -136,7 +136,7 @@
 <p><strong>这是试验性的体验功能。</strong>保存方式在今后的版本中可能改变，届时预先生成的部件可能无法再使用，需要重新生成。需求和问题请尽量写在 <a href="https://github.com/zufall-upon/ComiColorMate/issues">GitHub Issues</a>（需要 GitHub 账号）。</p>
 <h3>NeeView</h3>
 <p>使用"安装"标签页中的"注册…"，可在 NeeView 中注册翻页、菜单（继续、暂停、退出）、预读和动画保存（GIF、WebP、MP4）。然后在 NeeView 的"选项 → 设置"的"脚本"页面中开启"使用脚本"，并重新打开书。</p>
-<p>推荐：在同一设置的"命令设置"中，为 ComiColorMate 一時停止／再開（暂停／继续）分配一个按键。按下该键，ComiColorMate 就会以只针对 NeeView 的幕后模式启动；再按一次会暂停，关闭 NeeView 后会自动退出。搜索「動きを」并分配按键后，可将正在阅读的页面保存为动画。<a href="neeview-scripts/README.txt">注册步骤与命令一览（日语）</a></p>
+<p>推荐：在同一设置的"命令设置"中，为 ComiColorMate 一時停止／再開（暂停／继续）分配一个按键。按下该键，ComiColorMate 就会以只针对 NeeView 的幕后模式启动；再按一次会暂停，关闭 NeeView 后会自动退出。如果 ComiColorMate 已在运行，则不会进入幕后模式，请先退出（右键单击系统托盘中的图标 →"退出"）。搜索「動きを」并分配按键后，可将正在阅读的页面保存为动画。<a href="neeview-scripts/README.txt">注册步骤与命令一览（日语）</a></p>
 <h3>与原图对比</h3>
 <p>漫画在前台时按住 <code>Ctrl + Alt + X</code>，会隐藏上色和动画，显示原图。松开即恢复。</p>
 <h3>保存为动态文件</h3>

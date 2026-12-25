@@ -13,6 +13,7 @@ NeeView から ComiColorMate を操作するスクリプト
 おすすめ：キーひとつで使う「裏方モード」
 NeeViewの「コマンド設定」で「ComiColorMate 一時停止／再開」にキーを割り当てます。一覧に出てこない場合はNeeViewを起動し直します。
 そのキーでComiColorMateが起動し、NeeViewの漫画だけに色と動きをつけます。もう一度押すと一時停止し、NeeViewを閉じると自動で終了します（作り置きの途中なら、終わってから終了します）。
+ComiColorMateがすでに動いているときは、裏方モードにはならず、そのアプリの一時停止／再開になります。先に終了してからキーを押してください（タスクトレイのアイコンを右クリック →「終了」）。
 ブラウザの漫画でも使うときは、ComiColorMate.exe を直接起動してください。
 
 ページの先読みも一緒に設定されます。既存のキー割り当てや独自のページ変更イベントを引き続き使えます。
@@ -22,7 +23,8 @@ Quick setup: extract the entire add-on ZIP, open Install-NeeView.cmd, select you
 ComiColorMate.exe and NeeView script folder, then click Register. In NeeView, open Option → Settings, turn on "Use scripts"
 on the Script page and open the book again. Recommended: in "Edit commands", give a key to
 "ComiColorMate 一時停止／再開" (pause / resume). The key starts ComiColorMate for NeeView only, pauses it
-when pressed again, and the app exits by itself when you close NeeView. NeeView 46.3 also has 再開 (Resume),
+when pressed again, and the app exits by itself when you close NeeView. If ComiColorMate is already running,
+exit it first (right-click its icon in the system tray → Exit); otherwise the key only pauses that one. NeeView 46.3 also has 再開 (Resume),
 一時停止 (Pause) and 終了 (Quit) in File → Open in external app. Page prefetch is configured at the same time.
 
 NeeViewのキーで、着色と動きをGIF・WebP・MP4に保存する

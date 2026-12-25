@@ -66,6 +66,7 @@ function New-Guide([bool]$Done, [string]$Folder, [bool]$GifReady) {
     Add-Line (T 'おすすめ：キーひとつで使う「裏方モード」' 'Recommended: one key, working in the background' '推荐：一键启动的“幕后模式”') 'head'
     Add-Line (T '同じ設定の「コマンド設定」で「ComiColorMate 一時停止／再開」を探し、好きなキーを割り当てます。' 'In the same settings, open "Edit commands", find "ComiColorMate 一時停止／再開" (pause / resume) and give it a key you like.' '在同一设置的“命令设置”中找到“ComiColorMate 一時停止／再開”（暂停／继续），分配您喜欢的按键。')
     Add-Line (T 'そのキーで ComiColorMate が起動し、NeeView の漫画だけに色と動きをつけます。もう一度押すと一時停止し、NeeView を閉じると自動で終了します。' 'The key starts ComiColorMate, which then works on the manga in NeeView only. Press it again to pause. It exits by itself when you close NeeView.' '按下该键即可启动 ComiColorMate，只为 NeeView 中的漫画添加颜色和动画。再按一次会暂停，关闭 NeeView 后会自动退出。')
+    Add-Line (T '裏方モードは、ComiColorMate が動いていないときにキーを押すと始まります。いま動いている ComiColorMate は、先に終了してください（タスクトレイのアイコンを右クリック →「終了」）。' 'This starts only when ComiColorMate is not running yet. If it is running now, exit it first: right-click its icon in the system tray → Exit.' '幕后模式只有在 ComiColorMate 未运行时按下按键才会启动。如果现在正在运行，请先退出（右键单击系统托盘中的图标 →“退出”）。')
     Add-Line (T 'キーを使わないときや、ブラウザの漫画でも使うときは、ComiColorMate.exe を直接起動してください。' 'Without a key, or to use it in a browser too, start ComiColorMate.exe yourself.' '如果不使用按键，或也想在浏览器中使用，请直接启动 ComiColorMate.exe。') 'note'
     Add-Line (T '使いたい人だけ：動画に保存' 'If you like: save as a video' '可选：保存为动画') 'head'
     if ($GifReady) {
