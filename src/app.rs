@@ -686,6 +686,8 @@ struct Reader {
     fade_started: Option<Instant>,
     reference_fade: Option<Instant>,
     playback: Option<Playback>,
+    /// The motion that played once and came to rest, of this generation.
+    played: Option<(u64, Playback)>,
     ai_loop: Option<AiLoopRun>,
     replay_cache: ReplayCache,
     ai_rerun: Option<u64>,
@@ -3083,6 +3085,41 @@ impl Reader {
         self.settings.setting("mp4_seconds").ok().flatten()
             .and_then(|v| crate::gif_record::MP4_SECONDS.iter().position(|s| s.to_string() == v)).unwrap_or(0)
     }
+    /// While a file is recorded the page does not rest for long: a motion that
+    /// plays once, or rests between its rounds, starts again. Pressed on a page
+    /// that had come to rest, saving found nothing moving.
+    fn move_for_recording(&mut self) {
+        let soon = Instant::now() + Duration::from_millis(500);
+        if let Some(play) = &mut self.playback {
+            if play.has_played {
+                play.start = play.start.min(soon);
+            }
+            return;
+        }
+        if !self.platform.motion_enabled() || self.paused {
+            return;
+        }
+        // Finished AI parts, when this page has them.
+        self.replay_ai_if_ready();
+        if self.playback.is_some() {
+            return;
+        }
+        let Some((_, mut play)) = self.played.take().filter(|(generation, _)| *generation == self.generation) else { return };
+        for (i, cue) in std::mem::take(&mut play.pending) {
+            if let Some(c) = play.cues.get_mut(i) {
+                *c = cue;
+            }
+        }
+        crate::panel_motion::schedule(&mut play.cues, crate::panel_motion::pace(self.platform.motion_pace()).0);
+        if !self.platform.prepare_motion(&play.cues, &[]) {
+            self.platform.finish_motion();
+            return;
+        }
+        play.duration = play.cues.iter().map(|c| c.end()).max().unwrap_or_default();
+        play.has_played = true;
+        play.start = soon;
+        self.playback = Some(play);
+    }
     fn end_gif_capture(&mut self) {
         if let Some(job) = self.gif.as_mut().filter(|j| j.capturing) {
             job.capturing = false;
@@ -3093,6 +3130,9 @@ impl Reader {
     }
     fn poll_gif(&mut self) {
         use crate::gif_record::Progress;
+        if self.gif.as_ref().is_some_and(|j| j.capturing) {
+            self.move_for_recording();
+        }
         let Some(job) = &self.gif else { return };
         if job.capturing && self.view.as_ref().map(|v| (v.x, v.y, v.width, v.height)) != Some(job.window) {
             job.stop.store(true, std::sync::atomic::Ordering::Release);
@@ -4109,7 +4149,7 @@ impl Reader {
                         play.start = now + rest;
                     } else {
                         self.platform.finish_motion();
-                        self.playback = None;
+                        self.played = self.playback.take().map(|p| (self.generation, p));
                     }
                 }
             }
@@ -5376,6 +5416,7 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         fade_started: None,
         reference_fade: None,
         playback: None,
+        played: None,
         ai_loop: None,
         replay_cache: ReplayCache::default(),
         ai_rerun: None,
