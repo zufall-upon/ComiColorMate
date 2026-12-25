@@ -2698,6 +2698,7 @@ impl Reader {
         let book = self.profiles.key().and_then(crate::settings::book_preset_key);
         match change {
             Change::Language(i) => self.set_language(i),
+            Change::Welcome(choice) => self.welcomed(choice),
             Change::Theme(i) => {
                 let Some(value) = crate::look::THEMES.get(i) else { return };
                 if let Err(e) = self.settings.save_setting("ui_theme", value) {
@@ -2858,6 +2859,7 @@ impl Reader {
         self.language = i;
         crate::i18n::set(crate::i18n::choose(Some(value)));
         self.platform.set_language(i);
+        crate::welcome::reopen(i);
         if crate::settings_window::hwnd() != 0 {
             crate::settings_window::close();
             let view = self.settings_view();
@@ -3258,6 +3260,25 @@ impl Reader {
             self.judged.as_ref().map(|j| (j, limits)),
             opacity.unwrap_or(0.),
         );
+    }
+    /// The first start's window is done with. A choice is for every book; closing
+    /// the window leaves everything as it is.
+    fn welcomed(&mut self, choice: Option<usize>) {
+        if let Err(e) = self.settings.save_setting(crate::welcome::KEY, "0") {
+            self.error(e, Instant::now());
+        }
+        let Some(motion) = choice else { return };
+        if let Some(size) = motion.checked_sub(1) {
+            let mut profile = self.motion_profile;
+            profile.size = size as u8;
+            self.handle_profile_change(crate::settings_window::Change::Profile(profile));
+        }
+        let modes = Modes { motion: motion > 0, ..self.profiles.defaults() };
+        match self.profiles.save(&self.settings, modes) {
+            Ok(()) => self.apply_modes(self.profiles.effective()),
+            Err(e) => self.error(e, Instant::now()),
+        }
+        crate::record(&self.log, &format!("初回の窓: 動き {motion}（0=オフ 1=控えめ 2=ふつう）"));
     }
     fn register_neeview(&mut self) {
         let data = self.log.parent().unwrap().to_path_buf();
@@ -5159,7 +5180,16 @@ impl Reader {
 }
 pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
     let compare_display = std::env::args().any(|a| a == "--verify-display");
+    let fresh = !data.join("ComiColorMate.sqlite3").exists();
     let settings = crate::store::Store::open(&data.join("ComiColorMate.sqlite3"))?;
+    let welcome = crate::welcome::due(
+        fresh,
+        std::env::args().any(|a| a.starts_with("--only=")),
+        settings.setting(crate::welcome::KEY)?.as_deref(),
+    );
+    if welcome {
+        settings.save_setting(crate::welcome::KEY, "1")?;
+    }
     let key = settings
         .setting("device")?
         .unwrap_or_else(|| crate::gpu::AUTO.into());
@@ -5423,8 +5453,12 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         app.settings_view_at = Instant::now();
         app.ai_pages_opened();
     }
-    app.platform
-        .notify(tr("NeeViewや対応ブラウザを前面にすると、作品ごとの設定で着色やアニメーションを表示します。"));
+    if welcome {
+        crate::welcome::open(app.language);
+    } else {
+        app.platform
+            .notify(tr("NeeViewや対応ブラウザを前面にすると、作品ごとの設定で着色やアニメーションを表示します。"));
+    }
     let data_dir = data.to_path_buf();
     let log = app.log.clone();
     std::thread::spawn(move || {

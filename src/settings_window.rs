@@ -296,6 +296,8 @@ pub enum Change {
     Language(usize),
     /// Index in look::THEMES.
     Theme(usize),
+    /// The first start's window: started with a motion (index in welcome::MOTIONS), or closed.
+    Welcome(Option<usize>),
 }
 
 static HWND: AtomicIsize = AtomicIsize::new(0);
@@ -359,6 +361,9 @@ pub fn hwnd() -> Handle {
 
 /// The settings window, the AI window, or one of their dialogs.
 pub fn is_settings(hwnd: Handle) -> bool {
+    if hwnd != 0 && hwnd == crate::welcome::hwnd() {
+        return true;
+    }
     let own = HWND.load(Ordering::Relaxed);
     (own != 0 && (hwnd == own || unsafe { GetParent(hwnd) } == own)) || crate::ai_window::is_own(hwnd)
 }
@@ -367,7 +372,7 @@ pub fn take_changes() -> Vec<Change> {
     CHANGES.lock().map(|mut c| std::mem::take(&mut *c)).unwrap_or_default()
 }
 
-fn push(change: Change) {
+pub(crate) fn push(change: Change) {
     if let Ok(mut c) = CHANGES.lock() {
         c.push(change);
     }
@@ -511,7 +516,7 @@ const DETECTION: [(&str, i32, i32); 5] = [
 const MODE_IDS: [&str; 3] = ["head_slide", "shaft_bob", "hip_bob_aggressive"];
 const MODE_NAMES: [&str; 3] = ["頭のスライド", "棒に沿う動き", "腰の揺れ（強め）"];
 /// The size combo, in order of panel_motion::SIZES.
-const SIZE_NAMES: [&str; 3] = ["size|控えめ", "size|ふつう", "size|大きめ"];
+pub(crate) const SIZE_NAMES: [&str; 3] = ["size|控えめ", "size|ふつう", "size|大きめ"];
 /// What each of them moves, shown under its row and as its tooltip.
 const MODE_WHAT: [&str; 3] = [
     "頭が手元の物に沿って前後にすべる",
@@ -2196,15 +2201,15 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
         };
-        let shot = |name: String| unsafe {
+        let shot_of = |hwnd: Handle, name: String| unsafe {
             let mut r = Rect::default();
-            GetWindowRect(hwnd(), &mut r);
+            GetWindowRect(hwnd, &mut r);
             let (w, h) = (r.right - r.left, r.bottom - r.top);
             let screen = GetDC(0);
             let dc = CreateCompatibleDC(screen);
             let bitmap = CreateCompatibleBitmap(screen, w, h);
             let old = SelectObject(dc, bitmap);
-            PrintWindow(hwnd(), dc, 0);
+            PrintWindow(hwnd, dc, 0);
             let img = image::RgbImage::from_fn(w as u32, h as u32, |x, y| {
                 let c = GetPixel(dc, x as i32, y as i32);
                 image::Rgb([c as u8, (c >> 8) as u8, (c >> 16) as u8])
@@ -2215,8 +2220,13 @@ mod tests {
             ReleaseDC(0, screen);
             img.save(dir.join(name)).unwrap();
         };
+        let shot = |name: String| shot_of(hwnd(), name);
         for (lang, code) in [(crate::i18n::Lang::Ja, "ja"), (crate::i18n::Lang::En, "en"), (crate::i18n::Lang::Zh, "zh")] {
             crate::i18n::set(lang);
+            crate::welcome::open(0);
+            pump(300);
+            shot_of(crate::welcome::hwnd(), format!("{code}-welcome.png"));
+            crate::welcome::close();
             open(View { height, ..sample() });
             let ai = crate::ai_window::View {
                 ai_ready: true, mode: 2, rerun_generation: Some(1), binding_generation: Some(1),

@@ -22,7 +22,7 @@ AI生成補完（試験的）では、画像から動画を作るAI（Index-AniS
 
 ### 使い方
 
-1. ZIPを展開して `ComiColorMate.exe` を起動します。通知領域に犬のアイコンが出ます。`motion-lite` フォルダーはexeの隣に置いたままにしてください。
+1. ZIPを展開して `ComiColorMate.exe` を起動します。通知領域に犬のアイコンが出ます。初回は小さな窓で、言語とコマの動きを選びます。`motion-lite` フォルダーはexeの隣に置いたままにしてください。
 2. NeeViewか対応ブラウザで白黒ページを開くと色がつき、コマが動きます。オフラインでも使えます（ネットにつながるときは、新しい版をGitHubに自動で確かめます）。
 3. GPUでより細かく動かしたいときは、設定の「導入」タブでGPUパックをダウンロードし、「着色」タブの「使うGPU・CPU」でGPUを選びます。
 4. AI生成補完を使うときは、設定の「導入」タブでAI生成補完パック（約11.4 GB）をダウンロードし、通知領域メニューの「AI生成補完・作り置き…」でオンにします。専用VRAMが13GB以上のGPUが必要です。動きのパーツをAI（Index-AniSora）が裏で作り、できたものは保存されて次からすぐ表示されます。同じ画面からフォルダーの本をまとめて作り置きすることもできます。専用VRAMが16GB以上なら、「導入」タブの「高速版にする」で速くなります（試験的）。
@@ -60,7 +60,7 @@ The AI animation (experimental) runs an image-to-video model (Index-AniSora V3.1
 
 ### Getting started
 
-1. Extract the ZIP and run `ComiColorMate.exe`. A dog icon appears in the notification area. Keep the `motion-lite` folder next to the EXE.
+1. Extract the ZIP and run `ComiColorMate.exe`. A dog icon appears in the notification area. The first time, a small window asks for the language and how much the panels move. Keep the `motion-lite` folder next to the EXE.
 2. Open a black-and-white page in NeeView or a supported browser. It is colored and its panels move. It works offline (when online, it automatically asks GitHub for new versions).
 3. For finer GPU motion, download the GPU pack on the Setup tab in Settings, then choose your GPU under GPU / CPU on the Coloring tab.
 4. For AI generation, download the AI generation pack (about 11.4 GB) on the Setup tab in Settings, then turn it on in "AI generation and make-ahead…" in the notification area menu. It needs a GPU with 13 GB or more of dedicated VRAM. The AI (Index-AniSora) makes the moving parts in the background; finished parts are saved and show at once next time. The same window can also make them ahead for the books in a folder. With 16 GB or more of dedicated VRAM, "Make faster" on the Setup tab speeds it up (experimental).
@@ -98,7 +98,7 @@ AI 动画补全（实验性）在 Windows 上通过 DirectML 运行图生视频�
 
 ### 使用方法
 
-1. 解压 ZIP 并运行 `ComiColorMate.exe`。通知区域会出现小狗图标。请把 `motion-lite` 文件夹保留在 exe 旁边。
+1. 解压 ZIP 并运行 `ComiColorMate.exe`。通知区域会出现小狗图标。首次启动时，可在小窗口中选择语言和分格动画。请把 `motion-lite` 文件夹保留在 exe 旁边。
 2. 在 NeeView 或支持的浏览器中打开黑白页面，即可上色并让分格动起来。可离线使用（联网时会自动向 GitHub 检查新版本）。
 3. 想用 GPU 获得更细致的动画时，在设置的"安装"标签页下载 GPU 包，再在"上色"标签页的"使用的GPU/CPU"中选择 GPU。
 4. 使用 AI 生成补全时，在设置的"安装"标签页下载 AI 生成补全包（约 11.4 GB），再在通知区域菜单的"AI生成补全・预先生成…"中开启。需要专用显存 13GB 以上的 GPU。AI（Index-AniSora）会在后台生成动作部件，完成后会保存，下次立即显示。在同一窗口中还可以为文件夹中的书预先生成。专用显存 16GB 以上时，可在"安装"标签页按"启用加速版"提速（实验性）。

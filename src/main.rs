@@ -70,6 +70,7 @@ mod qwen;
 mod settings;
 #[cfg(windows)]
 mod settings_window;
+mod welcome;
 mod scene;
 mod scroll;
 mod store;
