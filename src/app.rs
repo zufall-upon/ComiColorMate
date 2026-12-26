@@ -3504,6 +3504,7 @@ impl Reader {
         if self.candidate.is_some() {
             self.last_motion_scene = None;
             self.invalidate("AI place");
+            self.platform.suspend_capture(); // a still page gives no new frame
             self.next_capture = Instant::now();
         }
     }
