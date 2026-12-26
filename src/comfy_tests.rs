@@ -130,6 +130,9 @@ fn bridge(args: &[&str], lines: Vec<String>) -> String {
     String::from_utf8(out).unwrap()
 }
 
+/// The 24 GB recipe (both models, 5 keys, 29 frames) kept as a replacement file.
+const REPLACEMENT: &str = include_str!("../docs/comfyui/workflow_24gb.json");
+
 #[test]
 fn addresses() {
     for (typed, meant) in [("127.0.0.1:8188", "127.0.0.1:8188"), (" http://localhost/ ", "localhost:8188"), ("my-server:18188", "my-server:18188"), ("[::1]:9", "[::1]:9")] {
@@ -150,8 +153,8 @@ fn an_empty_address_field_means_this_pc() {
 }
 
 #[test]
-fn the_built_in_workflows_take_every_value_and_point_only_at_their_own_nodes() {
-    for (built_in, count, pixels) in [(WORKFLOW, 5, 352 * 288), (WORKFLOW_HQ, 9, 432 * 352)] {
+fn the_built_in_and_the_kept_workflows_take_every_value_and_point_only_at_their_own_nodes() {
+    for (built_in, count, pixels) in [(WORKFLOW, 9, 352 * 288), (WORKFLOW_HQ, 9, 432 * 352), (REPLACEMENT, 5, 352 * 288)] {
         let mut workflow = Json::parse(built_in).unwrap();
         assert_eq!(key_count(&workflow), Ok(count));
         assert_eq!(asked_pixels(&workflow), Some(pixels));
@@ -215,19 +218,18 @@ fn what_the_server_lacks_is_named() {
 }
 
 #[test]
-fn the_size_asked_keeps_the_tools_shape_and_takes_faces_smaller() {
+fn the_size_asked_keeps_the_tools_shape() {
     for (w, h) in [(896, 640), (640, 896), (500, 500)] {
         let shape = crate::ai_loop::shape_for(w, h);
-        for face in [false, true] {
-            let size = size_for(w, h, face);
-            assert_eq!(size.0.cmp(&size.1), shape.0.cmp(&shape.1));
-            assert!(size.0 % 16 == 0 && size.1 % 16 == 0);
-            let ratio = |s: (usize, usize)| s.0 as f64 / s.1 as f64;
-            assert!((ratio(size) / ratio(shape) - 1.).abs() < 0.05, "{size:?} {shape:?}");
-            assert!(size.0 * size.1 <= if face { 256 * 272 } else { 384 * 272 });
-        }
+        let size = size_for(w, h);
+        assert_eq!(size.0.cmp(&size.1), shape.0.cmp(&shape.1));
+        assert!(size.0 % 16 == 0 && size.1 % 16 == 0);
+        let ratio = |s: (usize, usize)| s.0 as f64 / s.1 as f64;
+        assert!((ratio(size) / ratio(shape) - 1.).abs() < 0.05, "{size:?} {shape:?}");
+        // Face crops too are asked about as many pixels as the workflow's 352x288.
+        assert!((320 * 304..=384 * 272).contains(&(size.0 * size.1)), "{size:?}");
     }
-    assert!(Options::parse(&["127.0.0.1".into(), "--face".into(), "--seed".into(), "3".into()]).is_ok_and(|o| o.face && o.seed == 3));
+    assert!(Options::parse(&["127.0.0.1".into(), FREE.into(), "--seed".into(), "3".into()]).is_ok_and(|o| o.free && o.seed == 3));
 }
 
 #[test]
@@ -241,7 +243,7 @@ fn a_workflow_without_a_named_node_is_refused() {
 /// encodings); only the wiring says which one is used.
 #[test]
 fn a_part_without_a_face_is_wired_to_words_without_one() {
-    for (built_in, face) in [(WORKFLOW, true), (WORKFLOW, false), (WORKFLOW_HQ, true), (WORKFLOW_HQ, false)] {
+    for (built_in, face) in [(WORKFLOW, true), (WORKFLOW, false), (WORKFLOW_HQ, true), (WORKFLOW_HQ, false), (REPLACEMENT, true), (REPLACEMENT, false)] {
         let mut workflow = Json::parse(built_in).unwrap();
         fill_prompts(&mut workflow, 50, face);
         let input = |id: &str, name: &str| workflow.get(id).unwrap().get("inputs").unwrap().get(name).unwrap().clone();
@@ -251,9 +253,10 @@ fn a_part_without_a_face_is_wired_to_words_without_one() {
         for word in ["blink", "mouth", "lips", "eye"] {
             assert!(!PROMPT_NO_FACE.to_lowercase().contains(word), "{word}");
         }
-        for name in ["positive", "negative"] {
-            assert_eq!(input("9", name).list().unwrap()[0].text(), Some(if face { "7" } else { "8" }), "{name}");
-        }
+        // What the frames are made with: the built-in ones go through the unused
+        // "CCM use body" switch, the kept one straight from the prompt's node.
+        let used = if built_in == REPLACEMENT { ("9", "positive") } else { ("30", "on_false") };
+        assert_eq!(input(used.0, used.1).list().unwrap()[0].text(), Some(if face { "7" } else { "8" }));
     }
 }
 
@@ -278,7 +281,7 @@ fn the_field_after_a_job_lines_four_says_the_part_has_no_face() {
     let seen = fake.seen.lock().unwrap();
     let wired: Vec<String> = seen.iter().filter(|r| r.0 == "POST /prompt").map(|r| {
         let sent = Json::parse(std::str::from_utf8(&r.1).unwrap()).unwrap();
-        let link = sent.get("prompt").unwrap().get("9").unwrap().get("inputs").unwrap().get("positive").unwrap().list().unwrap()[0].clone();
+        let link = sent.get("prompt").unwrap().get("30").unwrap().get("inputs").unwrap().get("on_false").unwrap().list().unwrap()[0].clone();
         link.text().unwrap().to_owned()
     }).collect();
     assert_eq!(wired, ["7", "8"]);
@@ -299,10 +302,10 @@ fn parts_come_back_as_the_tools_raw_frames() {
 
     let seen = fake.seen.lock().unwrap();
     let uploads: Vec<_> = seen.iter().filter(|r| r.0 == "POST /upload/image").collect();
-    assert_eq!(uploads.len(), 10);
-    // The five pictures: the original, the draft a quarter, a half and three
-    // quarters round the loop, the original again.
-    let red_green: Vec<[u8; 2]> = uploads[..5].iter().map(|(_, body)| {
+    assert_eq!(uploads.len(), 18);
+    // The nine pictures: the original, the draft every eighth round the loop,
+    // the original again.
+    let red_green: Vec<[u8; 2]> = uploads[..9].iter().map(|(_, body)| {
         let start = body.windows(4).position(|w| w == b"\x89PNG").unwrap();
         let p = image::load_from_memory(&body[start..]).unwrap().to_rgb8();
         assert_eq!(p.dimensions(), (320, 320));
@@ -310,9 +313,9 @@ fn parts_come_back_as_the_tools_raw_frames() {
         [p[0], p[1]]
     }).collect();
     assert_eq!(red_green[0], [9, 250]);
-    assert_eq!(red_green[4], [9, 250]);
-    for (k, frame) in [(1, 2), (2, 4), (3, 6)] {
-        assert!(red_green[k][0].abs_diff(frame * 30) <= 6 && red_green[k][1] < 10, "{k}: {:?}", red_green[k]);
+    assert_eq!(red_green[8], [9, 250]);
+    for k in 1..8 {
+        assert!(red_green[k][0].abs_diff(k as u8 * 30) <= 6 && red_green[k][1] < 10, "{k}: {:?}", red_green[k]);
     }
     let prompt = seen.iter().find(|r| r.0 == "POST /prompt").unwrap();
     let sent = Json::parse(std::str::from_utf8(&prompt.1).unwrap()).unwrap();
@@ -337,7 +340,7 @@ fn a_draft_written_by_the_apps_own_encoder_is_read() {
     }).collect();
     let clip = crate::gif_record::Clip { width: 64, height: 64, frames };
     std::fs::write(parts.0.join("part0.gif"), crate::gif_record::encode(&clip).unwrap()).unwrap();
-    let (keys, size, loop_s) = key_pictures(&parts.0.join("part0.gif"), &parts.0.join("part0.png"), false, 5, None).unwrap();
+    let (keys, size, loop_s) = key_pictures(&parts.0.join("part0.gif"), &parts.0.join("part0.png"), 5, None).unwrap();
     assert_eq!((keys.len(), size), (5, (320, 320)));
     assert!((loop_s - 0.64).abs() < 0.02, "{loop_s}");
     // A quarter round: the square has moved on from the left edge, the rest is still.

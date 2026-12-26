@@ -1737,7 +1737,10 @@ pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole:
                     let finder = finder.as_deref();
                     sc.spawn(move || {
                         let mut patch = patch.with_scene(Some(&scene))?;
-                        patch.pinned = hq;
+                        // ComfyUI's drafts keep their moves inside the panel (ease_inside): a
+                        // move past the edge dragged a frame line into a black band. This PC's
+                        // drafts stay as they were, so its saved parts are still found.
+                        patch.pinned = crate::ai_loop::comfy().is_some();
                         let (pw, ph) = (patch.area.w as usize, patch.area.h as usize);
                         let (eyes, mouths) = match finder {
                             Some(model) => {

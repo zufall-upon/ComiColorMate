@@ -26,28 +26,15 @@
       "title": "CCM prompt"
     }
   },
-  "8": {
-    "class_type": "CLIPTextEncode",
-    "inputs": {
-      "clip": [
-        "6",
-        0
-      ],
-      "text": "Smooth precise movement following the keyframes. Preserve the original outlines, shapes, fabric folds and colors. Fixed camera."
-    },
-    "_meta": {
-      "title": "CCM prompt no face"
-    }
-  },
   "9": {
     "class_type": "CCMKeys",
     "inputs": {
       "positive": [
-        "7",
+        "30",
         0
       ],
       "negative": [
-        "7",
+        "31",
         0
       ],
       "images": [
@@ -71,7 +58,7 @@
   "10": {
     "class_type": "UnetLoaderGGUF",
     "inputs": {
-      "unet_name": "Index-Anisora-V3.2-High-Q4_0.gguf"
+      "unet_name": "Index-Anisora-V3.2-Low-Q4_0.gguf"
     }
   },
   "11": {
@@ -110,8 +97,8 @@
         2
       ],
       "start_at_step": 0,
-      "end_at_step": 2,
-      "return_with_leftover_noise": "enable"
+      "end_at_step": 4,
+      "return_with_leftover_noise": "disable"
     },
     "_meta": {
       "title": "CCM seed"
@@ -121,124 +108,13 @@
     "class_type": "VAEDecode",
     "inputs": {
       "samples": [
-        "22",
+        "12",
         0
       ],
       "vae": [
         "5",
         0
       ]
-    }
-  },
-  "17": {
-    "class_type": "PreviewImage",
-    "inputs": {
-      "images": [
-        "64",
-        0
-      ]
-    },
-    "_meta": {
-      "title": "CCM output"
-    }
-  },
-  "20": {
-    "class_type": "UnetLoaderGGUF",
-    "inputs": {
-      "unet_name": "Index-Anisora-V3.2-Low-Q4_0.gguf"
-    }
-  },
-  "21": {
-    "class_type": "ModelSamplingSD3",
-    "inputs": {
-      "model": [
-        "50",
-        0
-      ],
-      "shift": 4
-    }
-  },
-  "22": {
-    "class_type": "KSamplerAdvanced",
-    "inputs": {
-      "model": [
-        "21",
-        0
-      ],
-      "add_noise": "disable",
-      "noise_seed": 42,
-      "steps": 4,
-      "cfg": 1,
-      "sampler_name": "euler",
-      "scheduler": "simple",
-      "positive": [
-        "9",
-        0
-      ],
-      "negative": [
-        "9",
-        1
-      ],
-      "latent_image": [
-        "12",
-        0
-      ],
-      "start_at_step": 2,
-      "end_at_step": 4,
-      "return_with_leftover_noise": "disable"
-    }
-  },
-  "40": {
-    "class_type": "LoraLoaderModelOnly",
-    "inputs": {
-      "model": [
-        "10",
-        0
-      ],
-      "lora_name": "wan2.2_i2v_lightx2v_4steps_lora_v1_high_noise.safetensors",
-      "strength_model": 1
-    }
-  },
-  "50": {
-    "class_type": "LoraLoaderModelOnly",
-    "inputs": {
-      "model": [
-        "20",
-        0
-      ],
-      "lora_name": "wan2.2_i2v_lightx2v_4steps_lora_v1_low_noise.safetensors",
-      "strength_model": 1
-    }
-  },
-  "60": {
-    "class_type": "ImageFromBatch",
-    "inputs": {
-      "image": [
-        "14",
-        0
-      ],
-      "batch_index": 0,
-      "length": 1
-    }
-  },
-  "63": {
-    "class_type": "FrameInterpolationModelLoader",
-    "inputs": {
-      "model_name": "rife_v4.26.safetensors"
-    }
-  },
-  "64": {
-    "class_type": "FrameInterpolate",
-    "inputs": {
-      "interp_model": [
-        "63",
-        0
-      ],
-      "images": [
-        "318",
-        0
-      ],
-      "multiplier": 7
     }
   },
   "100": {
@@ -259,69 +135,6 @@
       "title": "CCM key 1"
     }
   },
-  "102": {
-    "class_type": "LoadImage",
-    "inputs": {
-      "image": "ccm-hq-example-2.png"
-    },
-    "_meta": {
-      "title": "CCM key 2"
-    }
-  },
-  "103": {
-    "class_type": "LoadImage",
-    "inputs": {
-      "image": "ccm-hq-example-3.png"
-    },
-    "_meta": {
-      "title": "CCM key 3"
-    }
-  },
-  "104": {
-    "class_type": "LoadImage",
-    "inputs": {
-      "image": "ccm-hq-example-4.png"
-    },
-    "_meta": {
-      "title": "CCM key 4"
-    }
-  },
-  "105": {
-    "class_type": "LoadImage",
-    "inputs": {
-      "image": "ccm-hq-example-5.png"
-    },
-    "_meta": {
-      "title": "CCM key 5"
-    }
-  },
-  "106": {
-    "class_type": "LoadImage",
-    "inputs": {
-      "image": "ccm-hq-example-6.png"
-    },
-    "_meta": {
-      "title": "CCM key 6"
-    }
-  },
-  "107": {
-    "class_type": "LoadImage",
-    "inputs": {
-      "image": "ccm-hq-example-7.png"
-    },
-    "_meta": {
-      "title": "CCM key 7"
-    }
-  },
-  "108": {
-    "class_type": "LoadImage",
-    "inputs": {
-      "image": "ccm-hq-example-8.png"
-    },
-    "_meta": {
-      "title": "CCM key 8"
-    }
-  },
   "201": {
     "class_type": "ImageBatch",
     "inputs": {
@@ -333,6 +146,15 @@
         "101",
         0
       ]
+    }
+  },
+  "102": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "ccm-hq-example-2.png"
+    },
+    "_meta": {
+      "title": "CCM key 2"
     }
   },
   "202": {
@@ -348,6 +170,15 @@
       ]
     }
   },
+  "103": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "ccm-hq-example-3.png"
+    },
+    "_meta": {
+      "title": "CCM key 3"
+    }
+  },
   "203": {
     "class_type": "ImageBatch",
     "inputs": {
@@ -359,6 +190,15 @@
         "103",
         0
       ]
+    }
+  },
+  "104": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "ccm-hq-example-4.png"
+    },
+    "_meta": {
+      "title": "CCM key 4"
     }
   },
   "204": {
@@ -374,6 +214,38 @@
       ]
     }
   },
+  "40": {
+    "class_type": "LoraLoaderModelOnly",
+    "inputs": {
+      "model": [
+        "10",
+        0
+      ],
+      "lora_name": "wan2.2_i2v_lightx2v_4steps_lora_v1_low_noise.safetensors",
+      "strength_model": 1.0
+    }
+  },
+  "17": {
+    "class_type": "PreviewImage",
+    "inputs": {
+      "images": [
+        "64",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "CCM output"
+    }
+  },
+  "105": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "ccm-hq-example-5.png"
+    },
+    "_meta": {
+      "title": "CCM key 5"
+    }
+  },
   "205": {
     "class_type": "ImageBatch",
     "inputs": {
@@ -385,6 +257,15 @@
         "105",
         0
       ]
+    }
+  },
+  "106": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "ccm-hq-example-6.png"
+    },
+    "_meta": {
+      "title": "CCM key 6"
     }
   },
   "206": {
@@ -400,6 +281,15 @@
       ]
     }
   },
+  "107": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "ccm-hq-example-7.png"
+    },
+    "_meta": {
+      "title": "CCM key 7"
+    }
+  },
   "207": {
     "class_type": "ImageBatch",
     "inputs": {
@@ -411,6 +301,15 @@
         "107",
         0
       ]
+    }
+  },
+  "108": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "ccm-hq-example-8.png"
+    },
+    "_meta": {
+      "title": "CCM key 8"
     }
   },
   "208": {
@@ -426,6 +325,60 @@
       ]
     }
   },
+  "8": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "clip": [
+        "6",
+        0
+      ],
+      "text": "Smooth precise movement following the keyframes. Preserve the original outlines, shapes, fabric folds and colors. Fixed camera."
+    },
+    "_meta": {
+      "title": "CCM prompt no face"
+    }
+  },
+  "30": {
+    "class_type": "ComfySwitchNode",
+    "inputs": {
+      "switch": false,
+      "on_false": [
+        "7",
+        0
+      ],
+      "on_true": [
+        "8",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "CCM use body"
+    }
+  },
+  "31": {
+    "class_type": "ConditioningCombine",
+    "inputs": {
+      "conditioning_1": [
+        "7",
+        0
+      ],
+      "conditioning_2": [
+        "8",
+        0
+      ]
+    }
+  },
+  "60": {
+    "class_type": "ImageFromBatch",
+    "inputs": {
+      "image": [
+        "14",
+        0
+      ],
+      "batch_index": 0,
+      "length": 1
+    }
+  },
   "301": {
     "class_type": "ImageFromBatch",
     "inputs": {
@@ -434,72 +387,6 @@
         0
       ],
       "batch_index": 7,
-      "length": 1
-    }
-  },
-  "302": {
-    "class_type": "ImageFromBatch",
-    "inputs": {
-      "image": [
-        "14",
-        0
-      ],
-      "batch_index": 14,
-      "length": 1
-    }
-  },
-  "303": {
-    "class_type": "ImageFromBatch",
-    "inputs": {
-      "image": [
-        "14",
-        0
-      ],
-      "batch_index": 21,
-      "length": 1
-    }
-  },
-  "304": {
-    "class_type": "ImageFromBatch",
-    "inputs": {
-      "image": [
-        "14",
-        0
-      ],
-      "batch_index": 28,
-      "length": 1
-    }
-  },
-  "305": {
-    "class_type": "ImageFromBatch",
-    "inputs": {
-      "image": [
-        "14",
-        0
-      ],
-      "batch_index": 35,
-      "length": 1
-    }
-  },
-  "306": {
-    "class_type": "ImageFromBatch",
-    "inputs": {
-      "image": [
-        "14",
-        0
-      ],
-      "batch_index": 42,
-      "length": 1
-    }
-  },
-  "307": {
-    "class_type": "ImageFromBatch",
-    "inputs": {
-      "image": [
-        "14",
-        0
-      ],
-      "batch_index": 49,
       "length": 1
     }
   },
@@ -516,6 +403,17 @@
       ]
     }
   },
+  "302": {
+    "class_type": "ImageFromBatch",
+    "inputs": {
+      "image": [
+        "14",
+        0
+      ],
+      "batch_index": 14,
+      "length": 1
+    }
+  },
   "312": {
     "class_type": "ImageBatch",
     "inputs": {
@@ -527,6 +425,17 @@
         "302",
         0
       ]
+    }
+  },
+  "303": {
+    "class_type": "ImageFromBatch",
+    "inputs": {
+      "image": [
+        "14",
+        0
+      ],
+      "batch_index": 21,
+      "length": 1
     }
   },
   "313": {
@@ -542,6 +451,17 @@
       ]
     }
   },
+  "304": {
+    "class_type": "ImageFromBatch",
+    "inputs": {
+      "image": [
+        "14",
+        0
+      ],
+      "batch_index": 28,
+      "length": 1
+    }
+  },
   "314": {
     "class_type": "ImageBatch",
     "inputs": {
@@ -553,6 +473,17 @@
         "304",
         0
       ]
+    }
+  },
+  "305": {
+    "class_type": "ImageFromBatch",
+    "inputs": {
+      "image": [
+        "14",
+        0
+      ],
+      "batch_index": 35,
+      "length": 1
     }
   },
   "315": {
@@ -568,6 +499,17 @@
       ]
     }
   },
+  "306": {
+    "class_type": "ImageFromBatch",
+    "inputs": {
+      "image": [
+        "14",
+        0
+      ],
+      "batch_index": 42,
+      "length": 1
+    }
+  },
   "316": {
     "class_type": "ImageBatch",
     "inputs": {
@@ -579,6 +521,17 @@
         "306",
         0
       ]
+    }
+  },
+  "307": {
+    "class_type": "ImageFromBatch",
+    "inputs": {
+      "image": [
+        "14",
+        0
+      ],
+      "batch_index": 49,
+      "length": 1
     }
   },
   "317": {
@@ -605,6 +558,26 @@
         "60",
         0
       ]
+    }
+  },
+  "63": {
+    "class_type": "FrameInterpolationModelLoader",
+    "inputs": {
+      "model_name": "rife_v4.26.safetensors"
+    }
+  },
+  "64": {
+    "class_type": "FrameInterpolate",
+    "inputs": {
+      "interp_model": [
+        "63",
+        0
+      ],
+      "images": [
+        "318",
+        0
+      ],
+      "multiplier": 7
     }
   }
 }

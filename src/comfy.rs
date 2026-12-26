@@ -9,14 +9,15 @@
 //! start of the loop to its end; the first and last are the original),
 //! "CCM size", "CCM seed", "CCM prompt" (words for a part with a face),
 //! "CCM prompt no face" (optional) and "CCM output" (the frames of the whole
-//! loop, the closing frame included; any number). There are two built-in ones,
-//! AniSora V3.2 as two Q4 GGUF models with 4-step LoRAs, both needing the custom
-//! nodes ComfyUI-GGUF and CCMKeys there:
-//! - the usual one: 5 keys, 1 + 1 steps, 29 frames;
-//!   `ComiColorMate-data/comfyui/workflow.json` replaces it.
-//! - the higher quality's (`--hq`): 9 keys, 2 + 2 steps, about 1.5 times the
-//!   pixels, 57 frames (every 7th made frame at the keys, RIFE v4.26 between, so
-//!   it needs a ComfyUI with FrameInterpolate and that model);
+//! loop, the closing frame included; any number). There are two built-in ones
+//! for a 16 GB card: AniSora V3.2's LOW model (Q4) with the LightX2V LoRA, 9
+//! keys, 57 frames (every 7th made frame at the keys, RIFE v4.26 between, so a
+//! ComfyUI with FrameInterpolate and that model), needing the custom nodes
+//! ComfyUI-GGUF and CCMKeys there:
+//! - the usual one: 2 steps at 352x288;
+//!   `ComiColorMate-data/comfyui/workflow.json` replaces it
+//!   (docs/comfyui/workflow_24gb.json: both models, 5 keys, 29 frames, faster);
+//! - the higher quality's (`--hq`): 4 steps at 432x352;
 //!   `workflow_hq.json` there replaces it.
 
 use std::io::{BufRead, Read, Write};
@@ -116,8 +117,6 @@ struct Options {
     workflow: Option<PathBuf>,
     expression: u8,
     seed: u64,
-    /// The parts are face crops.
-    face: bool,
     /// The higher quality: its workflow, sizes and time limit.
     hq: bool,
     /// `FREE`: unload the models after each batch.
@@ -129,12 +128,8 @@ impl Options {
     fn parse(args: &[String]) -> Result<Self, String> {
         let mut args = args.iter();
         let address = args.next().and_then(|a| parse_address(a)).ok_or("bad ComfyUI address")?;
-        let mut o = Self { address, stop_file: None, workflow: None, expression: 0, seed: 0, face: false, hq: false, free: false };
+        let mut o = Self { address, stop_file: None, workflow: None, expression: 0, seed: 0, hq: false, free: false };
         while let Some(arg) = args.next() {
-            if arg == "--face" {
-                o.face = true;
-                continue;
-            }
             if arg == FREE {
                 o.free = true;
                 continue;
@@ -293,10 +288,11 @@ struct Sent {
 
 /// The size asked of ComfyUI for a w x h part: the shape this PC's tool would
 /// use (1.4, 1 or 1/1.4) at the pixel count the built-in workflow's speed was
-/// measured at (about 352x288); face crops smaller.
-fn size_for(w: usize, h: usize, face: bool) -> (usize, usize) {
+/// measured at (about 352x288). Face crops too: much under that (192x160) the
+/// one-model recipe broke outlines and flickered.
+fn size_for(w: usize, h: usize) -> (usize, usize) {
     let shape = crate::ai_loop::shape_for(w, h);
-    let (long, short, side) = if face { (304, 224, 256) } else { (384, 272, 320) };
+    let (long, short, side) = (384, 272, 320);
     match shape.0.cmp(&shape.1) {
         std::cmp::Ordering::Greater => (long, short),
         std::cmp::Ordering::Less => (short, long),
@@ -314,11 +310,11 @@ fn scaled(size: (usize, usize), pixels: usize) -> (usize, usize) {
 /// The `count` pictures the video is made from (evenly spaced over the loop, the
 /// original first and last), their size, and the loop's length in seconds.
 /// `pixels`: the size the workflow asks, when it is to be followed.
-fn key_pictures(gif: &Path, png: &Path, face: bool, count: usize, pixels: Option<usize>) -> Result<(Vec<Vec<u8>>, (usize, usize), f64), String> {
+fn key_pictures(gif: &Path, png: &Path, count: usize, pixels: Option<usize>) -> Result<(Vec<Vec<u8>>, (usize, usize), f64), String> {
     use image::imageops::FilterType;
     let anim = draft_gif::read(&std::fs::read(gif).map_err(|e| e.to_string())?)?;
     let clean = image::open(png).map_err(|e| e.to_string())?.to_rgb8();
-    let size = size_for(clean.width() as usize, clean.height() as usize, face);
+    let size = size_for(clean.width() as usize, clean.height() as usize);
     let size = pixels.map_or(size, |pixels| scaled(size, pixels));
     let (w, h) = (size.0 as u32, size.1 as u32);
     let loop_s: f64 = anim.delays.iter().sum();
@@ -480,7 +476,7 @@ fn lacking(reply: &str) -> Option<(&'static str, String)> {
 fn submit(o: &Options, workflow: &Json, index: usize, gif: &Path, png: &Path, base: &Path, face: bool) -> Result<Sent, Fail> {
     let count = key_count(workflow).map_err(Fail::Server)?;
     let pixels = asked_pixels(workflow).filter(|_| o.hq);
-    let (keys, size, loop_s) = key_pictures(gif, png, o.face, count, pixels).map_err(Fail::Part)?;
+    let (keys, size, loop_s) = key_pictures(gif, png, count, pixels).map_err(Fail::Part)?;
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
     let mut names = Vec::with_capacity(keys.len());
     for (k, picture) in keys.iter().enumerate() {

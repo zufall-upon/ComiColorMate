@@ -52,6 +52,9 @@ NeeViewへの登録（ページ送り・メニュー・先読み・動画の保�
 
 v0.6.0以前にはこの機能がないので、アプリを終了し、新しいZIPを使用中のフォルダーに上書きします。導入済みのモデルと作り置きは、そのまま使えます。手で前の版に戻すには、アプリを終了し、`ComiColorMate-data\update\backup-v{前の版}\` の中身をフォルダーに上書きします。くわしくは[詳しい説明](docs/details-ja.md#旧版から更新する)、版ごとの変更点は [Releases](https://github.com/zufall-upon/ComiColorMate/releases) をご覧ください。
 
+### ComfyUIで作る（実験的）
+同梱のレシピは16GBのGPU向けです。24GBのGPUで速い版を使いたいときは、[docs/comfyui/workflow_24gb.json](docs/comfyui/workflow_24gb.json) を `ComiColorMate-data/comfyui/workflow.json` として置くと差し替わります（AniSoraのHIGHとLOWの両モデルを使います）。
+
 ## English
 
 ComiColorMate adds soft colors to black-and-white manga in NeeView, Chrome, Edge and Firefox while keeping the original lines and shading, and animates characters and sound effects in the panels. It is a portable app for Windows x64. Everything runs on your PC, and your files are never changed.
@@ -90,6 +93,9 @@ On the Data tab in Settings, under Updates, press "Update", then "Restart and up
 
 v0.6.0 and earlier do not have this: exit the app and extract the new ZIP over your existing folder. Installed models and animations made ahead are kept. To go back by hand, exit the app and copy the contents of `ComiColorMate-data\update\backup-v{previous version}\` over the folder. What changed in each version is on the [Releases](https://github.com/zufall-upon/ComiColorMate/releases) page.
 
+### Making the motion with ComfyUI (experimental)
+The built-in recipes are for a 16 GB GPU. For a quicker usual quality on a 24 GB GPU, put [docs/comfyui/workflow_24gb.json](docs/comfyui/workflow_24gb.json) at `ComiColorMate-data/comfyui/workflow.json` (it uses both the HIGH and LOW AniSora models).
+
 ## 简体中文
 
 ComiColorMate 为在 NeeView、Chrome、Edge、Firefox 中打开的黑白漫画加上保留原有线条和明暗的淡色，并让分格中的人物和拟声词动起来。这是 Windows x64 便携版应用。所有处理都在本机完成，不会修改原文件。
@@ -127,6 +133,9 @@ AI 动画补全（实验性）在 Windows 上通过 DirectML 运行图生视频�
 在设置的"数据"标签页的"更新"中，按"更新"，再按"重启并更新"。"跳过此版本"和"恢复到 v…"也在同一处。新版本的自动检查默认开启，并会连接 GitHub（取消勾选，或使用启动参数 `--no-update-check` 即可关闭）。仅针对 NeeView 启动时，只替换文件，不会重新启动程序。
 
 v0.6.0 及更早版本没有此功能：请退出程序后，将新的 ZIP 解压覆盖到正在使用的文件夹。已安装的模型和预先生成的动画会保留。手动恢复旧版本时，请退出程序，将 `ComiColorMate-data\update\backup-v{旧版本}\` 中的内容覆盖到程序文件夹。各版本的更新内容请见 [Releases](https://github.com/zufall-upon/ComiColorMate/releases)。
+
+### 使用 ComfyUI 生成（实验性）
+内置配方面向 16GB 显卡。若要在 24GB 显卡上更快地生成普通画质，请将 [docs/comfyui/workflow_24gb.json](docs/comfyui/workflow_24gb.json) 放到 `ComiColorMate-data/comfyui/workflow.json`（使用 AniSora 的 HIGH 和 LOW 两个模型）。
 
 ## 作例 / Examples / 示例
 

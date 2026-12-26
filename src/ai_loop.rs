@@ -279,12 +279,12 @@ fn faceless(variant: &str) -> Option<String> {
 
 /// ComfyUI's body parts with a face, and those without one; the higher
 /// quality's apart from both.
-const COMFY_BODY: &str = "ai-loop-comfy-1";
-const COMFY_NOFACE: &str = "ai-loop-comfy-noface-1";
-const COMFY_HQ: &str = "ai-loop-comfy-hq-1";
-const COMFY_HQ_NOFACE: &str = "ai-loop-comfy-hq-noface-1";
-const COMFY_FACE: &str = "ai-loop-comfy-face-1";
-const BODY_VARIANTS: [(&str, &str); 3] = [(COMFY_BODY, COMFY_NOFACE), (COMFY_HQ, COMFY_HQ_NOFACE), (COMFY_FACE, "ai-loop-comfy-face-noface-1")];
+const COMFY_BODY: &str = "ai-loop-comfy-2";
+const COMFY_NOFACE: &str = "ai-loop-comfy-noface-2";
+const COMFY_HQ: &str = "ai-loop-comfy-hq-2";
+const COMFY_HQ_NOFACE: &str = "ai-loop-comfy-hq-noface-2";
+const COMFY_FACE: &str = "ai-loop-comfy-face-2";
+const BODY_VARIANTS: [(&str, &str); 3] = [(COMFY_BODY, COMFY_NOFACE), (COMFY_HQ, COMFY_HQ_NOFACE), (COMFY_FACE, "ai-loop-comfy-face-noface-2")];
 /// The higher quality's time for one part, above the bridge's own limit
 /// (comfy::HQ_PART_LIMIT).
 const HQ_PART_TIMEOUT: Duration = Duration::from_secs(930);
@@ -857,7 +857,7 @@ pub struct Part {
     /// of a face crop (faces only: the AI moves the head far between its frames);
     /// empty: a plain cross-fade.
     pub flows: Arc<[crate::interp::Flow]>,
-    /// Made at the higher quality: the motion around it keeps inside the panel
+    /// Made in ComfyUI: the motion around it keeps inside the panel
     /// as its drafts did.
     pub pinned: bool,
 }
@@ -1192,6 +1192,19 @@ fn direct_frame(o: usize, n: usize, drafts: usize) -> usize {
     ((o * drafts + n / 2) / n).min(drafts - 1)
 }
 
+/// How much of the draft shows at (x, y) of a part while its eyes blink: all of
+/// it over an eye and a little around (the AI's head may sit a few pixels off),
+/// fading out by about half an eye's size further.
+fn eye_weight(d: &Draft, x: usize, y: usize) -> f32 {
+    // Eye boxes are the patch's; (x, y) is the part's.
+    let (px, py) = ((x + d.rect.0) as f32 + 0.5, (y + d.rect.1) as f32 + 0.5);
+    d.eye_rects.iter().fold(0f32, |most, &(ex, ey, ew, eh)| {
+        let outside = |p: f32, at: usize, len: usize| ((at as f32 - p).max(p - (at + len) as f32) / len.max(1) as f32).max(0.);
+        let far = outside(px, ex, ew).max(outside(py, ey, eh));
+        most.max(((0.5 - far) / 0.35).clamp(0., 1.))
+    })
+}
+
 /// `direct`: the AI's frame o is the draft frame at its time (AniSora), else the
 /// Kandinsky tool's clip timing with its cross-faded seam.
 pub fn finish(ai: &[Vec<u8>], w: usize, h: usize, d: &Draft, direct: bool) -> Vec<Vec<u8>> {
@@ -1300,6 +1313,10 @@ fn finish_with(ai: &[Vec<u8>], w: usize, h: usize, d: &Draft, detail: bool, dire
                     }
                 }
             }
+            // The higher quality keeps of the AI's frames only those at its keys and
+            // makes the rest between them, so a blink (400 ms) falls through: the
+            // draft's own is laid over the eyes.
+            let blink = direct && ai.len() > d.frames.len() && blink_amount(ia) > 0.;
             let mut out = vec![255u8; rw * rh * 4];
             std::thread::scope(|s| {
                 for (band, chunk) in out.chunks_mut(rows_per * rw * 4).enumerate() {
@@ -1327,6 +1344,12 @@ fn finish_with(ai: &[Vec<u8>], w: usize, h: usize, d: &Draft, detail: bool, dire
                                     let hi = f32::from(da[o]) + mix * (f32::from(db[o]) - f32::from(da[o]));
                                     let fine = hi - lerp(low, c, 3);
                                     *vc = lerp(a, c, 3) + k * fine;
+                                }
+                                let lid = if blink { eye_weight(d, x, y) } else { 0. };
+                                if lid > 0. {
+                                    for (c, vc) in v.iter_mut().enumerate() {
+                                        *vc += lid * (f32::from(da[(y * rw + x) * 3 + c]) - *vc);
+                                    }
                                 }
                                 if gray {
                                     let l = 0.299 * v[0] + 0.587 * v[1] + 0.114 * v[2];
@@ -2088,7 +2111,7 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
                 say(format!("AIループ: パーツ{n} まばたき（目{}個） 口{}個", d.eyes, d.mouths));
             }
             if !hidden && !fresh && exe.is_none() {
-                let part = Part { cue: d.cue, area: d.area, rect: d.rect, frame_ms: FRAME_MS, frames: preview(&d, true).into(), shown: std::time::Instant::now(), eyes: d.eye_rects.clone(), flows: Vec::new().into(), pinned: hq };
+                let part = Part { cue: d.cue, area: d.area, rect: d.rect, frame_ms: FRAME_MS, frames: preview(&d, true).into(), shown: std::time::Instant::now(), eyes: d.eye_rects.clone(), flows: Vec::new().into(), pinned: is_remote };
                 if tx.send(Event::Part(part)).is_err() {
                     return;
                 }
@@ -2120,7 +2143,7 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
             if stop.load(Ordering::Relaxed) {
                 return false;
             }
-            let part = Part { cue: d.cue, area: d.area, rect: d.rect, frame_ms, frames: frames.into(), shown: std::time::Instant::now(), eyes: d.eye_rects.clone(), flows: flows.into(), pinned: hq };
+            let part = Part { cue: d.cue, area: d.area, rect: d.rect, frame_ms, frames: frames.into(), shown: std::time::Instant::now(), eyes: d.eye_rects.clone(), flows: flows.into(), pinned: is_remote };
             tx.send(if cached { Event::CachedPart(part) } else { Event::Part(part) }).is_ok()
         };
         // Where the screen's pages are (NeeView's page files drawn again): parts
@@ -2266,7 +2289,7 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
                 if stop.load(Ordering::Relaxed) {
                     return;
                 }
-                let part = Part { cue: d.cue, area: d.area, rect: d.rect, frame_ms: FRAME_MS, frames: preview(d, true).into(), shown: std::time::Instant::now(), eyes: d.eye_rects.clone(), flows: Vec::new().into(), pinned: hq };
+                let part = Part { cue: d.cue, area: d.area, rect: d.rect, frame_ms: FRAME_MS, frames: preview(d, true).into(), shown: std::time::Instant::now(), eyes: d.eye_rects.clone(), flows: Vec::new().into(), pinned: is_remote };
                 if tx.send(Event::Preview(part)).is_err() {
                     return;
                 }
@@ -2696,7 +2719,6 @@ impl Server {
             // A user's own text is an encoding for this PC's model: ComfyUI gets
             // the standard words.
             command.arg(crate::comfy::FLAG).arg(&remote.address).arg("--stop-file").arg(stop_file);
-            if faces { command.arg("--face"); }
             if remote.hq { command.arg(crate::comfy::HQ); }
             if remote.shares_gpu { command.arg(crate::comfy::FREE); }
             if let Some(workflow) = &remote.workflow { command.arg("--workflow").arg(workflow); }
@@ -2954,14 +2976,41 @@ mod tests {
     }
 
     #[test]
+    fn the_higher_qualitys_frames_take_the_drafts_blink() {
+        // A part whose draft turns black over the eye while it blinks; the AI's stays grey.
+        let (w, h) = (16, 16);
+        let grey = vec![128u8; w * h * 3];
+        let drafts: Vec<_> = (0..FRAMES).map(|k| {
+            let mut f = grey.clone();
+            if blink_amount(k) > 0. {
+                for y in 2..6 {
+                    f[(y * w + 2) * 3..(y * w + 6) * 3].fill(0);
+                }
+            }
+            f
+        }).collect();
+        let d = Draft { cue: 0, area: Area { x: 0, y: 0, w: w as u32, h: h as u32 }, rect: (0, 0, w, h), clean: grey.clone(), frames: drafts, eyes: 1, mouths: 0, eye_rects: vec![(2, 2, 4, 4)], whole: false, face: true };
+        let at = |out: &[u8], x: usize, y: usize| out[(y * w + x) * 4];
+        let out = finish(&vec![grey.clone(); 56], w, h, &d, true);
+        let shut = (0..56).find(|&o| direct_frame(o, 56, FRAMES) == 19).unwrap();
+        assert!(at(&out[shut], 3, 3) < 8, "the eye is shut");
+        assert!(at(&out[shut], 14, 14) > 100, "away from the eye");
+        assert!(at(&out[0], 3, 3) > 100);
+        // The usual quality's frames keep what the AI made.
+        let usual = finish(&vec![grey.clone(); 28], w, h, &d, true);
+        let shut = (0..28).find(|&o| blink_amount(direct_frame(o, 28, FRAMES)) == 1.).unwrap();
+        assert!(at(&usual[shut], 3, 3) > 60);
+    }
+
+    #[test]
     fn comfyui_parts_without_a_face_are_filed_apart() {
         for (variant, without) in [
-            ("ai-loop-comfy-1", "ai-loop-comfy-noface-1"),
-            ("ai-loop-comfy-1-expr40", "ai-loop-comfy-noface-1-expr40"),
-            ("ai-loop-comfy-1-page-0000000000000007", "ai-loop-comfy-noface-1-page-0000000000000007"),
+            ("ai-loop-comfy-2", "ai-loop-comfy-noface-2"),
+            ("ai-loop-comfy-2-expr40", "ai-loop-comfy-noface-2-expr40"),
+            ("ai-loop-comfy-2-page-0000000000000007", "ai-loop-comfy-noface-2-page-0000000000000007"),
             // The higher quality's, apart from the usual ones.
-            ("ai-loop-comfy-hq-1", "ai-loop-comfy-hq-noface-1"),
-            ("ai-loop-comfy-hq-1-page-0000000000000007", "ai-loop-comfy-hq-noface-1-page-0000000000000007"),
+            ("ai-loop-comfy-hq-2", "ai-loop-comfy-hq-noface-2"),
+            ("ai-loop-comfy-hq-2-page-0000000000000007", "ai-loop-comfy-hq-noface-2-page-0000000000000007"),
         ] {
             assert_eq!(part_variant(variant, true), variant);
             assert_eq!(part_variant(variant, false), without);
@@ -2969,7 +3018,7 @@ mod tests {
         }
         assert_eq!(Model::AniSora.variant_at(true, false, false), COMFY_BODY);
         // ComfyUI's face crops without open eyes too; this PC's stay as they are.
-        assert_eq!(part_variant(Model::AniSora.variant_at(true, true, false), false), "ai-loop-comfy-face-noface-1");
+        assert_eq!(part_variant(Model::AniSora.variant_at(true, true, false), false), "ai-loop-comfy-face-noface-2");
         let faces = Model::AniSora.variant_at(false, true, false);
         assert_eq!(part_variant(faces, false), faces);
         let local = Model::AniSora.variant_at(false, false, false);
