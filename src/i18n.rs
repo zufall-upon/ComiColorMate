@@ -800,6 +800,8 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("残り約{}分（目安）", "About {} min left (rough)", "大约还需{}分钟（估计）"),
     ("このページのAIは残り約{}分（目安）", "About {} min of AI left on this page (rough)", "本页AI大约还需{}分钟（估计）"),
     ("AI生成が続けて失敗したため、書き出しを止めました。もう一度「書き出す」を押すと続きから作ります。", "AI generation failed several times in a row, so the export stopped. Press Export again to go on.", "AI生成连续失败，已停止导出。再次点击“导出”即可继续。"),
+    ("ComfyUIで作れなかったため、書き出しを止めました。もう一度「書き出す」を押すと続きから作ります。", "ComfyUI could not make the parts, so the export stopped. Press Export again to go on.", "ComfyUI 无法制作，已停止导出。再次点击“导出”即可继续。"),
+    ("ComfyUIで作れなかったので一時停止しました。ComfyUIの様子を確かめてから「再開」を押してください。", "Paused: ComfyUI could not make the parts. Check ComfyUI, then press Resume.", "ComfyUI 无法制作，已暂停。请检查 ComfyUI 后再点击“继续”。"),
     ("GPUのエラーのため、書き出しを止めました。もう一度「書き出す」を押すと続きから作ります。", "A GPU error stopped the export. Press Export again to go on.", "GPU出错，已停止导出。再次点击“导出”即可继续。"),
     ("・上限で静止画{}", ", {} saved still to fit the limit", "、因上限保存为静止{}"),
     ("・解析できず静止画{}", ", {} saved still without analysis", "、无法分析保存为静止{}"),

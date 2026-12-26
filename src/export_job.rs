@@ -329,7 +329,11 @@ impl<'a> AiRun<'a> {
         // Drafting is heavy too: not while the reader is busy.
         wait_turn(stop, gate)?;
         let path = self.book.join(page.name);
-        let (choice, blend) = self.page_choice(&path);
+        let (mut choice, blend) = self.page_choice(&path);
+        // ComfyUI takes no text of the user's (Reader::effective_prompt).
+        if crate::ai_loop::comfy().is_some() {
+            choice.prompt = None;
+        }
         let whole = vec![page.color_picture && crate::app::one_picture(&panels, width, height); cues.len()];
         let bgra: Vec<u8> = page.drawn.rgb.chunks_exact(3).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
         let variant = choice.model.variant(choice.faces, choice.fast17);
@@ -343,13 +347,16 @@ impl<'a> AiRun<'a> {
         self.gpu.busy.store(true, Ordering::Release);
         let collected = self.collect(&job, stop, gate);
         // Dropping the job stops its tool.
-        let failed = job.gpu_failed();
+        let (failed, remote) = (job.gpu_failed(), job.remote);
         drop(job);
         self.gpu.rest();
         let collected = collected?;
         if collected.parts.len() < collected.planned {
             // Named, so that this page alone can be exported again and replaced.
             crate::record(self.log, &format!("書き出し AI: {} のAIパーツは {}/{} だけです", page.name, collected.parts.len(), collected.planned));
+        }
+        if failed && remote {
+            return Err(Fault::Fatal(tr("ComfyUIで作れなかったため、書き出しを止めました。もう一度「書き出す」を押すと続きから作ります。").into()));
         }
         if failed {
             return Err(Fault::Fatal(tr("GPUのエラーのため、書き出しを止めました。もう一度「書き出す」を押すと続きから作ります。").into()));

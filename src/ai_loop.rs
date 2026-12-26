@@ -823,8 +823,13 @@ pub struct Job {
     want: Arc<AtomicBool>,
     leases: mpsc::Sender<crate::gpu::Lease>,
     pub events: mpsc::Receiver<Event>,
-    /// The tool hit a GPU error the device does not come back from (gpu_fatal).
+    /// The tool hit a GPU error the device does not come back from (gpu_fatal),
+    /// or ComfyUI cannot be used.
     gpu_error: Arc<AtomicBool>,
+    /// Made in ComfyUI, not on this PC.
+    pub remote: bool,
+    /// ComfyUI is making this run's parts now.
+    making: Arc<AtomicBool>,
 }
 impl Job {
     /// No percentage while waiting for the GPU or a worker without progress reports.
@@ -833,7 +838,8 @@ impl Job {
         (n > 0).then_some(n as f32 / 1000.)
     }
 
-    /// A GPU error ended the run (hung, removed or reset device, too little VRAM):
+    /// A GPU error ended the run (hung, removed or reset device, too little VRAM),
+    /// or ComfyUI could not be reached or used (see `remote`):
     /// the folder prebuild pauses instead of starting the tool again on the next
     /// screen (each start could reset the driver again, NOTES 2026-12-18 15:23).
     pub fn gpu_failed(&self) -> bool {
@@ -842,6 +848,11 @@ impl Job {
     /// The tool is ready to start once it has the GPU to itself.
     pub fn wants_gpu(&self) -> bool {
         self.want.load(Ordering::Relaxed)
+    }
+    /// The run has parts to make, on this PC (it waits for the GPU) or in ComfyUI:
+    /// the page on screen goes before the parts made ahead.
+    pub fn comes_first(&self) -> bool {
+        self.wants_gpu() || self.making.load(Ordering::Relaxed)
     }
     /// Hands over the GPU (the app's models already off it); dropped by the
     /// tool's side when the tool is gone or the app's work wants the GPU.
@@ -1871,6 +1882,11 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
         address,
         workflow: Some(data.join("comfyui").join("workflow.json")).filter(|p| p.is_file()),
     });
+    // The bridge sends the standard words: its parts are not a text's.
+    let prompt = prompt.filter(|_| remote.is_none());
+    let is_remote = remote.is_some();
+    let making = Arc::new(AtomicBool::new(false));
+    let busy = making.clone();
     let own = std::env::current_exe().ok();
     let exe = exe.and_then(|given| match &remote {
         Some(_) => own,
@@ -1936,19 +1952,14 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
         // Shared by every copy of the app for the lock; the files per process.
         let root = std::env::temp_dir().join("comicolormate-ai-loop");
         let normal_dir = root.join(std::process::id().to_string());
-        // One stop file per app, reruns too: a warm worker keeps the path it was started with.
-        let stop_file = normal_dir.join("stop");
-        let mut scratch = if fresh {
-            match RerunScratch::create(&normal_dir) {
-                Ok(s) => Some(s),
-                Err(e) => {
-                    say(format!("AIループ: 再生成用フォルダを作れません {e}"));
-                    let _ = tx.send(Event::Finished);
-                    return;
-                }
+        let (mut scratch, dir, stop_file) = match run_files(normal_dir, fresh, remote.is_some()) {
+            Ok(files) => files,
+            Err(e) => {
+                say(format!("AIループ: 作業用フォルダを作れません {e}"));
+                let _ = tx.send(Event::Finished);
+                return;
             }
-        } else { None };
-        let dir = scratch.as_ref().map_or(normal_dir, |s| s.0.clone());
+        };
         let mut staged_preview = Vec::new();
         let pack = data.join(model.directory());
         let ckpt_dir = if fresh { dir.join("ckpt") } else {
@@ -2167,6 +2178,7 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
         let warm = (remote.is_none() && model == Model::AniSora && faces && !fast17 && prompt.is_none() && keep.is_none())
             .then(|| WarmKey { exe: exe.clone(), pack: pack.clone(), stop: stop_file.clone(),
                 util: util.to_bits(), expression });
+        busy.store(remote.is_some() && !todo.is_empty(), Ordering::Relaxed);
         let mut server: Option<WorkerTurn> = if todo.is_empty() { None }
             else { take_warm_worker(warm.as_ref()) };
         while !todo.is_empty() {
@@ -2261,6 +2273,10 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
                         failed.store(true, Ordering::Relaxed);
                         // Going on hung the GPU again for every part (3 TDRs, NOTES 2026-12-18 15:23).
                         say("AIループ: GPUエラーのため、このページの残りのパーツは作りません".to_string());
+                    } else if remote.is_some() {
+                        // Not reached, refused or timed out: every other page would come
+                        // out without its parts too.
+                        failed.store(true, Ordering::Relaxed);
                     }
                     break;
                 }
@@ -2273,6 +2289,7 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
             }
         }
         drop(server);
+        busy.store(false, Ordering::Relaxed);
         if fresh && total != 0 && staged_preview.len() == total && !stop.load(Ordering::Relaxed) {
             if let Some(scratch) = scratch.take() {
                 let _ = tx.send(Event::Saveable(Box::new(PreviewSave { _scratch: scratch, base: base_variant, parts: staged_preview })));
@@ -2280,7 +2297,7 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
         }
         let _ = tx.send(Event::Finished);
     });
-    Job { model, progress, cancel, gpu_free, want, leases, events, gpu_error }
+    Job { model, progress, cancel, gpu_free, want, leases, events, gpu_error, remote: is_remote, making }
 }
 
 /// The variant of the parts made with a text or an expression of the user's.
@@ -2360,6 +2377,44 @@ fn selected_preview_keeps_exact_frames_and_older_selection_on_failure() {
     let _ = std::fs::remove_dir_all(&data);
     drop(guard);
     let _ = std::fs::remove_dir(root);
+}
+
+/// A run's private scratch if it has one, its work folder and its stop file.
+/// Runs on this PC take turns (the lock file), so they share one folder and, for
+/// the warm worker that keeps the path it was started with, one stop file.
+/// ComfyUI's runs take no turn: a page, the make-ahead and an export may be under
+/// way at once, each with its own drafts and stop file.
+fn run_files(shared: PathBuf, fresh: bool, remote: bool) -> std::io::Result<(Option<RerunScratch>, PathBuf, PathBuf)> {
+    let scratch = if fresh || remote { Some(RerunScratch::create(&shared)?) } else { None };
+    let dir = scratch.as_ref().map_or_else(|| shared.clone(), |s| s.0.clone());
+    let stop_file = if remote { dir.join("stop") } else { shared.join("stop") };
+    Ok((scratch, dir, stop_file))
+}
+
+#[test]
+fn comfyui_runs_share_no_drafts_and_no_stop_file() {
+    let shared = std::env::temp_dir().join(format!("ccm-run-files-{}", std::process::id()));
+    let (page, ahead) = (run_files(shared.clone(), false, true).unwrap(), run_files(shared.clone(), false, true).unwrap());
+    let rerun = run_files(shared.clone(), true, true).unwrap();
+    let all = [&page, &ahead, &rerun];
+    for (i, a) in all.iter().enumerate() {
+        assert!(a.1.is_dir() && a.1 != shared && a.2.starts_with(&a.1));
+        assert!(all[..i].iter().all(|b| a.1 != b.1 && a.2 != b.2));
+    }
+    // One stopped, its files gone: the others' stay.
+    std::fs::write(&page.2, b"").unwrap();
+    std::fs::write(ahead.1.join("part1.gif"), b"ahead").unwrap();
+    assert!(!ahead.2.exists() && !rerun.2.exists());
+    let gone = page.1.clone();
+    drop(page);
+    assert!(!gone.exists() && ahead.1.join("part1.gif").exists());
+    // This PC's runs keep the shared folder and stop file.
+    let (scratch, dir, stop) = run_files(shared.clone(), false, false).unwrap();
+    assert!(scratch.is_none() && dir == shared && stop == shared.join("stop"));
+    let (scratch, dir, stop) = run_files(shared.clone(), true, false).unwrap();
+    assert!(scratch.is_some() && dir != shared && stop == shared.join("stop"));
+    drop((scratch, ahead, rerun));
+    let _ = std::fs::remove_dir(shared);
 }
 
 /// Private scratch, isolated from both regular checkpoint memory and AVI data.

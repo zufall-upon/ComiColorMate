@@ -588,8 +588,8 @@ struct BatchRun {
     told: bool,
     /// Paused in the AI window: nothing new starts and its AI run stops.
     paused: bool,
-    /// Paused by a GPU error (Job::gpu_failed) until the user resumes.
-    gpu_error: bool,
+    /// Paused by an error (Job::gpu_failed) until the user resumes: what to say.
+    error: Option<&'static str>,
     /// Time spent on screens (for the estimate) and when the current one began.
     busy: Duration,
     screen_started: Option<Instant>,
@@ -1885,7 +1885,7 @@ impl Reader {
             Change::PauseResume => {
                 if let Some(b) = self.batch.as_mut() {
                     b.paused = !b.paused;
-                    b.gpu_error = false;
+                    b.error = None;
                     crate::record(&self.log, if b.paused { "AI一括: 一時停止" } else { "AI一括: 再開" });
                 }
             }
@@ -1992,7 +1992,7 @@ impl Reader {
             };
         }
         let paused = self.batch.as_ref().is_some_and(|b| b.paused);
-        let page_ai = self.ai_loop.as_ref().and_then(|r| r.job.as_ref()).is_some_and(|j| j.wants_gpu());
+        let page_ai = self.ai_loop.as_ref().and_then(|r| r.job.as_ref()).is_some_and(|j| j.comes_first());
         let fresh_run = self.ai_loop.as_ref().filter(|r| r.generation == self.generation && r.fresh);
         // What concerns the page on screen; else each tab says what it does next.
         let page_note = if let Some(status) = self.ai_save_status { Some(tr(status)) } else if self.ai_rerun == Some(self.generation) || fresh_run.is_some_and(|r| !r.finished) {
@@ -2026,8 +2026,8 @@ impl Reader {
             }
         } else if self.batch.is_none() {
             tr("フォルダの本を探しています…")
-        } else if paused && self.batch.as_ref().is_some_and(|b| b.gpu_error) {
-            tr("GPUでエラーが出たので一時停止しました。PCの様子を確かめてから「再開」を押してください。")
+        } else if let Some(why) = self.batch.as_ref().filter(|b| b.paused).and_then(|b| b.error) {
+            why
         } else if paused {
             tr("一時停止中です。「再開」で続きから作ります。")
         } else if self.view_box.is_none() {
@@ -2100,7 +2100,7 @@ impl Reader {
                         self.batch_message = crate::i18n::tr("本が見つかりませんでした（jpg・png・webp・avifの入ったフォルダか、zip・cbz）。").to_owned();
                     } else {
                         self.batch_message.clear();
-                        self.batch = Some(BatchRun { root, books, book: 0, plan: None, screen: 0, stage: BatchStage::Next, started: Instant::now(), made: 0, done: 0, told: false, paused: false, gpu_error: false, busy: Duration::ZERO, screen_started: None });
+                        self.batch = Some(BatchRun { root, books, book: 0, plan: None, screen: 0, stage: BatchStage::Next, started: Instant::now(), made: 0, done: 0, told: false, paused: false, error: None, busy: Duration::ZERO, screen_started: None });
                     }
                 }
             }
@@ -2288,6 +2288,17 @@ impl Reader {
             !entry.batch && is_immediate_ahead(&pages.next, self.motion_span, &entry.pages))
     }
 
+    /// Stops the running make-ahead; its screen is made again when it may run (its
+    /// finished parts are saved). `keep`: false drops a screen of the read-ahead.
+    fn put_back_prebuild(&mut self, keep: bool) {
+        let Some(run) = self.prebuild.take() else { return };
+        if run.screen.batch {
+            self.batch_ready = Some(run.screen);
+        } else if keep {
+            self.prebuild_queue.push_front(run.screen);
+        }
+    }
+
     /// AI parts for screens read ahead, made off screen while nothing else needs the
     /// GPU: the page on screen and its own AI first, then the read-ahead (colors,
     /// motion), then these, one screen at a time. They are saved by page file and
@@ -2305,8 +2316,8 @@ impl Reader {
         if off {
             self.prebuild_queue.clear();
         }
-        // Only when the page's own AI needs the GPU (its saved parts need none).
-        let page_wants = self.ai_loop.as_ref().and_then(|r| r.job.as_ref()).is_some_and(|j| j.wants_gpu());
+        // Only when the page's own AI has parts to make (its saved parts need no GPU).
+        let page_wants = self.ai_loop.as_ref().and_then(|r| r.job.as_ref()).is_some_and(|j| j.comes_first());
         // The screen's motion stops while AniSora has the GPU (safety, NOTES 15:40): only
         // while the reader is behind other windows or nobody has touched the PC for a while.
         let running_batch = self.prebuild.as_ref().is_some_and(|r| r.screen.batch);
@@ -2315,13 +2326,7 @@ impl Reader {
         if self.prebuild.is_some() && (page_wants || off || !allowed || (running_batch && batch_held)) {
             let why = if off { "設定がオフ" } else if page_wants { "表示中のページを優先" } else if running_batch && batch_held { "一時停止" } else { "読書に戻った" };
             crate::record(&self.log, &format!("AI作り置き: 中断（{why}）"));
-            let run = self.prebuild.take().unwrap();
-            if run.screen.batch {
-                // Made again from this screen when it may run (its finished parts are saved).
-                self.batch_ready = Some(run.screen);
-            } else if !off {
-                self.prebuild_queue.push_front(run.screen);
-            }
+            self.put_back_prebuild(!off);
             return;
         }
         let gpu_free = self.worker.idle() && self.qwen.idle();
@@ -2348,14 +2353,19 @@ impl Reader {
             if finished && run.job.gpu_failed() {
                 // No more starts after a GPU error: the read-ahead queue goes and the folder
                 // prebuild pauses on this screen (its finished parts are saved).
-                crate::record(&self.log, "AI作り置き: GPUエラーのため一時停止しました（「再開」で続けます）");
+                let (cause, why) = if run.job.remote {
+                    ("ComfyUIを使えない", crate::i18n::tr("ComfyUIで作れなかったので一時停止しました。ComfyUIの様子を確かめてから「再開」を押してください。"))
+                } else {
+                    ("GPUエラーの", crate::i18n::tr("GPUでエラーが出たので一時停止しました。PCの様子を確かめてから「再開」を押してください。"))
+                };
+                crate::record(&self.log, &format!("AI作り置き: {cause}ため一時停止しました（「再開」で続けます）"));
                 let run = self.prebuild.take().unwrap();
                 self.prebuild_queue.clear();
                 if run.screen.batch {
                     self.batch_ready = Some(run.screen);
                     if let Some(b) = self.batch.as_mut() {
                         b.paused = true;
-                        b.gpu_error = true;
+                        b.error = Some(why);
                     }
                 }
             } else if finished {
@@ -3476,7 +3486,6 @@ impl Reader {
             Err(e) => self.error(trf("{}（ComiColorMateを終了してからフォルダーを消してください）", &[&e]), Instant::now()),
         }
     }
-    /// The page on screen is no longer the one worked on: nothing of it stays.
     /// Where the AI parts are made changed: the running work is dropped, saved
     /// parts of the other place stay as they are.
     fn place_changed(&mut self) {
@@ -3489,6 +3498,9 @@ impl Reader {
         crate::ai_loop::clear_warm_worker();
         self.ai_ahead = None;
         self.ai_ahead_wait = None;
+        // No more pictures go to the place left.
+        self.ai_loop = None;
+        self.put_back_prebuild(true);
         if self.candidate.is_some() {
             self.last_motion_scene = None;
             self.invalidate("AI place");
@@ -3527,6 +3539,7 @@ impl Reader {
         self.comfy_status.clone()
     }
 
+    /// The page on screen is no longer the one worked on: nothing of it stays.
     fn invalidate(&mut self, reason: &str) {
         self.leave_page(reason);
         self.tint = None;
