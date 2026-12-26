@@ -1,0 +1,658 @@
+//! ComfyUI as the place the AI parts are made. The app runs itself again as a
+//! child (`--comfy-bridge ADDRESS`) that speaks the AI loop tool's own lines
+//! (BATCH, one "GIF PNG OUT CKPT" line per part; PROGRESS, PART, JOB back) and
+//! writes the same CCMAL001 frames, so the reader, the cache and the book export
+//! do not differ between the two places.
+//!
+//! The workflow is ComfyUI's API format. Its nodes are found by their titles:
+//! "CCM key 0" to "CCM key 4" (pictures at 0, 1/4, 1/2, 3/4 and the end of the
+//! loop; the first and last are the original), "CCM size", "CCM seed",
+//! "CCM prompt" and "CCM output" (the frames of the whole loop, the closing
+//! frame included). `ComiColorMate-data/comfyui/workflow.json` replaces the
+//! built-in one.
+
+use std::io::{BufRead, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
+
+#[allow(dead_code)]
+#[path = "../ai-loop/src/gif.rs"]
+mod draft_gif;
+
+pub const FLAG: &str = "--comfy-bridge";
+pub const DEFAULT_ADDRESS: &str = "127.0.0.1:8188";
+const WORKFLOW: &str = include_str!("comfy_workflow.json");
+const PROMPT: &str = include_str!("../ai-loop/prompts/anisora-general-motion.txt");
+/// One part, waiting in ComfyUI's queue included (under the app's own limit).
+const PART_LIMIT: Duration = Duration::from_secs(390);
+const BODY_LIMIT: u64 = 64 << 20;
+const STOPPED: &str = "中止しました";
+
+/// "host:port" from what the user typed: "http://" and a last "/" are
+/// accepted, the port is 8188 when left out. Only plain HTTP, no path.
+pub fn parse_address(text: &str) -> Option<String> {
+    let text = text.trim();
+    let text = text.strip_prefix("http://").unwrap_or(text);
+    let text = text.strip_suffix('/').unwrap_or(text);
+    let bad = |c: char| c.is_whitespace() || c.is_control() || "/\\?#@\"'".contains(c);
+    if text.is_empty() || text.len() > 200 || text.contains(bad) {
+        return None;
+    }
+    let (host, port) = if let Some(rest) = text.strip_prefix('[') {
+        let (inside, after) = rest.split_once(']')?;
+        inside.parse::<std::net::Ipv6Addr>().ok()?;
+        let port = if after.is_empty() { None } else { Some(after.strip_prefix(':')?) };
+        (format!("[{inside}]"), port)
+    } else {
+        match text.split_once(':') {
+            Some((host, port)) => (host.to_owned(), Some(port)),
+            None => (text.to_owned(), None),
+        }
+    };
+    let port = match port {
+        Some(p) => p.parse::<u16>().ok().filter(|p| *p > 0)?,
+        None => 8188,
+    };
+    (!host.is_empty()).then(|| format!("{host}:{port}"))
+}
+
+/// Asks the server who it is: "ComfyUI <version> / <GPU>".
+pub fn check(address: &str) -> Result<String, String> {
+    let stats = get_json(address, "/system_stats", Duration::from_secs(5))?;
+    let version = stats.get("system").and_then(|s| s.get("comfyui_version")).and_then(Json::text)
+        .ok_or("not a ComfyUI server")?;
+    let gpu = stats.get("devices").and_then(Json::list).and_then(|d| d.first())
+        .and_then(|d| d.get("name")).and_then(Json::text);
+    Ok(match gpu {
+        Some(gpu) => format!("ComfyUI {version} / {gpu}"),
+        None => format!("ComfyUI {version}"),
+    })
+}
+
+struct Options {
+    address: String,
+    stop_file: Option<PathBuf>,
+    workflow: Option<PathBuf>,
+    expression: u8,
+    seed: u64,
+}
+
+impl Options {
+    /// The arguments after `--comfy-bridge`.
+    fn parse(args: &[String]) -> Result<Self, String> {
+        let mut args = args.iter();
+        let address = args.next().and_then(|a| parse_address(a)).ok_or("bad ComfyUI address")?;
+        let mut o = Self { address, stop_file: None, workflow: None, expression: 0, seed: 0 };
+        while let Some(arg) = args.next() {
+            let value = args.next().ok_or_else(|| format!("{arg} needs a value"))?;
+            match arg.as_str() {
+                "--stop-file" => o.stop_file = Some(value.into()),
+                "--workflow" => o.workflow = Some(value.into()),
+                "--expression" => o.expression = value.parse().map_err(|_| "bad --expression")?,
+                "--seed" => o.seed = value.parse().map_err(|_| "bad --seed")?,
+                _ => return Err(format!("unknown option {arg}")),
+            }
+        }
+        Ok(o)
+    }
+}
+
+/// The child process: jobs on stdin until it closes. Returns the exit code.
+pub fn serve(args: &[String]) -> i32 {
+    let closed = Arc::new(AtomicBool::new(false));
+    let (tx, lines) = mpsc::channel();
+    let end = closed.clone();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+        end.store(true, Ordering::Relaxed);
+    });
+    let options = Options::parse(args);
+    run(&options, lines.into_iter(), &closed, &mut std::io::stdout());
+    0
+}
+
+fn say(out: &mut impl Write, line: &str) {
+    let _ = writeln!(out, "{}", line.replace(['\r', '\n'], " "));
+    let _ = out.flush();
+}
+
+enum Fail {
+    /// Asked to stop, or the app is gone.
+    Stop,
+    /// The server cannot be reached or used: the other parts would fail too.
+    Server(String),
+    Part(String),
+}
+
+fn run(options: &Result<Options, String>, mut lines: impl Iterator<Item = String>, closed: &AtomicBool, out: &mut impl Write) {
+    while let Some(line) = lines.next() {
+        let Some(count) = line.trim_end().strip_prefix("BATCH\t").and_then(|n| n.parse::<usize>().ok()) else {
+            say(out, "JOB error bad job line");
+            continue;
+        };
+        let jobs: Vec<String> = lines.by_ref().take(count).collect();
+        let result = match options {
+            Err(e) => Err(e.clone()),
+            Ok(_) if jobs.len() != count => Err("batch cut short".to_owned()),
+            Ok(o) => batch(o, &jobs, closed, out),
+        };
+        match result {
+            Ok(()) => say(out, "JOB ok"),
+            Err(e) => say(out, &format!("JOB error {e}")),
+        }
+    }
+}
+
+fn batch(o: &Options, jobs: &[String], closed: &AtomicBool, out: &mut impl Write) -> Result<(), String> {
+    let text = match &o.workflow {
+        Some(path) => std::fs::read_to_string(path).map_err(|e| format!("ワークフローを読めません: {e}"))?,
+        None => WORKFLOW.to_owned(),
+    };
+    let workflow = Json::parse(text.trim_start_matches('\u{feff}')).ok_or("ワークフローが JSON ではありません")?;
+    let stopped = || closed.load(Ordering::Relaxed) || o.stop_file.as_ref().is_some_and(|f| f.exists());
+    for (i, job) in jobs.iter().enumerate() {
+        if stopped() {
+            return Err(STOPPED.to_owned());
+        }
+        let fields: Vec<&str> = job.trim_end().split('\t').collect();
+        let result = match fields[..] {
+            [gif, png, base, ..] => part(o, &workflow, i, Path::new(gif), Path::new(png), Path::new(base), &stopped),
+            _ => Err(Fail::Part("bad job line".to_owned())),
+        };
+        match result {
+            Ok(()) => say(out, &format!("PART {i} ok")),
+            Err(Fail::Part(e)) => say(out, &format!("PART {i} error {e}")),
+            Err(Fail::Server(e)) => return Err(format!("ComfyUI を使えません: {e}")),
+            Err(Fail::Stop) => return Err(STOPPED.to_owned()),
+        }
+        say(out, &format!("PROGRESS {} {}", i + 1, jobs.len()));
+    }
+    Ok(())
+}
+
+/// The five pictures the video is made from, and the loop's length in seconds.
+fn key_pictures(gif: &Path, png: &Path) -> Result<(Vec<Vec<u8>>, (usize, usize), f64), String> {
+    use image::imageops::FilterType;
+    let anim = draft_gif::read(&std::fs::read(gif).map_err(|e| e.to_string())?)?;
+    let clean = image::open(png).map_err(|e| e.to_string())?.to_rgb8();
+    let size = crate::ai_loop::shape_for(clean.width() as usize, clean.height() as usize);
+    let (w, h) = (size.0 as u32, size.1 as u32);
+    let loop_s: f64 = anim.delays.iter().sum();
+    if anim.frames.is_empty() {
+        return Err("下絵にコマがありません".to_owned());
+    }
+    // The draft frame shown at time t (as the AI loop tool samples the GIF).
+    let at = |t: f64| {
+        let mut end = 0.;
+        anim.delays.iter().take_while(|&&d| { end += d; end <= t + 1e-9 }).count().min(anim.frames.len() - 1)
+    };
+    let png_of = |img: &image::RgbImage| {
+        let img = image::imageops::resize(img, w, h, FilterType::CatmullRom);
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut bytes, image::ImageOutputFormat::Png).map_err(|e| e.to_string())?;
+        Ok::<_, String>(bytes.into_inner())
+    };
+    let original = png_of(&clean)?;
+    let mut keys = vec![original.clone()];
+    for k in 1..4 {
+        let frame = &anim.frames[at(loop_s * f64::from(k) / 4.)];
+        let frame = image::RgbImage::from_raw(anim.width as u32, anim.height as u32, frame.clone()).ok_or("下絵の大きさが合いません")?;
+        keys.push(png_of(&frame)?);
+    }
+    keys.push(original);
+    Ok((keys, size, loop_s))
+}
+
+/// Puts this part's pictures and values into the workflow's titled nodes;
+/// returns the output node's id.
+fn fill(workflow: &mut Json, images: &[String], size: (usize, usize), seed: u64, prompt: &str) -> Result<String, String> {
+    let Json::Map(nodes) = workflow else { return Err("ワークフローの形が違います".to_owned()) };
+    let mut keys = [false; 5];
+    let mut output = None;
+    for (id, node) in nodes.iter_mut() {
+        let title = node.get("_meta").and_then(|m| m.get("title")).and_then(Json::text).unwrap_or_default().to_owned();
+        if title == "CCM output" {
+            output = Some(id.clone());
+            continue;
+        }
+        let Some(inputs) = node.get_mut("inputs") else { continue };
+        if let Some(k) = title.strip_prefix("CCM key ").and_then(|k| k.parse::<usize>().ok()).filter(|k| *k < 5) {
+            inputs.set("image", Json::Text(images[k].clone()));
+            keys[k] = true;
+        }
+        match title.as_str() {
+            "CCM size" => {
+                inputs.set("width", Json::Number(size.0.to_string()));
+                inputs.set("height", Json::Number(size.1.to_string()));
+            }
+            "CCM seed" => {
+                for name in ["seed", "noise_seed", "value"] {
+                    if inputs.get(name).is_some() {
+                        inputs.set(name, Json::Number(seed.to_string()));
+                    }
+                }
+            }
+            "CCM prompt" => {
+                for name in ["text", "prompt", "value"] {
+                    if inputs.get(name).is_some() {
+                        inputs.set(name, Json::Text(prompt.to_owned()));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(k) = keys.iter().position(|found| !found) {
+        return Err(format!("ワークフローに「CCM key {k}」がありません"));
+    }
+    output.ok_or_else(|| "ワークフローに「CCM output」がありません".to_owned())
+}
+
+fn part(o: &Options, workflow: &Json, index: usize, gif: &Path, png: &Path, base: &Path, stopped: &dyn Fn() -> bool) -> Result<(), Fail> {
+    let (keys, size, loop_s) = key_pictures(gif, png).map_err(Fail::Part)?;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let mut names = Vec::with_capacity(keys.len());
+    for (k, picture) in keys.iter().enumerate() {
+        names.push(upload(&o.address, &format!("ccm-{stamp}-{index}-{k}.png"), picture).map_err(Fail::Server)?);
+    }
+    let mut workflow = workflow.clone();
+    let mut prompt = PROMPT.trim().to_owned();
+    if o.expression > 0 {
+        prompt += " The blink and the mouth movement are clearly visible.";
+    }
+    let output = fill(&mut workflow, &names, size, o.seed, &prompt).map_err(Fail::Server)?;
+    let body = Json::Map(vec![("prompt".to_owned(), workflow)]).to_string();
+    let (status, reply) = http(&o.address, "POST", "/prompt", Some("application/json"), body.as_bytes(), Duration::from_secs(30)).map_err(Fail::Server)?;
+    let reply = String::from_utf8_lossy(&reply).into_owned();
+    let id = Json::parse(&reply).and_then(|r| r.get("prompt_id").and_then(Json::text).map(str::to_owned));
+    let Some(id) = id.filter(|_| status == 200) else {
+        return Err(Fail::Server(format!("ComfyUI がワークフローを受け付けません（{status}）: {}", reply.chars().take(600).collect::<String>())));
+    };
+    let history = wait(o, &id, stopped)?;
+    let images = history.get("outputs").and_then(|all| all.get(&output)).and_then(|n| n.get("images")).and_then(Json::list)
+        .ok_or_else(|| Fail::Part("結果に画像がありません".to_owned()))?;
+    // The closing frame is the first again.
+    if images.len() < 3 {
+        return Err(Fail::Part(format!("結果のコマが少なすぎます（{}枚）", images.len())));
+    }
+    let mut frames = Vec::with_capacity(images.len() - 1);
+    let mut shape = None;
+    for image in &images[..images.len() - 1] {
+        if stopped() {
+            return Err(Fail::Stop);
+        }
+        let field = |name: &str| image.get(name).and_then(Json::text).unwrap_or_default();
+        let path = format!("/view?filename={}&subfolder={}&type={}", escape(field("filename")), escape(field("subfolder")), escape(field("type")));
+        let bytes = get(&o.address, &path, Duration::from_secs(30)).map_err(Fail::Server)?;
+        let picture = image::load_from_memory(&bytes).map_err(|e| Fail::Part(format!("結果の画像を読めません: {e}")))?.to_rgb8();
+        if *shape.get_or_insert(picture.dimensions()) != picture.dimensions() {
+            return Err(Fail::Part("結果のコマの大きさがそろっていません".to_owned()));
+        }
+        frames.push(picture.into_raw());
+    }
+    let (w, h) = shape.unwrap_or_default();
+    let frame_ms = (loop_s * 1000. / frames.len() as f64).round().max(10.) as u32;
+    let raw = crate::ai_loop::encode_raw(w as usize, h as usize, frame_ms, &frames);
+    std::fs::write(base.with_extension("rgb"), raw).map_err(|e| Fail::Part(e.to_string()))
+}
+
+/// Waits for the prompt's history entry; takes it out of the queue when asked to stop.
+fn wait(o: &Options, id: &str, stopped: &dyn Fn() -> bool) -> Result<Json, Fail> {
+    let started = Instant::now();
+    let mut looked = Instant::now();
+    let mut missing = 0;
+    loop {
+        if stopped() {
+            cancel(&o.address, id);
+            return Err(Fail::Stop);
+        }
+        if started.elapsed() > PART_LIMIT {
+            cancel(&o.address, id);
+            return Err(Fail::Server(format!("{}秒たっても終わらないので中止", PART_LIMIT.as_secs())));
+        }
+        let path = format!("/history/{id}");
+        let history = get_json(&o.address, &path, Duration::from_secs(30)).map_err(Fail::Server)?;
+        if let Some(entry) = history.get(id) {
+            let status = entry.get("status");
+            if status.and_then(|s| s.get("status_str")).and_then(Json::text) == Some("error") {
+                let why = status.and_then(|s| s.get("messages")).and_then(Json::list).and_then(|all| {
+                    all.iter().filter_map(Json::list).find(|m| m.first().and_then(Json::text) == Some("execution_error"))
+                        .and_then(|m| m.get(1)).and_then(|m| m.get("exception_message")).and_then(Json::text)
+                }).unwrap_or("実行が中断されました");
+                return Err(Fail::Part(format!("ComfyUI のエラー: {}", why.chars().take(400).collect::<String>())));
+            }
+            return Ok(entry.clone());
+        }
+        // Neither queued nor done: the server restarted or the job was removed.
+        if looked.elapsed() > Duration::from_secs(5) {
+            looked = Instant::now();
+            let queue = get_json(&o.address, "/queue", Duration::from_secs(30)).map_err(Fail::Server)?;
+            missing = if queued(&queue, "queue_running", id) || queued(&queue, "queue_pending", id) { 0 } else { missing + 1 };
+            if missing >= 2 {
+                return Err(Fail::Part("ComfyUI から依頼が消えました".to_owned()));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// Whether the queue list holds this prompt ([number, id, ...] rows).
+fn queued(queue: &Json, list: &str, id: &str) -> bool {
+    queue.get(list).and_then(Json::list).is_some_and(|rows| rows.iter()
+        .any(|row| row.list().and_then(|r| r.get(1)).and_then(Json::text) == Some(id)))
+}
+
+/// Removes only this prompt: others may use the same ComfyUI.
+fn cancel(address: &str, id: &str) {
+    let limit = Duration::from_secs(2);
+    let json = Some("application/json");
+    let delete = format!("{{\"delete\":[{}]}}", Json::Text(id.to_owned()));
+    let _ = http(address, "POST", "/queue", json, delete.as_bytes(), limit);
+    if get_json(address, "/queue", limit).is_ok_and(|q| queued(&q, "queue_running", id)) {
+        let body = format!("{{\"prompt_id\":{}}}", Json::Text(id.to_owned()));
+        let _ = http(address, "POST", "/interrupt", json, body.as_bytes(), limit);
+    }
+}
+
+/// Uploads into ComfyUI's temporary folder (emptied when it restarts); returns
+/// the name a LoadImage node takes.
+fn upload(address: &str, name: &str, png: &[u8]) -> Result<String, String> {
+    const EDGE: &str = "----ComiColorMateUpload";
+    let mut body = Vec::with_capacity(png.len() + 600);
+    for (field, value) in [("type", "temp"), ("subfolder", "ccm"), ("overwrite", "true")] {
+        let _ = write!(body, "--{EDGE}\r\nContent-Disposition: form-data; name=\"{field}\"\r\n\r\n{value}\r\n");
+    }
+    let _ = write!(body, "--{EDGE}\r\nContent-Disposition: form-data; name=\"image\"; filename=\"{name}\"\r\nContent-Type: image/png\r\n\r\n");
+    body.extend_from_slice(png);
+    let _ = write!(body, "\r\n--{EDGE}--\r\n");
+    let kind = format!("multipart/form-data; boundary={EDGE}");
+    let (status, reply) = http(address, "POST", "/upload/image", Some(&kind), &body, Duration::from_secs(30))?;
+    let reply = Json::parse(&String::from_utf8_lossy(&reply));
+    let field = |f: &str| reply.as_ref().and_then(|r| r.get(f)).and_then(Json::text).map(str::to_owned);
+    let Some(saved) = field("name").filter(|_| status == 200) else {
+        return Err(format!("ComfyUI に画像を送れません（{status}）"));
+    };
+    Ok(match field("subfolder").filter(|s| !s.is_empty()) {
+        Some(folder) => format!("{folder}/{saved} [temp]"),
+        None => format!("{saved} [temp]"),
+    })
+}
+
+fn escape(text: &str) -> String {
+    text.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { char::from(b).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+fn get(address: &str, path: &str, limit: Duration) -> Result<Vec<u8>, String> {
+    let (status, body) = http(address, "GET", path, None, &[], limit)?;
+    if status != 200 {
+        return Err(format!("ComfyUI: HTTP {status}"));
+    }
+    Ok(body)
+}
+
+fn get_json(address: &str, path: &str, limit: Duration) -> Result<Json, String> {
+    Json::parse(&String::from_utf8_lossy(&get(address, path, limit)?)).ok_or_else(|| "ComfyUI: unreadable reply".to_owned())
+}
+
+/// One plain HTTP/1.1 request on its own connection. No proxy: the pictures go
+/// to the address the user gave and nowhere else.
+fn http(address: &str, method: &str, path: &str, kind: Option<&str>, body: &[u8], limit: Duration) -> Result<(u16, Vec<u8>), String> {
+    let fail = |e: std::io::Error| format!("{address}: {e}");
+    let mut stream = None;
+    let mut last = std::io::Error::from(std::io::ErrorKind::NotFound);
+    for socket in address.to_socket_addrs().map_err(fail)? {
+        match TcpStream::connect_timeout(&socket, limit.min(Duration::from_secs(5))) {
+            Ok(s) => {
+                stream = Some(s);
+                break;
+            }
+            Err(e) => last = e,
+        }
+    }
+    let Some(mut stream) = stream else { return Err(fail(last)) };
+    stream.set_read_timeout(Some(limit)).and_then(|()| stream.set_write_timeout(Some(limit))).map_err(fail)?;
+    let mut head = format!("{method} {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\nContent-Length: {}\r\n", body.len());
+    if let Some(kind) = kind {
+        head += &format!("Content-Type: {kind}\r\n");
+    }
+    head += "\r\n";
+    stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(body)).map_err(fail)?;
+    read_reply(std::io::BufReader::new(stream).take(BODY_LIMIT)).map_err(fail)
+}
+
+fn read_reply(mut r: impl BufRead) -> std::io::Result<(u16, Vec<u8>)> {
+    let bad = || std::io::Error::new(std::io::ErrorKind::InvalidData, "bad HTTP reply");
+    let mut line = String::new();
+    r.read_line(&mut line)?;
+    let status = line.split_whitespace().nth(1).and_then(|s| s.parse().ok()).ok_or_else(bad)?;
+    let (mut length, mut chunked) = (None, false);
+    loop {
+        line.clear();
+        if r.read_line(&mut line)? == 0 {
+            return Err(bad());
+        }
+        let Some((name, value)) = line.trim_end().split_once(':') else {
+            if line.trim_end().is_empty() {
+                break;
+            }
+            continue;
+        };
+        if name.eq_ignore_ascii_case("content-length") {
+            length = value.trim().parse::<u64>().ok();
+        }
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            chunked = value.to_ascii_lowercase().contains("chunked");
+        }
+    }
+    let mut body = Vec::new();
+    if chunked {
+        loop {
+            line.clear();
+            r.read_line(&mut line)?;
+            let size = u64::from_str_radix(line.trim().split(';').next().unwrap_or_default(), 16).map_err(|_| bad())?;
+            if size == 0 {
+                break;
+            }
+            if (&mut r).take(size).read_to_end(&mut body)? as u64 != size {
+                return Err(bad());
+            }
+            line.clear();
+            r.read_line(&mut line)?;
+        }
+    } else if let Some(length) = length {
+        if r.take(length).read_to_end(&mut body)? as u64 != length {
+            return Err(bad());
+        }
+    } else {
+        r.read_to_end(&mut body)?;
+    }
+    Ok((status, body))
+}
+
+/// The JSON of ComfyUI's API: key order and numbers are kept as written.
+#[derive(Clone, Debug, PartialEq)]
+enum Json {
+    Null,
+    Bool(bool),
+    Number(String),
+    Text(String),
+    List(Vec<Json>),
+    Map(Vec<(String, Json)>),
+}
+
+impl Json {
+    fn parse(text: &str) -> Option<Json> {
+        let mut rest = text;
+        let value = Self::value(&mut rest, 0)?;
+        rest.trim().is_empty().then_some(value)
+    }
+    fn get(&self, key: &str) -> Option<&Json> {
+        match self {
+            Self::Map(map) => map.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+    fn get_mut(&mut self, key: &str) -> Option<&mut Json> {
+        match self {
+            Self::Map(map) => map.iter_mut().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+    fn set(&mut self, key: &str, value: Json) {
+        if let Some(old) = self.get_mut(key) {
+            *old = value;
+        } else if let Self::Map(map) = self {
+            map.push((key.to_owned(), value));
+        }
+    }
+    fn text(&self) -> Option<&str> {
+        match self {
+            Self::Text(t) => Some(t),
+            _ => None,
+        }
+    }
+    fn list(&self) -> Option<&[Json]> {
+        match self {
+            Self::List(l) => Some(l),
+            _ => None,
+        }
+    }
+    fn eat(rest: &mut &str, c: char) -> bool {
+        let next = rest.trim_start().strip_prefix(c);
+        if let Some(next) = next {
+            *rest = next;
+        }
+        next.is_some()
+    }
+    fn value(rest: &mut &str, depth: u8) -> Option<Json> {
+        if depth > 32 {
+            return None;
+        }
+        if Self::eat(rest, '"') {
+            return Self::string(rest).map(Json::Text);
+        }
+        if Self::eat(rest, '[') {
+            let mut list = Vec::new();
+            while !Self::eat(rest, ']') {
+                list.push(Self::value(rest, depth + 1)?);
+                Self::eat(rest, ',');
+            }
+            return Some(Json::List(list));
+        }
+        if Self::eat(rest, '{') {
+            let mut map = Vec::new();
+            while !Self::eat(rest, '}') {
+                if !Self::eat(rest, '"') {
+                    return None;
+                }
+                let key = Self::string(rest)?;
+                if !Self::eat(rest, ':') {
+                    return None;
+                }
+                map.push((key, Self::value(rest, depth + 1)?));
+                Self::eat(rest, ',');
+            }
+            return Some(Json::Map(map));
+        }
+        *rest = rest.trim_start();
+        let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || "+-.".contains(c))).unwrap_or(rest.len());
+        let (word, after) = rest.split_at(end);
+        *rest = after;
+        match word {
+            "true" => Some(Json::Bool(true)),
+            "false" => Some(Json::Bool(false)),
+            // NaN and Infinity are what Python writes for them.
+            "null" => Some(Json::Null),
+            _ => word.parse::<f64>().ok().map(|_| Json::Number(word.to_owned())),
+        }
+    }
+    /// The rest of a string whose opening quote was taken.
+    fn string(rest: &mut &str) -> Option<String> {
+        let mut out = String::new();
+        let mut chars = rest.chars();
+        let hex4 = |chars: &mut std::str::Chars| (0..4).try_fold(0u32, |n, _| Some(n * 16 + chars.next()?.to_digit(16)?));
+        loop {
+            match chars.next()? {
+                '"' => break,
+                '\\' => out.push(match chars.next()? {
+                    'n' => '\n',
+                    't' => '\t',
+                    'r' => '\r',
+                    'b' => '\u{8}',
+                    'f' => '\u{c}',
+                    'u' => {
+                        let mut code = hex4(&mut chars)?;
+                        if (0xD800..0xDC00).contains(&code) {
+                            (chars.next()? == '\\' && chars.next()? == 'u').then_some(())?;
+                            let low = hex4(&mut chars)?.checked_sub(0xDC00).filter(|l| *l < 0x400)?;
+                            code = 0x10000 + ((code - 0xD800) << 10) + low;
+                        }
+                        char::from_u32(code).unwrap_or('\u{fffd}')
+                    }
+                    c => c,
+                }),
+                c => out.push(c),
+            }
+        }
+        *rest = chars.as_str();
+        Some(out)
+    }
+}
+
+impl std::fmt::Display for Json {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use std::fmt::Write;
+        let text = |f: &mut std::fmt::Formatter<'_>, t: &str| {
+            f.write_char('"')?;
+            for c in t.chars() {
+                match c {
+                    '"' => write!(f, "\\\"")?,
+                    '\\' => write!(f, "\\\\")?,
+                    c if c < ' ' => write!(f, "\\u{:04x}", c as u32)?,
+                    c => f.write_char(c)?,
+                }
+            }
+            f.write_char('"')
+        };
+        match self {
+            Self::Null => write!(f, "null"),
+            Self::Bool(b) => write!(f, "{b}"),
+            Self::Number(n) => write!(f, "{n}"),
+            Self::Text(t) => text(f, t),
+            Self::List(list) => {
+                f.write_char('[')?;
+                for (i, v) in list.iter().enumerate() {
+                    if i > 0 {
+                        f.write_char(',')?;
+                    }
+                    v.fmt(f)?;
+                }
+                f.write_char(']')
+            }
+            Self::Map(map) => {
+                f.write_char('{')?;
+                for (i, (k, v)) in map.iter().enumerate() {
+                    if i > 0 {
+                        f.write_char(',')?;
+                    }
+                    text(f, k)?;
+                    f.write_char(':')?;
+                    v.fmt(f)?;
+                }
+                f.write_char('}')
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "comfy_tests.rs"]
+mod tests;

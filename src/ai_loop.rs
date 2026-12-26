@@ -14,6 +14,18 @@ use crate::layout::Area;
 mod model;
 pub use model::Model;
 
+/// The ComfyUI address when the AI parts are made there (crate::comfy), None
+/// for this PC's tool.
+static COMFY: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
+
+pub fn set_comfy(address: Option<String>) {
+    *COMFY.write().unwrap_or_else(|e| e.into_inner()) = address;
+}
+
+pub fn comfy() -> Option<String> {
+    COMFY.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 impl Model {
     /// The reader uses AniSora; Wan remains available in the standalone worker for tests.
     pub fn installed(data: &Path) -> Option<Self> {
@@ -23,6 +35,10 @@ impl Model {
     /// Allow about 1 GB for the desktop. The worker also checks actual free VRAM.
     pub fn available(data: &Path, card_gb: &mut Option<f64>) -> Result<Self, &'static str> {
         use crate::i18n::tr;
+        // ComfyUI holds its own models on its own GPU: no pack or VRAM needed here.
+        if comfy().is_some() {
+            return Ok(Self::AniSora);
+        }
         let model = Self::installed(data).ok_or_else(|| tr("AI生成補完のパックが入っていません。"))?;
         if *card_gb.get_or_insert_with(crate::gpu::largest_vram_gb) < model.free_gb() + 1. {
             return Err(tr(match model {
@@ -40,6 +56,14 @@ impl Model {
     }
 
     pub fn variant(self, faces: bool, fast17: bool) -> &'static str {
+        self.variant_at(comfy().is_some(), faces, fast17)
+    }
+
+    /// Parts made in ComfyUI are kept apart from this PC's.
+    fn variant_at(self, comfy: bool, faces: bool, fast17: bool) -> &'static str {
+        if comfy {
+            return if faces { "ai-loop-comfy-face-1" } else { "ai-loop-comfy-1" };
+        }
         if self == Self::Wan13B && fast17 {
             return if faces { "ai-loop-wan13b-face-17f-1" } else { "ai-loop-wan13b-17f-1" };
         }
@@ -839,6 +863,14 @@ impl Drop for Job {
 /// The tool: next to the app (portable ZIP), in the AI loop pack, or next to a
 /// development build.
 pub fn exe(data: &Path) -> Option<PathBuf> {
+    // ComfyUI: the app itself is the tool (crate::comfy).
+    if comfy().is_some() {
+        return std::env::current_exe().ok();
+    }
+    local_exe(data)
+}
+
+fn local_exe(data: &Path) -> Option<PathBuf> {
     let beside = data.parent()?.join("ComiColorMate-AiLoop.exe");
     if beside.is_file() {
         return Some(beside);
@@ -1604,7 +1636,7 @@ pub fn saved_rects(sf: &ScreenFiles, data: &Path) -> (Vec<[f64; 4]>, Vec<[f64; 4
         }
         out
     };
-    let Some(model) = Model::installed(data) else { return none };
+    let Some(model) = Model::installed(data).or_else(|| comfy().map(|_| Model::AniSora)) else { return none };
     (on(model.variant(false, sf.fast17)), on(model.variant(true, sf.fast17)))
 }
 
@@ -1833,6 +1865,18 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
     let failed = gpu_error.clone();
     let progress = Arc::new(AtomicU32::new(0));
     let meter = progress.clone();
+    // Read once: the place stays the same for the whole run. A running book
+    // export may hand over the tool it found before the place was changed.
+    let remote = comfy().map(|address| Remote {
+        address,
+        workflow: Some(data.join("comfyui").join("workflow.json")).filter(|p| p.is_file()),
+    });
+    let own = std::env::current_exe().ok();
+    let exe = exe.and_then(|given| match &remote {
+        Some(_) => own,
+        None if own.as_ref() == Some(&given) => local_exe(&data),
+        None => Some(given),
+    });
     std::thread::spawn(move || {
         let drafting = std::time::Instant::now();
         let (drafts, given) = match drafts(data.clone()) {
@@ -1847,7 +1891,7 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
             let _ = tx.send(Event::Finished);
             return;
         };
-        let base_variant = model.variant(faces, fast17);
+        let base_variant = model.variant_at(remote.is_some(), faces, fast17);
         let tuned = saved.map_or_else(|| tuned_variant(base_variant, expression, prompt.as_ref()), |id| saved_variant(base_variant, id));
         let variant = tuned.as_str();
         let say = |s: String| {
@@ -2116,7 +2160,11 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
         // app's own GPU work wants the GPU (the rest again from the checkpoints).
         // Dropped in order: the tool, the turn, then the GPU back to the app.
         // Not kept warm for an export: its next page is colored first, which clears it.
-        let warm = (model == Model::AniSora && faces && !fast17 && prompt.is_none() && keep.is_none())
+        // ComfyUI's GPU is its own: no turn to take, nothing of the app's to move
+        // off it and no stopping for the app's GPU work.
+        let always = AtomicBool::new(true);
+        let gpu_free = if remote.is_some() { &always } else { &*gpu };
+        let warm = (remote.is_none() && model == Model::AniSora && faces && !fast17 && prompt.is_none() && keep.is_none())
             .then(|| WarmKey { exe: exe.clone(), pack: pack.clone(), stop: stop_file.clone(),
                 util: util.to_bits(), expression });
         let mut server: Option<WorkerTurn> = if todo.is_empty() { None }
@@ -2125,21 +2173,24 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
             if stop.load(Ordering::Relaxed) {
                 return;
             }
-            if server.is_some() && !gpu.load(Ordering::Relaxed) {
+            if server.is_some() && !gpu_free.load(Ordering::Relaxed) {
                 server = None;
             }
             if server.is_none() {
                 meter.store(0, Ordering::Relaxed);
-                let Some((turn, lease, waited)) = wait_turn(&root, &gpu, &stop, &wanting, &lease_rx) else {
-                    return;
+                let turn = if remote.is_some() { None } else {
+                    let Some((turn, lease, waited)) = wait_turn(&root, &gpu, &stop, &wanting, &lease_rx) else {
+                        return;
+                    };
+                    if waited > 1. {
+                        say(format!("AIループ: GPUの空き待ち {waited:.1}秒"));
+                    }
+                    Some((turn, lease))
                 };
-                if waited > 1. {
-                    say(format!("AIループ: GPUの空き待ち {waited:.1}秒"));
-                }
                 let _ = std::fs::create_dir_all(&dir);
                 let _ = std::fs::remove_file(&stop_file);
-                match Server::spawn(&exe, model, &pack, &stop_file, faces, fast17, util, expression, prompt.as_ref(), warm.is_some(), keep.as_ref().and_then(|k| k.redo)) {
-                    Ok(s) => server = Some((s, turn, lease)),
+                match Server::spawn(&exe, model, &pack, &stop_file, faces, fast17, util, expression, prompt.as_ref(), warm.is_some(), keep.as_ref().and_then(|k| k.redo), remote.as_ref()) {
+                    Ok(s) => server = Some((s, turn)),
                     Err(e) => {
                         say(format!("AIループ: ツールを起動できません {e}"));
                         break;
@@ -2151,7 +2202,7 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
             let count = left.min(BATCH);
             let mut handled = Vec::new();
             let mut gone = false;
-            let r = run_batch(&mut server.as_mut().unwrap().0, &dir, &ckpt_dir, &todo[..count], &stop, &gpu, &stop_file, &|fraction| {
+            let r = run_batch(&mut server.as_mut().unwrap().0, &dir, &ckpt_dir, &todo[..count], &stop, gpu_free, &stop_file, &|fraction| {
                 // Retries have fewer parts and can start from a checkpoint.
                 let p = (total.saturating_sub(left) as f32 + count as f32 * fraction) / total.max(1) as f32;
                 meter.fetch_max((p * 1000.) as u32, Ordering::Relaxed);
@@ -2367,7 +2418,13 @@ fn worker_progress(line: &str) -> Option<f32> {
 }
 
 /// A running tool with the turn (the lock file) and the GPU, dropped in that order.
-type WorkerTurn = (Server, std::fs::File, crate::gpu::Lease);
+/// (ComfyUI takes no turn and no GPU.)
+type WorkerTurn = (Server, Option<(std::fs::File, crate::gpu::Lease)>);
+/// Where ComfyUI is, and the user's own workflow if there is one.
+struct Remote {
+    address: String,
+    workflow: Option<PathBuf>,
+}
 #[derive(PartialEq)]
 struct WarmKey {
     exe: PathBuf,
@@ -2388,7 +2445,9 @@ fn take_warm_worker(key: Option<&WarmKey>) -> Option<WorkerTurn> {
     if std::time::Instant::now() >= warm.deadline || key != Some(&warm.key) {
         return None;
     }
-    warm.turn.2.set_parked(false);
+    if let Some((_, lease)) = &mut warm.turn.1 {
+        lease.set_parked(false);
+    }
     Some(warm.turn)
 }
 
@@ -2400,7 +2459,9 @@ pub(crate) fn clear_warm_worker() {
 }
 
 fn park_warm_worker(key: WarmKey, mut turn: WorkerTurn, ttl: Duration) {
-    turn.2.set_parked(true);
+    if let Some((_, lease)) = &mut turn.1 {
+        lease.set_parked(true);
+    }
     let deadline = std::time::Instant::now() + ttl;
     let old = WARM_WORKER.lock().unwrap().replace(WarmWorker { key, turn, deadline });
     drop(old);
@@ -2436,27 +2497,37 @@ fn note_gpu_crash(pack: &Path, code: Option<i32>) {
 }
 
 impl Server {
-    fn spawn(exe: &Path, model: Model, pack: &Path, stop_file: &Path, faces: bool, fast17: bool, util: f32, expression: u8, prompt: Option<&crate::ai_prompt::Context>, warm: bool, seed: Option<u64>) -> Result<Self, String> {
+    fn spawn(exe: &Path, model: Model, pack: &Path, stop_file: &Path, faces: bool, fast17: bool, util: f32, expression: u8, prompt: Option<&crate::ai_prompt::Context>, warm: bool, seed: Option<u64>, remote: Option<&Remote>) -> Result<Self, String> {
         use std::io::BufRead;
         use std::os::windows::process::CommandExt;
         use std::process::Stdio;
         let mut command = std::process::Command::new(exe);
-        if let Some(prompt) = prompt { command.arg("--ani-custom-text").arg(&prompt.path); }
-        if let Some(seed) = seed { command.arg("--seed").arg(seed.to_string()); }
-        if warm { command.env("CCM_FFN_REUSE", "1"); }
-        else { command.env_remove("CCM_FFN_REUSE"); }
+        if let Some(remote) = remote {
+            // A user's own text is an encoding for this PC's model: ComfyUI gets
+            // the standard words.
+            command.arg(crate::comfy::FLAG).arg(&remote.address).arg("--stop-file").arg(stop_file);
+            if let Some(workflow) = &remote.workflow { command.arg("--workflow").arg(workflow); }
+            if expression > 0 { command.arg("--expression").arg(expression.to_string()); }
+            if let Some(seed) = seed { command.arg("--seed").arg(seed.to_string()); }
+        } else {
+            if let Some(prompt) = prompt { command.arg("--ani-custom-text").arg(&prompt.path); }
+            if let Some(seed) = seed { command.arg("--seed").arg(seed.to_string()); }
+            if warm { command.env("CCM_FFN_REUSE", "1"); }
+            else { command.env_remove("CCM_FFN_REUSE"); }
+            command
+                // AniSora at 75 % GPU duty (a PC reset at ~90 %, NOTES 2026-12-18);
+                // it stops between GPU calls once the stop file is there.
+                .args(["--serve", "--no-wait", "--raw", "--whole", "--engine", model.id(), "--util"])
+                .arg(format!("{:.2}", util.clamp(0.3, model.gpu_duty(false))))
+                .arg("--pack")
+                .arg(pack)
+                .arg("--stop-file")
+                .arg(stop_file)
+                .args(if faces { &["--face"][..] } else { &[] })
+                .args(if fast17 { &["--fast17"][..] } else { &[] })
+                .args(if expression > 0 { vec!["--ani-expression".to_string(), expression.to_string()] } else { Vec::new() });
+        }
         let mut child = command
-            // AniSora at 75 % GPU duty (a PC reset at ~90 %, NOTES 2026-12-18);
-            // it stops between GPU calls once the stop file is there.
-            .args(["--serve", "--no-wait", "--raw", "--whole", "--engine", model.id(), "--util"])
-            .arg(format!("{:.2}", util.clamp(0.3, model.gpu_duty(false))))
-            .arg("--pack")
-            .arg(pack)
-            .arg("--stop-file")
-            .arg(stop_file)
-            .args(if faces { &["--face"][..] } else { &[] })
-            .args(if fast17 { &["--fast17"][..] } else { &[] })
-            .args(if expression > 0 { vec!["--ani-expression".to_string(), expression.to_string()] } else { Vec::new() })
             .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -2623,7 +2694,7 @@ mod tests {
                 .args(["/d", "/c", "exit", "0"]).creation_flags(0x0800_0000).spawn().unwrap();
             let (_tx, lines) = mpsc::channel();
             let worker = Server { weights_cached: true, child, stdin: None, lines, pack: PathBuf::new() };
-            (worker, std::fs::File::open(std::env::current_exe().unwrap()).unwrap(), crate::gpu::lend())
+            (worker, Some((std::fs::File::open(std::env::current_exe().unwrap()).unwrap(), crate::gpu::lend())))
         };
         let long = Duration::from_secs(1);
         park_warm_worker(key(0), start(), long);
@@ -2655,6 +2726,15 @@ mod tests {
         }
         assert!(!crate::gpu::lent());
         assert!(take_warm_worker(Some(&key(0))).is_none());
+    }
+
+    #[test]
+    fn parts_made_in_comfyui_are_kept_apart() {
+        for faces in [false, true] {
+            let comfy = Model::AniSora.variant_at(true, faces, false);
+            assert!(comfy != Model::AniSora.variant_at(false, faces, false) && comfy != Model::Wan13B.variant_at(false, faces, false));
+        }
+        assert_ne!(Model::AniSora.variant_at(true, true, false), Model::AniSora.variant_at(true, false, false));
     }
 
     #[test]

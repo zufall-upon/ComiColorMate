@@ -223,6 +223,11 @@ pub struct View {
     pub height: Option<i32>,
     /// Index in i18n::SETTINGS.
     pub language: usize,
+    /// The AI parts are made in ComfyUI at this address, not on this PC.
+    pub comfy: bool,
+    pub comfy_address: String,
+    /// What the connection check said.
+    pub comfy_status: String,
     /// Index in look::THEMES.
     pub theme: usize,
 }
@@ -294,6 +299,12 @@ pub enum Change {
     Tab(usize),
     /// Index in i18n::SETTINGS.
     Language(usize),
+    /// true: the AI parts are made in ComfyUI.
+    ComfyPlace(bool),
+    /// The address as typed (the field was left).
+    ComfyAddress(String),
+    /// Ask the server at the typed address who it is.
+    ComfyCheck(String),
     /// Index in look::THEMES.
     Theme(usize),
     /// The first start's window: started with these choices, or closed.
@@ -451,6 +462,10 @@ const ID_DET_RESET: usize = 230;
 const ID_DET_LABEL: usize = 250; // ..255
 const ID_LANG: usize = 420;
 const ID_THEME: usize = 421;
+const ID_COMFY_PLACE: usize = 422;
+const ID_COMFY_ADDRESS: usize = 423;
+const ID_COMFY_CHECK: usize = 424;
+const ID_COMFY_STATE: usize = 425;
 const ID_MODEL: usize = 300;
 const ID_STRENGTH: usize = 301;
 const ID_DEVICE: usize = 302;
@@ -1061,11 +1076,20 @@ fn build(hwnd: Handle) {
         create(hwnd, "STATIC", "", 0, x0, 540, full, 18, detail, t);
     }
     note(hwnd, tr("ダウンロードはこの画面を閉じても続きます。"), x0, 504, full, t);
+    heading(hwnd, tr("AI生成補完を作る場所"), 566, t);
+    label(hwnd, tr("作る場所"), x0, 595, 90, t);
+    combo(hwnd, x0 + 92, 592, full - 92, ID_COMFY_PLACE, t);
+    label(hwnd, tr("アドレス"), x0, 627, 90, t);
+    // WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL
+    create(hwnd, "EDIT", "", 0x00800000 | 0x00010000 | 0x80, x0 + 92, 624, full - 92, 24, ID_COMFY_ADDRESS, t);
+    button(hwnd, tr("つながるか確かめる"), x0 + 92, 654, 170, ID_COMFY_CHECK, t);
+    create(hwnd, "STATIC", "", 0, x0, 686, full, 34, ID_COMFY_STATE, t);
+    create(hwnd, "STATIC", tr("ComfyUIを選ぶと、読んでいるページや作り置きする本の絵を、このアドレスに送ります。"), 0, x0, 722, full, 34, ID_LABEL, t);
     // Also in the tray menu, under a name every language can read.
-    heading(hwnd, "表示言語 / Language / 显示语言", 566, t);
-    combo(hwnd, x0, 592, 200, ID_LANG, t);
-    heading(hwnd, tr("設定画面の色"), 626, t);
-    combo(hwnd, x0, 652, 200, ID_THEME, t);
+    heading(hwnd, "表示言語 / Language / 显示语言", 764, t);
+    combo(hwnd, x0, 790, 200, ID_LANG, t);
+    heading(hwnd, tr("設定画面の色"), 824, t);
+    combo(hwnd, x0, 850, 200, ID_THEME, t);
 
     // データ
     let t = TAB_DATA;
@@ -1645,6 +1669,16 @@ pub fn refresh(view: &View) {
         fill_combo(ID_THEME, &[tr("自動（Windowsに合わせる）"), tr("ライト"), tr("ダーク")].map(str::to_owned), view.theme);
     }
 
+    // AI生成補完を作る場所
+    if first || old.as_ref().is_some_and(|o| o.comfy != view.comfy) {
+        fill_combo(ID_COMFY_PLACE, &[tr("このPC"), "ComfyUI"].map(str::to_owned), usize::from(view.comfy));
+    }
+    // Only when the saved address changes: not while it is typed.
+    if first || old.as_ref().is_some_and(|o| o.comfy_address != view.comfy_address) {
+        set_text(ID_COMFY_ADDRESS, &view.comfy_address);
+    }
+    set_text(ID_COMFY_STATE, &view.comfy_status);
+
     // この作品の色の基準
     enable(ID_PICK, view.colors.can_pick);
     enable(ID_PICK_UNDO, view.colors.picked);
@@ -1804,6 +1838,19 @@ fn command(id: usize, code: u32) {
                 push(Change::Language(i as usize));
             }
         }
+        ID_COMFY_PLACE if selected => {
+            if let Some(i) = combo_selection(ID_COMFY_PLACE).filter(|i| (*i == 1) != view.comfy) {
+                push(Change::ComfyPlace(i == 1));
+            }
+        }
+        // EN_KILLFOCUS
+        ID_COMFY_ADDRESS if code == 0x0200 => {
+            let typed = get_text(ID_COMFY_ADDRESS);
+            if typed != view.comfy_address {
+                push(Change::ComfyAddress(typed));
+            }
+        }
+        ID_COMFY_CHECK if clicked => push(Change::ComfyCheck(get_text(ID_COMFY_ADDRESS))),
         ID_PREFETCH if selected => {
             if let Some(i) = combo_selection(ID_PREFETCH).filter(|i| *i != view.prefetch_pages) {
                 push(Change::PrefetchPages(i));
@@ -2099,7 +2146,7 @@ mod tests {
     fn control_ids_do_not_share_a_number() {
         // (first id, how many in a row). Two controls on one id lose their settings:
         // hip_bob_aggressive and the language list were left empty in v0.5.0.
-        let ids = [(ID_SCROLL, 1), (ID_TARGET, 2), (ID_AI_WINDOW, 1), (ID_SUMMARY, 1), (ID_TAB, 1), (ID_BOOK, 1), (ID_PRESET, 1), (ID_COLOR_ON, 1), (ID_MOTION_ON, 1), (ID_PRESET_STATE, 1), (ID_PRESET_SAVE, 6), (ID_LIST, 1), (ID_DELETE_BOOK, 1), (ID_PICK, 1), (ID_PICK_UNDO, 1), (ID_PICK_STATE, 1), (ID_GIF, 1), (ID_MP4, 1), (ID_MP4_LENGTH, 1), (ID_WEBP, 1), (ID_GIF_OPEN, 1), (ID_GIF_STATE, 1), (ID_ENGINE, 1), (ID_FREQ, 1), (ID_SIZE, 1), (ID_SPEED, 1), (ID_SPEED_VALUE, 1), (ID_EXPR, 1), (ID_SFX, 1), (ID_FPS60, 1), (ID_MODE, 3), (ID_MODE_SIZE, 3), (ID_DET, 5), (ID_DET_VALUE, 5), (ID_DET_RESET, 1), (ID_DET_LABEL, 5), (ID_LANG, 2), (ID_MODEL, 1), (ID_STRENGTH, 1), (ID_DEVICE, 1), (ID_WEB, 1), (ID_GENERIC, 1), (ID_SANA, 5), (ID_LITE_STATE, 1), (ID_GPU_STATE, 1), (ID_GPU_BTN, 1), (ID_SANA_STATE, 1), (ID_SANA_BTN, 1), (ID_NEEVIEW, 1), (ID_GPU_BAR, 1), (ID_GPU_DETAIL, 1), (ID_SANA_BAR, 1), (ID_SANA_DETAIL, 1), (ID_AI_STATE, 1), (ID_AI_BTN, 1), (ID_AI_BAR, 1), (ID_AI_DETAIL, 1), (ID_FAST_STATE, 2), (ID_CACHE_STATE, 1), (ID_CLEAR_BOOK, 1), (ID_CLEAR_ALL, 1), (ID_CLEAR_ALL_YES, 1), (ID_CLEAR_ALL_NO, 1), (ID_CACHE_NOTE, 1), (ID_CACHE_RESULT, 1), (ID_OPEN_LOG, 1), (ID_LOG_NOTE, 1), (ID_PREFETCH, 1), (ID_PREFETCH_NOTE, 1), (ID_PREFETCH_WARN, 1), (ID_NEEVIEW_NOTE, 1), (ID_MORE, 2), (ID_SANA_HEAD, 1), (ID_UPDATE_VERSION, 1), (ID_UPDATE_CHECK, 1), (ID_UPDATE_AUTO, 1), (ID_UPDATE_NOTE, 1), (ID_UPDATE_STATE, 1), (ID_UPDATE_GO, 1), (ID_UPDATE_SKIP, 1), (ID_UPDATE_PAGE, 1), (ID_UPDATE_BAR, 1), (ID_UPDATE_DETAIL, 1), (ID_UPDATE_RESTORE, 1), (ID_UPDATE_NV_WARN, 1), (ID_UPDATE_NEEVIEW, 1)];
+        let ids = [(ID_SCROLL, 1), (ID_TARGET, 2), (ID_AI_WINDOW, 1), (ID_SUMMARY, 1), (ID_TAB, 1), (ID_BOOK, 1), (ID_PRESET, 1), (ID_COLOR_ON, 1), (ID_MOTION_ON, 1), (ID_PRESET_STATE, 1), (ID_PRESET_SAVE, 6), (ID_LIST, 1), (ID_DELETE_BOOK, 1), (ID_PICK, 1), (ID_PICK_UNDO, 1), (ID_PICK_STATE, 1), (ID_GIF, 1), (ID_MP4, 1), (ID_MP4_LENGTH, 1), (ID_WEBP, 1), (ID_GIF_OPEN, 1), (ID_GIF_STATE, 1), (ID_ENGINE, 1), (ID_FREQ, 1), (ID_SIZE, 1), (ID_SPEED, 1), (ID_SPEED_VALUE, 1), (ID_EXPR, 1), (ID_SFX, 1), (ID_FPS60, 1), (ID_MODE, 3), (ID_MODE_SIZE, 3), (ID_DET, 5), (ID_DET_VALUE, 5), (ID_DET_RESET, 1), (ID_DET_LABEL, 5), (ID_LANG, 2), (ID_COMFY_PLACE, 4), (ID_MODEL, 1), (ID_STRENGTH, 1), (ID_DEVICE, 1), (ID_WEB, 1), (ID_GENERIC, 1), (ID_SANA, 5), (ID_LITE_STATE, 1), (ID_GPU_STATE, 1), (ID_GPU_BTN, 1), (ID_SANA_STATE, 1), (ID_SANA_BTN, 1), (ID_NEEVIEW, 1), (ID_GPU_BAR, 1), (ID_GPU_DETAIL, 1), (ID_SANA_BAR, 1), (ID_SANA_DETAIL, 1), (ID_AI_STATE, 1), (ID_AI_BTN, 1), (ID_AI_BAR, 1), (ID_AI_DETAIL, 1), (ID_FAST_STATE, 2), (ID_CACHE_STATE, 1), (ID_CLEAR_BOOK, 1), (ID_CLEAR_ALL, 1), (ID_CLEAR_ALL_YES, 1), (ID_CLEAR_ALL_NO, 1), (ID_CACHE_NOTE, 1), (ID_CACHE_RESULT, 1), (ID_OPEN_LOG, 1), (ID_LOG_NOTE, 1), (ID_PREFETCH, 1), (ID_PREFETCH_NOTE, 1), (ID_PREFETCH_WARN, 1), (ID_NEEVIEW_NOTE, 1), (ID_MORE, 2), (ID_SANA_HEAD, 1), (ID_UPDATE_VERSION, 1), (ID_UPDATE_CHECK, 1), (ID_UPDATE_AUTO, 1), (ID_UPDATE_NOTE, 1), (ID_UPDATE_STATE, 1), (ID_UPDATE_GO, 1), (ID_UPDATE_SKIP, 1), (ID_UPDATE_PAGE, 1), (ID_UPDATE_BAR, 1), (ID_UPDATE_DETAIL, 1), (ID_UPDATE_RESTORE, 1), (ID_UPDATE_NV_WARN, 1), (ID_UPDATE_NEEVIEW, 1)];
         let mut used = std::collections::HashSet::new();
         for (first, count) in ids {
             for id in first..first + count {
@@ -2152,6 +2199,9 @@ mod tests {
             position: Some((40, 40)),
             height: None,
             language: 0,
+            comfy: false,
+            comfy_address: crate::comfy::DEFAULT_ADDRESS.into(),
+            comfy_status: String::new(),
             theme: 0,
         }
     }

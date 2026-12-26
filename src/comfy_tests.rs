@@ -1,0 +1,268 @@
+//! The bridge against a stand-in ComfyUI on this PC.
+use super::*;
+use std::net::TcpListener;
+use std::sync::Mutex;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Done,
+    /// The job stays running for good.
+    Running,
+    Fails,
+}
+
+struct Fake {
+    address: String,
+    /// (request line, body) of every request.
+    seen: Arc<Mutex<Vec<(String, Vec<u8>)>>>,
+}
+
+impl Fake {
+    fn start(mode: Mode) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let seen: Arc<Mutex<Vec<(String, Vec<u8>)>>> = Arc::default();
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                reader.read_line(&mut first).unwrap();
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(n) = line.strip_prefix("Content-Length: ") {
+                        length = n.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let request = first.rsplit_once(' ').unwrap().0.to_owned();
+                log.lock().unwrap().push((request.clone(), body));
+                let reply = Self::reply(&request, mode);
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", reply.len());
+                stream.write_all(head.as_bytes()).unwrap();
+                stream.write_all(&reply).unwrap();
+            }
+        });
+        Self { address, seen }
+    }
+
+    fn reply(request: &str, mode: Mode) -> Vec<u8> {
+        let text = |t: &str| t.as_bytes().to_vec();
+        match request {
+            "GET /system_stats" => text(r#"{"system":{"comfyui_version":"0.9.9"},"devices":[{"name":"Test GPU"}]}"#),
+            "POST /upload/image" => text(r#"{"name":"k.png","subfolder":"ccm","type":"temp"}"#),
+            "POST /prompt" => text(r#"{"prompt_id":"job-1","number":1}"#),
+            "GET /history/job-1" => match mode {
+                Mode::Running => text("{}"),
+                Mode::Fails => text(r#"{"job-1":{"outputs":{},"status":{"status_str":"error","completed":false,"messages":[["execution_start",{}],["execution_error",{"exception_message":"out of memory\n"}]]}}}"#),
+                Mode::Done => {
+                    // An input picture listed by another node must not be taken for a frame.
+                    let frames: Vec<String> = (0..9).map(|i| format!(r#"{{"filename":"f {i}.png","subfolder":"","type":"temp"}}"#)).collect();
+                    text(&format!(r#"{{"job-1":{{"outputs":{{"1":{{"images":[{{"filename":"in.png","subfolder":"","type":"input"}}]}},"203":{{"images":[{}]}}}},"status":{{"status_str":"success","completed":true,"messages":[]}}}}}}"#, frames.join(",")))
+                }
+            },
+            "GET /queue" => text(r#"{"queue_running":[[1,"job-1",{}]],"queue_pending":[]}"#),
+            r if r.starts_with("GET /view?filename=f%20") => {
+                let value: u8 = r["GET /view?filename=f%20".len()..].split('.').next().unwrap().parse().unwrap();
+                let mut bytes = std::io::Cursor::new(Vec::new());
+                image::RgbImage::from_pixel(48, 32, image::Rgb([value * 20; 3])).write_to(&mut bytes, image::ImageOutputFormat::Png).unwrap();
+                bytes.into_inner()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn requests(&self) -> Vec<String> {
+        self.seen.lock().unwrap().iter().map(|r| r.0.clone()).collect()
+    }
+}
+
+/// A folder of its own with one part's draft GIF (red channel = frame number
+/// x 30) and clean picture.
+struct Parts(PathBuf);
+
+impl Parts {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("ccm-comfy-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Exact colours and 8 equal delays (0.64 s), so each time names one frame.
+        let frames: Vec<Vec<u8>> = (0..8u8).map(|i| [i * 30, 0, 200].repeat(64 * 64)).collect();
+        draft_gif::write(&dir.join("part0.gif"), 64, 64, &frames, 8).unwrap();
+        image::RgbImage::from_pixel(64, 64, image::Rgb([9, 250, 9])).save(dir.join("part0.png")).unwrap();
+        Self(dir)
+    }
+    fn batch(&self, count: usize) -> Vec<String> {
+        let path = |f: &str| self.0.join(f).display().to_string();
+        let mut lines = vec![format!("BATCH\t{count}")];
+        for i in 0..count {
+            lines.push(format!("{}\t{}\t{}\t{}", path("part0.gif"), path("part0.png"), path(&format!("part{i}-ai")), path("x.ckpt")));
+        }
+        lines
+    }
+}
+
+impl Drop for Parts {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn bridge(args: &[&str], lines: Vec<String>) -> String {
+    let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+    let mut out = Vec::new();
+    run(&Options::parse(&args), lines.into_iter(), &AtomicBool::new(false), &mut out);
+    String::from_utf8(out).unwrap()
+}
+
+#[test]
+fn addresses() {
+    for (typed, meant) in [("127.0.0.1:8188", "127.0.0.1:8188"), (" http://localhost/ ", "localhost:8188"), ("my-server:18188", "my-server:18188"), ("[::1]:9", "[::1]:9")] {
+        assert_eq!(parse_address(typed).as_deref(), Some(meant));
+    }
+    for typed in ["", "https://host:1", "host:0", "host:70000", "host/path", "a b", "user@host", "[x]:1", ":80", "::1"] {
+        assert_eq!(parse_address(typed), None, "{typed}");
+    }
+}
+
+#[test]
+fn the_built_in_workflow_takes_every_value_and_points_only_at_its_own_nodes() {
+    let mut workflow = Json::parse(WORKFLOW).unwrap();
+    let images: Vec<String> = (0..5).map(|k| format!("ccm/{k}.png [temp]")).collect();
+    assert_eq!(fill(&mut workflow, &images, (320, 448), 7, "a \"quoted\"\nprompt").unwrap(), "203");
+    let Json::Map(nodes) = &workflow else { panic!() };
+    for (id, node) in nodes {
+        let Some(Json::Map(inputs)) = node.get("inputs") else { panic!("{id}") };
+        for (name, value) in inputs {
+            if let Some([link, _]) = value.list() {
+                assert!(workflow.get(link.text().unwrap()).is_some(), "{id}.{name}");
+            }
+        }
+    }
+    let input = |id: &str, name: &str| workflow.get(id).unwrap().get("inputs").unwrap().get(name).unwrap().clone();
+    assert_eq!(input("5", "image"), Json::Text("ccm/4.png [temp]".into()));
+    assert_eq!(input("130", "width"), Json::Number("320".into()));
+    assert_eq!(input("130", "height"), Json::Number("448".into()));
+    assert_eq!(input("101", "noise_seed"), Json::Number("7".into()));
+    assert_eq!(Json::parse(&workflow.to_string()).unwrap(), workflow);
+}
+
+#[test]
+fn a_workflow_without_a_named_node_is_refused() {
+    let mut workflow = Json::parse(r#"{"1":{"class_type":"LoadImage","inputs":{},"_meta":{"title":"CCM key 0"}}}"#).unwrap();
+    let images = vec![String::new(); 5];
+    assert!(fill(&mut workflow, &images, (384, 384), 0, "").unwrap_err().contains("CCM key 1"));
+}
+
+#[test]
+fn parts_come_back_as_the_tools_raw_frames() {
+    let fake = Fake::start(Mode::Done);
+    let parts = Parts::new("done");
+    let out = bridge(&[&fake.address, "--seed", "5"], parts.batch(2));
+    assert_eq!(out, "PART 0 ok\nPROGRESS 1 2\nPART 1 ok\nPROGRESS 2 2\nJOB ok\n");
+    let (w, h, frame_ms, frames) = crate::ai_loop::decode(&std::fs::read(parts.0.join("part1-ai.rgb")).unwrap()).unwrap();
+    // Nine frames came: the closing one is the first again.
+    assert_eq!((w, h, frames.len()), (48, 32, 8));
+    let loop_ms: f64 = draft_gif::read(&std::fs::read(parts.0.join("part0.gif")).unwrap()).unwrap().delays.iter().sum::<f64>() * 1000.;
+    assert_eq!(frame_ms, (loop_ms / 8.).round() as u32);
+    assert_eq!(frames.iter().map(|f| f[0]).collect::<Vec<_>>(), [0, 20, 40, 60, 80, 100, 120, 140]);
+
+    let seen = fake.seen.lock().unwrap();
+    let uploads: Vec<_> = seen.iter().filter(|r| r.0 == "POST /upload/image").collect();
+    assert_eq!(uploads.len(), 10);
+    // The five pictures: the original, the draft a quarter, a half and three
+    // quarters round the loop, the original again.
+    let red_green: Vec<[u8; 2]> = uploads[..5].iter().map(|(_, body)| {
+        let start = body.windows(4).position(|w| w == b"\x89PNG").unwrap();
+        let p = image::load_from_memory(&body[start..]).unwrap().to_rgb8();
+        assert_eq!(p.dimensions(), (384, 384));
+        let p = p.get_pixel(100, 100);
+        [p[0], p[1]]
+    }).collect();
+    assert_eq!(red_green[0], [9, 250]);
+    assert_eq!(red_green[4], [9, 250]);
+    for (k, frame) in [(1, 2), (2, 4), (3, 6)] {
+        assert!(red_green[k][0].abs_diff(frame * 30) <= 6 && red_green[k][1] < 10, "{k}: {:?}", red_green[k]);
+    }
+    let prompt = seen.iter().find(|r| r.0 == "POST /prompt").unwrap();
+    let sent = Json::parse(std::str::from_utf8(&prompt.1).unwrap()).unwrap();
+    let workflow = sent.get("prompt").unwrap();
+    assert_eq!(workflow.get("1").unwrap().get("inputs").unwrap().get("image").unwrap().text(), Some("ccm/k.png [temp]"));
+    assert_eq!(workflow.get("101").unwrap().get("inputs").unwrap().get("noise_seed"), Some(&Json::Number("5".into())));
+}
+
+#[test]
+fn a_draft_written_by_the_apps_own_encoder_is_read() {
+    let parts = Parts::new("app-gif");
+    // A still background with a square moving over it (delta frames).
+    let frames = (0..8).map(|i| {
+        let mut f = [200u8, 180, 160].repeat(64 * 64);
+        for y in 10..30 {
+            for x in 4 + i * 6..20 + i * 6 {
+                f[(y * 64 + x) * 3..(y * 64 + x) * 3 + 3].copy_from_slice(&[20, 30, 120]);
+            }
+        }
+        f
+    }).collect();
+    let clip = crate::gif_record::Clip { width: 64, height: 64, frames };
+    std::fs::write(parts.0.join("part0.gif"), crate::gif_record::encode(&clip).unwrap()).unwrap();
+    let (keys, size, loop_s) = key_pictures(&parts.0.join("part0.gif"), &parts.0.join("part0.png")).unwrap();
+    assert_eq!((keys.len(), size), (5, (384, 384)));
+    assert!((loop_s - 0.64).abs() < 0.02, "{loop_s}");
+    // A quarter round: the square has moved on from the left edge, the rest is still.
+    let quarter = image::load_from_memory(&keys[1]).unwrap().to_rgb8();
+    let dark = |x: u32, y: u32| quarter.get_pixel(x * 6, y * 6)[0] < 100;
+    assert!(!dark(8, 20) && dark(24, 20) && !dark(50, 50));
+}
+
+#[test]
+fn a_failed_job_is_reported_for_its_part_only() {
+    let fake = Fake::start(Mode::Fails);
+    let parts = Parts::new("fails");
+    let out = bridge(&[&fake.address], parts.batch(1));
+    assert_eq!(out, "PART 0 error ComfyUI のエラー: out of memory \nPROGRESS 1 1\nJOB ok\n");
+}
+
+#[test]
+fn the_stop_file_takes_the_job_back_from_comfyui() {
+    let fake = Fake::start(Mode::Running);
+    let parts = Parts::new("stop");
+    let stop = parts.0.join("stop");
+    let seen = fake.seen.clone();
+    let ask = stop.clone();
+    std::thread::spawn(move || {
+        while !seen.lock().unwrap().iter().any(|r| r.0.starts_with("GET /history")) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::fs::write(ask, b"").unwrap();
+    });
+    let out = bridge(&[&fake.address, "--stop-file", stop.to_str().unwrap()], parts.batch(2));
+    assert_eq!(out, format!("JOB error {STOPPED}\n"));
+    let requests = fake.requests();
+    assert!(requests.iter().any(|r| r == "POST /queue") && requests.iter().any(|r| r == "POST /interrupt"), "{requests:?}");
+    assert_eq!(requests.iter().filter(|r| *r == "POST /prompt").count(), 1);
+}
+
+#[test]
+fn an_unreachable_server_ends_the_batch_and_the_check() {
+    let free = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+    let parts = Parts::new("away");
+    let out = bridge(&[&free], parts.batch(3));
+    assert!(out.starts_with(&format!("JOB error ComfyUI を使えません: {free}: ")) && out.lines().count() == 1, "{out}");
+    assert!(check(&free).is_err());
+    assert_eq!(check(&Fake::start(Mode::Done).address).unwrap(), "ComfyUI 0.9.9 / Test GPU");
+}
+
+#[test]
+fn chunked_replies_are_read() {
+    let reply = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n";
+    assert_eq!(read_reply(&reply[..]).unwrap(), (200, b"abcde".to_vec()));
+    assert!(read_reply(&b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nshort"[..]).is_err());
+}

@@ -811,6 +811,10 @@ struct Reader {
     prefetch_pages: usize,
     /// NeeView's page script is older than this version and sends fewer pages.
     script_outdated: bool,
+    comfy_place: bool,
+    comfy_address: String,
+    comfy_check: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    comfy_status: String,
     /// "更新": checks, the download, and what the tray names.
     updates: crate::app_update::Updates,
     /// When the view last changed (see invalidate).
@@ -873,6 +877,10 @@ impl Reader {
     }
 
     fn effective_prompt(&self) -> Option<crate::ai_prompt::Context> {
+        // The user's text is encoded for this PC's model: ComfyUI takes none.
+        if crate::ai_loop::comfy().is_some() {
+            return None;
+        }
         let id = if self.ai_binding_source.is_some() { self.ai_prompt_bound } else { self.ai_prompt_active }?;
         crate::ai_prompt::context(self.log.parent()?, id)
     }
@@ -2070,7 +2078,7 @@ impl Reader {
             status,
             guide: guide.to_owned(),
             page_guide: page_guide.to_owned(),
-            no_pack: crate::ai_loop::Model::installed(self.log.parent().unwrap()).is_none(),
+            no_pack: crate::ai_loop::comfy().is_none() && crate::ai_loop::Model::installed(self.log.parent().unwrap()).is_none(),
             export,
         }
     }
@@ -2704,6 +2712,29 @@ impl Reader {
         let book = self.profiles.key().and_then(crate::settings::book_preset_key);
         match change {
             Change::Language(i) => self.set_language(i),
+            Change::ComfyPlace(on) => {
+                self.comfy_place = on;
+                if let Err(e) = self.settings.save_setting("ai_place", if on { "comfy" } else { "local" }) {
+                    self.error(e, Instant::now());
+                }
+                self.comfy_status.clear();
+                self.comfy_check = None;
+                self.place_changed();
+            }
+            Change::ComfyAddress(text) => {
+                self.save_comfy_address(&text);
+            }
+            Change::ComfyCheck(text) => {
+                if self.save_comfy_address(&text) {
+                    let address = self.comfy_address.clone();
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    std::thread::spawn(move || {
+                        let _ = tx.send(crate::comfy::check(&address));
+                    });
+                    self.comfy_check = Some(rx);
+                    self.comfy_status = crate::i18n::tr("確かめています…").into();
+                }
+            }
             Change::Welcome(choice) => self.welcomed(choice),
             Change::Theme(i) => {
                 let Some(value) = crate::look::THEMES.get(i) else { return };
@@ -2967,6 +2998,9 @@ impl Reader {
             can_clear_book: self.cache_clear.is_none() && self.cache_target.is_some(),
             cache_busy: self.cache_clear.is_some(),
             language: self.language,
+            comfy: self.comfy_place,
+            comfy_address: self.comfy_address.clone(),
+            comfy_status: self.comfy_status(),
             theme: self.settings.setting("ui_theme").ok().flatten().and_then(|v| crate::look::THEMES.iter().position(|t| *t == v)).unwrap_or(0),
             position: self.settings.setting("settings_window_pos").ok().flatten().and_then(|v| {
                 let (x, y) = v.split_once(',')?;
@@ -3443,6 +3477,56 @@ impl Reader {
         }
     }
     /// The page on screen is no longer the one worked on: nothing of it stays.
+    /// Where the AI parts are made changed: the running work is dropped, saved
+    /// parts of the other place stay as they are.
+    fn place_changed(&mut self) {
+        let address = self.comfy_place.then(|| self.comfy_address.clone());
+        if crate::ai_loop::comfy() == address {
+            return;
+        }
+        crate::record(&self.log, &format!("AI生成の場所: {}", address.as_deref().map_or("このPC".to_owned(), |a| format!("ComfyUI {a}"))));
+        crate::ai_loop::set_comfy(address);
+        crate::ai_loop::clear_warm_worker();
+        self.ai_ahead = None;
+        self.ai_ahead_wait = None;
+        if self.candidate.is_some() {
+            self.last_motion_scene = None;
+            self.invalidate("AI place");
+            self.next_capture = Instant::now();
+        }
+    }
+
+    /// Keeps the typed address if it can be one; false (and says why) if not.
+    fn save_comfy_address(&mut self, text: &str) -> bool {
+        let Some(address) = crate::comfy::parse_address(text) else {
+            self.comfy_check = None;
+            self.comfy_status = crate::i18n::tr("アドレスの形が違います（例: 127.0.0.1:8188）").into();
+            return false;
+        };
+        if address != self.comfy_address {
+            if let Err(e) = self.settings.save_setting("ai_comfy_address", &address) {
+                self.error(e, Instant::now());
+            }
+            self.comfy_address = address;
+            self.comfy_status.clear();
+            self.comfy_check = None;
+            self.place_changed();
+        }
+        true
+    }
+
+    /// The connection check's line in the settings window.
+    fn comfy_status(&mut self) -> String {
+        if let Some(Ok(result)) = self.comfy_check.as_ref().map(|c| c.try_recv()) {
+            self.comfy_check = None;
+            self.comfy_status = match result {
+                Ok(server) => crate::i18n::trf("つながりました: {}", &[&server]),
+                Err(e) => crate::i18n::trf("つながりません: {}", &[&e]),
+            };
+        }
+        self.comfy_status.clone()
+    }
+
     fn invalidate(&mut self, reason: &str) {
         self.leave_page(reason);
         self.tint = None;
@@ -3456,7 +3540,7 @@ impl Reader {
     }
     /// As invalidate, but its colors stay on the screen: they go along with the scroll.
     fn leave_page(&mut self, reason: &str) {
-        if matches!(reason, "clear cache" | "motion pack installed" | "model" | "device" | "colors") {
+        if matches!(reason, "clear cache" | "motion pack installed" | "model" | "device" | "colors" | "AI place") {
             self.replay_cache.0.clear();
             self.ai_ahead = None;
             self.ai_ahead_wait = None;
@@ -5398,6 +5482,12 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         .and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|n| PREFETCH_PAGES.contains(n))
         .unwrap_or(4);
+    // Where the AI parts are made: this PC unless ComfyUI was chosen.
+    let comfy_place = settings.setting("ai_place").ok().flatten().as_deref() == Some("comfy");
+    let comfy_address = settings.setting("ai_comfy_address").ok().flatten()
+        .and_then(|a| crate::comfy::parse_address(&a))
+        .unwrap_or_else(|| crate::comfy::DEFAULT_ADDRESS.to_owned());
+    crate::ai_loop::set_comfy(comfy_place.then(|| comfy_address.clone()));
     let no_update_check = std::env::args().any(|a| a == "--no-update-check");
     let mut updates = crate::app_update::Updates::new(data, &log, &settings, no_update_check);
     if recovery == crate::app_update::Recovery::GaveUp {
@@ -5449,6 +5539,10 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         ai_wait_logged: 0,
         prefetch_pages,
         script_outdated: false,
+        comfy_place,
+        comfy_address,
+        comfy_check: None,
+        comfy_status: String::new(),
         page_changed: Instant::now(),
         capture_resume: None,
         candidate: None,

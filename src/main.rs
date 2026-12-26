@@ -15,6 +15,7 @@ mod app;
 mod avif;
 #[cfg(windows)]
 mod browser;
+mod comfy;
 #[cfg(any(windows, test))]
 mod cover;
 mod effects;
@@ -315,6 +316,12 @@ fn start_with(command: &str) -> i32 {
 }
 
 fn main() {
+    // The AI parts made in ComfyUI: this exe as the app's child, before anything
+    // that only the app itself does (data folder, instance lock, messages).
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == comfy::FLAG) {
+        std::process::exit(comfy::serve(&args[1..]));
+    }
     if let Err(e) = run() {
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
