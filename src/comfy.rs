@@ -5,13 +5,19 @@
 //! do not differ between the two places.
 //!
 //! The workflow is ComfyUI's API format. Its nodes are found by their titles:
-//! "CCM key 0" to "CCM key 4" (pictures at 0, 1/4, 1/2, 3/4 and the end of the
-//! loop; the first and last are the original), "CCM size", "CCM seed",
-//! "CCM prompt" (words for a part with a face), "CCM prompt no face" (optional)
-//! and "CCM output" (the frames of the whole loop, the closing frame
-//! included). `ComiColorMate-data/comfyui/workflow.json` replaces the
-//! built-in one. The built-in one (AniSora V3.2 as two Q4 GGUF models with 4-step
-//! LoRAs, 1 + 1 steps) needs the custom nodes ComfyUI-GGUF and CCMKeys there.
+//! "CCM key 0", "CCM key 1", ... (as many as there are, evenly spaced from the
+//! start of the loop to its end; the first and last are the original),
+//! "CCM size", "CCM seed", "CCM prompt" (words for a part with a face),
+//! "CCM prompt no face" (optional) and "CCM output" (the frames of the whole
+//! loop, the closing frame included; any number). There are two built-in ones,
+//! AniSora V3.2 as two Q4 GGUF models with 4-step LoRAs, both needing the custom
+//! nodes ComfyUI-GGUF and CCMKeys there:
+//! - the usual one: 5 keys, 1 + 1 steps, 29 frames;
+//!   `ComiColorMate-data/comfyui/workflow.json` replaces it.
+//! - the higher quality's (`--hq`): 9 keys, 2 + 2 steps, about 1.5 times the
+//!   pixels, 57 frames (every 7th made frame at the keys, RIFE v4.26 between, so
+//!   it needs a ComfyUI with FrameInterpolate and that model);
+//!   `workflow_hq.json` there replaces it.
 
 use std::io::{BufRead, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -27,14 +33,25 @@ mod draft_gif;
 pub const FLAG: &str = "--comfy-bridge";
 /// The field after a job line's four for a part that shows no face.
 pub const NO_FACE: &str = "noface";
+/// The bridge's option for the higher quality.
+pub const HQ: &str = "--hq";
+/// Starts the line naming what the server lacks: "MISSING node NAME" or
+/// "MISSING model NAME".
+pub const MISSING: &str = "MISSING ";
 pub const DEFAULT_ADDRESS: &str = "127.0.0.1:8188";
 const WORKFLOW: &str = include_str!("comfy_workflow.json");
+const WORKFLOW_HQ: &str = include_str!("comfy_workflow_hq.json");
+/// The pixels the usual workflow asks (352x288), at which `size_for`'s sizes are.
+const BASE_PIXELS: usize = 352 * 288;
 const PROMPT: &str = include_str!("../ai-loop/prompts/anisora-general-motion.txt");
 /// For a part with no face. The general text's blink and lips alone grew eyes and
 /// mouths on bellies and hands, so nothing here speaks of a face's parts.
 const PROMPT_NO_FACE: &str = "Continue the moment shown in this anime panel. Follow the direction and timing of the supplied motion, but redraw the in-between motion naturally. Preserve the composition, character design, line art and muted colors. This is a close view of a body and clothes with no face in it: skin and cloth keep their drawn shapes and markings. Something already moving should carry through naturally; quiet areas should stay still. Fixed camera, no cuts, no new objects or text. aesthetic score: 5.5. motion score: 3.0. There is no text in the video.";
 /// One part, waiting in ComfyUI's queue included (under the app's own limit).
 const PART_LIMIT: Duration = Duration::from_secs(390);
+/// The higher quality's: about 27 s a part warm, but the first also loads the
+/// models and reads both texts.
+const HQ_PART_LIMIT: Duration = Duration::from_secs(900);
 const BODY_LIMIT: u64 = 64 << 20;
 const STOPPED: &str = "中止しました";
 
@@ -98,6 +115,8 @@ struct Options {
     seed: u64,
     /// The parts are face crops.
     face: bool,
+    /// The higher quality: its workflow, sizes and time limit.
+    hq: bool,
 }
 
 impl Options {
@@ -105,10 +124,14 @@ impl Options {
     fn parse(args: &[String]) -> Result<Self, String> {
         let mut args = args.iter();
         let address = args.next().and_then(|a| parse_address(a)).ok_or("bad ComfyUI address")?;
-        let mut o = Self { address, stop_file: None, workflow: None, expression: 0, seed: 0, face: false };
+        let mut o = Self { address, stop_file: None, workflow: None, expression: 0, seed: 0, face: false, hq: false };
         while let Some(arg) = args.next() {
             if arg == "--face" {
                 o.face = true;
+                continue;
+            }
+            if arg == HQ {
+                o.hq = true;
                 continue;
             }
             let value = args.next().ok_or_else(|| format!("{arg} needs a value"))?;
@@ -153,6 +176,8 @@ enum Fail {
     Stop,
     /// The server cannot be reached or used: the other parts would fail too.
     Server(String),
+    /// The server lacks a node or a model ("node" or "model", and its name).
+    Missing(&'static str, String),
     Part(String),
 }
 
@@ -178,7 +203,7 @@ fn run(options: &Result<Options, String>, mut lines: impl Iterator<Item = String
 fn batch(o: &Options, jobs: &[String], closed: &AtomicBool, out: &mut impl Write) -> Result<(), String> {
     let text = match &o.workflow {
         Some(path) => std::fs::read_to_string(path).map_err(|e| format!("ワークフローを読めません: {e}"))?,
-        None => WORKFLOW.to_owned(),
+        None => if o.hq { WORKFLOW_HQ } else { WORKFLOW }.to_owned(),
     };
     let workflow = Json::parse(text.trim_start_matches('\u{feff}')).ok_or("ワークフローが JSON ではありません")?;
     let stopped = || closed.load(Ordering::Relaxed) || o.stop_file.as_ref().is_some_and(|f| f.exists());
@@ -202,6 +227,12 @@ fn batch(o: &Options, jobs: &[String], closed: &AtomicBool, out: &mut impl Write
                 cancel(&o.address, &sent);
                 return Err(format!("ComfyUI を使えません: {e}"));
             }
+            Err(Fail::Missing(kind, name)) => {
+                cancel(&o.address, &sent);
+                say(out, &format!("{MISSING}{kind} {name}"));
+                let what = if kind == "node" { "ノード" } else { "モデル" };
+                return Err(format!("ComfyUI を使えません: {what}「{name}」が ComfyUI にありません"));
+            }
             Err(Fail::Stop) => {
                 cancel(&o.address, &sent);
                 return Err(STOPPED.to_owned());
@@ -220,6 +251,11 @@ fn batch(o: &Options, jobs: &[String], closed: &AtomicBool, out: &mut impl Write
             Err(Fail::Server(e)) => {
                 cancel(&o.address, &sent[i..]);
                 return Err(format!("ComfyUI を使えません: {e}"));
+            }
+            // Only queueing finds these.
+            Err(Fail::Missing(_, name)) => {
+                cancel(&o.address, &sent[i..]);
+                return Err(format!("ComfyUI を使えません: {name}"));
             }
             Err(Fail::Stop) => {
                 cancel(&o.address, &sent[i..]);
@@ -252,12 +288,22 @@ fn size_for(w: usize, h: usize, face: bool) -> (usize, usize) {
     }
 }
 
-/// The five pictures the video is made from, and the loop's length in seconds.
-fn key_pictures(gif: &Path, png: &Path, face: bool) -> Result<(Vec<Vec<u8>>, (usize, usize), f64), String> {
+/// `size` scaled to `pixels` per BASE_PIXELS, in steps of 16.
+fn scaled(size: (usize, usize), pixels: usize) -> (usize, usize) {
+    let scale = (pixels as f64 / BASE_PIXELS as f64).sqrt();
+    let side = |n: usize| ((n as f64 * scale / 16.).round() as usize).max(1) * 16;
+    (side(size.0), side(size.1))
+}
+
+/// The `count` pictures the video is made from (evenly spaced over the loop, the
+/// original first and last), their size, and the loop's length in seconds.
+/// `pixels`: the size the workflow asks, when it is to be followed.
+fn key_pictures(gif: &Path, png: &Path, face: bool, count: usize, pixels: Option<usize>) -> Result<(Vec<Vec<u8>>, (usize, usize), f64), String> {
     use image::imageops::FilterType;
     let anim = draft_gif::read(&std::fs::read(gif).map_err(|e| e.to_string())?)?;
     let clean = image::open(png).map_err(|e| e.to_string())?.to_rgb8();
     let size = size_for(clean.width() as usize, clean.height() as usize, face);
+    let size = pixels.map_or(size, |pixels| scaled(size, pixels));
     let (w, h) = (size.0 as u32, size.1 as u32);
     let loop_s: f64 = anim.delays.iter().sum();
     if anim.frames.is_empty() {
@@ -276,8 +322,9 @@ fn key_pictures(gif: &Path, png: &Path, face: bool) -> Result<(Vec<Vec<u8>>, (us
     };
     let original = png_of(&clean)?;
     let mut keys = vec![original.clone()];
-    for k in 1..4 {
-        let frame = &anim.frames[at(loop_s * f64::from(k) / 4.)];
+    let last = count.saturating_sub(1);
+    for k in 1..last {
+        let frame = &anim.frames[at(loop_s * k as f64 / last as f64)];
         let frame = image::RgbImage::from_raw(anim.width as u32, anim.height as u32, frame.clone()).ok_or("下絵の大きさが合いません")?;
         keys.push(png_of(&frame)?);
     }
@@ -330,7 +377,7 @@ fn fill_prompts(workflow: &mut Json, expression: u8, face: bool) {
 /// returns the output node's id.
 fn fill(workflow: &mut Json, images: &[String], size: (usize, usize), seed: u64) -> Result<String, String> {
     let Json::Map(nodes) = workflow else { return Err("ワークフローの形が違います".to_owned()) };
-    let mut keys = [false; 5];
+    let mut keys = vec![false; images.len()];
     let mut output = None;
     for (id, node) in nodes.iter_mut() {
         let title = node.get("_meta").and_then(|m| m.get("title")).and_then(Json::text).unwrap_or_default().to_owned();
@@ -339,7 +386,7 @@ fn fill(workflow: &mut Json, images: &[String], size: (usize, usize), seed: u64)
             continue;
         }
         let Some(inputs) = node.get_mut("inputs") else { continue };
-        if let Some(k) = title.strip_prefix("CCM key ").and_then(|k| k.parse::<usize>().ok()).filter(|k| *k < 5) {
+        if let Some(k) = title.strip_prefix("CCM key ").and_then(|k| k.parse::<usize>().ok()).filter(|k| *k < keys.len()) {
             inputs.set("image", Json::Text(images[k].clone()));
             keys[k] = true;
         }
@@ -364,9 +411,60 @@ fn fill(workflow: &mut Json, images: &[String], size: (usize, usize), seed: u64)
     output.ok_or_else(|| "ワークフローに「CCM output」がありません".to_owned())
 }
 
+/// The workflow's "CCM key N" nodes, counted from 0.
+fn key_count(workflow: &Json) -> Result<usize, String> {
+    let Json::Map(nodes) = workflow else { return Err("ワークフローの形が違います".to_owned()) };
+    let numbers: Vec<usize> = nodes.iter()
+        .filter_map(|(_, node)| node.get("_meta")?.get("title")?.text()?.strip_prefix("CCM key ")?.parse().ok())
+        .collect();
+    let count = numbers.iter().max().map_or(0, |last| last + 1).max(2);
+    match (0..count).find(|k| !numbers.contains(k)) {
+        Some(k) => Err(format!("ワークフローに「CCM key {k}」がありません")),
+        None => Ok(count),
+    }
+}
+
+/// The pixels of the workflow's "CCM size", if it states them.
+fn asked_pixels(workflow: &Json) -> Option<usize> {
+    let Json::Map(nodes) = workflow else { return None };
+    let (_, node) = nodes.iter().find(|(_, node)| node.get("_meta").and_then(|m| m.get("title")).and_then(Json::text) == Some("CCM size"))?;
+    let side = |name: &str| match node.get("inputs")?.get(name)? {
+        Json::Number(n) => n.parse::<usize>().ok().filter(|n| (16..=4096).contains(n)),
+        _ => None,
+    };
+    Some(side("width")? * side("height")?)
+}
+
+/// What a refused workflow says the server lacks: ("node" or "model", name).
+fn lacking(reply: &str) -> Option<(&'static str, String)> {
+    let reply = Json::parse(reply)?;
+    let error = reply.get("error")?;
+    if error.get("type").and_then(Json::text) == Some("missing_node_type") {
+        return Some(("node", error.get("extra_info")?.get("class_type")?.text()?.to_owned()));
+    }
+    // Older servers say it in words only.
+    if let Some(name) = error.get("message").and_then(Json::text)
+        .and_then(|m| m.strip_prefix("Cannot execute because node ")?.strip_suffix(" does not exist.")) {
+        return Some(("node", name.to_owned()));
+    }
+    let Some(Json::Map(nodes)) = reply.get("node_errors") else { return None };
+    nodes.iter().filter_map(|(_, node)| node.get("errors")?.list()).flatten().find_map(|e| {
+        if e.get("type")?.text()? != "value_not_in_list" {
+            return None;
+        }
+        let info = e.get("extra_info")?;
+        let input = info.get("input_name")?.text()?;
+        // The loaders' file names: "unet_name", "vae_name", "lora_name", ...
+        let model = ["unet_name", "vae_name", "clip_name", "lora_name", "model_name"].contains(&input);
+        model.then(|| info.get("received_value")?.text().map(|name| ("model", name.to_owned()))).flatten()
+    })
+}
+
 /// Uploads the part's pictures and queues its workflow.
 fn submit(o: &Options, workflow: &Json, index: usize, gif: &Path, png: &Path, base: &Path, face: bool) -> Result<Sent, Fail> {
-    let (keys, size, loop_s) = key_pictures(gif, png, o.face).map_err(Fail::Part)?;
+    let count = key_count(workflow).map_err(Fail::Server)?;
+    let pixels = asked_pixels(workflow).filter(|_| o.hq);
+    let (keys, size, loop_s) = key_pictures(gif, png, o.face, count, pixels).map_err(Fail::Part)?;
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
     let mut names = Vec::with_capacity(keys.len());
     for (k, picture) in keys.iter().enumerate() {
@@ -380,6 +478,9 @@ fn submit(o: &Options, workflow: &Json, index: usize, gif: &Path, png: &Path, ba
     let reply = String::from_utf8_lossy(&reply).into_owned();
     let id = Json::parse(&reply).and_then(|r| r.get("prompt_id").and_then(Json::text).map(str::to_owned));
     let Some(id) = id.filter(|_| status == 200) else {
+        if let Some((kind, name)) = lacking(&reply) {
+            return Err(Fail::Missing(kind, name));
+        }
         return Err(Fail::Server(format!("ComfyUI がワークフローを受け付けません（{status}）: {}", reply.chars().take(600).collect::<String>())));
     };
     Ok(Sent { id, output, base: base.to_path_buf(), loop_s })
@@ -439,8 +540,9 @@ fn wait(o: &Options, id: &str, stopped: &dyn Fn() -> bool) -> Result<Json, Fail>
         if stopped() {
             return Err(Fail::Stop);
         }
-        if started.elapsed() > PART_LIMIT {
-            return Err(Fail::Server(format!("{}秒たっても終わらないので中止", PART_LIMIT.as_secs())));
+        let limit = if o.hq { HQ_PART_LIMIT } else { PART_LIMIT };
+        if started.elapsed() > limit {
+            return Err(Fail::Server(format!("{}秒たっても終わらないので中止", limit.as_secs())));
         }
         let path = format!("/history/{id}");
         let history = get_json(&o.address, &path, Duration::from_secs(30)).map_err(Fail::Server)?;

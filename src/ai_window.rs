@@ -138,8 +138,12 @@ pub struct View {
     /// Generation of the ready screen on which this one-shot action is allowed.
     pub rerun_generation: Option<u64>,
     pub save_page_generation: Option<u64>,
-    /// 0 off, 1 whole figures, 2 faces only.
+    /// 0 off, 1 whole figures, 2 faces only, 3 whole figures at the higher quality.
     pub mode: usize,
+    /// The parts are made in ComfyUI: no VRAM notes, the higher quality can be chosen.
+    pub comfy: bool,
+    /// The higher quality is chosen (kept while this PC makes the parts).
+    pub hq: bool,
     /// GPU 50 % instead of 75 %.
     pub gentle: bool,
     /// Only the largest parts of a screen are made.
@@ -512,8 +516,8 @@ fn build(hwnd: Handle) {
     let tip = |id: usize, text: &str| crate::settings_window::tooltip(hwnd, ctl(id), text);
     building(Some(PAGE_AI));
     label(hwnd, tr("AI生成補完"), x0, 4, 96);
-    combo(hwnd, x0 + 98, 4, full - 98, ID_MODE, &[tr("オフ"), tr("体と顔（VRAM13GB要）"), tr("顔のみ（VRAM13GB要）")]);
-    tip(ID_MODE, tr("「顔のみ」は顔だけをAIで作り、体はアプリの動きのままにします。体と顔より早くできます"));
+    combo(hwnd, x0 + 98, 4, full - 98, ID_MODE, &mode_names(false).map(tr));
+    tip(ID_MODE, tr("「顔のみ」は顔だけをAIで作り、体はアプリの動きのままにします。体と顔より早くできます。「高画質」はComfyUIで作るとき用で、時間はかかりますが、ぶれにくくきれいに動きます"));
     label(hwnd, tr("AIで動かす所"), x0, 32, 96);
     combo(hwnd, x0 + 98, 32, full - 98, ID_PARTS, &[tr("全部（時間がかかる）"), tr("大きい4か所だけ（早い）")]);
     tip(ID_PARTS, tr("1画面に動く人物や顔がたくさんあるときの決め方です。AIで作らない所は、軽い動きのままです。作り置きと本の書き出しにも使います。中止した書き出しは、これを変えると最初から作り直します"));
@@ -539,7 +543,7 @@ fn build(hwnd: Handle) {
     // A whole book uses a preset (the settings window's この作品 tab).
     heading(hwnd, tr("このページだけ変える"), 196);
     create(hwnd, "STATIC", tr("AIで作る範囲"), 0, 0, x0, 223, 100, 20, ID_BIND_SCOPE);
-    combo(hwnd, x0 + 102, 220, 116, ID_BIND_MODE, &[tr("既定の範囲"), tr("顔のみ"), tr("顔と体")]);
+    combo(hwnd, x0 + 102, 220, 116, ID_BIND_MODE, &[tr("既定の範囲"), tr("顔のみ"), tr("顔と体"), tr("顔と体・高画質")]);
     button(hwnd, tr("割り当て"), x0 + full - 128, 219, 62, ID_BIND_SAVE);
     tip(ID_BIND_SAVE, tr("この範囲と上の2つの値を、このページ専用の設定にします。ほかのページは変わりません"));
     button(hwnd, tr("解除"), x0 + full - 62, 219, 62, ID_BIND_CLEAR);
@@ -601,7 +605,7 @@ fn build(hwnd: Handle) {
     // What each choice gives is in its name; the hover text has the details.
     label(hwnd, tr("動き"), x0, 157, 104);
     combo(hwnd, x0 + 108, 157, full - 108, ID_EXPORT_MOTION, &MOTIONS.map(tr));
-    tip(ID_EXPORT_MOTION, tr("軽い動き: 読書中と同じ解析で、動くページをくり返し動くWebPにします。動きの無いページは静止画です。AIの動き: 読書中に作ったAIの動きを入れ、無いページは新しく作ります。顔のみは、体を軽い動きのままにします。ページごとに範囲や動きを選んであるときは、そのページだけそちらを使います"));
+    tip(ID_EXPORT_MOTION, tr("軽い動き: 読書中と同じ解析で、動くページをくり返し動くWebPにします。動きの無いページは静止画です。AIの動き: 読書中に作ったAIの動きを入れ、無いページは新しく作ります。顔のみは、体を軽い動きのままにします。ページごとに範囲や動きを選んであるときは、そのページだけそちらを使います。AI生成で高画質を選んでいると、体と顔は高画質で作ります"));
     label(hwnd, tr("画質"), x0, 183, 104);
     combo(hwnd, x0 + 108, 183, 84, ID_EXPORT_QUALITY, &QUALITIES.map(tr));
     tip(ID_EXPORT_QUALITY, tr("解像度はどれも元のページと同じです。高画質と標準の動きは毎秒約30コマ、小さめは約12コマで、いちばん軽くなります"));
@@ -726,6 +730,33 @@ fn set_check(id: usize, on: bool) {
 fn get_check(id: usize) -> bool {
     unsafe { SendMessageW(ctl(id), 0x00F0, 0, 0) == 1 }
 }
+/// The modes' names, in the order of `View::mode`. This PC's need its GPU; the
+/// higher quality is ComfyUI's.
+fn mode_names(comfy: bool) -> [&'static str; 4] {
+    if comfy {
+        ["オフ", "体と顔", "顔のみ", "顔と体（API用高画質）"]
+    } else {
+        ["オフ", "体と顔（VRAM13GB要）", "顔のみ（VRAM13GB要）", "顔と体（API用高画質・ComfyUIのみ）"]
+    }
+}
+/// What an export can be, as chosen: body and faces are made at the higher
+/// quality while that is the AI mode.
+fn motion_names(view: &View) -> [&'static str; 4] {
+    let mut names = MOTIONS;
+    if view.comfy && view.hq {
+        names[3] = "AIの動き・顔と体（API用高画質）";
+    }
+    names
+}
+/// New names in a list; the choice is set again by the caller.
+fn refill(id: usize, items: &[&str]) {
+    let h = ctl(id);
+    unsafe { SendMessageW(h, 0x014B, 0, 0) }; // CB_RESETCONTENT
+    for item in items {
+        let t = wide(item);
+        unsafe { SendMessageW(h, 0x0143, 0, t.as_ptr() as isize) }; // CB_ADDSTRING
+    }
+}
 fn set_combo(id: usize, i: usize) {
     unsafe {
         SendMessageW(ctl(id), 0x014E, i, 0); // CB_SETCURSEL
@@ -752,7 +783,11 @@ pub fn refresh(view: &View) {
     UI.with(|ui| ui.borrow_mut().updating = true);
     let changed = |f: &dyn Fn(&View) -> bool| old.as_ref().is_none_or(|o| f(o) != f(view));
     let first = old.is_none();
-    if first || old.as_ref().is_some_and(|o| o.mode != view.mode) {
+    let renamed = old.as_ref().is_none_or(|o| o.comfy != view.comfy);
+    if renamed {
+        refill(ID_MODE, &mode_names(view.comfy).map(tr));
+    }
+    if renamed || old.as_ref().is_some_and(|o| o.mode != view.mode) {
         set_combo(ID_MODE, view.mode);
     }
     if first || old.as_ref().is_some_and(|o| o.tuning != view.tuning) {
@@ -826,6 +861,11 @@ pub fn refresh(view: &View) {
     enable(ID_BIND_CLEAR, on && view.binding_generation.is_some());
     let export = &view.export;
     let shown = old.as_ref().map(|o| &o.export);
+    let motions = motion_names(view);
+    let motions_renamed = old.as_ref().is_none_or(|o| motion_names(o) != motions);
+    if motions_renamed {
+        refill(ID_EXPORT_MOTION, &motions.map(tr));
+    }
     if shown.is_none_or(|o| o.source != export.source) {
         set_text(ID_EXPORT_SOURCE, &export.source);
         set_text(ID_RUN_NAME, export.source.rsplit(['\\', '/']).next().unwrap_or_default());
@@ -834,7 +874,7 @@ pub fn refresh(view: &View) {
         (ID_EXPORT_OUTPUT, export.output, shown.map(|o| o.output)),
         (ID_EXPORT_QUALITY, export.quality, shown.map(|o| o.quality)),
         (ID_EXPORT_LIMIT, export.limit, shown.map(|o| o.limit)),
-        (ID_EXPORT_MOTION, export.motion, shown.map(|o| o.motion)),
+        (ID_EXPORT_MOTION, export.motion, shown.map(|o| o.motion).filter(|_| !motions_renamed)),
     ] {
         if before != Some(value) {
             set_combo(id, value);
@@ -842,9 +882,9 @@ pub fn refresh(view: &View) {
         enable(id, !export.running);
     }
     let choices = |e: &crate::export_job::View| (e.motion, e.quality, e.limit, e.output);
-    if shown.is_none_or(|o| choices(o) != choices(export)) {
+    if motions_renamed || shown.is_none_or(|o| choices(o) != choices(export)) {
         let name = |names: &[&'static str], i: usize| names.get(i).map_or("", |n| tr(n));
-        let mut parts = vec![name(&MOTIONS, export.motion).to_owned(), name(&QUALITIES, export.quality).to_owned()];
+        let mut parts = vec![name(&motions, export.motion).to_owned(), name(&QUALITIES, export.quality).to_owned()];
         if let Some(limit) = LIMITS.get(export.limit).filter(|_| export.limit > 0) {
             parts.push(format!("{} {limit}", tr("上限/ページ")));
         }
@@ -947,7 +987,14 @@ fn command(id: usize, code: u32) {
     let (selected, clicked) = (code == 1, code == 0); // CBN_SELCHANGE, BN_CLICKED
     match id {
         ID_PROMPT_ADVANCED if clicked => prompt_menu(),
-        ID_MODE if selected => push(Change::Mode(combo_selection(ID_MODE).unwrap_or(0).min(2))),
+        ID_MODE if selected => {
+            let i = combo_selection(ID_MODE).unwrap_or(0).min(3);
+            // Not taken on this PC (the app says why): back to what is chosen.
+            if let Some(mode) = UI.with(|ui| ui.borrow().view.as_ref().filter(|v| i == 3 && !v.comfy).map(|v| v.mode)) {
+                set_combo(ID_MODE, mode);
+            }
+            push(Change::Mode(i));
+        }
         ID_PARTS if selected => push(Change::Few(combo_selection(ID_PARTS) == Some(1))),
         ID_GENTLE if clicked => push(Change::Gentle(get_check(ID_GENTLE))),
         ID_WHILE if clicked => push(Change::WhileReading(get_check(ID_WHILE))),
@@ -963,7 +1010,7 @@ fn command(id: usize, code: u32) {
                 push(Change::SavePagePreview(g));
             }
         }
-        ID_BIND_MODE if selected => push(Change::BindingMode(combo_selection(ID_BIND_MODE).unwrap_or(0).min(2))),
+        ID_BIND_MODE if selected => push(Change::BindingMode(combo_selection(ID_BIND_MODE).unwrap_or(0).min(3))),
         ID_BIND_SAVE | ID_BIND_CLEAR if clicked => {
             if let Some(g) = UI.with(|ui| ui.borrow().view.as_ref().and_then(|v| v.binding_generation)) {
                 push(if id == ID_BIND_SAVE { Change::SaveBinding(g) } else { Change::ClearBinding(g) });

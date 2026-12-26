@@ -558,7 +558,7 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("このページだけ変える", "This page only", "仅更改此页"),
     ("AIで作る範囲", "Made by the AI", "AI生成范围"),
     ("パックを入れる…", "Get the pack…", "安装补全包…"),
-    ("「顔のみ」は顔だけをAIで作り、体はアプリの動きのままにします。体と顔より早くできます", "\"Faces only\" makes just the faces with the AI and leaves the bodies to the app's motion. Quicker than body and face", "“仅脸部”只用AI生成脸部，身体保持应用的动作。比身体和脸更快完成"),
+    ("「顔のみ」は顔だけをAIで作り、体はアプリの動きのままにします。体と顔より早くできます。「高画質」はComfyUIで作るとき用で、時間はかかりますが、ぶれにくくきれいに動きます", "\"Faces only\" makes just the faces with the AI and leaves the bodies to the app's motion. Quicker than body and face. \"High quality\" is for making with ComfyUI: it takes longer, and the motion is steadier and cleaner", "“仅脸部”只用AI生成脸部，身体保持应用的动作。比身体和脸更快完成。“高画质”用于通过 ComfyUI 生成：耗时更长，但动作更稳定、更清晰"),
     ("GPUを休ませながら作ります。発熱・音・画面の重さは減り、時間は長くなります", "Lets the GPU rest between steps: less heat, noise and screen lag, but slower", "让GPU边休息边生成。发热、噪音和画面卡顿减少，但耗时更长"),
     ("重ね具合を100%、まばたき・口の動きを0%に戻します", "Sets the overlay back to 100% and the blink & mouth cue to 0%", "将叠加恢复为100%，眨眼与口部动作恢复为0%"),
     ("100%でAIの動きだけ、下げるほど元の動きが混ざります。すぐ反映されます", "100% shows only the AI's motion; lower mixes in the usual motion. Takes effect at once", "100%时只显示AI动作，越低混入越多原动作。立即生效"),
@@ -770,7 +770,7 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("軽い動き（AIなし・早い）", "Light motion (no AI, fast)", "轻微动画（无 AI，较快）"),
     ("AIの動き・顔のみ（1ページ数分）", "AI motion: faces (minutes a page)", "AI 动画：仅脸部（每页数分钟）"),
     ("AIの動き・体と顔（もっと長い）", "AI motion: body, faces (longer)", "AI 动画：身体和脸部（更久）"),
-    ("軽い動き: 読書中と同じ解析で、動くページをくり返し動くWebPにします。動きの無いページは静止画です。AIの動き: 読書中に作ったAIの動きを入れ、無いページは新しく作ります。顔のみは、体を軽い動きのままにします。ページごとに範囲や動きを選んであるときは、そのページだけそちらを使います", "Light motion: pages the reader's analysis finds moving become looping animated WebP; the others are still pictures. AI motion: uses the AI motion made while reading, and makes it for pages that have none. Faces: the body keeps the light motion. A page with a range or motion chosen for it uses that", "轻微动画：用与阅读时相同的分析，将会动的页面保存为循环播放的动画 WebP，其余为静止图片。AI 动画：使用阅读时生成的 AI 动画，没有的页面会新生成。仅脸部：身体保持轻微动画。若某页单独选择了范围或动画，则该页使用所选内容"),
+    ("軽い動き: 読書中と同じ解析で、動くページをくり返し動くWebPにします。動きの無いページは静止画です。AIの動き: 読書中に作ったAIの動きを入れ、無いページは新しく作ります。顔のみは、体を軽い動きのままにします。ページごとに範囲や動きを選んであるときは、そのページだけそちらを使います。AI生成で高画質を選んでいると、体と顔は高画質で作ります", "Light motion: pages the reader's analysis finds moving become looping animated WebP; the others are still pictures. AI motion: uses the AI motion made while reading, and makes it for pages that have none. Faces: the body keeps the light motion. A page with a range or motion chosen for it uses that. With high quality chosen under AI generation, body and face are made at high quality", "轻微动画：用与阅读时相同的分析，将会动的页面保存为循环播放的动画 WebP，其余为静止图片。AI 动画：使用阅读时生成的 AI 动画，没有的页面会新生成。仅脸部：身体保持轻微动画。若某页单独选择了范围或动画，则该页使用所选内容。AI生成中选择了高画质时，身体和脸部以高画质生成"),
     ("解像度はどれも元のページと同じです。高画質と標準の動きは毎秒約30コマ、小さめは約12コマで、いちばん軽くなります", "The resolution is that of the original page in each case. Motion has about 30 frames a second with High and Standard, and about 12 with Smaller files, which gives the lightest book", "分辨率均与原页面相同。“高”和“标准”的动画约为每秒 30 帧，“文件较小”约为 12 帧，最节省空间"),
     ("上限/ページ", "Limit / page", "每页上限"),
     ("保存の形", "Save as", "保存形式"),
@@ -807,6 +807,15 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("GPUのエラーのため、書き出しを止めました。もう一度「書き出す」を押すと続きから作ります。", "A GPU error stopped the export. Press Export again to go on.", "GPU出错，已停止导出。再次点击“导出”即可继续。"),
     ("・上限で静止画{}", ", {} saved still to fit the limit", "、因上限保存为静止{}"),
     ("・解析できず静止画{}", ", {} saved still without analysis", "、无法分析保存为静止{}"),
+    // ComfyUI の高画質モード
+    ("顔と体（API用高画質）", "Face and body (high quality, API)", "脸部和身体（API高画质）"),
+    ("顔と体（API用高画質・ComfyUIのみ）", "Face and body (high quality, ComfyUI only)", "脸部和身体（高画质，仅ComfyUI）"),
+    ("顔と体・高画質", "Both, high quality", "脸和身体·高画质"),
+    ("AIの動き・顔と体（API用高画質）", "AI motion: face, body (high quality)", "AI 动画：脸部和身体（高画质）"),
+    ("高画質は、作る場所がComfyUIのときに選べます（「導入」タブ）。", "High quality can be chosen when the parts are made with ComfyUI (Setup tab).", "高画质仅在制作位置为 ComfyUI 时可选（“安装”页）。"),
+    ("高画質はComfyUIで作るときだけです。今はこのPCで「体と顔」を作ります。", "High quality is only for ComfyUI. This PC now makes \"body and face\".", "高画质仅用于 ComfyUI。现在由本机生成“身体和脸”。"),
+    ("ComfyUIにノード「{}」がありません。ComfyUIの更新か、カスタムノードの追加をしてください。", "ComfyUI has no node \"{}\". Update ComfyUI or add the custom node.", "ComfyUI 中没有节点“{}”。请更新 ComfyUI 或添加该自定义节点。"),
+    ("ComfyUIにモデル「{}」がありません。ComfyUIのmodelsフォルダーに入れてください。", "ComfyUI has no model \"{}\". Put it into ComfyUI's models folder.", "ComfyUI 中没有模型“{}”。请放入 ComfyUI 的 models 文件夹。"),
 ];
 
 #[cfg(test)]

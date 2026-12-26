@@ -3,12 +3,18 @@ use super::*;
 use std::net::TcpListener;
 use std::sync::Mutex;
 
+/// ComfyUI 0.50's replies, shortened.
+const LACKS_NODE: &str = r#"{"error":{"type":"missing_node_type","message":"Node 'FrameInterpolate' not found. The custom node may not be installed.","details":"Node ID '#64'","extra_info":{"node_id":"64","class_type":"FrameInterpolate","node_title":"FrameInterpolate"}},"node_errors":{}}"#;
+const LACKS_MODEL: &str = r#"{"error":{"type":"prompt_outputs_failed_validation","message":"Prompt outputs failed validation","details":"","extra_info":{}},"node_errors":{"63":{"errors":[{"type":"value_not_in_list","message":"Value not in list","details":"model_name: 'rife_v4.26.safetensors' not in []","extra_info":{"input_name":"model_name","input_config":["COMBO",{"options":[]}],"received_value":"rife_v4.26.safetensors"}}],"dependent_outputs":["17"],"class_type":"FrameInterpolationModelLoader"}}}"#;
+
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
     Done,
     /// The job stays running for good.
     Running,
     Fails,
+    /// The workflow is refused: an interpolation model is not there.
+    Lacks,
 }
 
 struct Fake {
@@ -45,7 +51,8 @@ impl Fake {
                 let request = first.rsplit_once(' ').unwrap().0.to_owned();
                 log.lock().unwrap().push((request.clone(), body));
                 let reply = Self::reply(&request, mode);
-                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", reply.len());
+                let status = if mode == Mode::Lacks && request == "POST /prompt" { "400 Bad Request" } else { "200 OK" };
+                let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n", reply.len());
                 stream.write_all(head.as_bytes()).unwrap();
                 stream.write_all(&reply).unwrap();
             }
@@ -58,9 +65,10 @@ impl Fake {
         match request {
             "GET /system_stats" => text(r#"{"system":{"comfyui_version":"0.9.9"},"devices":[{"name":"Test GPU"}]}"#),
             "POST /upload/image" => text(r#"{"name":"k.png","subfolder":"ccm","type":"temp"}"#),
+            "POST /prompt" if mode == Mode::Lacks => text(LACKS_MODEL),
             "POST /prompt" => text(r#"{"prompt_id":"job-1","number":1}"#),
             "GET /history/job-1" => match mode {
-                Mode::Running => text("{}"),
+                Mode::Running | Mode::Lacks => text("{}"),
                 Mode::Fails => text(r#"{"job-1":{"outputs":{},"status":{"status_str":"error","completed":false,"messages":[["execution_start",{}],["execution_error",{"exception_message":"out of memory\n"}]]}}}"#),
                 Mode::Done => {
                     // An input picture listed by another node must not be taken for a frame.
@@ -142,28 +150,68 @@ fn an_empty_address_field_means_this_pc() {
 }
 
 #[test]
-fn the_built_in_workflow_takes_every_value_and_points_only_at_its_own_nodes() {
-    let mut workflow = Json::parse(WORKFLOW).unwrap();
-    let images: Vec<String> = (0..5).map(|k| format!("ccm/{k}.png [temp]")).collect();
-    assert_eq!(fill(&mut workflow, &images, (272, 384), 7).unwrap(), "17");
-    fill_prompts(&mut workflow, 0, true);
-    let Json::Map(nodes) = &workflow else { panic!() };
-    for (id, node) in nodes {
-        let Some(Json::Map(inputs)) = node.get("inputs") else { panic!("{id}") };
-        for (name, value) in inputs {
-            if let Some([link, _]) = value.list() {
-                assert!(workflow.get(link.text().unwrap()).is_some(), "{id}.{name}");
+fn the_built_in_workflows_take_every_value_and_point_only_at_their_own_nodes() {
+    for (built_in, count, pixels) in [(WORKFLOW, 5, 352 * 288), (WORKFLOW_HQ, 9, 432 * 352)] {
+        let mut workflow = Json::parse(built_in).unwrap();
+        assert_eq!(key_count(&workflow), Ok(count));
+        assert_eq!(asked_pixels(&workflow), Some(pixels));
+        let images: Vec<String> = (0..count).map(|k| format!("ccm/{k}.png [temp]")).collect();
+        assert_eq!(fill(&mut workflow, &images, (272, 384), 7).unwrap(), "17");
+        fill_prompts(&mut workflow, 0, true);
+        let Json::Map(nodes) = &workflow else { panic!() };
+        for (id, node) in nodes {
+            let Some(Json::Map(inputs)) = node.get("inputs") else { panic!("{id}") };
+            for (name, value) in inputs {
+                if let Some([link, _]) = value.list() {
+                    assert!(workflow.get(link.text().unwrap()).is_some(), "{id}.{name}");
+                }
             }
         }
+        let input = |id: &str, name: &str| workflow.get(id).unwrap().get("inputs").unwrap().get(name).unwrap().clone();
+        assert_eq!(input(&format!("{}", 99 + count), "image"), Json::Text(format!("ccm/{}.png [temp]", count - 1)));
+        assert_eq!(input("9", "width"), Json::Number("272".into()));
+        assert_eq!(input("9", "height"), Json::Number("384".into()));
+        assert_eq!(input("12", "noise_seed"), Json::Number("7".into()));
+        assert_eq!(input("7", "text"), Json::Text(PROMPT.trim().into()));
+        assert_eq!(input("8", "text"), Json::Text(PROMPT_NO_FACE.into()));
+        assert_eq!(Json::parse(&workflow.to_string()).unwrap(), workflow);
     }
-    let input = |id: &str, name: &str| workflow.get(id).unwrap().get("inputs").unwrap().get(name).unwrap().clone();
-    assert_eq!(input("104", "image"), Json::Text("ccm/4.png [temp]".into()));
-    assert_eq!(input("9", "width"), Json::Number("272".into()));
-    assert_eq!(input("9", "height"), Json::Number("384".into()));
-    assert_eq!(input("12", "noise_seed"), Json::Number("7".into()));
-    assert_eq!(input("7", "text"), Json::Text(PROMPT.trim().into()));
-    assert_eq!(input("8", "text"), Json::Text(PROMPT_NO_FACE.into()));
-    assert_eq!(Json::parse(&workflow.to_string()).unwrap(), workflow);
+}
+
+#[test]
+fn the_higher_qualitys_sizes_follow_its_workflow() {
+    // 432x352 asked: 1.5 times the pixels, each shape kept.
+    assert_eq!(scaled((384, 272), 432 * 352), (464, 336));
+    assert_eq!(scaled((272, 384), 432 * 352), (336, 464));
+    assert_eq!(scaled((320, 320), 432 * 352), (384, 384));
+    assert_eq!(scaled((384, 272), 352 * 288), (384, 272));
+}
+
+#[test]
+fn the_higher_quality_sends_nine_pictures_at_its_size_and_keeps_every_frame() {
+    let fake = Fake::start(Mode::Done);
+    let parts = Parts::new("hq");
+    let out = bridge(&[&fake.address, HQ], parts.batch(1));
+    assert_eq!(out, "PART 0 ok\nPROGRESS 1 1\nJOB ok\n");
+    let seen = fake.seen.lock().unwrap();
+    assert_eq!(seen.iter().filter(|r| r.0 == "POST /upload/image").count(), 9);
+    let prompt = seen.iter().find(|r| r.0 == "POST /prompt").unwrap();
+    let sent = Json::parse(std::str::from_utf8(&prompt.1).unwrap()).unwrap();
+    let input = |id: &str, name: &str| sent.get("prompt").unwrap().get(id).unwrap().get("inputs").unwrap().get(name).unwrap().clone();
+    assert_eq!(input("9", "width"), Json::Number("384".into()));
+    assert_eq!(input("63", "model_name"), Json::Text("rife_v4.26.safetensors".into()));
+}
+
+#[test]
+fn what_the_server_lacks_is_named() {
+    assert_eq!(lacking(LACKS_NODE), Some(("node", "FrameInterpolate".into())));
+    assert_eq!(lacking(LACKS_MODEL), Some(("model", "rife_v4.26.safetensors".into())));
+    assert_eq!(lacking(r#"{"error":{"type":"invalid_prompt","message":"Cannot execute because node CCMKeys does not exist."},"node_errors":[]}"#), Some(("node", "CCMKeys".into())));
+    assert_eq!(lacking(r#"{"error":{"type":"prompt_no_outputs","message":"Prompt has no outputs"},"node_errors":{}}"#), None);
+    let fake = Fake::start(Mode::Lacks);
+    let parts = Parts::new("lacks");
+    let out = bridge(&[&fake.address, HQ], parts.batch(2));
+    assert_eq!(out, "MISSING model rife_v4.26.safetensors\nJOB error ComfyUI を使えません: モデル「rife_v4.26.safetensors」が ComfyUI にありません\n");
 }
 
 #[test]
@@ -193,8 +241,8 @@ fn a_workflow_without_a_named_node_is_refused() {
 /// encodings); only the wiring says which one is used.
 #[test]
 fn a_part_without_a_face_is_wired_to_words_without_one() {
-    for face in [true, false] {
-        let mut workflow = Json::parse(WORKFLOW).unwrap();
+    for (built_in, face) in [(WORKFLOW, true), (WORKFLOW, false), (WORKFLOW_HQ, true), (WORKFLOW_HQ, false)] {
+        let mut workflow = Json::parse(built_in).unwrap();
         fill_prompts(&mut workflow, 50, face);
         let input = |id: &str, name: &str| workflow.get(id).unwrap().get("inputs").unwrap().get(name).unwrap().clone();
         let text = |id: &str| input(id, "text").text().unwrap().to_owned();
@@ -289,7 +337,7 @@ fn a_draft_written_by_the_apps_own_encoder_is_read() {
     }).collect();
     let clip = crate::gif_record::Clip { width: 64, height: 64, frames };
     std::fs::write(parts.0.join("part0.gif"), crate::gif_record::encode(&clip).unwrap()).unwrap();
-    let (keys, size, loop_s) = key_pictures(&parts.0.join("part0.gif"), &parts.0.join("part0.png"), false).unwrap();
+    let (keys, size, loop_s) = key_pictures(&parts.0.join("part0.gif"), &parts.0.join("part0.png"), false, 5, None).unwrap();
     assert_eq!((keys.len(), size), (5, (320, 320)));
     assert!((loop_s - 0.64).abs() < 0.02, "{loop_s}");
     // A quarter round: the square has moved on from the left edge, the rest is still.

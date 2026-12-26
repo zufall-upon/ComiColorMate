@@ -43,6 +43,9 @@ struct Patch {
     /// (time, length) of an animation that repeats (PageMotion): the tears and
     /// sweat are timed to it instead of the cue, to meet at its seam.
     fx_loop: Option<(f32, f32)>,
+    /// The higher quality's drafts: a move never drags the patch's edge row or
+    /// column along (`ease_inside`).
+    pinned: bool,
 }
 
 /// Head rotation (radians) and body translation for a character at
@@ -236,6 +239,8 @@ struct SceneRender {
     /// The puppets' moving parts in panel pixels, overlapping ones merged so
     /// a pixel is cleared and resampled once per frame, not once per rig.
     warp: Vec<(usize, usize, usize, usize)>,
+    /// Patch::pinned, or a part of the higher quality over it, as last drawn.
+    pinned: bool,
 }
 
 /// Merges overlapping boxes (x, y, w, h) until none overlap.
@@ -447,6 +452,7 @@ impl SceneRender {
             warp,
             dx: vec![0.; width * height],
             dy: vec![0.; width * height],
+            pinned: false,
         })
     }
 
@@ -467,6 +473,7 @@ impl SceneRender {
     /// `ramp` (0..1) scales the characters' motion as it first fades in.
     fn draw(&mut self, clean: &[u8], pixels: &mut [u8], width: usize, height: usize, seconds: f32, ramp: f32) {
         let (w, h) = ((width - 1) as f32, (height - 1) as f32);
+        let pinned = self.pinned;
         // Lettering areas go back to the page first; active ones redraw below.
         for d in &self.decals {
             let (x, y, dw, dh) = d.rect;
@@ -606,6 +613,9 @@ impl SceneRender {
                         row[o..o + 3].copy_from_slice(&clean[4 * g..4 * g + 3]);
                         continue;
                     }
+                    if pinned {
+                        (dx, dy) = (ease_inside(dx, gx as f32, w), ease_inside(dy, gy as f32, h));
+                    }
                     let sx = (gx as f32 - dx).clamp(0., w);
                     let sy = (gy as f32 - dy).clamp(0., h);
                     let (x0, y0) = (sx as usize, sy as usize);
@@ -632,6 +642,16 @@ impl SceneRender {
             }
         }
     }
+}
+
+/// The move `d` of the pixel at `at` (0..=`max`) along one axis, which samples
+/// `at - d`. A move that would take in pixels past the edge repeats the edge row
+/// into streaks; here it eases to nothing at the edge instead, so the picture
+/// near it is stretched at most 1.5 times.
+fn ease_inside(d: f32, at: f32, max: f32) -> f32 {
+    let room = if d < 0. { max - at } else { at };
+    let need = 3. * d.abs();
+    if room < need { d * room / need } else { d }
 }
 
 /// Worker threads for one frame: enough to split a close-up, few enough to
@@ -947,6 +967,7 @@ impl Patch {
             fx: Vec::new(),
             fx_drawn: Vec::new(),
             fx_loop: None,
+            pinned: false,
         })
     }
 
@@ -1016,8 +1037,11 @@ impl Patch {
         } else {
             None
         };
+        // The motion under a part of the higher quality is kept inside as its drafts were.
+        let pinned = self.pinned || self.ai.iter().any(|p| p.pinned);
         if let Some(scene) = &mut self.scene {
             let (w, h) = (self.area.w as usize, self.area.h as usize);
+            scene.pinned = pinned;
             scene.draw(&self.clean, &mut self.pixels, w, h, time.as_secs_f32(), ramp * strength);
             let bounds = scene.bounds();
             let bounds = union(bounds, self.blend_ai(ai_phase(cue, since)));
@@ -1103,6 +1127,7 @@ impl Patch {
                         (0., -step)
                     }
                 };
+                let (dx, dy) = if pinned { (ease_inside(dx, x as f32, w), ease_inside(dy, y as f32, h)) } else { (dx, dy) };
                 let sx = (x as f32 - dx).clamp(0., w);
                 let sy = (y as f32 - dy).clamp(0., h);
                 let (x0, y0) = (sx as usize, sy as usize);
@@ -1671,8 +1696,10 @@ impl PageMotion {
 ///
 /// `snap`: the screen's page files; parts made for those pages before (off screen) give
 /// the drafts their rects (ai_loop::snap_rect) in the requested mode only. `places`: the
-/// same for the page of a book export, already looked up.
-pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole: &[bool], faces: bool, data: std::path::PathBuf,
+/// same for the page of a book export, already looked up. `hq`: the parts are
+/// made at the higher quality (ai_loop::use_hq), their drafts without streaks at
+/// the edges.
+pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole: &[bool], faces: bool, hq: bool, data: std::path::PathBuf,
                       snap: Option<crate::ai_loop::ScreenFiles>, places: Vec<[f64; 4]>) -> std::sync::mpsc::Receiver<crate::ai_loop::Drafting> {
     use crate::ai_loop::{Draft, Drafting, FRAMES};
     // Page-sized drafts: at most one waits for the AI loop job.
@@ -1709,7 +1736,8 @@ pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole:
                 .map(|(i, cue, patch, scene)| {
                     let finder = finder.as_deref();
                     sc.spawn(move || {
-                        let patch = patch.with_scene(Some(&scene))?;
+                        let mut patch = patch.with_scene(Some(&scene))?;
+                        patch.pinned = hq;
                         let (pw, ph) = (patch.area.w as usize, patch.area.h as usize);
                         let (eyes, mouths) = match finder {
                             Some(model) => {
@@ -1775,7 +1803,7 @@ pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole:
         ranked.sort_by_key(|&(_, r)| std::cmp::Reverse(r.2 * r.3));
         ranked_faces.sort_by_key(|&(_, r)| std::cmp::Reverse(r.2 * r.3));
         // Rects of the parts made for these pages before, taken by the drafts near them.
-        let (saved, saved_faces) = snap.as_ref().map(|sf| crate::ai_loop::saved_rects(sf, &data)).unwrap_or_default();
+        let (saved, saved_faces) = snap.as_ref().map(|sf| crate::ai_loop::saved_rects(sf, &data, hq)).unwrap_or_default();
         let snapped = |list: &mut Vec<(usize, (usize, usize, usize, usize))>, saved: &[[f64; 4]], face: bool| -> usize {
             let mut n = 0;
             let mut placed = Vec::new();
@@ -1815,7 +1843,7 @@ pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole:
         } else {
             String::new()
         };
-        if tx.send(Drafting::Count(ranked.len(), faces, note, hit)).is_err() {
+        if tx.send(Drafting::Count(ranked.len(), faces, note, hit, hq)).is_err() {
             return;
         }
         // The drafted cues side by side; their parts go out in the cues' order.
@@ -2016,9 +2044,9 @@ impl Platform {
     /// `whole`, for each cue (a CG moving as one panel): its whole picture as one part;
     /// `faces`: a square around each face instead (the bodies keep the app's motion),
     /// overlapping squares as one. Saved parts never change the requested mode.
-    pub fn ai_drafts(&self, cues: &[Cue], whole: &[bool], faces: bool, data: std::path::PathBuf, snap: Option<crate::ai_loop::ScreenFiles>) -> std::sync::mpsc::Receiver<crate::ai_loop::Drafting> {
+    pub fn ai_drafts(&self, cues: &[Cue], whole: &[bool], faces: bool, hq: bool, data: std::path::PathBuf, snap: Option<crate::ai_loop::ScreenFiles>) -> std::sync::mpsc::Receiver<crate::ai_loop::Drafting> {
         let width = u32::try_from(self.surface.info.width).unwrap_or(0);
-        ai_drafts_from(&self.surface.bgra, width, self.surface.info.height.unsigned_abs(), cues, whole, faces, data, snap, Vec::new())
+        ai_drafts_from(&self.surface.bgra, width, self.surface.info.height.unsigned_abs(), cues, whole, faces, hq, data, snap, Vec::new())
     }
 
     pub fn add_ai_part(&mut self, part: crate::ai_loop::Part, instant: bool) -> bool {
@@ -2079,7 +2107,7 @@ mod tests {
         let part = crate::ai_loop::Part {
             cue: 0, area, rect, frame_ms: 80,
             frames: vec![vec![230; 32 * 24 * 4]].into(), shown: std::time::Instant::now(),
-            eyes: Vec::new(), flows: Vec::new().into(),
+            eyes: Vec::new(), flows: Vec::new().into(), pinned: false,
         };
         assert!(warm.replace_ai_parts(vec![part], Some(1), true));
         assert!(warm.motion.regions[0].draw(&cue, Duration::ZERO).is_some());
@@ -2155,7 +2183,7 @@ mod tests {
         assert_eq!(flows.is_empty(), !moving);
         let part = crate::ai_loop::Part {
             cue: 0, area, rect, frame_ms: 80, frames: frames.into(), shown: std::time::Instant::now(),
-            eyes: Vec::new(), flows: flows.into(),
+            eyes: Vec::new(), flows: flows.into(), pinned: false,
         };
         assert!(surface.replace_ai_parts(vec![part], Some(1), true));
         (surface.motion.regions.remove(0), cue)
@@ -2262,7 +2290,7 @@ mod tests {
         let part = |x, v| crate::ai_loop::Part {
             cue: 0, area, rect: (x, 0, 8, 8), frame_ms: 80,
             frames: vec![vec![v; 8 * 8 * 4]].into(), shown: std::time::Instant::now(),
-            eyes: Vec::new(), flows: Vec::new().into(),
+            eyes: Vec::new(), flows: Vec::new().into(), pinned: false,
         };
         assert!(surface.add_ai_part(part(0, 90), true));
         assert!(surface.add_ai_part(part(8, 91), true));
@@ -2286,8 +2314,8 @@ mod tests {
             let spec=format!("P calm 0 0 192 128 1 1 ff ff 96 64 100 0{boxes}");
             let motion=Scene::parse(&spec, area.w,area.h).unwrap();
             let cue=Cue::grounded(area,area,"calm").unwrap().with_scene(Some(std::sync::Arc::new(motion)));
-            let rx=ai_drafts_from(&bgra,area.w,area.h,&[cue],&[true],faces,std::path::PathBuf::new(),None,Vec::new());
-            let Drafting::Count(n,chosen,note,_)=rx.recv().unwrap() else { panic!("missing count") };
+            let rx=ai_drafts_from(&bgra,area.w,area.h,&[cue],&[true],faces,false,std::path::PathBuf::new(),None,Vec::new());
+            let Drafting::Count(n,chosen,note,_,_)=rx.recv().unwrap() else { panic!("missing count") };
             assert_eq!(chosen,faces);
             let rects=rx.iter().map(|m| match m {
                 Drafting::Part(d) => { assert_eq!(d.whole,!faces);d.rect },
@@ -2321,13 +2349,26 @@ mod tests {
         };
         let cues = [cue(0, " | F 24 24 24 24"), cue(192, "")];
         let run = |faces| {
-            let rx = ai_drafts_from(&bgra, w as u32, h as u32, &cues, &[true, true], faces, std::path::PathBuf::new(), None, Vec::new());
+            let rx = ai_drafts_from(&bgra, w as u32, h as u32, &cues, &[true, true], faces, false, std::path::PathBuf::new(), None, Vec::new());
             assert!(matches!(rx.recv().unwrap(), Drafting::Count(..)));
             rx.iter().map(|m| match m { Drafting::Part(d) => (d.cue, d.face), _ => panic!("unexpected message") }).collect::<Vec<_>>()
         };
         assert_eq!(run(false), [(0, true), (1, false)]);
         // Faces only: every part is a face.
         assert_eq!(run(true), [(0, true)]);
+    }
+
+    #[test]
+    fn a_move_near_the_edge_never_repeats_the_edge_row() {
+        // Rows 0..=200 moving up by 12 (the sample is below): the higher quality
+        // eases the move instead of taking the last row again and again.
+        let (max, d) = (200f32, -12f32);
+        let source: Vec<f32> = (0..=200).map(|at| at as f32 - ease_inside(d, at as f32, max)).collect();
+        assert!(source.windows(2).all(|w| w[1] > w[0] + 0.5 && w[1] - w[0] < 1.01), "no row twice");
+        assert_eq!((source[0], source[100], source[200]), (12., 112., 200.));
+        // Toward the first row too, and nothing changes away from the edges.
+        assert_eq!(ease_inside(12., 0., max), 0.);
+        assert_eq!(ease_inside(12., 100., max), 12.);
     }
 
     #[test]
@@ -2341,14 +2382,14 @@ mod tests {
             let scene = Scene::parse("P calm 0 0 192 128 1 1 ff ff 96 64 100 0 | F 60 40 24 24", 192, 128).unwrap();
             Cue::grounded(area, area, "calm").unwrap().with_scene(Some(std::sync::Arc::new(scene)))
         }).collect();
-        let rx = ai_drafts_from(&bgra, w, h, &cues, &[false; 6], true, std::path::PathBuf::new(), None, Vec::new());
-        assert!(matches!(rx.recv().unwrap(), Drafting::Count(6, true, _, _)));
+        let rx = ai_drafts_from(&bgra, w, h, &cues, &[false; 6], true, false, std::path::PathBuf::new(), None, Vec::new());
+        assert!(matches!(rx.recv().unwrap(), Drafting::Count(6, true, _, _, _)));
         let made: Vec<_> = rx.iter().map(|m| match m { Drafting::Part(d) => d.cue, _ => panic!("unexpected message") }).collect();
         assert_eq!(made, [0, 1, 2, 3, 4, 5]);
         // Or the four largest only.
         let _few = crate::panel_motion::Tuning { ai_few: true, ..crate::panel_motion::Tuning::current() }.apply();
-        let rx = ai_drafts_from(&bgra, w, h, &cues, &[false; 6], true, std::path::PathBuf::new(), None, Vec::new());
-        assert!(matches!(rx.recv().unwrap(), Drafting::Count(4, true, _, _)));
+        let rx = ai_drafts_from(&bgra, w, h, &cues, &[false; 6], true, false, std::path::PathBuf::new(), None, Vec::new());
+        assert!(matches!(rx.recv().unwrap(), Drafting::Count(4, true, _, _, _)));
         assert_eq!(rx.iter().count(), 4);
     }
 

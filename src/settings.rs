@@ -78,6 +78,9 @@ pub struct MotionProfile {
     pub ai_draft_only: bool,
     /// With `ai_loop`: the AI makes the faces only (the bodies keep the app's motion).
     pub ai_faces: bool,
+    /// With `ai_loop` and not `ai_faces`: body and face at the higher quality,
+    /// where the parts are made in ComfyUI (kept, unused, while they are made here).
+    pub ai_hq: bool,
     /// With `ai_loop`: pace both models at 50 % GPU duty.
     pub ai_gentle: bool,
     /// With `ai_loop`: the AI parts play twice in each loop period (twice as fast,
@@ -112,6 +115,7 @@ impl Default for MotionProfile {
             auto_score: pct(o.auto_score),
             ai_loop: false,
             ai_faces: false,
+            ai_hq: false,
             ai_gentle: false,
             ai_fast: false,
             ai_fast17: true,
@@ -170,7 +174,7 @@ impl MotionProfile {
     pub fn encode(&self) -> String {
         let m = |i: usize| self.modes[i].code();
         format!(
-            "v2;e={};f={};s={};sp={};x={};sfx={};h={}{};sh={}{};hp={}{};fs={};fb={};bs={};hu={};as={};ai={};fp={};ad={};af={};ag={};a2={};w17={};n4={}",
+            "v2;e={};f={};s={};sp={};x={};sfx={};h={}{};sh={}{};hp={}{};fs={};fb={};bs={};hu={};as={};ai={};fp={};ad={};af={};ag={};a2={};w17={};n4={};hq={}",
             if self.auto_engine { "auto" } else if self.lite { "lite" } else { "gpu" },
             self.frequency,
             self.size,
@@ -195,7 +199,8 @@ impl MotionProfile {
             u8::from(self.ai_gentle),
             u8::from(self.ai_fast),
             u8::from(self.ai_fast17),
-            u8::from(self.ai_few)
+            u8::from(self.ai_few),
+            u8::from(self.ai_hq)
         )
     }
 
@@ -242,6 +247,7 @@ impl MotionProfile {
                 "fp" => p.fps60 = v != "30",
                 "ad" => p.ai_draft_only = v == "1",
                 "af" => p.ai_faces = v == "1",
+                "hq" => p.ai_hq = v == "1",
                 "ag" => p.ai_gentle = v == "1",
                 "w17" => p.ai_fast17 = v == "1",
                 "n4" => p.ai_few = v == "1",
@@ -357,6 +363,7 @@ mod tests {
         p.modes = [Mode::Auto, Mode::On, Mode::Off];
         p.mode_sizes = [0, 2, 1];
         p.head_up = 45;
+        p.ai_hq = true;
         assert_eq!(MotionProfile::decode(&p.encode()), Some(p));
         assert_eq!(MotionProfile::decode("v2;sp=70"), Some(MotionProfile { speed: 70, ..MotionProfile::default() }));
         assert_eq!(MotionProfile::decode("v3;sp=70"), None);

@@ -38,6 +38,8 @@ pub struct AiChoice {
     pub model: crate::ai_loop::Model,
     pub exe: PathBuf,
     pub faces: bool,
+    /// Body and faces at the higher quality, where ComfyUI is the place (ai_loop::use_hq).
+    pub hq: bool,
     pub gentle: bool,
     pub fast17: bool,
     pub expression: u8,
@@ -307,6 +309,7 @@ impl<'a> AiRun<'a> {
         let Some((tuning, mode, prompt, saved)) = own else { return (choice, None) };
         if mode != 0 {
             choice.faces = mode == 1;
+            choice.hq = mode == 3;
         }
         choice.expression = tuning.expression;
         choice.prompt = prompt.and_then(|id| crate::ai_prompt::context(&self.data, id));
@@ -336,18 +339,19 @@ impl<'a> AiRun<'a> {
         }
         let whole = vec![page.color_picture && crate::app::one_picture(&panels, width, height); cues.len()];
         let bgra: Vec<u8> = page.drawn.rgb.chunks_exact(3).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
-        let variant = choice.model.variant(choice.faces, choice.fast17);
+        let hq = crate::ai_loop::use_hq(choice.hq, choice.faces);
+        let variant = choice.model.chosen_variant(choice.faces, choice.fast17, hq);
         let chosen = choice.saved.map(|id| crate::ai_loop::saved_variant(variant, id));
         let keep = crate::ai_loop::Keep::new(&path, page.original, choice.redo, chosen);
         let tuned = crate::ai_loop::tuned_variant(variant, choice.expression, choice.prompt.as_ref());
         // With none made that way yet, where the others sit, as on screen.
         let places = [tuned.as_str(), variant].iter().map(|v| keep.rects(&self.data, v)).find(|p| !p.is_empty()).unwrap_or_default();
-        let drafts = crate::window::ai_drafts_from(&bgra, width, height, cues, &whole, choice.faces, self.data.clone(), None, places);
+        let drafts = crate::window::ai_drafts_from(&bgra, width, height, cues, &whole, choice.faces, hq, self.data.clone(), None, places);
         let job = crate::ai_loop::export(self.data.clone(), choice.model, choice.exe.clone(), choice.model.gpu_duty(choice.gentle), drafts, choice.fast17, choice.expression, choice.prompt.clone(), keep);
         self.gpu.busy.store(true, Ordering::Release);
         let collected = self.collect(&job, stop, gate);
         // Dropping the job stops its tool.
-        let (failed, remote) = (job.gpu_failed(), job.remote);
+        let (failed, remote, problem) = (job.gpu_failed(), job.remote, job.problem());
         drop(job);
         self.gpu.rest();
         let collected = collected?;
@@ -356,7 +360,7 @@ impl<'a> AiRun<'a> {
             crate::record(self.log, &format!("書き出し AI: {} のAIパーツは {}/{} だけです", page.name, collected.parts.len(), collected.planned));
         }
         if failed && remote {
-            return Err(Fault::Fatal(tr("ComfyUIで作れなかったため、書き出しを止めました。もう一度「書き出す」を押すと続きから作ります。").into()));
+            return Err(Fault::Fatal(problem.unwrap_or_else(|| tr("ComfyUIで作れなかったため、書き出しを止めました。もう一度「書き出す」を押すと続きから作ります。").into())));
         }
         if failed {
             return Err(Fault::Fatal(tr("GPUのエラーのため、書き出しを止めました。もう一度「書き出す」を押すと続きから作ります。").into()));
@@ -687,6 +691,10 @@ fn recipe(params: &Params) -> Result<String, String> {
         // Left out for all parts: an export stopped before there was a choice goes on.
         if t.ai_few {
             motion += " few";
+        }
+        // Left out for the other parts too, so their unfinished exports go on.
+        if crate::ai_loop::use_hq(ai.hq, ai.faces) {
+            motion += " hq";
         }
         motion.push_str(&format!(
             " ai-{}-f{}-e{}-p{prompt:016x}-b{}-x{}-w{}{}-c{}",
@@ -1126,14 +1134,14 @@ mod tests {
         let cue = rigged::cue();
         // The part the reader made before, for the face square of this page.
         let bgra: Vec<u8> = drawn.rgb.chunks_exact(3).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
-        let drafts = crate::window::ai_drafts_from(&bgra, 120, 180, std::slice::from_ref(&cue), &[false], true, dir.clone(), None, Vec::new());
+        let drafts = crate::window::ai_drafts_from(&bgra, 120, 180, std::slice::from_ref(&cue), &[false], true, false, dir.clone(), None, Vec::new());
         let drafts: Vec<_> = drafts.iter().filter_map(|d| match d {
             crate::ai_loop::Drafting::Part(d) => Some(d),
             crate::ai_loop::Drafting::Count(..) => None,
         }).collect();
         assert_eq!(drafts.len(), 1);
         crate::ai_loop::save_part(&dir, &drafts[0], true, [30, 220, 30]);
-        let choice = AiChoice { model: crate::ai_loop::Model::AniSora, exe: dir.join("no-tool.exe"), faces: true, gentle: false, fast17: false, expression: 0, prompt: None, redo: false, saved: None, pages: None };
+        let choice = AiChoice { model: crate::ai_loop::Model::AniSora, exe: dir.join("no-tool.exe"), faces: true, hq: false, gentle: false, fast17: false, expression: 0, prompt: None, redo: false, saved: None, pages: None };
         let gpu = AiGpu::default();
         let told = std::cell::RefCell::new(Vec::new());
         let report = |done, planned| told.borrow_mut().push((done, planned));
@@ -1184,7 +1192,7 @@ mod tests {
     fn a_page_goes_out_with_the_motion_chosen_for_it() {
         let dir = folder("page-choice");
         let params = params(&dir);
-        let choice = AiChoice { model: crate::ai_loop::Model::AniSora, exe: dir.join("no-tool.exe"), faces: true, gentle: false, fast17: false, expression: 5, prompt: None, redo: false, saved: None, pages: Some(9) };
+        let choice = AiChoice { model: crate::ai_loop::Model::AniSora, exe: dir.join("no-tool.exe"), faces: true, hq: false, gentle: false, fast17: false, expression: 5, prompt: None, redo: false, saved: None, pages: Some(9) };
         let (gpu, report) = (AiGpu::default(), |_, _| {});
         let store = Store::open(&params.db).unwrap();
         let page = params.source.join("a/1.png");
@@ -1207,7 +1215,7 @@ mod tests {
         params.motion = true;
         params.analysis = "lite-000".into();
         let light = recipe(&params).unwrap();
-        params.ai = Some(AiChoice { model: crate::ai_loop::Model::AniSora, exe: dir.join("tool.exe"), faces: true, gentle: false, fast17: false, expression: 0, prompt: None, redo: false, saved: None, pages: None });
+        params.ai = Some(AiChoice { model: crate::ai_loop::Model::AniSora, exe: dir.join("tool.exe"), faces: true, hq: false, gentle: false, fast17: false, expression: 0, prompt: None, redo: false, saved: None, pages: None });
         let with_ai = recipe(&params).unwrap();
         assert_ne!(with_ai, light);
         // The GPU load changes how long a part takes, not the part.

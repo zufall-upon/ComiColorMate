@@ -418,10 +418,22 @@ struct ReplayScreen {
     bytes: usize,
 }
 
+/// Why "顔と体（API用高画質）" was not taken.
+const HQ_NEEDS_COMFY: &str = "高画質は、作る場所がComfyUIのときに選べます（「導入」タブ）。";
+
+/// A page's own range (a tuning binding's mode) over the profile's.
+pub fn bind_range(profile: &mut crate::settings::MotionProfile, mode: usize) {
+    if mode != 0 {
+        profile.ai_faces = mode == 1;
+        profile.ai_hq = mode == 3;
+    }
+}
+
 pub fn decode_tuning_binding(value: &str) -> Option<(crate::ai_window::Tuning, usize, Option<u64>, Option<u64>)> {
     let mut values = value.split(';');
     let tuning = crate::ai_window::Tuning::decode(values.next()?)?;
-    let mode = values.next().unwrap_or("0").parse::<usize>().ok().filter(|&i| i < 3)?;
+    // 0 the global range, 1 faces, 2 body and faces, 3 the same at the higher quality.
+    let mode = values.next().unwrap_or("0").parse::<usize>().ok().filter(|&i| i < 4)?;
     let prompt = match values.next() {
         None | Some("-") => None,
         Some(text) if text.len() == 16 => Some(u64::from_str_radix(text, 16).ok()?),
@@ -441,7 +453,8 @@ fn tuning_binding_modes_round_trip_with_legacy_default() {
     assert_eq!(decode_tuning_binding("100,0").unwrap().1, 0);
     assert_eq!(decode_tuning_binding("90,15;1").unwrap().1, 1);
     assert_eq!(decode_tuning_binding("90,15;2").unwrap().1, 2);
-    assert!(decode_tuning_binding("90,15;3").is_none());
+    assert_eq!(decode_tuning_binding("90,15;3").unwrap().1, 3);
+    assert!(decode_tuning_binding("90,15;4").is_none());
     assert_eq!(decode_tuning_binding("90,15;2;000000000000000a").unwrap().2, Some(10));
     assert!(decode_tuning_binding("90,15;2;private.cbz").is_none());
     assert_eq!(decode_tuning_binding("90,15;2;-;000000000000002a").unwrap().3, Some(42));
@@ -513,6 +526,7 @@ struct AiAhead {
     tuning: (u8, Option<u64>, Option<u64>),
     whole: Vec<bool>,
     faces: bool,
+    hq: bool,
     job: Option<crate::ai_loop::Job>,
     planned: Option<usize>,
     parts: Vec<AiPart>,
@@ -552,6 +566,8 @@ struct AiLoopRun {
     draft_only: bool,
     /// Faces only (the AI makes the face crops): the setting it was started with.
     faces: bool,
+    /// The higher quality (ai_loop::use_hq): likewise.
+    hq: bool,
     /// The GPU being lent to the AniSora tool: the lease and the coloring and
     /// motion workers' answers that their models are off the GPU.
     lending: Option<(crate::gpu::Lease, std::sync::mpsc::Receiver<()>, std::sync::mpsc::Receiver<()>)>,
@@ -560,7 +576,7 @@ struct AiLoopRun {
 impl AiLoopRun {
     /// A page the AI loop does not run on (or has not started on yet).
     fn idle(generation: u64, cues: usize) -> Self {
-        Self { generation, cues, job: None, planned: None, done: 0, finished: false, fresh: false, preview_save: None, preview_choice: None, replacements: Vec::new(), replay_base: None, replay_parts: Vec::new(), replayed: false, draft_only: false, faces: false, lending: None }
+        Self { generation, cues, job: None, planned: None, done: 0, finished: false, fresh: false, preview_save: None, preview_choice: None, replacements: Vec::new(), replay_base: None, replay_parts: Vec::new(), replayed: false, draft_only: false, faces: false, hq: false, lending: None }
     }
 }
 
@@ -589,7 +605,7 @@ struct BatchRun {
     /// Paused in the AI window: nothing new starts and its AI run stops.
     paused: bool,
     /// Paused by an error (Job::gpu_failed) until the user resumes: what to say.
-    error: Option<&'static str>,
+    error: Option<String>,
     /// Time spent on screens (for the estimate) and when the current one began.
     busy: Duration,
     screen_started: Option<Instant>,
@@ -870,10 +886,14 @@ impl Reader {
     /// each finished part plays over the live motion as it arrives.
     fn page_motion_profile(&self) -> crate::settings::MotionProfile {
         let mut profile = self.motion_profile;
-        if self.ai_bound_mode != 0 {
-            profile.ai_faces = self.ai_bound_mode == 1;
-        }
+        bind_range(&mut profile, self.ai_bound_mode);
         profile
+    }
+
+    /// Whether the page's body parts are made at the higher quality.
+    fn page_hq(&self) -> bool {
+        let p = self.page_motion_profile();
+        crate::ai_loop::use_hq(p.ai_hq, p.ai_faces)
     }
 
     fn effective_prompt(&self) -> Option<crate::ai_prompt::Context> {
@@ -947,7 +967,7 @@ impl Reader {
         let duration = cues.iter().map(|c| c.end()).max().unwrap_or_default();
         self.platform.draw_motion(&cues, Duration::ZERO, 1.);
         self.ai_loop = Some(AiLoopRun { planned: Some(planned), done: planned, finished: true, replayed: true,
-            faces: self.page_motion_profile().ai_faces, ..AiLoopRun::idle(self.generation, cues.len()) });
+            faces: self.page_motion_profile().ai_faces, hq: self.page_hq(), ..AiLoopRun::idle(self.generation, cues.len()) });
         self.playback = Some(Playback { cues, duration, start, has_played: false, pending: Vec::new() });
         self.ai_hold = None;
         crate::record(&self.log, &format!("AI instant replay gen={} parts={} elapsed={}ms",
@@ -957,13 +977,14 @@ impl Reader {
     fn poll_ai_loop(&mut self) {
         let cues = self.playback.as_ref().map(|p| p.cues.len());
         let faces = self.page_motion_profile().ai_faces;
+        let hq = self.page_hq();
         if self.ai_loop.as_ref().is_some_and(|run| {
             run.generation != self.generation
                 || cues != Some(run.cues)
                 || !self.motion_profile.ai_loop
                 || self.motion_profile.ai_draft_only
                 || (run.job.is_some() && run.draft_only != self.motion_profile.ai_draft_only)
-                || (run.job.is_some() && !run.fresh && run.faces != faces)
+                || (run.job.is_some() && !run.fresh && (run.faces != faces || run.hq != hq))
         }) {
             self.ai_loop = None;
         }
@@ -1105,7 +1126,12 @@ impl Reader {
                 }
             }
         }
-        let faces = if fresh && self.ai_binding_mode != 0 { self.ai_binding_mode == 1 } else { self.page_motion_profile().ai_faces };
+        let mut chosen = self.page_motion_profile();
+        if fresh {
+            bind_range(&mut chosen, self.ai_binding_mode);
+        }
+        let faces = chosen.ai_faces;
+        let hq = crate::ai_loop::use_hq(chosen.ai_hq, faces);
         if !fresh && !draft_only && self.use_ai_ahead(&whole, faces) {
             return;
         }
@@ -1137,9 +1163,9 @@ impl Reader {
         if fresh || exe.is_none() {
             self.ai_hold = None;
         }
-        let job = Some(crate::ai_loop::start(data.clone(), model, exe, self.platform.ai_drafts(&cues, &whole, faces, data, screen.clone()), model.gpu_duty(self.motion_profile.ai_gentle), screen, fast17, fresh, expression, prompt.clone(), if fresh { None } else { self.ai_saved_preview }));
+        let job = Some(crate::ai_loop::start(data.clone(), model, exe, self.platform.ai_drafts(&cues, &whole, faces, hq, data, screen.clone()), model.gpu_duty(self.motion_profile.ai_gentle), screen, fast17, fresh, expression, prompt.clone(), if fresh { None } else { self.ai_saved_preview }));
         let preview_choice = fresh.then_some((expression, prompt.map(|p| p.id)));
-        self.ai_loop = Some(AiLoopRun { job, draft_only, faces, fresh, preview_choice, replay_base, ..AiLoopRun::idle(self.generation, play.cues.len()) });
+        self.ai_loop = Some(AiLoopRun { job, draft_only, faces, hq, fresh, preview_choice, replay_base, ..AiLoopRun::idle(self.generation, play.cues.len()) });
     }
 
     /// Finishes the next screen's saved AI parts off screen once the page's own AI is done
@@ -1200,6 +1226,7 @@ impl Reader {
         };
         let whole = whole_cues(&screen.cues, &screen.places, screen.illustration, screen.width, screen.height);
         let faces = self.page_motion_profile().ai_faces;
+        let hq = self.page_hq();
         let prompt = self.effective_prompt();
         let tuning = (self.ai_bound_expression, prompt.as_ref().map(|p| p.id), self.ai_saved_preview);
         let fast17 = self.motion_profile.ai_fast17 && model.supports_fast17(&data);
@@ -1208,9 +1235,10 @@ impl Reader {
             cues: screen.cues.clone(),
             whole: whole.clone(),
             faces,
+            hq,
             colored,
         }, tuning.0, prompt);
-        self.ai_ahead = Some(AiAhead { pages: screen.pages, cues: screen.cues, tuning, whole, faces, job: Some(job), planned: None, parts: Vec::new(), finished: false });
+        self.ai_ahead = Some(AiAhead { pages: screen.pages, cues: screen.cues, tuning, whole, faces, hq, job: Some(job), planned: None, parts: Vec::new(), finished: false });
     }
 
     /// The page shown is the screen finished ahead, with the same cues (moved alike, as
@@ -1242,7 +1270,7 @@ impl Reader {
             "準備中"
         } else if ahead.parts.is_empty() || ahead.planned != Some(ahead.parts.len()) {
             "保存のないパーツあり"
-        } else if ahead.tuning != tuning || ahead.faces != faces || ahead.whole != whole {
+        } else if ahead.tuning != tuning || ahead.faces != faces || ahead.hq != self.page_hq() || ahead.whole != whole {
             "設定が違う"
         } else if !same_cues {
             "動きが違う"
@@ -1275,7 +1303,7 @@ impl Reader {
         crate::record(&self.log, &format!("AI先読みから表示 gen={} parts={}/{planned} ずれ({dx},{dy}) elapsed={}ms",
             self.generation, planned, self.page_changed.elapsed().as_millis()));
         self.ai_hold = None;
-        self.ai_loop = Some(AiLoopRun { planned: Some(planned), done: shown.len(), finished: true, replay_base: Some(base), replay_parts: shown, faces,
+        self.ai_loop = Some(AiLoopRun { planned: Some(planned), done: shown.len(), finished: true, replay_base: Some(base), replay_parts: shown, faces, hq: self.page_hq(),
             ..AiLoopRun::idle(self.generation, play.cues.len()) });
         true
     }
@@ -1521,6 +1549,7 @@ impl Reader {
                 model,
                 exe,
                 faces: self.export.faces(),
+                hq: self.motion_profile.ai_hq,
                 gentle: self.motion_profile.ai_gentle,
                 fast17: self.motion_profile.ai_fast17 && model.supports_fast17(&data),
                 expression: self.ai_tuning_free.expression,
@@ -1611,7 +1640,7 @@ impl Reader {
         let Some(run) = self.ai_loop.as_mut().filter(|r| r.finished && r.fresh && r.done > 0) else { return };
         let Some((expression, prompt)) = run.preview_choice else { return };
         let Some(preview) = run.preview_save.take() else { return };
-        let mode = if run.faces { 1 } else { 2 };
+        let mode = if run.faces { 1 } else if run.hq { 3 } else { 2 };
         let data = self.log.parent().unwrap().to_path_buf();
         let t = crate::ai_window::Tuning { blend: self.ai_tuning.blend, expression };
         let prompt = prompt.map_or_else(|| "-".to_owned(), |id| format!("{id:016x}"));
@@ -1723,9 +1752,16 @@ impl Reader {
         let mut profile = self.motion_profile.clone();
         match change {
             Change::Mode(i) => {
+                // The higher quality is ComfyUI's: on this PC the choice stays as it was.
+                if i == 3 && crate::ai_loop::comfy().is_none() {
+                    self.ai_save_status = Some(HQ_NEEDS_COMFY);
+                    return;
+                }
+                self.ai_save_status = None;
                 if i == 0 { self.ai_rerun = None; }
                 profile.ai_loop = i != 0;
                 profile.ai_faces = i == 2;
+                profile.ai_hq = i == 3;
                 profile.ai_draft_only = false;
                 self.handle_profile_change(crate::settings_window::Change::Profile(profile));
             }
@@ -1788,7 +1824,7 @@ impl Reader {
                     Err(()) => self.ai_prompt_status = Some("書き出す自由文がありません。「標準文を編集」で保存してください。"),
                 }
             }
-            Change::BindingMode(mode) => self.ai_binding_mode = mode.min(2),
+            Change::BindingMode(mode) => self.ai_binding_mode = mode.min(3),
             Change::EditPrompt => {
                 if self.log.parent().is_none_or(|p| crate::ai_prompt::edit(p, self.ai_prompt_import.as_deref()).is_err()) {
                     self.ai_prompt_status = Some("プロンプトを開けませんでした。");
@@ -1812,7 +1848,7 @@ impl Reader {
             Change::SaveBinding(generation) | Change::ClearBinding(generation) => {
                 if generation == self.generation && self.view.is_some() {
                     if let Some(key) = self.current_tuning_key(0) {
-                        let old = (self.ai_bound_expression, self.page_motion_profile().ai_faces, self.effective_prompt().map(|p| p.id), self.ai_saved_preview);
+                        let old = (self.ai_bound_expression, self.page_motion_profile().ai_faces, self.page_hq(), self.effective_prompt().map(|p| p.id), self.ai_saved_preview);
                         let result = if matches!(change, Change::SaveBinding(_)) {
                             let prompt = self.ai_prompt_draft.map_or_else(|| "-".to_owned(), |id| format!("{id:016x}"));
                             self.settings.save_setting(&key, &format!("{};{};{prompt}", self.ai_tuning.encode(), self.ai_binding_mode))
@@ -1826,7 +1862,7 @@ impl Reader {
                                     self.note_page_choice(&pages, value.as_deref(), false);
                                 }
                                 self.restore_tuning_binding();
-                                if old != (self.ai_bound_expression, self.page_motion_profile().ai_faces, self.effective_prompt().map(|p| p.id), self.ai_saved_preview) {
+                                if old != (self.ai_bound_expression, self.page_motion_profile().ai_faces, self.page_hq(), self.effective_prompt().map(|p| p.id), self.ai_saved_preview) {
                                     self.last_motion_scene = None;
                                     self.invalidate("AI page assignment");
                                     self.next_capture = Instant::now();
@@ -1972,7 +2008,10 @@ impl Reader {
         let folder = self.batch_folder();
         let model = self.ai_model();
         let p = &self.motion_profile;
-        let mode = if !p.ai_loop || p.ai_draft_only { 0 } else if p.ai_faces { 2 } else { 1 };
+        let comfy = crate::ai_loop::comfy().is_some();
+        // On this PC a kept higher quality shows as what is made: body and faces.
+        let mode = if !p.ai_loop || p.ai_draft_only { 0 } else if p.ai_faces { 2 } else if p.ai_hq && comfy { 3 } else { 1 };
+        let hq_here = p.ai_hq && !p.ai_faces && !comfy;
         let (mut progress, mut status) = (0, self.batch_message.clone());
         if let Some(b) = &self.batch {
             let screens = b.plan.as_ref().map_or(0, |p| p.screens.len());
@@ -2015,7 +2054,15 @@ impl Reader {
             Ok(_) if mode == 0 => Some(tr("AI生成補完はオフです。上でオンにすると、表示中のページの動きをAIが作ります。")),
             Ok(_) => None,
         };
-        let page_guide = page_note.or(off).unwrap_or_else(|| tr("オンです。開いたページの動きをAIが裏で作り、できたら差し替えます。結果は保存され、次からすぐ出ます。"));
+        let page_guide = page_note.or(off).unwrap_or_else(|| tr(if hq_here {
+            "高画質はComfyUIで作るときだけです。今はこのPCで「体と顔」を作ります。"
+        } else {
+            "オンです。開いたページの動きをAIが裏で作り、できたら差し替えます。結果は保存され、次からすぐ出ます。"
+        }));
+        // What ComfyUI lacks for this page's parts comes before the rest.
+        let page_guide = self.ai_loop.as_ref().filter(|r| r.generation == self.generation)
+            .and_then(|r| r.job.as_ref()).and_then(|j| j.problem())
+            .unwrap_or_else(|| page_guide.to_owned());
         let guide = if let Some(why) = off {
             why
         } else if self.batch.is_none() && self.batch_pick.is_none() {
@@ -2026,7 +2073,7 @@ impl Reader {
             }
         } else if self.batch.is_none() {
             tr("フォルダの本を探しています…")
-        } else if let Some(why) = self.batch.as_ref().filter(|b| b.paused).and_then(|b| b.error) {
+        } else if let Some(why) = self.batch.as_ref().filter(|b| b.paused).and_then(|b| b.error.as_deref()) {
             why
         } else if paused {
             tr("一時停止中です。「再開」で続きから作ります。")
@@ -2077,7 +2124,9 @@ impl Reader {
             progress,
             status,
             guide: guide.to_owned(),
-            page_guide: page_guide.to_owned(),
+            page_guide,
+            comfy,
+            hq: p.ai_hq,
             no_pack: crate::ai_loop::comfy().is_none() && crate::ai_loop::Model::installed(self.log.parent().unwrap()).is_none(),
             export,
         }
@@ -2354,9 +2403,9 @@ impl Reader {
                 // No more starts after a GPU error: the read-ahead queue goes and the folder
                 // prebuild pauses on this screen (its finished parts are saved).
                 let (cause, why) = if run.job.remote {
-                    ("ComfyUIを使えない", crate::i18n::tr("ComfyUIで作れなかったので一時停止しました。ComfyUIの様子を確かめてから「再開」を押してください。"))
+                    ("ComfyUIを使えない", run.job.problem().unwrap_or_else(|| crate::i18n::tr("ComfyUIで作れなかったので一時停止しました。ComfyUIの様子を確かめてから「再開」を押してください。").to_owned()))
                 } else {
-                    ("GPUエラーの", crate::i18n::tr("GPUでエラーが出たので一時停止しました。PCの様子を確かめてから「再開」を押してください。"))
+                    ("GPUエラーの", crate::i18n::tr("GPUでエラーが出たので一時停止しました。PCの様子を確かめてから「再開」を押してください。").to_owned())
                 };
                 crate::record(&self.log, &format!("AI作り置き: {cause}ため一時停止しました（「再開」で続けます）"));
                 let run = self.prebuild.take().unwrap();
@@ -2445,10 +2494,11 @@ impl Reader {
         }
         let whole = whole_cues(&screen.cues, &screen.places, screen.illustration, screen.width, screen.height);
         let faces = self.motion_profile.ai_faces;
+        let hq = crate::ai_loop::use_hq(self.motion_profile.ai_hq, faces);
         if first_screen.is_some() {
             crate::record(&self.log, &format!("AI先読み: 次の1画面を優先 {names:?}（遠方の着色{}・解析{}を保留）", self.prefetch_queue.len(), self.motion_queue.len()));
         }
-        crate::record(&self.log, &format!("AI作り置き: 開始 {names:?}{}{} 残り{}画面", if whole.contains(&true) { " 1枚絵まるごと" } else { "" }, if faces { " 顔のみ" } else { "" }, self.prebuild_queue.len()));
+        crate::record(&self.log, &format!("AI作り置き: 開始 {names:?}{}{} 残り{}画面", if whole.contains(&true) { " 1枚絵まるごと" } else { "" }, if faces { " 顔のみ" } else if hq { " 高画質" } else { "" }, self.prebuild_queue.len()));
         let fast17 = self.motion_profile.ai_fast17 && model.supports_fast17(&data);
         let job = crate::ai_loop::prebuild(
             data,
@@ -2460,6 +2510,7 @@ impl Reader {
                 cues: screen.cues.clone(),
                 whole,
                 faces,
+                hq,
                 colored,
             },
         );
@@ -2582,9 +2633,7 @@ impl Reader {
             return; // A preset or the global settings were chosen for it.
         }
         let mut profile = self.motion_profile;
-        if mode != 0 {
-            profile.ai_faces = mode == 1;
-        }
+        bind_range(&mut profile, mode);
         let preset = crate::settings::Preset { name: crate::settings::book_label(&reading), profile, blend: tuning.blend,
             expression: tuning.expression, prompt, model: None, strength: None };
         let Some(id) = self.save_preset(None, &preset) else { return };
@@ -2694,7 +2743,7 @@ impl Reader {
         if analysis || was_on != self.platform.motion_enabled() || previous.speed != profile.speed
             || previous.ai_fast17 != profile.ai_fast17 || previous.ai_few != profile.ai_few
             || previous.ai_loop != profile.ai_loop || previous.ai_draft_only != profile.ai_draft_only
-            || previous.ai_faces != profile.ai_faces
+            || previous.ai_faces != profile.ai_faces || previous.ai_hq != profile.ai_hq
             || previous.mode_sizes != profile.mode_sizes || previous.size != profile.size
         {
             self.last_motion_scene = None;
@@ -5810,7 +5859,7 @@ mod scheduling_tests {
         let part = crate::ai_loop::Part {
             cue: 0, area, rect: (0, 0, 8, 8), frame_ms: 80,
             frames: vec![vec![33; 8 * 8 * 4]].into(), shown: std::time::Instant::now(),
-            eyes: Vec::new(), flows: Vec::new().into(),
+            eyes: Vec::new(), flows: Vec::new().into(), pinned: false,
         };
         let mut cache = ReplayCache::default();
         cache.remember(ReplayScreen { key: key(), base: 12, cues: Vec::new(), parts: vec![part.clone()], bytes: 0 });

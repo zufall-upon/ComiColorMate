@@ -59,6 +59,11 @@ impl Model {
         self.variant_at(comfy().is_some(), faces, fast17)
     }
 
+    /// `variant` with the user's choice of the higher quality (`use_hq`).
+    pub fn chosen_variant(self, faces: bool, fast17: bool, hq: bool) -> &'static str {
+        if use_hq(hq, faces) { COMFY_HQ } else { self.variant(faces, fast17) }
+    }
+
     /// Parts made in ComfyUI are kept apart from this PC's.
     fn variant_at(self, comfy: bool, faces: bool, fast17: bool) -> &'static str {
         if comfy {
@@ -243,22 +248,43 @@ pub fn shows_face(part: [f64; 4], boxes: &[[f64; 4]]) -> bool {
 /// part with none, so those are filed apart: ones made before (with eyes or a
 /// mouth grown on them) are made again. Every other part keeps its variant.
 fn part_variant(variant: &str, face: bool) -> std::borrow::Cow<'_, str> {
-    match variant.strip_prefix(COMFY_BODY) {
-        Some(rest) if !face => format!("{COMFY_NOFACE}{rest}").into(),
-        _ => variant.into(),
+    if !face {
+        if let Some(without) = faceless(variant) {
+            return without.into();
+        }
     }
+    variant.into()
 }
 
-/// ComfyUI's body parts with a face, and those without one.
+/// The variant of the parts without a face beside this one, if it has one.
+fn faceless(variant: &str) -> Option<String> {
+    BODY_VARIANTS.iter().find_map(|(body, noface)| variant.strip_prefix(body).map(|rest| format!("{noface}{rest}")))
+}
+
+/// ComfyUI's body parts with a face, and those without one; the higher
+/// quality's apart from both.
 const COMFY_BODY: &str = "ai-loop-comfy-1";
 const COMFY_NOFACE: &str = "ai-loop-comfy-noface-1";
+const COMFY_HQ: &str = "ai-loop-comfy-hq-1";
+const COMFY_HQ_NOFACE: &str = "ai-loop-comfy-hq-noface-1";
+const BODY_VARIANTS: [(&str, &str); 2] = [(COMFY_BODY, COMFY_NOFACE), (COMFY_HQ, COMFY_HQ_NOFACE)];
+/// The higher quality's time for one part, above the bridge's own limit
+/// (comfy::HQ_PART_LIMIT).
+const HQ_PART_TIMEOUT: Duration = Duration::from_secs(930);
+
+/// Whether parts are made at the higher quality: chosen ("顔と体（API用高画質）"),
+/// for body parts, with ComfyUI as the place. On this PC the choice is kept and
+/// the parts are the usual body parts.
+pub fn use_hq(chosen: bool, faces: bool) -> bool {
+    chosen && !faces && comfy().is_some()
+}
 
 /// Where the parts filed on a page under a variant sit, those without a face
 /// (`part_variant`) included.
 fn filed_rects(c: &crate::ai_cache::Cache, page: &str, variant: &str) -> Vec<[f64; 4]> {
     let mut parts = c.page_parts(page, variant);
-    if let Some(rest) = variant.strip_prefix(COMFY_BODY) {
-        parts.extend(c.page_parts(page, &format!("{COMFY_NOFACE}{rest}")));
+    if let Some(without) = faceless(variant) {
+        parts.extend(c.page_parts(page, &without));
     }
     parts.into_iter().map(|(r, _)| r).collect()
 }
@@ -814,6 +840,9 @@ pub struct Part {
     /// of a face crop (faces only: the AI moves the head far between its frames);
     /// empty: a plain cross-fade.
     pub flows: Arc<[crate::interp::Flow]>,
+    /// Made at the higher quality: the motion around it keeps inside the panel
+    /// as its drafts did.
+    pub pinned: bool,
 }
 
 impl Part {
@@ -845,8 +874,9 @@ pub enum Event {
 /// time (drafts are page-sized, so at most one waits).
 pub enum Drafting {
     /// Parts to come, whether they are face crops (the tool's --face), a note for the log,
-    /// how many snapped to parts saved on the screen's pages.
-    Count(usize, bool, String, usize),
+    /// how many snapped to parts saved on the screen's pages, whether they were drawn
+    /// for the higher quality (`use_hq`).
+    Count(usize, bool, String, usize, bool),
     Part(Draft),
 }
 
@@ -867,8 +897,15 @@ pub struct Job {
     pub remote: bool,
     /// ComfyUI is making this run's parts now.
     making: Arc<AtomicBool>,
+    /// What the ComfyUI server lacks, in words for the screen.
+    problem: Arc<std::sync::Mutex<Option<String>>>,
 }
 impl Job {
+    /// Why ComfyUI could not take the parts, when it lacks a node or a model.
+    pub fn problem(&self) -> Option<String> {
+        self.problem.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     /// No percentage while waiting for the GPU or a worker without progress reports.
     pub fn progress(&self) -> Option<f32> {
         let n = self.progress.load(Ordering::Relaxed);
@@ -1192,7 +1229,9 @@ fn finish_with(ai: &[Vec<u8>], w: usize, h: usize, d: &Draft, detail: bool, dire
     let frame = |i: usize| -> &[u8] { d.frames.get(i).or(d.frames.last()).unwrap_or(&d.clean) };
     // AniSora's frames onto the draft's pose first: of a quick sway it sees too little.
     let lows: Vec<Vec<u8>> = if direct { (0..ai.len()).map(|o| shrink(frame(direct_frame(o, ai.len(), d.frames.len())), rw, rh, w, h)).collect() } else { Vec::new() };
-    let followed = (direct && follow).then(|| crate::follow::follow(ai, &lows, &shrink(&d.clean, rw, rh, w, h), w, h));
+    // With more AI frames than draft frames (the higher quality's), neighbours would
+    // be shifted onto the same draft pose and stutter: they stay as made.
+    let followed = (direct && follow && ai.len() <= d.frames.len()).then(|| crate::follow::follow(ai, &lows, &shrink(&d.clean, rw, rh, w, h), w, h));
     let ai = followed.as_deref().unwrap_or(ai);
     ai.iter()
         .enumerate()
@@ -1384,8 +1423,8 @@ pub struct ScreenFiles {
 fn check_drafts(p: &Placed, cues: &[crate::panel_motion::Cue], whole: &[bool], faces: bool, data: &Path, shown: &[Draft]) -> String {
     let d = &p.drawn;
     let bgra: Vec<u8> = d.rgb.chunks_exact(3).flat_map(|c| [c[2], c[1], c[0], 255]).collect();
-    let rx = crate::window::ai_drafts_from(&bgra, d.width, d.height, cues, whole, faces, data.to_path_buf(), None, Vec::new());
-    let Ok(Drafting::Count(n, _, _, _)) = rx.recv() else { return "下絵なし".into() };
+    let rx = crate::window::ai_drafts_from(&bgra, d.width, d.height, cues, whole, faces, false, data.to_path_buf(), None, Vec::new());
+    let Ok(Drafting::Count(n, ..)) = rx.recv() else { return "下絵なし".into() };
     let hidden: Vec<Draft> = rx.iter().take(n).filter_map(|m| match m {
         Drafting::Part(d) => Some(d),
         Drafting::Count(..) => None,
@@ -1495,6 +1534,8 @@ pub struct Prebuild {
     /// For each cue (window::ai_drafts_from).
     pub whole: Vec<bool>,
     pub faces: bool,
+    /// The higher quality (`use_hq`).
+    pub hq: bool,
     pub colored: Option<Vec<Option<Arc<crate::prefetch::Prepared>>>>,
 }
 
@@ -1526,7 +1567,7 @@ fn prebuild_drafts(p: Prebuild, data: PathBuf) -> Result<(mpsc::Receiver<Draftin
     let rects = crate::prefetch::page_rects(sf.width, sf.height, &refs);
     let pages = frames.iter().zip(&sf.files).zip(rects).map(|((f, path), r)| (page_id(path, f.width, f.height), r.0, r.1, r.2 / f64::from(f.width), r.2)).collect();
     let bgra: Vec<u8> = drawn.rgb.chunks_exact(3).flat_map(|c| [c[2], c[1], c[0], 255]).collect();
-    let rx = crate::window::ai_drafts_from(&bgra, drawn.width, drawn.height, &p.cues, &p.whole, p.faces, data, None, Vec::new());
+    let rx = crate::window::ai_drafts_from(&bgra, drawn.width, drawn.height, &p.cues, &p.whole, p.faces, p.hq, data, None, Vec::new());
     Ok((rx, Placed { drawn, pages, fit: (0, 0, 0.), shown: None }))
 }
 
@@ -1663,7 +1704,7 @@ const SNAP_OVERLAP: f64 = 0.5;
 /// screen pixels): (normal parts, face parts). The drafts take these rects
 /// (snap_rect): drawn off screen, the same face comes out a few pixels apart or the
 /// faces-only mode falls back to the other one (NOTES 2026-12-19).
-pub fn saved_rects(sf: &ScreenFiles, data: &Path) -> (Vec<[f64; 4]>, Vec<[f64; 4]>) {
+pub fn saved_rects(sf: &ScreenFiles, data: &Path, hq: bool) -> (Vec<[f64; 4]>, Vec<[f64; 4]>) {
     let none = (Vec::new(), Vec::new());
     let Some(capture) = sf.capture.as_ref() else { return none };
     if sf.files.is_empty() || sf.files.len() > 2 {
@@ -1685,7 +1726,7 @@ pub fn saved_rects(sf: &ScreenFiles, data: &Path) -> (Vec<[f64; 4]>, Vec<[f64; 4
         out
     };
     let Some(model) = Model::installed(data).or_else(|| comfy().map(|_| Model::AniSora)) else { return none };
-    (on(model.variant(false, sf.fast17)), on(model.variant(true, sf.fast17)))
+    (on(model.chosen_variant(false, sf.fast17, hq)), on(model.variant(true, sf.fast17)))
 }
 
 /// The saved part's rect (screen pixels) a draft's rect `r` (in its area at
@@ -1915,15 +1956,14 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
     let meter = progress.clone();
     // Read once: the place stays the same for the whole run. A running book
     // export may hand over the tool it found before the place was changed.
-    let remote = comfy().map(|address| Remote {
-        address,
-        workflow: Some(data.join("comfyui").join("workflow.json")).filter(|p| p.is_file()),
-    });
+    let remote = comfy().map(|address| Remote { address, workflow: Remote::own_workflow(&data, false), hq: false });
     // The bridge sends the standard words: its parts are not a text's.
     let prompt = prompt.filter(|_| remote.is_none());
     let is_remote = remote.is_some();
     let making = Arc::new(AtomicBool::new(false));
     let busy = making.clone();
+    let problem = Arc::new(std::sync::Mutex::new(None));
+    let why = problem.clone();
     let own = std::env::current_exe().ok();
     let exe = exe.and_then(|given| match &remote {
         Some(_) => own,
@@ -1940,11 +1980,16 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
                 return;
             }
         };
-        let Ok(Drafting::Count(total, faces, note, saved_on_page)) = drafts.recv() else {
+        let Ok(Drafting::Count(total, faces, note, saved_on_page, hq)) = drafts.recv() else {
             let _ = tx.send(Event::Finished);
             return;
         };
-        let base_variant = model.variant_at(remote.is_some(), faces, fast17);
+        let hq = hq && !faces && remote.is_some();
+        let remote = match remote {
+            Some(r) if hq => Some(Remote { workflow: Remote::own_workflow(&data, true), hq: true, ..r }),
+            r => r,
+        };
+        let base_variant = if hq { COMFY_HQ } else { model.variant_at(remote.is_some(), faces, fast17) };
         let tuned = saved.map_or_else(|| tuned_variant(base_variant, expression, prompt.as_ref()), |id| saved_variant(base_variant, id));
         let variant = tuned.as_str();
         let say = |s: String| {
@@ -2026,7 +2071,7 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
                 say(format!("AIループ: パーツ{n} まばたき（目{}個） 口{}個", d.eyes, d.mouths));
             }
             if !hidden && !fresh && exe.is_none() {
-                let part = Part { cue: d.cue, area: d.area, rect: d.rect, frame_ms: FRAME_MS, frames: preview(&d, true).into(), shown: std::time::Instant::now(), eyes: d.eye_rects.clone(), flows: Vec::new().into() };
+                let part = Part { cue: d.cue, area: d.area, rect: d.rect, frame_ms: FRAME_MS, frames: preview(&d, true).into(), shown: std::time::Instant::now(), eyes: d.eye_rects.clone(), flows: Vec::new().into(), pinned: hq };
                 if tx.send(Event::Part(part)).is_err() {
                     return;
                 }
@@ -2058,7 +2103,7 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
             if stop.load(Ordering::Relaxed) {
                 return false;
             }
-            let part = Part { cue: d.cue, area: d.area, rect: d.rect, frame_ms, frames: frames.into(), shown: std::time::Instant::now(), eyes: d.eye_rects.clone(), flows: flows.into() };
+            let part = Part { cue: d.cue, area: d.area, rect: d.rect, frame_ms, frames: frames.into(), shown: std::time::Instant::now(), eyes: d.eye_rects.clone(), flows: flows.into(), pinned: hq };
             tx.send(if cached { Event::CachedPart(part) } else { Event::Part(part) }).is_ok()
         };
         // Where the screen's pages are (NeeView's page files drawn again): parts
@@ -2204,7 +2249,7 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
                 if stop.load(Ordering::Relaxed) {
                     return;
                 }
-                let part = Part { cue: d.cue, area: d.area, rect: d.rect, frame_ms: FRAME_MS, frames: preview(d, true).into(), shown: std::time::Instant::now(), eyes: d.eye_rects.clone(), flows: Vec::new().into() };
+                let part = Part { cue: d.cue, area: d.area, rect: d.rect, frame_ms: FRAME_MS, frames: preview(d, true).into(), shown: std::time::Instant::now(), eyes: d.eye_rects.clone(), flows: Vec::new().into(), pinned: hq };
                 if tx.send(Event::Preview(part)).is_err() {
                     return;
                 }
@@ -2257,7 +2302,7 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
             let count = left.min(BATCH);
             let mut handled = Vec::new();
             let mut gone = false;
-            let r = run_batch(&mut server.as_mut().unwrap().0, &dir, &ckpt_dir, &todo[..count], &stop, gpu_free, &stop_file, &|fraction| {
+            let r = run_batch(&mut server.as_mut().unwrap().0, &dir, &ckpt_dir, &todo[..count], &stop, gpu_free, &stop_file, &why, &|fraction| {
                 // Retries have fewer parts and can start from a checkpoint.
                 let p = (total.saturating_sub(left) as f32 + count as f32 * fraction) / total.max(1) as f32;
                 meter.fetch_max((p * 1000.) as u32, Ordering::Relaxed);
@@ -2340,7 +2385,7 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
         }
         let _ = tx.send(Event::Finished);
     });
-    Job { model, progress, cancel, gpu_free, want, leases, events, gpu_error, remote: is_remote, making }
+    Job { model, progress, cancel, gpu_free, want, leases, events, gpu_error, remote: is_remote, making, problem }
 }
 
 /// The variant of the parts made with a text or an expression of the user's.
@@ -2522,10 +2567,18 @@ fn worker_progress(line: &str) -> Option<f32> {
 /// A running tool with the turn (the lock file) and the GPU, dropped in that order.
 /// (ComfyUI takes no turn and no GPU.)
 type WorkerTurn = (Server, Option<(std::fs::File, crate::gpu::Lease)>);
-/// Where ComfyUI is, and the user's own workflow if there is one.
+/// Where ComfyUI is, which quality, and the user's own workflow if there is one.
 struct Remote {
     address: String,
     workflow: Option<PathBuf>,
+    hq: bool,
+}
+
+impl Remote {
+    /// The user's own workflow of this quality, in the app's data folder.
+    fn own_workflow(data: &Path, hq: bool) -> Option<PathBuf> {
+        Some(data.join("comfyui").join(if hq { "workflow_hq.json" } else { "workflow.json" })).filter(|p| p.is_file())
+    }
 }
 #[derive(PartialEq)]
 struct WarmKey {
@@ -2590,6 +2643,18 @@ struct Server {
     pack: PathBuf,
     /// The bridge to ComfyUI, not the tool.
     remote: bool,
+    /// How long one part may take.
+    part_limit: Duration,
+}
+
+/// The bridge's "MISSING kind name" line in the screen's language.
+fn missing_text(line: &str) -> Option<String> {
+    let (kind, name) = line.strip_prefix(crate::comfy::MISSING)?.trim().split_once(' ')?;
+    Some(crate::i18n::trf(match kind {
+        "node" => "ComfyUIにノード「{}」がありません。ComfyUIの更新か、カスタムノードの追加をしてください。",
+        "model" => "ComfyUIにモデル「{}」がありません。ComfyUIのmodelsフォルダーに入れてください。",
+        _ => return None,
+    }, &[&name]))
 }
 
 /// The tool went down with the GPU (92: its wait for the GPU timed out, else an abort in the
@@ -2611,6 +2676,7 @@ impl Server {
             // the standard words.
             command.arg(crate::comfy::FLAG).arg(&remote.address).arg("--stop-file").arg(stop_file);
             if faces { command.arg("--face"); }
+            if remote.hq { command.arg(crate::comfy::HQ); }
             if let Some(workflow) = &remote.workflow { command.arg("--workflow").arg(workflow); }
             if expression > 0 { command.arg("--expression").arg(expression.to_string()); }
             if let Some(seed) = seed { command.arg("--seed").arg(seed.to_string()); }
@@ -2650,7 +2716,8 @@ impl Server {
                 }
             }
         });
-        Ok(Self { child, stdin, lines, weights_cached: false, pack: pack.to_path_buf(), remote: remote.is_some() })
+        let part_limit = if remote.is_some_and(|r| r.hq) { HQ_PART_TIMEOUT } else { PART_TIMEOUT };
+        Ok(Self { child, stdin, lines, weights_cached: false, pack: pack.to_path_buf(), remote: remote.is_some(), part_limit })
     }
 }
 
@@ -2698,7 +2765,8 @@ fn job_line(paths: [&Path; 4], noface: bool) -> String {
 /// Sends the parts to the tool as one batch and hands each over as the tool
 /// reports it: `part(index in todo, raw frames or its error)`; false stops.
 #[allow(clippy::too_many_arguments)]
-fn run_batch(server: &mut Server, dir: &Path, ckpt_dir: &Path, todo: &[(usize, Draft, String)], stop: &AtomicBool, gpu_free: &AtomicBool, stop_file: &Path, progress: &dyn Fn(f32), part: &mut dyn FnMut(usize, Result<Vec<u8>, String>) -> bool) -> Result<(), String> {
+#[allow(clippy::too_many_arguments)]
+fn run_batch(server: &mut Server, dir: &Path, ckpt_dir: &Path, todo: &[(usize, Draft, String)], stop: &AtomicBool, gpu_free: &AtomicBool, stop_file: &Path, problem: &std::sync::Mutex<Option<String>>, progress: &dyn Fn(f32), part: &mut dyn FnMut(usize, Result<Vec<u8>, String>) -> bool) -> Result<(), String> {
     use std::io::Write;
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     server.weights_cached = false;
@@ -2732,7 +2800,7 @@ fn run_batch(server: &mut Server, dir: &Path, ckpt_dir: &Path, todo: &[(usize, D
     stdin.write_all(batch.as_bytes()).and_then(|_| stdin.flush()).map_err(|e| format!("ツールに渡せません: {e}"))?;
     // A part takes over a minute; a stuck tool must not hold the GPU (and the prefetch) for good.
     let started = std::time::Instant::now();
-    let limit = PART_TIMEOUT * todo.len().max(1) as u32;
+    let limit = server.part_limit * todo.len().max(1) as u32;
     // When the page changed or the app wants the GPU: the stop file, then up to 10 s for the tool to stop.
     let mut asked: Option<std::time::Instant> = None;
     let why = || if stop.load(Ordering::Relaxed) { "ページが変わったので中止".to_string() } else { YIELDED.to_string() };
@@ -2766,6 +2834,12 @@ fn run_batch(server: &mut Server, dir: &Path, ckpt_dir: &Path, todo: &[(usize, D
                 if res.is_err() { server.weights_cached = false; }
                 if !part(j, res) {
                     return Err("中止".into());
+                }
+            }
+            // What the server lacks, before its "JOB error".
+            Ok(line) if line.starts_with(crate::comfy::MISSING) => {
+                if let Some(text) = missing_text(&line) {
+                    *problem.lock().unwrap_or_else(|e| e.into_inner()) = Some(text);
                 }
             }
             Ok(line) if line.starts_with("JOB ok") => return Ok(()),
@@ -2806,7 +2880,7 @@ mod tests {
             let child = std::process::Command::new("cmd.exe")
                 .args(["/d", "/c", "exit", "0"]).creation_flags(0x0800_0000).spawn().unwrap();
             let (_tx, lines) = mpsc::channel();
-            let worker = Server { weights_cached: true, child, stdin: None, lines, pack: PathBuf::new(), remote: false };
+            let worker = Server { weights_cached: true, child, stdin: None, lines, pack: PathBuf::new(), remote: false, part_limit: PART_TIMEOUT };
             (worker, Some((std::fs::File::open(std::env::current_exe().unwrap()).unwrap(), crate::gpu::lend())))
         };
         let long = Duration::from_secs(1);
@@ -2857,6 +2931,9 @@ mod tests {
             ("ai-loop-comfy-1", "ai-loop-comfy-noface-1"),
             ("ai-loop-comfy-1-expr40", "ai-loop-comfy-noface-1-expr40"),
             ("ai-loop-comfy-1-page-0000000000000007", "ai-loop-comfy-noface-1-page-0000000000000007"),
+            // The higher quality's, apart from the usual ones.
+            ("ai-loop-comfy-hq-1", "ai-loop-comfy-hq-noface-1"),
+            ("ai-loop-comfy-hq-1-page-0000000000000007", "ai-loop-comfy-hq-noface-1-page-0000000000000007"),
         ] {
             assert_eq!(part_variant(variant, true), variant);
             assert_eq!(part_variant(variant, false), without);
@@ -2925,7 +3002,7 @@ mod tests {
         cache.put(&key(&d), model.variant(false, false), &encode_raw(32, 32, 80, &[frame.clone(), frame]), &look(&d)).unwrap();
         drop(cache);
         let (tx, rx) = mpsc::channel();
-        tx.send(Drafting::Count(1, false, String::new(), 0)).unwrap();
+        tx.send(Drafting::Count(1, false, String::new(), 0, false)).unwrap();
         tx.send(Drafting::Part(d)).unwrap();
         drop(tx);
         let job = start(dir.clone(), model, Some(dir.join("worker-does-not-exist.exe")), rx, 0.75, None, false, false, 0, None, None);
@@ -2980,7 +3057,7 @@ mod tests {
         let before = files(&data);
         let run_with = |drafts: Vec<Draft>, redo: bool| {
             let (tx, rx) = mpsc::channel();
-            tx.send(Drafting::Count(drafts.len(), false, String::new(), 0)).unwrap();
+            tx.send(Drafting::Count(drafts.len(), false, String::new(), 0, false)).unwrap();
             drafts.into_iter().for_each(|d| tx.send(Drafting::Part(d)).unwrap());
             drop(tx);
             export(data.clone(), model, data.join("worker-does-not-exist.exe"), 0.5, rx, false, 0, None, Keep::new(&page, &original, redo, None))
@@ -3069,7 +3146,7 @@ mod tests {
         drop(cache);
         let missing_key = key(&missing);
         let (tx, rx) = mpsc::channel();
-        tx.send(Drafting::Count(2, false, String::new(), 0)).unwrap();
+        tx.send(Drafting::Count(2, false, String::new(), 0, false)).unwrap();
         tx.send(Drafting::Part(saved)).unwrap();
         tx.send(Drafting::Part(missing)).unwrap();
         drop(tx);
