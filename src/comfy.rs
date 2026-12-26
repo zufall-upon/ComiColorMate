@@ -35,6 +35,9 @@ pub const FLAG: &str = "--comfy-bridge";
 pub const NO_FACE: &str = "noface";
 /// The bridge's option for the higher quality.
 pub const HQ: &str = "--hq";
+/// The bridge's option for a ComfyUI on this PC's GPU: after each batch the
+/// models leave the card (kept in RAM) for the app's own.
+pub const FREE: &str = "--free";
 /// Starts the line naming what the server lacks: "MISSING node NAME" or
 /// "MISSING model NAME".
 pub const MISSING: &str = "MISSING ";
@@ -117,6 +120,8 @@ struct Options {
     face: bool,
     /// The higher quality: its workflow, sizes and time limit.
     hq: bool,
+    /// `FREE`: unload the models after each batch.
+    free: bool,
 }
 
 impl Options {
@@ -124,10 +129,14 @@ impl Options {
     fn parse(args: &[String]) -> Result<Self, String> {
         let mut args = args.iter();
         let address = args.next().and_then(|a| parse_address(a)).ok_or("bad ComfyUI address")?;
-        let mut o = Self { address, stop_file: None, workflow: None, expression: 0, seed: 0, face: false, hq: false };
+        let mut o = Self { address, stop_file: None, workflow: None, expression: 0, seed: 0, face: false, hq: false, free: false };
         while let Some(arg) = args.next() {
             if arg == "--face" {
                 o.face = true;
+                continue;
+            }
+            if arg == FREE {
+                o.free = true;
                 continue;
             }
             if arg == HQ {
@@ -193,6 +202,13 @@ fn run(options: &Result<Options, String>, mut lines: impl Iterator<Item = String
             Ok(_) if jobs.len() != count => Err("batch cut short".to_owned()),
             Ok(o) => batch(o, &jobs, closed, out),
         };
+        if let Ok(o) = options {
+            if o.free {
+                // Before the answer: the app takes the GPU back after it. A
+                // failure here only leaves the models where they are.
+                let _ = http(&o.address, "POST", "/free", Some("application/json"), br#"{"unload_models":true}"#, Duration::from_secs(2));
+            }
+        }
         match result {
             Ok(()) => say(out, "JOB ok"),
             Err(e) => say(out, &format!("JOB error {e}")),

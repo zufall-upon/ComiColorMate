@@ -226,6 +226,7 @@ pub struct View {
     /// The AI parts are made in ComfyUI at this address, not on this PC.
     pub comfy: bool,
     pub comfy_address: String,
+    pub comfy_shares_gpu: bool,
     /// What the connection check said.
     pub comfy_status: String,
     /// Index in look::THEMES.
@@ -303,6 +304,7 @@ pub enum Change {
     ComfyPlace(bool),
     /// The address as typed (the field was left).
     ComfyAddress(String),
+    ComfySharesGpu(bool),
     /// Ask the server at the typed address who it is.
     ComfyCheck(String),
     /// Index in look::THEMES.
@@ -464,6 +466,7 @@ const ID_LANG: usize = 420;
 const ID_THEME: usize = 421;
 const ID_COMFY_PLACE: usize = 422;
 const ID_COMFY_ADDRESS: usize = 423;
+const ID_COMFY_SHARES_GPU: usize = 426;
 const ID_COMFY_CHECK: usize = 424;
 const ID_COMFY_STATE: usize = 425;
 const ID_MODEL: usize = 300;
@@ -1086,14 +1089,16 @@ fn build(hwnd: Handle) {
     let hint = wide(tr("127.0.0.1:8188（このPC）"));
     unsafe { SendMessageW(address, 0x1501, 1, hint.as_ptr() as isize) }; // EM_SETCUEBANNER
     create(hwnd, "STATIC", tr("別のPCを使うときは、192.168.1.20:8188 のように入力します。"), 0, x0 + 92, 652, full - 92, 34, ID_LABEL, t);
-    button(hwnd, tr("つながるか確かめる"), x0 + 92, 690, 170, ID_COMFY_CHECK, t);
-    create(hwnd, "STATIC", "", 0, x0, 722, full, 34, ID_COMFY_STATE, t);
-    create(hwnd, "STATIC", tr("ComfyUIを選ぶと、読んでいるページや作り置きする本の絵を、このアドレスに送ります。"), 0, x0, 758, full, 34, ID_LABEL, t);
+    check(hwnd, tr("ComfyUIをこのPCのGPUで動かしている"), x0 + 92, 688, full - 92, ID_COMFY_SHARES_GPU, t);
+    create(hwnd, "STATIC", tr("オンにすると、AIで作る間は着色と動き解析のモデルをGPUから外します。"), 0, x0 + 92, 712, full - 92, 34, ID_LABEL, t);
+    button(hwnd, tr("つながるか確かめる"), x0 + 92, 750, 170, ID_COMFY_CHECK, t);
+    create(hwnd, "STATIC", "", 0, x0, 782, full, 34, ID_COMFY_STATE, t);
+    create(hwnd, "STATIC", tr("ComfyUIを選ぶと、読んでいるページや作り置きする本の絵を、このアドレスに送ります。"), 0, x0, 818, full, 34, ID_LABEL, t);
     // Also in the tray menu, under a name every language can read.
-    heading(hwnd, "表示言語 / Language / 显示语言", 800, t);
-    combo(hwnd, x0, 826, 200, ID_LANG, t);
-    heading(hwnd, tr("設定画面の色"), 860, t);
-    combo(hwnd, x0, 886, 200, ID_THEME, t);
+    heading(hwnd, "表示言語 / Language / 显示语言", 860, t);
+    combo(hwnd, x0, 886, 200, ID_LANG, t);
+    heading(hwnd, tr("設定画面の色"), 920, t);
+    combo(hwnd, x0, 946, 200, ID_THEME, t);
 
     // データ
     let t = TAB_DATA;
@@ -1681,6 +1686,9 @@ pub fn refresh(view: &View) {
     if first || old.as_ref().is_some_and(|o| o.comfy_address != view.comfy_address) {
         set_text(ID_COMFY_ADDRESS, &view.comfy_address);
     }
+    set_check(ID_COMFY_SHARES_GPU, view.comfy_shares_gpu);
+    // Greyed out while the parts are made on this PC: it has no use there.
+    enable(ID_COMFY_SHARES_GPU, view.comfy);
     set_text(ID_COMFY_STATE, &view.comfy_status);
 
     // この作品の色の基準
@@ -1854,6 +1862,7 @@ fn command(id: usize, code: u32) {
                 push(Change::ComfyAddress(typed));
             }
         }
+        ID_COMFY_SHARES_GPU if clicked => push(Change::ComfySharesGpu(get_check(ID_COMFY_SHARES_GPU))),
         ID_COMFY_CHECK if clicked => push(Change::ComfyCheck(get_text(ID_COMFY_ADDRESS))),
         ID_PREFETCH if selected => {
             if let Some(i) = combo_selection(ID_PREFETCH).filter(|i| *i != view.prefetch_pages) {
@@ -2205,6 +2214,7 @@ mod tests {
             language: 0,
             comfy: false,
             comfy_address: crate::comfy::DEFAULT_ADDRESS.into(),
+            comfy_shares_gpu: false,
             comfy_status: String::new(),
             theme: 0,
         }

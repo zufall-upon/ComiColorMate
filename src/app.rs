@@ -418,7 +418,7 @@ struct ReplayScreen {
     bytes: usize,
 }
 
-/// Why "顔と体（API用高画質）" was not taken.
+/// Why "体と顔・高画質（ComfyUI）" was not taken.
 const HQ_NEEDS_COMFY: &str = "高画質は、作る場所がComfyUIのときに選べます（「導入」タブ）。";
 
 /// A page's own range (a tuning binding's mode) over the profile's.
@@ -828,6 +828,8 @@ struct Reader {
     /// NeeView's page script is older than this version and sends fewer pages.
     script_outdated: bool,
     comfy_place: bool,
+    /// The user's word that ComfyUI runs on this PC's GPU.
+    comfy_shares_gpu: bool,
     comfy_address: String,
     comfy_check: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     comfy_status: String,
@@ -2780,6 +2782,13 @@ impl Reader {
                 self.comfy_check = None;
                 self.place_changed();
             }
+            Change::ComfySharesGpu(on) => {
+                self.comfy_shares_gpu = on;
+                crate::ai_loop::set_comfy_shares_gpu(on);
+                if let Err(e) = self.settings.save_setting("ai_comfy_this_gpu", if on { "1" } else { "0" }) {
+                    self.error(e, Instant::now());
+                }
+            }
             Change::ComfyAddress(text) => {
                 self.save_comfy_address(&text);
             }
@@ -3058,6 +3067,7 @@ impl Reader {
             cache_busy: self.cache_clear.is_some(),
             language: self.language,
             comfy: self.comfy_place,
+            comfy_shares_gpu: self.comfy_shares_gpu,
             comfy_address: self.comfy_address.clone(),
             comfy_status: self.comfy_status(),
             theme: self.settings.setting("ui_theme").ok().flatten().and_then(|v| crate::look::THEMES.iter().position(|t| *t == v)).unwrap_or(0),
@@ -5548,6 +5558,8 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         .unwrap_or(4);
     // Where the AI parts are made: this PC unless ComfyUI was chosen.
     let comfy_place = settings.setting("ai_place").ok().flatten().as_deref() == Some("comfy");
+    let comfy_shares_gpu = settings.setting("ai_comfy_this_gpu").ok().flatten().as_deref() == Some("1");
+    crate::ai_loop::set_comfy_shares_gpu(comfy_shares_gpu);
     // "" until one is typed: the field shows its hint.
     let comfy_address = settings.setting("ai_comfy_address").ok().flatten()
         .and_then(|a| crate::comfy::kept_address(&a))
@@ -5605,6 +5617,7 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         prefetch_pages,
         script_outdated: false,
         comfy_place,
+        comfy_shares_gpu,
         comfy_address,
         comfy_check: None,
         comfy_status: String::new(),

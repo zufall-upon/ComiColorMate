@@ -543,7 +543,7 @@ fn build(hwnd: Handle) {
     // A whole book uses a preset (the settings window's この作品 tab).
     heading(hwnd, tr("このページだけ変える"), 196);
     create(hwnd, "STATIC", tr("AIで作る範囲"), 0, 0, x0, 223, 100, 20, ID_BIND_SCOPE);
-    combo(hwnd, x0 + 102, 220, 116, ID_BIND_MODE, &[tr("既定の範囲"), tr("顔のみ"), tr("顔と体"), tr("顔と体・高画質")]);
+    combo(hwnd, x0 + 102, 220, 116, ID_BIND_MODE, &[tr("既定の範囲"), tr("顔のみ"), tr("顔と体"), tr("体と顔・高画質")]);
     button(hwnd, tr("割り当て"), x0 + full - 128, 219, 62, ID_BIND_SAVE);
     tip(ID_BIND_SAVE, tr("この範囲と上の2つの値を、このページ専用の設定にします。ほかのページは変わりません"));
     button(hwnd, tr("解除"), x0 + full - 62, 219, 62, ID_BIND_CLEAR);
@@ -734,9 +734,9 @@ fn get_check(id: usize) -> bool {
 /// higher quality is ComfyUI's.
 fn mode_names(comfy: bool) -> [&'static str; 4] {
     if comfy {
-        ["オフ", "体と顔", "顔のみ", "顔と体（API用高画質）"]
+        ["オフ", "体と顔", "顔のみ", "体と顔・高画質（ComfyUI）"]
     } else {
-        ["オフ", "体と顔（VRAM13GB要）", "顔のみ（VRAM13GB要）", "顔と体（API用高画質・ComfyUIのみ）"]
+        ["オフ", "体と顔（VRAM13GB要）", "顔のみ（VRAM13GB要）", "体と顔・高画質（ComfyUIのみ）"]
     }
 }
 /// What an export can be, as chosen: body and faces are made at the higher
@@ -744,7 +744,7 @@ fn mode_names(comfy: bool) -> [&'static str; 4] {
 fn motion_names(view: &View) -> [&'static str; 4] {
     let mut names = MOTIONS;
     if view.comfy && view.hq {
-        names[3] = "AIの動き・顔と体（API用高画質）";
+        names[3] = "AIの動き・体と顔・高画質（ComfyUI）";
     }
     names
 }

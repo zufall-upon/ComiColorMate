@@ -1754,15 +1754,15 @@ pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole:
                 .collect();
             work.into_iter().map(|h| h.join().ok().flatten()).collect()
         });
-        // Every face on the screen, by the motion analysis' boxes and the eyes and
-        // mouths found in them: a part holding none is made with words without a
-        // face in ComfyUI (the patch's own counts say nothing about one part).
-        let seen: Vec<[f64; 4]> = rigs.iter().flatten().flat_map(|(_, _, patch, scene, eyes, mouths)| {
+        // The open eyes the finder found on the screen (level faces, not drawn
+        // shut). ComfyUI is asked for a blink and mouth movement only for a part
+        // holding one: face words grew mouths on sleeves, made lips of the
+        // wrinkles under eyes in close-ups and opened sleeping mouths wide. The
+        // motion analysis' face boxes count only without the finder.
+        let seen: Vec<[f64; 4]> = rigs.iter().flatten().flat_map(|(_, _, patch, scene, eyes, _)| {
             let (ax, ay) = (f64::from(patch.area.x), f64::from(patch.area.y));
-            let boxes = scene.faces.iter().map(|f| (f.x as usize, f.y as usize, f.w as usize, f.h as usize))
-                .chain(eyes.iter().map(|e| (e.x, e.y, e.w, e.h)))
-                .chain(mouths.iter().map(|m| (m.x, m.y, m.w, m.h)));
-            boxes.map(move |(x, y, w, h)| [ax + x as f64, ay + y as f64, w as f64, h as f64])
+            let faces = scene.faces.iter().map(|f| (f.x as usize, f.y as usize, f.w as usize, f.h as usize));
+            crate::ai_loop::face_word_boxes(finder.is_some(), eyes, faces).into_iter().map(move |(x, y, w, h)| [ax + x as f64, ay + y as f64, w as f64, h as f64])
         }).collect();
         // Faces only: (draft cue, the face on the screen, its square in the cue).
         let mut face_squares: Vec<(usize, [f64; 4], (usize, usize, usize, usize))> = Vec::new();
@@ -1868,7 +1868,7 @@ pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole:
             };
             let mut parts: Vec<Draft> = rects
                 .iter()
-                .map(|&r| Draft { face: faces || crate::ai_loop::shows_face([f64::from(patch.area.x) + r.0 as f64, f64::from(patch.area.y) + r.1 as f64, r.2 as f64, r.3 as f64], seen), cue: *i, area: patch.area, rect: r, clean: rgb(&patch.clean, r), frames: Vec::with_capacity(FRAMES), eyes: eyes.len(), mouths: mouths.len(), eye_rects: eyes.iter().map(|e| (e.x, e.y, e.w, e.h)).collect(), whole: whole(*i) && !faces })
+                .map(|&r| Draft { face: crate::ai_loop::shows_face([f64::from(patch.area.x) + r.0 as f64, f64::from(patch.area.y) + r.1 as f64, r.2 as f64, r.3 as f64], seen), cue: *i, area: patch.area, rect: r, clean: rgb(&patch.clean, r), frames: Vec::with_capacity(FRAMES), eyes: eyes.len(), mouths: mouths.len(), eye_rects: eyes.iter().map(|e| (e.x, e.y, e.w, e.h)).collect(), whole: whole(*i) && !faces })
                 .collect();
             for k in 0..FRAMES {
                 // A blink or an open mouth: the warp reads from a page with the

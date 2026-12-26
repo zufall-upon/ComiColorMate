@@ -26,6 +26,14 @@ pub fn comfy() -> Option<String> {
     COMFY.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// ComfyUI runs on this PC's GPU (the user says: an SSH tunnel is a 127.0.0.1
+/// address too, so the address does not tell).
+static COMFY_SHARES_GPU: AtomicBool = AtomicBool::new(false);
+
+pub fn set_comfy_shares_gpu(on: bool) {
+    COMFY_SHARES_GPU.store(on, Ordering::Relaxed);
+}
+
 impl Model {
     /// The reader uses AniSora; Wan remains available in the standalone worker for tests.
     pub fn installed(data: &Path) -> Option<Self> {
@@ -67,7 +75,7 @@ impl Model {
     /// Parts made in ComfyUI are kept apart from this PC's.
     fn variant_at(self, comfy: bool, faces: bool, fast17: bool) -> &'static str {
         if comfy {
-            return if faces { "ai-loop-comfy-face-1" } else { COMFY_BODY };
+            return if faces { COMFY_FACE } else { COMFY_BODY };
         }
         if self == Self::Wan13B && fast17 {
             return if faces { "ai-loop-wan13b-face-17f-1" } else { "ai-loop-wan13b-17f-1" };
@@ -229,13 +237,21 @@ pub struct Draft {
     pub eye_rects: Vec<(usize, usize, usize, usize)>,
     /// A whole CG as one part: `finish` puts its lines back more readily.
     pub whole: bool,
-    /// The part shows a face (`shows_face`); ComfyUI gets other words for one without.
+    /// The part holds an open eye (`shows_face`); ComfyUI gets the words without
+    /// a face for one that does not.
     pub face: bool,
 }
 
-/// Whether a part shows a face: at least half of one of these boxes (the motion
-/// analysis' faces, the finder's eyes and mouths) lies in it. Boxes and part are
-/// (x, y, w, h) in the same coordinates.
+/// What `shows_face` looks at: the finder's open eyes, and nothing when it
+/// found none (a sleeping or bowed face, an eye close-up: no face words). The
+/// motion analysis' face boxes only where there is no finder.
+pub fn face_word_boxes(finder: bool, eyes: &[Eye], faces: impl Iterator<Item = (usize, usize, usize, usize)>) -> Vec<(usize, usize, usize, usize)> {
+    if finder { eyes.iter().map(|e| (e.x, e.y, e.w, e.h)).collect() } else { faces.collect() }
+}
+
+/// Whether a part gets the words with a face: at least half of one of these
+/// boxes (the finder's open eyes; the motion analysis' faces without the finder)
+/// lies in it. Boxes and part are (x, y, w, h) in the same coordinates.
 pub fn shows_face(part: [f64; 4], boxes: &[[f64; 4]]) -> bool {
     boxes.iter().any(|b| {
         let w = (part[0] + part[2]).min(b[0] + b[2]) - part[0].max(b[0]);
@@ -267,12 +283,13 @@ const COMFY_BODY: &str = "ai-loop-comfy-1";
 const COMFY_NOFACE: &str = "ai-loop-comfy-noface-1";
 const COMFY_HQ: &str = "ai-loop-comfy-hq-1";
 const COMFY_HQ_NOFACE: &str = "ai-loop-comfy-hq-noface-1";
-const BODY_VARIANTS: [(&str, &str); 2] = [(COMFY_BODY, COMFY_NOFACE), (COMFY_HQ, COMFY_HQ_NOFACE)];
+const COMFY_FACE: &str = "ai-loop-comfy-face-1";
+const BODY_VARIANTS: [(&str, &str); 3] = [(COMFY_BODY, COMFY_NOFACE), (COMFY_HQ, COMFY_HQ_NOFACE), (COMFY_FACE, "ai-loop-comfy-face-noface-1")];
 /// The higher quality's time for one part, above the bridge's own limit
 /// (comfy::HQ_PART_LIMIT).
 const HQ_PART_TIMEOUT: Duration = Duration::from_secs(930);
 
-/// Whether parts are made at the higher quality: chosen ("顔と体（API用高画質）"),
+/// Whether parts are made at the higher quality: chosen ("体と顔・高画質（ComfyUI）"),
 /// for body parts, with ComfyUI as the place. On this PC the choice is kept and
 /// the parts are the usual body parts.
 pub fn use_hq(chosen: bool, faces: bool) -> bool {
@@ -1956,7 +1973,7 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
     let meter = progress.clone();
     // Read once: the place stays the same for the whole run. A running book
     // export may hand over the tool it found before the place was changed.
-    let remote = comfy().map(|address| Remote { address, workflow: Remote::own_workflow(&data, false), hq: false });
+    let remote = comfy().map(|address| Remote { address, workflow: Remote::own_workflow(&data, false), hq: false, shares_gpu: COMFY_SHARES_GPU.load(Ordering::Relaxed) });
     // The bridge sends the standard words: its parts are not a text's.
     let prompt = prompt.filter(|_| remote.is_none());
     let is_remote = remote.is_some();
@@ -2259,10 +2276,12 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
         // app's own GPU work wants the GPU (the rest again from the checkpoints).
         // Dropped in order: the tool, the turn, then the GPU back to the app.
         // Not kept warm for an export: its next page is colored first, which clears it.
-        // ComfyUI's GPU is its own: no turn to take, nothing of the app's to move
-        // off it and no stopping for the app's GPU work.
+        // A ComfyUI with a GPU of its own: no turn to take, nothing of the app's
+        // to move off it and no stopping for the app's GPU work. On this PC's GPU
+        // it is like the tool.
+        let own_gpu = remote.as_ref().is_some_and(|r| !r.shares_gpu);
         let always = AtomicBool::new(true);
-        let gpu_free = if remote.is_some() { &always } else { &*gpu };
+        let gpu_free = if own_gpu { &always } else { &*gpu };
         let warm = (remote.is_none() && model == Model::AniSora && faces && !fast17 && prompt.is_none() && keep.is_none())
             .then(|| WarmKey { exe: exe.clone(), pack: pack.clone(), stop: stop_file.clone(),
                 util: util.to_bits(), expression });
@@ -2278,7 +2297,7 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
             }
             if server.is_none() {
                 meter.store(0, Ordering::Relaxed);
-                let turn = if remote.is_some() { None } else {
+                let turn = if own_gpu { None } else {
                     let Some((turn, lease, waited)) = wait_turn(&root, &gpu, &stop, &wanting, &lease_rx) else {
                         return;
                     };
@@ -2572,6 +2591,8 @@ struct Remote {
     address: String,
     workflow: Option<PathBuf>,
     hq: bool,
+    /// On this PC's GPU: parts take the app's turn for it, as this PC's tool.
+    shares_gpu: bool,
 }
 
 impl Remote {
@@ -2677,6 +2698,7 @@ impl Server {
             command.arg(crate::comfy::FLAG).arg(&remote.address).arg("--stop-file").arg(stop_file);
             if faces { command.arg("--face"); }
             if remote.hq { command.arg(crate::comfy::HQ); }
+            if remote.shares_gpu { command.arg(crate::comfy::FREE); }
             if let Some(workflow) = &remote.workflow { command.arg("--workflow").arg(workflow); }
             if expression > 0 { command.arg("--expression").arg(expression.to_string()); }
             if let Some(seed) = seed { command.arg("--seed").arg(seed.to_string()); }
@@ -2919,6 +2941,12 @@ mod tests {
     fn a_face_is_one_whose_box_lies_half_in_the_part() {
         let part = [100., 100., 100., 100.];
         assert!(!shows_face(part, &[]));
+        // A face the finder saw no open eyes in gets no face words.
+        let face = [(120, 120, 40, 40)];
+        assert!(face_word_boxes(true, &[], face.into_iter()).is_empty());
+        assert_eq!(face_word_boxes(false, &[], face.into_iter()), face);
+        let eye = Eye::turned(130., 130., 8., 5., 0., 320, 240, [0; 4], [0; 4]);
+        assert_eq!(face_word_boxes(true, &[eye], std::iter::empty()), [(eye.x, eye.y, eye.w, eye.h)]);
         assert!(shows_face(part, &[[120., 120., 40., 40.]]));
         assert!(shows_face(part, &[[0., 0., 10., 10.], [80., 120., 40., 40.]]), "half in");
         assert!(!shows_face(part, &[[79., 120., 40., 40.]]), "less than half in");
@@ -2940,11 +2968,10 @@ mod tests {
             assert_eq!(part_variant(without, false), without);
         }
         assert_eq!(Model::AniSora.variant_at(true, false, false), COMFY_BODY);
-        // This PC's parts and face crops stay under their own.
-        for comfy in [false, true] {
-            let faces = Model::AniSora.variant_at(comfy, true, false);
-            assert_eq!(part_variant(faces, false), faces);
-        }
+        // ComfyUI's face crops without open eyes too; this PC's stay as they are.
+        assert_eq!(part_variant(Model::AniSora.variant_at(true, true, false), false), "ai-loop-comfy-face-noface-1");
+        let faces = Model::AniSora.variant_at(false, true, false);
+        assert_eq!(part_variant(faces, false), faces);
         let local = Model::AniSora.variant_at(false, false, false);
         assert_eq!(part_variant(local, false), local);
     }
