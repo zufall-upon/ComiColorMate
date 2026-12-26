@@ -279,12 +279,12 @@ fn faceless(variant: &str) -> Option<String> {
 
 /// ComfyUI's body parts with a face, and those without one; the higher
 /// quality's apart from both.
-const COMFY_BODY: &str = "ai-loop-comfy-2";
-const COMFY_NOFACE: &str = "ai-loop-comfy-noface-2";
-const COMFY_HQ: &str = "ai-loop-comfy-hq-2";
-const COMFY_HQ_NOFACE: &str = "ai-loop-comfy-hq-noface-2";
-const COMFY_FACE: &str = "ai-loop-comfy-face-2";
-const BODY_VARIANTS: [(&str, &str); 3] = [(COMFY_BODY, COMFY_NOFACE), (COMFY_HQ, COMFY_HQ_NOFACE), (COMFY_FACE, "ai-loop-comfy-face-noface-2")];
+const COMFY_BODY: &str = "ai-loop-comfy-3";
+const COMFY_NOFACE: &str = "ai-loop-comfy-noface-3";
+const COMFY_HQ: &str = "ai-loop-comfy-hq-3";
+const COMFY_HQ_NOFACE: &str = "ai-loop-comfy-hq-noface-3";
+const COMFY_FACE: &str = "ai-loop-comfy-face-3";
+const BODY_VARIANTS: [(&str, &str); 3] = [(COMFY_BODY, COMFY_NOFACE), (COMFY_HQ, COMFY_HQ_NOFACE), (COMFY_FACE, "ai-loop-comfy-face-noface-3")];
 /// The higher quality's time for one part, above the bridge's own limit
 /// (comfy::HQ_PART_LIMIT).
 const HQ_PART_TIMEOUT: Duration = Duration::from_secs(930);
@@ -3018,12 +3018,12 @@ mod tests {
     #[test]
     fn comfyui_parts_without_a_face_are_filed_apart() {
         for (variant, without) in [
-            ("ai-loop-comfy-2", "ai-loop-comfy-noface-2"),
-            ("ai-loop-comfy-2-expr40", "ai-loop-comfy-noface-2-expr40"),
-            ("ai-loop-comfy-2-page-0000000000000007", "ai-loop-comfy-noface-2-page-0000000000000007"),
+            ("ai-loop-comfy-3", "ai-loop-comfy-noface-3"),
+            ("ai-loop-comfy-3-expr40", "ai-loop-comfy-noface-3-expr40"),
+            ("ai-loop-comfy-3-page-0000000000000007", "ai-loop-comfy-noface-3-page-0000000000000007"),
             // The higher quality's, apart from the usual ones.
-            ("ai-loop-comfy-hq-2", "ai-loop-comfy-hq-noface-2"),
-            ("ai-loop-comfy-hq-2-page-0000000000000007", "ai-loop-comfy-hq-noface-2-page-0000000000000007"),
+            ("ai-loop-comfy-hq-3", "ai-loop-comfy-hq-noface-3"),
+            ("ai-loop-comfy-hq-3-page-0000000000000007", "ai-loop-comfy-hq-noface-3-page-0000000000000007"),
         ] {
             assert_eq!(part_variant(variant, true), variant);
             assert_eq!(part_variant(variant, false), without);
@@ -3031,7 +3031,7 @@ mod tests {
         }
         assert_eq!(Model::AniSora.variant_at(true, false, false), COMFY_BODY);
         // ComfyUI's face crops without open eyes too; this PC's stay as they are.
-        assert_eq!(part_variant(Model::AniSora.variant_at(true, true, false), false), "ai-loop-comfy-face-noface-2");
+        assert_eq!(part_variant(Model::AniSora.variant_at(true, true, false), false), "ai-loop-comfy-face-noface-3");
         let faces = Model::AniSora.variant_at(false, true, false);
         assert_eq!(part_variant(faces, false), faces);
         let local = Model::AniSora.variant_at(false, false, false);

@@ -199,6 +199,31 @@ fn the_built_in_and_the_kept_workflows_take_every_value_and_point_only_at_their_
     }
 }
 
+/// The video model packs four frames at a time (after the first). A key inside such
+/// a group is mixed with the empty frames after it: the pictures taken at frames 7
+/// and 35 came out dark and coarse, and a screentone pulsed twice a loop.
+#[test]
+fn the_built_in_workflows_put_every_key_last_in_its_group_of_frames() {
+    for built_in in [WORKFLOW, WORKFLOW_HQ] {
+        let workflow = Json::parse(built_in).unwrap();
+        let input = |id: usize, name: &str| workflow.get(&id.to_string()).unwrap().get("inputs").unwrap().get(name).unwrap().clone();
+        let number = |id: usize, name: &str| match input(id, name) {
+            Json::Number(n) => n.parse::<usize>().unwrap(),
+            other => panic!("{id}.{name}: {other:?}"),
+        };
+        let keys: Vec<usize> = input(9, "positions").text().unwrap().split(',').map(|p| p.parse().unwrap()).collect();
+        assert_eq!(keys.len(), 9);
+        assert!(keys.windows(2).all(|k| k[0] < k[1]) && keys.iter().all(|k| k % 4 == 0), "{keys:?}");
+        assert_eq!((keys[0], keys[8]), (0, number(9, "length") - 1));
+        // Each picture is taken where its key was put; the loop's first is the last
+        // key's (the same drawing), as sharp as the rest.
+        for k in 1..8 {
+            assert_eq!(number(300 + k, "batch_index"), keys[k]);
+        }
+        assert_eq!(number(60, "batch_index"), keys[8]);
+    }
+}
+
 #[test]
 fn the_higher_qualitys_sizes_follow_its_workflow() {
     // 432x352 asked: 1.5 times the pixels, each shape kept.

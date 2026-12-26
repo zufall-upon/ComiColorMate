@@ -47,8 +47,8 @@
       ],
       "width": 432,
       "height": 352,
-      "length": 57,
-      "positions": "",
+      "length": 65,
+      "positions": "0,8,16,24,32,40,48,56,64",
       "batch_size": 1
     },
     "_meta": {
@@ -375,7 +375,7 @@
         "14",
         0
       ],
-      "batch_index": 0,
+      "batch_index": 64,
       "length": 1
     }
   },
@@ -386,7 +386,7 @@
         "14",
         0
       ],
-      "batch_index": 7,
+      "batch_index": 8,
       "length": 1
     }
   },
@@ -410,7 +410,7 @@
         "14",
         0
       ],
-      "batch_index": 14,
+      "batch_index": 16,
       "length": 1
     }
   },
@@ -434,7 +434,7 @@
         "14",
         0
       ],
-      "batch_index": 21,
+      "batch_index": 24,
       "length": 1
     }
   },
@@ -458,7 +458,7 @@
         "14",
         0
       ],
-      "batch_index": 28,
+      "batch_index": 32,
       "length": 1
     }
   },
@@ -482,7 +482,7 @@
         "14",
         0
       ],
-      "batch_index": 35,
+      "batch_index": 40,
       "length": 1
     }
   },
@@ -506,7 +506,7 @@
         "14",
         0
       ],
-      "batch_index": 42,
+      "batch_index": 48,
       "length": 1
     }
   },
@@ -530,7 +530,7 @@
         "14",
         0
       ],
-      "batch_index": 49,
+      "batch_index": 56,
       "length": 1
     }
   },
