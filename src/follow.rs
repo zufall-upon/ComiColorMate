@@ -153,9 +153,9 @@ fn field(a: &[Gray; 3], b: &[Gray; 3], fine: usize, on: &[f32]) -> Vec<[f32; 2]>
     v
 }
 
-fn at(v: &[[f32; 2]], gw: usize, gh: usize, x: usize, y: usize) -> [f32; 2] {
-    let gx = ((x as f32 + 0.5) / CELL as f32 - 0.5).clamp(0., (gw - 1) as f32);
-    let gy = ((y as f32 + 0.5) / CELL as f32 - 0.5).clamp(0., (gh - 1) as f32);
+fn at(v: &[[f32; 2]], gw: usize, gh: usize, x: f32, y: f32) -> [f32; 2] {
+    let gx = ((x + 0.5) / CELL as f32 - 0.5).clamp(0., (gw - 1) as f32);
+    let gy = ((y + 0.5) / CELL as f32 - 0.5).clamp(0., (gh - 1) as f32);
     let (x0, y0) = (gx as usize, gy as usize);
     let (x1, y1) = ((x0 + 1).min(gw - 1), (y0 + 1).min(gh - 1));
     let (tx, ty) = (gx - x0 as f32, gy - y0 as f32);
@@ -212,37 +212,100 @@ pub fn follow(ai: &[Vec<u8>], drafts: &[Vec<u8>], rest: &[u8], w: usize, h: usiz
         }
         let f = field(&Gray::new(&drafts[i], w, h).levels(), &Gray::new(&ai[i], w, h).levels(), 0, &on);
         let v: Vec<[f32; 2]> = f.iter().zip(&on).map(|(d, k)| [d[0] * k, d[1] * k]).collect();
-        // The draft tears along the edge of what it moves; the AI's lines bend there instead.
-        // Under half a pixel is the search's own noise: left alone, those lines stay as sharp.
-        ease(&v, gw, gh).into_iter().map(|d| {
-            let k = ((d[0].hypot(d[1]) - 0.25) / 0.5).clamp(0., 1.);
-            [d[0] * k, d[1] * k]
-        }).collect()
+        settle(v, w, h)
     });
     ai.iter().zip(&shift).map(|(f, v)| if v.is_empty() { f.clone() } else { warp(f, v, w, h) }).collect()
 }
 
-/// `f` read at each pixel's place plus its motion (Catmull-Rom, so lines stay sharp).
-fn warp(f: &[u8], v: &[[f32; 2]], w: usize, h: usize) -> Vec<u8> {
+/// The other way round, for a result with more frames than the draft: where
+/// each cell of every AI frame is found in its draft frame (`drafts`, as many,
+/// the same size). Empty where there is nothing to move.
+pub fn poses(ai: &[Vec<u8>], drafts: &[Vec<u8>], w: usize, h: usize) -> Vec<Vec<[f32; 2]>> {
+    let n = ai.len();
+    let mut out = vec![Vec::new(); n];
+    if n == 0 || drafts.len() != n || w < 64 || h < 64 || ai.iter().chain(drafts).any(|f| f.len() != w * h * 3) {
+        return out;
+    }
+    let all = vec![1f32; w.div_ceil(CELL) * h.div_ceil(CELL)];
+    let threads = std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(1, 8));
+    std::thread::scope(|s| {
+        for (t, chunk) in out.chunks_mut(n.div_ceil(threads)).enumerate() {
+            let all = &all;
+            s.spawn(move || {
+                for (i, o) in chunk.iter_mut().enumerate() {
+                    let i = t * n.div_ceil(threads) + i;
+                    let v = settle(field(&Gray::new(&ai[i], w, h).levels(), &Gray::new(&drafts[i], w, h).levels(), 0, all), w, h);
+                    if v.iter().any(|d| d[0] != 0. || d[1] != 0.) {
+                        *o = v;
+                    }
+                }
+            });
+        }
+    });
+    out
+}
+
+/// `hi` (RGB, hw x hh) read where `pose`, found on its w x h copy, says: the
+/// draft's lines moved onto the AI's.
+pub fn onto(hi: &[u8], hw: usize, hh: usize, pose: &[[f32; 2]], w: usize, h: usize) -> Vec<u8> {
     let (gw, gh) = (w.div_ceil(CELL), h.div_ceil(CELL));
-    let mut out = Vec::with_capacity(f.len());
+    let (sx, sy) = (w as f32 / hw as f32, h as f32 / hh as f32);
+    let mut out = vec![0u8; hw * hh * 3];
+    if hi.len() != out.len() || pose.len() != gw * gh {
+        return hi.to_vec();
+    }
+    let threads = std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(1, 8));
+    let rows = hh.div_ceil(threads).max(1);
+    std::thread::scope(|s| {
+        for (band, chunk) in out.chunks_mut(rows * hw * 3).enumerate() {
+            s.spawn(move || {
+                for (i, px) in chunk.chunks_exact_mut(3).enumerate() {
+                    let (x, y) = (i % hw, band * rows + i / hw);
+                    let d = at(pose, gw, gh, (x as f32 + 0.5) * sx - 0.5, (y as f32 + 0.5) * sy - 0.5);
+                    sample(hi, hw, hh, x as f32 + d[0] / sx, y as f32 + d[1] / sy, px);
+                }
+            });
+        }
+    });
+    out
+}
+
+/// The field eased. The draft tears along the edge of what it moves; the AI's
+/// lines bend there instead. Under half a pixel is the search's own noise: left
+/// alone, those lines stay as sharp.
+fn settle(v: Vec<[f32; 2]>, w: usize, h: usize) -> Vec<[f32; 2]> {
+    ease(&v, w.div_ceil(CELL), h.div_ceil(CELL))
+        .into_iter()
+        .map(|d| {
+            let k = ((d[0].hypot(d[1]) - 0.25) / 0.5).clamp(0., 1.);
+            [d[0] * k, d[1] * k]
+        })
+        .collect()
+}
+
+/// `f` at (px, py), Catmull-Rom (so lines stay sharp).
+fn sample(f: &[u8], w: usize, h: usize, px: f32, py: f32, out: &mut [u8]) {
     let taps = |p: f32, n: usize| -> [(usize, f32); 4] {
         let (i, t) = (p.floor(), p - p.floor());
         let k = [((2. - t) * t - 1.) * t / 2., ((3. * t - 5.) * t * t + 2.) / 2., ((4. - 3. * t) * t + 1.) * t / 2., (t - 1.) * t * t / 2.];
         std::array::from_fn(|j| ((i as i32 + j as i32 - 1).clamp(0, n as i32 - 1) as usize, k[j]))
     };
-    for y in 0..h {
-        for x in 0..w {
-            let d = at(v, gw, gh, x, y);
-            if d[0].abs() + d[1].abs() < 0.05 {
-                out.extend_from_slice(&f[(y * w + x) * 3..(y * w + x) * 3 + 3]);
-                continue;
-            }
-            let (tx, ty) = (taps(x as f32 + d[0], w), taps(y as f32 + d[1], h));
-            for c in 0..3 {
-                let s: f32 = ty.iter().map(|&(yy, ky)| ky * tx.iter().map(|&(xx, kx)| kx * f32::from(f[(yy * w + xx) * 3 + c])).sum::<f32>()).sum();
-                out.push(s.round().clamp(0., 255.) as u8);
-            }
+    let (tx, ty) = (taps(px, w), taps(py, h));
+    for (c, o) in out.iter_mut().enumerate() {
+        let s: f32 = ty.iter().map(|&(yy, ky)| ky * tx.iter().map(|&(xx, kx)| kx * f32::from(f[(yy * w + xx) * 3 + c])).sum::<f32>()).sum();
+        *o = s.round().clamp(0., 255.) as u8;
+    }
+}
+
+/// `f` read at each pixel's place plus its motion (Catmull-Rom, so lines stay sharp).
+fn warp(f: &[u8], v: &[[f32; 2]], w: usize, h: usize) -> Vec<u8> {
+    let (gw, gh) = (w.div_ceil(CELL), h.div_ceil(CELL));
+    let mut out = f.to_vec();
+    for (i, px) in out.chunks_exact_mut(3).enumerate() {
+        let (x, y) = (i % w, i / w);
+        let d = at(v, gw, gh, x as f32, y as f32);
+        if d[0].abs() + d[1].abs() >= 0.05 {
+            sample(f, w, h, x as f32 + d[0], y as f32 + d[1], px);
         }
     }
     out
@@ -292,6 +355,16 @@ mod tests {
         }
         // Two frames after the last movement the AI's frames are its own again.
         assert!(out[8..11].iter().all(|f| *f == ai[0]));
+    }
+
+    #[test]
+    fn a_drafts_lines_move_onto_a_result_that_stopped_short() {
+        let drafts = vec![picture(87., 64.), picture(80., 64.)];
+        let ai = vec![picture(84., 64.), picture(80., 64.)];
+        let poses = poses(&ai, &drafts, W, H);
+        assert!(off(&onto(&drafts[0], W, H, &poses[0], W, H), &ai[0]) < off(&drafts[0], &ai[0]) / 3.);
+        // A draft already on the result's pose stays as it is.
+        assert!(poses[1].is_empty());
     }
 
     #[test]

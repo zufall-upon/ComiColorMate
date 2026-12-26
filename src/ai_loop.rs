@@ -1260,9 +1260,12 @@ fn finish_with(ai: &[Vec<u8>], w: usize, h: usize, d: &Draft, detail: bool, dire
     // AniSora's frames onto the draft's pose first: of a quick sway it sees too little.
     let lows: Vec<Vec<u8>> = if direct { (0..ai.len()).map(|o| shrink(frame(direct_frame(o, ai.len(), d.frames.len())), rw, rh, w, h)).collect() } else { Vec::new() };
     // With more AI frames than draft frames (the higher quality's), neighbours would
-    // be shifted onto the same draft pose and stutter: they stay as made.
+    // be shifted onto the same draft pose and stutter: they stay as made, and
+    // the draft is moved onto theirs before its lines are put back (left where
+    // they were, a couple of pixels off at a sway's ends, they showed double).
     let followed = (direct && follow && ai.len() <= d.frames.len()).then(|| crate::follow::follow(ai, &lows, &shrink(&d.clean, rw, rh, w, h), w, h));
     let ai = followed.as_deref().unwrap_or(ai);
+    let poses = if direct && follow && ai.len() > d.frames.len() { crate::follow::poses(ai, &lows, w, h) } else { Vec::new() };
     ai.iter()
         .enumerate()
         .map(|(o, a)| {
@@ -1272,10 +1275,14 @@ fn finish_with(ai: &[Vec<u8>], w: usize, h: usize, d: &Draft, detail: bool, dire
             } else {
                 draft_sources(o, ai.len())
             };
-            let (da, db) = (frame(ia), frame(ib));
+            let posed = poses.get(o).filter(|p| !p.is_empty()).map(|p| crate::follow::onto(frame(ia), rw, rh, p, w, h));
+            let (da, db) = match &posed {
+                Some(posed) => (&posed[..], &posed[..]),
+                None => (frame(ia), frame(ib)),
+            };
             // Direct timing uses a single source frame. Avoid downsampling the
             // same page-sized buffer twice and blending it with itself.
-            let mut low = lows.get(o).cloned().unwrap_or_else(|| shrink(da, rw, rh, w, h));
+            let mut low = lows.get(o).filter(|_| posed.is_none()).cloned().unwrap_or_else(|| shrink(da, rw, rh, w, h));
             if mix != 0. && ia != ib {
                 for (p, q) in low.iter_mut().zip(shrink(db, rw, rh, w, h)) {
                     *p = (f32::from(*p) + mix * (f32::from(q) - f32::from(*p))).round() as u8;
