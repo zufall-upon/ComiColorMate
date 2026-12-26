@@ -65,7 +65,7 @@ impl Fake {
                 Mode::Done => {
                     // An input picture listed by another node must not be taken for a frame.
                     let frames: Vec<String> = (0..9).map(|i| format!(r#"{{"filename":"f {i}.png","subfolder":"","type":"temp"}}"#)).collect();
-                    text(&format!(r#"{{"job-1":{{"outputs":{{"1":{{"images":[{{"filename":"in.png","subfolder":"","type":"input"}}]}},"203":{{"images":[{}]}}}},"status":{{"status_str":"success","completed":true,"messages":[]}}}}}}"#, frames.join(",")))
+                    text(&format!(r#"{{"job-1":{{"outputs":{{"1":{{"images":[{{"filename":"in.png","subfolder":"","type":"input"}}]}},"17":{{"images":[{}]}}}},"status":{{"status_str":"success","completed":true,"messages":[]}}}}}}"#, frames.join(",")))
                 }
             },
             "GET /queue" => text(r#"{"queue_running":[[1,"job-1",{}]],"queue_pending":[]}"#),
@@ -136,7 +136,7 @@ fn addresses() {
 fn the_built_in_workflow_takes_every_value_and_points_only_at_its_own_nodes() {
     let mut workflow = Json::parse(WORKFLOW).unwrap();
     let images: Vec<String> = (0..5).map(|k| format!("ccm/{k}.png [temp]")).collect();
-    assert_eq!(fill(&mut workflow, &images, (320, 448), 7, "a \"quoted\"\nprompt").unwrap(), "203");
+    assert_eq!(fill(&mut workflow, &images, (272, 384), 7, "a \"quoted\"\nprompt").unwrap(), "17");
     let Json::Map(nodes) = &workflow else { panic!() };
     for (id, node) in nodes {
         let Some(Json::Map(inputs)) = node.get("inputs") else { panic!("{id}") };
@@ -147,11 +147,28 @@ fn the_built_in_workflow_takes_every_value_and_points_only_at_its_own_nodes() {
         }
     }
     let input = |id: &str, name: &str| workflow.get(id).unwrap().get("inputs").unwrap().get(name).unwrap().clone();
-    assert_eq!(input("5", "image"), Json::Text("ccm/4.png [temp]".into()));
-    assert_eq!(input("130", "width"), Json::Number("320".into()));
-    assert_eq!(input("130", "height"), Json::Number("448".into()));
-    assert_eq!(input("101", "noise_seed"), Json::Number("7".into()));
+    assert_eq!(input("104", "image"), Json::Text("ccm/4.png [temp]".into()));
+    assert_eq!(input("9", "width"), Json::Number("272".into()));
+    assert_eq!(input("9", "height"), Json::Number("384".into()));
+    assert_eq!(input("12", "noise_seed"), Json::Number("7".into()));
+    assert_eq!(input("7", "text"), Json::Text("a \"quoted\"\nprompt".into()));
     assert_eq!(Json::parse(&workflow.to_string()).unwrap(), workflow);
+}
+
+#[test]
+fn the_size_asked_keeps_the_tools_shape_and_takes_faces_smaller() {
+    for (w, h) in [(896, 640), (640, 896), (500, 500)] {
+        let shape = crate::ai_loop::shape_for(w, h);
+        for face in [false, true] {
+            let size = size_for(w, h, face);
+            assert_eq!(size.0.cmp(&size.1), shape.0.cmp(&shape.1));
+            assert!(size.0 % 16 == 0 && size.1 % 16 == 0);
+            let ratio = |s: (usize, usize)| s.0 as f64 / s.1 as f64;
+            assert!((ratio(size) / ratio(shape) - 1.).abs() < 0.05, "{size:?} {shape:?}");
+            assert!(size.0 * size.1 <= if face { 256 * 272 } else { 384 * 272 });
+        }
+    }
+    assert!(Options::parse(&["127.0.0.1".into(), "--face".into(), "--seed".into(), "3".into()]).is_ok_and(|o| o.face && o.seed == 3));
 }
 
 #[test]
@@ -182,7 +199,7 @@ fn parts_come_back_as_the_tools_raw_frames() {
     let red_green: Vec<[u8; 2]> = uploads[..5].iter().map(|(_, body)| {
         let start = body.windows(4).position(|w| w == b"\x89PNG").unwrap();
         let p = image::load_from_memory(&body[start..]).unwrap().to_rgb8();
-        assert_eq!(p.dimensions(), (384, 384));
+        assert_eq!(p.dimensions(), (320, 320));
         let p = p.get_pixel(100, 100);
         [p[0], p[1]]
     }).collect();
@@ -194,8 +211,9 @@ fn parts_come_back_as_the_tools_raw_frames() {
     let prompt = seen.iter().find(|r| r.0 == "POST /prompt").unwrap();
     let sent = Json::parse(std::str::from_utf8(&prompt.1).unwrap()).unwrap();
     let workflow = sent.get("prompt").unwrap();
-    assert_eq!(workflow.get("1").unwrap().get("inputs").unwrap().get("image").unwrap().text(), Some("ccm/k.png [temp]"));
-    assert_eq!(workflow.get("101").unwrap().get("inputs").unwrap().get("noise_seed"), Some(&Json::Number("5".into())));
+    assert_eq!(workflow.get("100").unwrap().get("inputs").unwrap().get("image").unwrap().text(), Some("ccm/k.png [temp]"));
+    assert_eq!(workflow.get("12").unwrap().get("inputs").unwrap().get("noise_seed"), Some(&Json::Number("5".into())));
+    assert_eq!(workflow.get("9").unwrap().get("inputs").unwrap().get("width"), Some(&Json::Number("320".into())));
 }
 
 #[test]
@@ -213,12 +231,12 @@ fn a_draft_written_by_the_apps_own_encoder_is_read() {
     }).collect();
     let clip = crate::gif_record::Clip { width: 64, height: 64, frames };
     std::fs::write(parts.0.join("part0.gif"), crate::gif_record::encode(&clip).unwrap()).unwrap();
-    let (keys, size, loop_s) = key_pictures(&parts.0.join("part0.gif"), &parts.0.join("part0.png")).unwrap();
-    assert_eq!((keys.len(), size), (5, (384, 384)));
+    let (keys, size, loop_s) = key_pictures(&parts.0.join("part0.gif"), &parts.0.join("part0.png"), false).unwrap();
+    assert_eq!((keys.len(), size), (5, (320, 320)));
     assert!((loop_s - 0.64).abs() < 0.02, "{loop_s}");
     // A quarter round: the square has moved on from the left edge, the rest is still.
     let quarter = image::load_from_memory(&keys[1]).unwrap().to_rgb8();
-    let dark = |x: u32, y: u32| quarter.get_pixel(x * 6, y * 6)[0] < 100;
+    let dark = |x: u32, y: u32| quarter.get_pixel(x * 5, y * 5)[0] < 100;
     assert!(!dark(8, 20) && dark(24, 20) && !dark(50, 50));
 }
 
@@ -247,7 +265,10 @@ fn the_stop_file_takes_the_job_back_from_comfyui() {
     assert_eq!(out, format!("JOB error {STOPPED}\n"));
     let requests = fake.requests();
     assert!(requests.iter().any(|r| r == "POST /queue") && requests.iter().any(|r| r == "POST /interrupt"), "{requests:?}");
-    assert_eq!(requests.iter().filter(|r| *r == "POST /prompt").count(), 1);
+    // Both parts were queued at once; both are taken back.
+    assert_eq!(requests.iter().filter(|r| *r == "POST /prompt").count(), 2);
+    let deleted = fake.seen.lock().unwrap().iter().find(|r| r.0 == "POST /queue").map(|r| r.1.clone()).unwrap();
+    assert_eq!(std::str::from_utf8(&deleted).unwrap(), r#"{"delete":["job-1","job-1"]}"#);
 }
 
 #[test]

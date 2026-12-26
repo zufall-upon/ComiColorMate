@@ -2561,6 +2561,7 @@ impl Server {
             // A user's own text is an encoding for this PC's model: ComfyUI gets
             // the standard words.
             command.arg(crate::comfy::FLAG).arg(&remote.address).arg("--stop-file").arg(stop_file);
+            if faces { command.arg("--face"); }
             if let Some(workflow) = &remote.workflow { command.arg("--workflow").arg(workflow); }
             if expression > 0 { command.arg("--expression").arg(expression.to_string()); }
             if let Some(seed) = seed { command.arg("--seed").arg(seed.to_string()); }

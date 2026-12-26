@@ -9,7 +9,8 @@
 //! loop; the first and last are the original), "CCM size", "CCM seed",
 //! "CCM prompt" and "CCM output" (the frames of the whole loop, the closing
 //! frame included). `ComiColorMate-data/comfyui/workflow.json` replaces the
-//! built-in one.
+//! built-in one. The built-in one (AniSora V3.2 as two Q4 GGUF models with 4-step
+//! LoRAs, 1 + 1 steps) needs the custom nodes ComfyUI-GGUF and CCMKeys there.
 
 use std::io::{BufRead, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -78,6 +79,8 @@ struct Options {
     workflow: Option<PathBuf>,
     expression: u8,
     seed: u64,
+    /// The parts are face crops.
+    face: bool,
 }
 
 impl Options {
@@ -85,8 +88,12 @@ impl Options {
     fn parse(args: &[String]) -> Result<Self, String> {
         let mut args = args.iter();
         let address = args.next().and_then(|a| parse_address(a)).ok_or("bad ComfyUI address")?;
-        let mut o = Self { address, stop_file: None, workflow: None, expression: 0, seed: 0 };
+        let mut o = Self { address, stop_file: None, workflow: None, expression: 0, seed: 0, face: false };
         while let Some(arg) = args.next() {
+            if arg == "--face" {
+                o.face = true;
+                continue;
+            }
             let value = args.next().ok_or_else(|| format!("{arg} needs a value"))?;
             match arg.as_str() {
                 "--stop-file" => o.stop_file = Some(value.into()),
@@ -158,32 +165,82 @@ fn batch(o: &Options, jobs: &[String], closed: &AtomicBool, out: &mut impl Write
     };
     let workflow = Json::parse(text.trim_start_matches('\u{feff}')).ok_or("ワークフローが JSON ではありません")?;
     let stopped = || closed.load(Ordering::Relaxed) || o.stop_file.as_ref().is_some_and(|f| f.exists());
+    // Every part is queued before the first result is waited for: ComfyUI makes
+    // the next one while the last one's frames come over the network.
+    let mut sent: Vec<Result<Sent, String>> = Vec::with_capacity(jobs.len());
     for (i, job) in jobs.iter().enumerate() {
         if stopped() {
+            cancel(&o.address, &sent);
             return Err(STOPPED.to_owned());
         }
         let fields: Vec<&str> = job.trim_end().split('\t').collect();
         let result = match fields[..] {
-            [gif, png, base, ..] => part(o, &workflow, i, Path::new(gif), Path::new(png), Path::new(base), &stopped),
+            [gif, png, base, ..] => submit(o, &workflow, i, Path::new(gif), Path::new(png), Path::new(base)),
             _ => Err(Fail::Part("bad job line".to_owned())),
+        };
+        match result {
+            Ok(part) => sent.push(Ok(part)),
+            Err(Fail::Part(e)) => sent.push(Err(e)),
+            Err(Fail::Server(e)) => {
+                cancel(&o.address, &sent);
+                return Err(format!("ComfyUI を使えません: {e}"));
+            }
+            Err(Fail::Stop) => {
+                cancel(&o.address, &sent);
+                return Err(STOPPED.to_owned());
+            }
+        }
+    }
+    for (i, part) in sent.iter().enumerate() {
+        let result = match part {
+            _ if stopped() => Err(Fail::Stop),
+            Ok(part) => collect(o, part, &stopped),
+            Err(e) => Err(Fail::Part(e.clone())),
         };
         match result {
             Ok(()) => say(out, &format!("PART {i} ok")),
             Err(Fail::Part(e)) => say(out, &format!("PART {i} error {e}")),
-            Err(Fail::Server(e)) => return Err(format!("ComfyUI を使えません: {e}")),
-            Err(Fail::Stop) => return Err(STOPPED.to_owned()),
+            Err(Fail::Server(e)) => {
+                cancel(&o.address, &sent[i..]);
+                return Err(format!("ComfyUI を使えません: {e}"));
+            }
+            Err(Fail::Stop) => {
+                cancel(&o.address, &sent[i..]);
+                return Err(STOPPED.to_owned());
+            }
         }
         say(out, &format!("PROGRESS {} {}", i + 1, jobs.len()));
     }
     Ok(())
 }
 
+/// A part waiting in ComfyUI's queue.
+struct Sent {
+    id: String,
+    output: String,
+    base: PathBuf,
+    loop_s: f64,
+}
+
+/// The size asked of ComfyUI for a w x h part: the shape this PC's tool would
+/// use (1.4, 1 or 1/1.4) at the pixel count the built-in workflow's speed was
+/// measured at (about 352x288); face crops smaller.
+fn size_for(w: usize, h: usize, face: bool) -> (usize, usize) {
+    let shape = crate::ai_loop::shape_for(w, h);
+    let (long, short, side) = if face { (304, 224, 256) } else { (384, 272, 320) };
+    match shape.0.cmp(&shape.1) {
+        std::cmp::Ordering::Greater => (long, short),
+        std::cmp::Ordering::Less => (short, long),
+        std::cmp::Ordering::Equal => (side, side),
+    }
+}
+
 /// The five pictures the video is made from, and the loop's length in seconds.
-fn key_pictures(gif: &Path, png: &Path) -> Result<(Vec<Vec<u8>>, (usize, usize), f64), String> {
+fn key_pictures(gif: &Path, png: &Path, face: bool) -> Result<(Vec<Vec<u8>>, (usize, usize), f64), String> {
     use image::imageops::FilterType;
     let anim = draft_gif::read(&std::fs::read(gif).map_err(|e| e.to_string())?)?;
     let clean = image::open(png).map_err(|e| e.to_string())?.to_rgb8();
-    let size = crate::ai_loop::shape_for(clean.width() as usize, clean.height() as usize);
+    let size = size_for(clean.width() as usize, clean.height() as usize, face);
     let (w, h) = (size.0 as u32, size.1 as u32);
     let loop_s: f64 = anim.delays.iter().sum();
     if anim.frames.is_empty() {
@@ -256,8 +313,9 @@ fn fill(workflow: &mut Json, images: &[String], size: (usize, usize), seed: u64,
     output.ok_or_else(|| "ワークフローに「CCM output」がありません".to_owned())
 }
 
-fn part(o: &Options, workflow: &Json, index: usize, gif: &Path, png: &Path, base: &Path, stopped: &dyn Fn() -> bool) -> Result<(), Fail> {
-    let (keys, size, loop_s) = key_pictures(gif, png).map_err(Fail::Part)?;
+/// Uploads the part's pictures and queues its workflow.
+fn submit(o: &Options, workflow: &Json, index: usize, gif: &Path, png: &Path, base: &Path) -> Result<Sent, Fail> {
+    let (keys, size, loop_s) = key_pictures(gif, png, o.face).map_err(Fail::Part)?;
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
     let mut names = Vec::with_capacity(keys.len());
     for (k, picture) in keys.iter().enumerate() {
@@ -276,32 +334,52 @@ fn part(o: &Options, workflow: &Json, index: usize, gif: &Path, png: &Path, base
     let Some(id) = id.filter(|_| status == 200) else {
         return Err(Fail::Server(format!("ComfyUI がワークフローを受け付けません（{status}）: {}", reply.chars().take(600).collect::<String>())));
     };
-    let history = wait(o, &id, stopped)?;
-    let images = history.get("outputs").and_then(|all| all.get(&output)).and_then(|n| n.get("images")).and_then(Json::list)
+    Ok(Sent { id, output, base: base.to_path_buf(), loop_s })
+}
+
+/// Waits for a queued part, fetches its frames and writes them as the tool does.
+fn collect(o: &Options, part: &Sent, stopped: &dyn Fn() -> bool) -> Result<(), Fail> {
+    let history = wait(o, &part.id, stopped)?;
+    let images = history.get("outputs").and_then(|all| all.get(&part.output)).and_then(|n| n.get("images")).and_then(Json::list)
         .ok_or_else(|| Fail::Part("結果に画像がありません".to_owned()))?;
     // The closing frame is the first again.
     if images.len() < 3 {
         return Err(Fail::Part(format!("結果のコマが少なすぎます（{}枚）", images.len())));
     }
-    let mut frames = Vec::with_capacity(images.len() - 1);
-    let mut shape = None;
-    for image in &images[..images.len() - 1] {
-        if stopped() {
-            return Err(Fail::Stop);
-        }
+    let paths: Vec<String> = images[..images.len() - 1].iter().map(|image| {
         let field = |name: &str| image.get(name).and_then(Json::text).unwrap_or_default();
-        let path = format!("/view?filename={}&subfolder={}&type={}", escape(field("filename")), escape(field("subfolder")), escape(field("type")));
-        let bytes = get(&o.address, &path, Duration::from_secs(30)).map_err(Fail::Server)?;
+        format!("/view?filename={}&subfolder={}&type={}", escape(field("filename")), escape(field("subfolder")), escape(field("type")))
+    }).collect();
+    let mut frames = Vec::with_capacity(paths.len());
+    let mut shape = None;
+    for bytes in get_all(&o.address, &paths) {
+        let bytes = bytes.map_err(Fail::Server)?;
         let picture = image::load_from_memory(&bytes).map_err(|e| Fail::Part(format!("結果の画像を読めません: {e}")))?.to_rgb8();
         if *shape.get_or_insert(picture.dimensions()) != picture.dimensions() {
             return Err(Fail::Part("結果のコマの大きさがそろっていません".to_owned()));
         }
         frames.push(picture.into_raw());
     }
+    if stopped() {
+        return Err(Fail::Stop);
+    }
     let (w, h) = shape.unwrap_or_default();
-    let frame_ms = (loop_s * 1000. / frames.len() as f64).round().max(10.) as u32;
+    let frame_ms = (part.loop_s * 1000. / frames.len() as f64).round().max(10.) as u32;
     let raw = crate::ai_loop::encode_raw(w as usize, h as usize, frame_ms, &frames);
-    std::fs::write(base.with_extension("rgb"), raw).map_err(|e| Fail::Part(e.to_string()))
+    std::fs::write(part.base.with_extension("rgb"), raw).map_err(|e| Fail::Part(e.to_string()))
+}
+
+/// The frames of one part, several at a time: each on its own connection, one
+/// after another they took longer to come than a part's share of the GPU time
+/// allows (measured through an SSH tunnel: 2.7 s for 28).
+fn get_all(address: &str, paths: &[String]) -> Vec<Result<Vec<u8>, String>> {
+    const AT_ONCE: usize = 6;
+    std::thread::scope(|scope| {
+        let some: Vec<_> = paths.chunks(paths.len().div_ceil(AT_ONCE).max(1))
+            .map(|chunk| scope.spawn(move || chunk.iter().map(|p| get(address, p, Duration::from_secs(30))).collect::<Vec<_>>()))
+            .collect();
+        some.into_iter().flat_map(|thread| thread.join().unwrap_or_else(|_| vec![Err("download failed".to_owned())])).collect()
+    })
 }
 
 /// Waits for the prompt's history entry; takes it out of the queue when asked to stop.
@@ -311,11 +389,9 @@ fn wait(o: &Options, id: &str, stopped: &dyn Fn() -> bool) -> Result<Json, Fail>
     let mut missing = 0;
     loop {
         if stopped() {
-            cancel(&o.address, id);
             return Err(Fail::Stop);
         }
         if started.elapsed() > PART_LIMIT {
-            cancel(&o.address, id);
             return Err(Fail::Server(format!("{}秒たっても終わらないので中止", PART_LIMIT.as_secs())));
         }
         let path = format!("/history/{id}");
@@ -340,7 +416,7 @@ fn wait(o: &Options, id: &str, stopped: &dyn Fn() -> bool) -> Result<Json, Fail>
                 return Err(Fail::Part("ComfyUI から依頼が消えました".to_owned()));
             }
         }
-        std::thread::sleep(Duration::from_millis(200));
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
@@ -350,14 +426,19 @@ fn queued(queue: &Json, list: &str, id: &str) -> bool {
         .any(|row| row.list().and_then(|r| r.get(1)).and_then(Json::text) == Some(id)))
 }
 
-/// Removes only this prompt: others may use the same ComfyUI.
-fn cancel(address: &str, id: &str) {
+/// Removes only these parts' prompts: others may use the same ComfyUI.
+fn cancel(address: &str, parts: &[Result<Sent, String>]) {
+    let ids: Vec<&str> = parts.iter().filter_map(|p| p.as_ref().ok()).map(|p| p.id.as_str()).collect();
+    if ids.is_empty() {
+        return;
+    }
     let limit = Duration::from_secs(2);
     let json = Some("application/json");
-    let delete = format!("{{\"delete\":[{}]}}", Json::Text(id.to_owned()));
+    let delete = Json::Map(vec![("delete".to_owned(), Json::List(ids.iter().map(|id| Json::Text((*id).to_owned())).collect()))]).to_string();
     let _ = http(address, "POST", "/queue", json, delete.as_bytes(), limit);
-    if get_json(address, "/queue", limit).is_ok_and(|q| queued(&q, "queue_running", id)) {
-        let body = format!("{{\"prompt_id\":{}}}", Json::Text(id.to_owned()));
+    let Ok(queue) = get_json(address, "/queue", limit) else { return };
+    for id in ids.iter().filter(|id| queued(&queue, "queue_running", id)) {
+        let body = format!("{{\"prompt_id\":{}}}", Json::Text((*id).to_owned()));
         let _ = http(address, "POST", "/interrupt", json, body.as_bytes(), limit);
     }
 }
@@ -424,7 +505,10 @@ fn http(address: &str, method: &str, path: &str, kind: Option<&str>, body: &[u8]
         head += &format!("Content-Type: {kind}\r\n");
     }
     head += "\r\n";
-    stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(body)).map_err(fail)?;
+    // In one write: a body sent after its head can sit out a delayed ACK.
+    let mut request = head.into_bytes();
+    request.extend_from_slice(body);
+    stream.set_nodelay(true).and_then(|()| stream.write_all(&request)).map_err(fail)?;
     read_reply(std::io::BufReader::new(stream).take(BODY_LIMIT)).map_err(fail)
 }
 
