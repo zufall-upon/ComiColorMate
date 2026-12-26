@@ -15,6 +15,9 @@ enum Mode {
     Fails,
     /// The workflow is refused: an interpolation model is not there.
     Lacks,
+    /// Like the real one: an interrupted job goes on to the end of its step (two
+    /// more looks at the queue), and the models leave the card a little after /free.
+    Slow,
 }
 
 struct Fake {
@@ -50,7 +53,7 @@ impl Fake {
                 reader.read_exact(&mut body).unwrap();
                 let request = first.rsplit_once(' ').unwrap().0.to_owned();
                 log.lock().unwrap().push((request.clone(), body));
-                let reply = Self::reply(&request, mode);
+                let reply = if mode == Mode::Slow { Self::slow(&log.lock().unwrap()) } else { None }.unwrap_or_else(|| Self::reply(&request, mode));
                 let status = if mode == Mode::Lacks && request == "POST /prompt" { "400 Bad Request" } else { "200 OK" };
                 let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n", reply.len());
                 stream.write_all(head.as_bytes()).unwrap();
@@ -58,6 +61,21 @@ impl Fake {
             }
         });
         Self { address, seen }
+    }
+
+    /// Mode::Slow's answer to the last request seen, where it differs.
+    fn slow(seen: &[(String, Vec<u8>)]) -> Option<Vec<u8>> {
+        let request = seen.last()?.0.as_str();
+        // This request's number among its like since `first` was asked.
+        let since = |first: &str| seen.iter().position(|r| r.0 == first).map_or(0, |i| seen[i..].iter().filter(|r| r.0 == request).count());
+        match request {
+            "GET /queue" if since("POST /interrupt") > 2 => Some(br#"{"queue_running":[],"queue_pending":[]}"#.to_vec()),
+            "GET /system_stats" => {
+                let used: u64 = if since("POST /free") > 2 { 300 << 20 } else { 13 << 30 };
+                Some(format!(r#"{{"system":{{}},"devices":[{{"name":"Test GPU","vram_total":{},"vram_free":{},"torch_vram_total":{used},"torch_vram_free":0}}]}}"#, 16u64 << 30, (16u64 << 30) - used).into_bytes())
+            }
+            _ => None,
+        }
     }
 
     fn reply(request: &str, mode: Mode) -> Vec<u8> {
@@ -68,7 +86,7 @@ impl Fake {
             "POST /prompt" if mode == Mode::Lacks => text(LACKS_MODEL),
             "POST /prompt" => text(r#"{"prompt_id":"job-1","number":1}"#),
             "GET /history/job-1" => match mode {
-                Mode::Running | Mode::Lacks => text("{}"),
+                Mode::Running | Mode::Lacks | Mode::Slow => text("{}"),
                 Mode::Fails => text(r#"{"job-1":{"outputs":{},"status":{"status_str":"error","completed":false,"messages":[["execution_start",{}],["execution_error",{"exception_message":"out of memory\n"}]]}}}"#),
                 Mode::Done => {
                     // An input picture listed by another node must not be taken for a frame.
@@ -378,6 +396,31 @@ fn the_stop_file_takes_the_job_back_from_comfyui() {
     assert_eq!(requests.iter().filter(|r| *r == "POST /prompt").count(), 2);
     let deleted = fake.seen.lock().unwrap().iter().find(|r| r.0 == "POST /queue").map(|r| r.1.clone()).unwrap();
     assert_eq!(std::str::from_utf8(&deleted).unwrap(), r#"{"delete":["job-1","job-1"]}"#);
+}
+
+/// On this PC's GPU the app loads its own models as soon as the bridge answers,
+/// so the stopped job and ComfyUI's models must have left the card by then.
+#[test]
+fn a_shared_gpu_is_given_back_only_once_comfyui_has_left_it() {
+    let fake = Fake::start(Mode::Slow);
+    let parts = Parts::new("shared");
+    let stop = parts.0.join("stop");
+    let seen = fake.seen.clone();
+    let ask = stop.clone();
+    std::thread::spawn(move || {
+        while !seen.lock().unwrap().iter().any(|r| r.0.starts_with("GET /history")) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::fs::write(ask, b"").unwrap();
+    });
+    let out = bridge(&[&fake.address, FREE, "--stop-file", stop.to_str().unwrap()], parts.batch(1));
+    assert_eq!(out, format!("JOB error {STOPPED}\n"));
+    let requests = fake.requests();
+    let interrupt = requests.iter().position(|r| r == "POST /interrupt").unwrap();
+    let free = requests.iter().position(|r| r == "POST /free").unwrap();
+    let looks = |all: &[String], what: &str| all.iter().filter(|r| *r == what).count();
+    assert!(interrupt < free && looks(&requests[interrupt..free], "GET /queue") > 2, "the job was still running: {requests:?}");
+    assert!(looks(&requests[free..], "GET /system_stats") > 2, "the models were still there: {requests:?}");
 }
 
 #[test]

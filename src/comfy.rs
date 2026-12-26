@@ -56,6 +56,13 @@ const PART_LIMIT: Duration = Duration::from_secs(390);
 /// The higher quality's: about 27 s a part warm, but the first also loads the
 /// models and reads both texts.
 const HQ_PART_LIMIT: Duration = Duration::from_secs(900);
+/// With `FREE`: how long a job taken back may go on before the bridge answers (it
+/// ends at the end of its sampling step or model load), and the models may take
+/// to leave the card (10 GB measured: over 3 s).
+const STILL_RUNNING: Duration = Duration::from_secs(30);
+const STILL_LOADED: Duration = Duration::from_secs(15);
+/// How long the app waits for that answer: the two above and their requests.
+pub const LEAVE_LIMIT: Duration = Duration::from_secs(60);
 const BODY_LIMIT: u64 = 64 << 20;
 const STOPPED: &str = "中止しました";
 
@@ -199,9 +206,8 @@ fn run(options: &Result<Options, String>, mut lines: impl Iterator<Item = String
         };
         if let Ok(o) = options {
             if o.free {
-                // Before the answer: the app takes the GPU back after it. A
-                // failure here only leaves the models where they are.
-                let _ = http(&o.address, "POST", "/free", Some("application/json"), br#"{"unload_models":true}"#, Duration::from_secs(2));
+                // Before the answer: the app takes the GPU back after it.
+                unload(&o.address);
             }
         }
         match result {
@@ -223,7 +229,7 @@ fn batch(o: &Options, jobs: &[String], closed: &AtomicBool, out: &mut impl Write
     let mut sent: Vec<Result<Sent, String>> = Vec::with_capacity(jobs.len());
     for (i, job) in jobs.iter().enumerate() {
         if stopped() {
-            cancel(&o.address, &sent);
+            cancel(o, &sent);
             return Err(STOPPED.to_owned());
         }
         let fields: Vec<&str> = job.trim_end().split('\t').collect();
@@ -235,17 +241,17 @@ fn batch(o: &Options, jobs: &[String], closed: &AtomicBool, out: &mut impl Write
             Ok(part) => sent.push(Ok(part)),
             Err(Fail::Part(e)) => sent.push(Err(e)),
             Err(Fail::Server(e)) => {
-                cancel(&o.address, &sent);
+                cancel(o, &sent);
                 return Err(format!("ComfyUI を使えません: {e}"));
             }
             Err(Fail::Missing(kind, name)) => {
-                cancel(&o.address, &sent);
+                cancel(o, &sent);
                 say(out, &format!("{MISSING}{kind} {name}"));
                 let what = if kind == "node" { "ノード" } else { "モデル" };
                 return Err(format!("ComfyUI を使えません: {what}「{name}」が ComfyUI にありません"));
             }
             Err(Fail::Stop) => {
-                cancel(&o.address, &sent);
+                cancel(o, &sent);
                 return Err(STOPPED.to_owned());
             }
         }
@@ -260,16 +266,16 @@ fn batch(o: &Options, jobs: &[String], closed: &AtomicBool, out: &mut impl Write
             Ok(()) => say(out, &format!("PART {i} ok")),
             Err(Fail::Part(e)) => say(out, &format!("PART {i} error {e}")),
             Err(Fail::Server(e)) => {
-                cancel(&o.address, &sent[i..]);
+                cancel(o, &sent[i..]);
                 return Err(format!("ComfyUI を使えません: {e}"));
             }
             // Only queueing finds these.
             Err(Fail::Missing(_, name)) => {
-                cancel(&o.address, &sent[i..]);
+                cancel(o, &sent[i..]);
                 return Err(format!("ComfyUI を使えません: {name}"));
             }
             Err(Fail::Stop) => {
-                cancel(&o.address, &sent[i..]);
+                cancel(o, &sent[i..]);
                 return Err(STOPPED.to_owned());
             }
         }
@@ -588,8 +594,11 @@ fn queued(queue: &Json, list: &str, id: &str) -> bool {
         .any(|row| row.list().and_then(|r| r.get(1)).and_then(Json::text) == Some(id)))
 }
 
-/// Removes only these parts' prompts: others may use the same ComfyUI.
-fn cancel(address: &str, parts: &[Result<Sent, String>]) {
+/// Removes only these parts' prompts: others may use the same ComfyUI. On this
+/// PC's GPU (`FREE`) also waits until the one being made has ended: an interrupt
+/// is heeded only at the end of a step, and the app's models come next.
+fn cancel(o: &Options, parts: &[Result<Sent, String>]) {
+    let address = &o.address;
     let ids: Vec<&str> = parts.iter().filter_map(|p| p.as_ref().ok()).map(|p| p.id.as_str()).collect();
     if ids.is_empty() {
         return;
@@ -602,6 +611,37 @@ fn cancel(address: &str, parts: &[Result<Sent, String>]) {
     for id in ids.iter().filter(|id| queued(&queue, "queue_running", id)) {
         let body = format!("{{\"prompt_id\":{}}}", Json::Text((*id).to_owned()));
         let _ = http(address, "POST", "/interrupt", json, body.as_bytes(), limit);
+    }
+    let (started, mut silent) = (Instant::now(), 0);
+    while o.free && started.elapsed() < STILL_RUNNING {
+        match get_json(address, "/queue", limit) {
+            Ok(queue) if ids.iter().any(|id| queued(&queue, "queue_running", id)) => silent = 0,
+            // Busy on the GPU it may miss a request; gone, it holds nothing.
+            Err(_) if silent < 2 => silent += 1,
+            _ => return,
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Takes ComfyUI's models off the card (they stay in RAM) and waits a little for
+/// it: /free only leaves a note for ComfyUI's worker. A server that does not
+/// say how much it holds is not waited for.
+fn unload(address: &str) {
+    let limit = Duration::from_secs(2);
+    if http(address, "POST", "/free", Some("application/json"), br#"{"unload_models":true}"#, limit).is_err() {
+        return;
+    }
+    let started = Instant::now();
+    while started.elapsed() < STILL_LOADED {
+        let held = get_json(address, "/system_stats", limit).ok().and_then(|stats| match stats.get("devices")?.list()?.first()?.get("torch_vram_total")? {
+            Json::Number(n) => n.parse::<f64>().ok(),
+            _ => None,
+        });
+        if held.is_none_or(|bytes| bytes < f64::from(1u32 << 30)) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 

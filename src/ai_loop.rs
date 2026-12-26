@@ -2685,7 +2685,8 @@ fn park_warm_worker(key: WarmKey, mut turn: WorkerTurn, ttl: Duration) {
 
 /// The tool running resident (--serve) for a page's parts: one job line per
 /// part, "JOB ok" / "JOB error ..." back. Dropping it closes its input (it
-/// ends by itself), or kills it after 3 s.
+/// ends by itself), or kills it after 3 s (`leave_limit` for a ComfyUI on this
+/// PC's GPU: killing the bridge would not take ComfyUI off the GPU).
 struct Server {
     weights_cached: bool,
     child: std::process::Child,
@@ -2696,6 +2697,9 @@ struct Server {
     remote: bool,
     /// How long one part may take.
     part_limit: Duration,
+    /// Set for a ComfyUI on this PC's GPU: how long it may take to leave the GPU
+    /// once asked to stop, before the app's own work gets it back.
+    leave_limit: Option<Duration>,
 }
 
 /// The bridge's "MISSING kind name" line in the screen's language.
@@ -2768,7 +2772,7 @@ impl Server {
             }
         });
         let part_limit = if remote.is_some_and(|r| r.hq) { HQ_PART_TIMEOUT } else { PART_TIMEOUT };
-        Ok(Self { child, stdin, lines, weights_cached: false, pack: pack.to_path_buf(), remote: remote.is_some(), part_limit })
+        Ok(Self { child, stdin, lines, weights_cached: false, pack: pack.to_path_buf(), remote: remote.is_some(), part_limit, leave_limit: remote.filter(|r| r.shares_gpu).map(|_| crate::comfy::LEAVE_LIMIT) })
     }
 }
 
@@ -2776,7 +2780,7 @@ impl Drop for Server {
     fn drop(&mut self) {
         drop(self.stdin.take());
         let started = std::time::Instant::now();
-        while started.elapsed() < Duration::from_secs(3) {
+        while started.elapsed() < self.leave_limit.unwrap_or(Duration::from_secs(3)) {
             if let Ok(Some(_)) = self.child.try_wait() {
                 return;
             }
@@ -2852,7 +2856,9 @@ fn run_batch(server: &mut Server, dir: &Path, ckpt_dir: &Path, todo: &[(usize, D
     // A part takes over a minute; a stuck tool must not hold the GPU (and the prefetch) for good.
     let started = std::time::Instant::now();
     let limit = server.part_limit * todo.len().max(1) as u32;
-    // When the page changed or the app wants the GPU: the stop file, then up to 10 s for the tool to stop.
+    // When the page changed or the app wants the GPU: the stop file, then up to 10 s for the tool to stop
+    // (longer for a ComfyUI on this PC's GPU, which nothing here can end).
+    let leave = server.leave_limit.unwrap_or(Duration::from_secs(10));
     let mut asked: Option<std::time::Instant> = None;
     let why = || if stop.load(Ordering::Relaxed) { "ページが変わったので中止".to_string() } else { YIELDED.to_string() };
     loop {
@@ -2860,7 +2866,7 @@ fn run_batch(server: &mut Server, dir: &Path, ckpt_dir: &Path, todo: &[(usize, D
             let _ = std::fs::write(stop_file, b"");
             asked = Some(std::time::Instant::now());
         }
-        if asked.is_some_and(|t| t.elapsed() > Duration::from_secs(10)) {
+        if asked.is_some_and(|t| t.elapsed() > leave) {
             return Err(why());
         }
         if started.elapsed() > limit {
@@ -2931,7 +2937,7 @@ mod tests {
             let child = std::process::Command::new("cmd.exe")
                 .args(["/d", "/c", "exit", "0"]).creation_flags(0x0800_0000).spawn().unwrap();
             let (_tx, lines) = mpsc::channel();
-            let worker = Server { weights_cached: true, child, stdin: None, lines, pack: PathBuf::new(), remote: false, part_limit: PART_TIMEOUT };
+            let worker = Server { weights_cached: true, child, stdin: None, lines, pack: PathBuf::new(), remote: false, part_limit: PART_TIMEOUT, leave_limit: None };
             (worker, Some((std::fs::File::open(std::env::current_exe().unwrap()).unwrap(), crate::gpu::lend())))
         };
         let long = Duration::from_secs(1);
