@@ -2736,7 +2736,7 @@ impl Reader {
             }
             Change::ComfyCheck(text) => {
                 if self.save_comfy_address(&text) {
-                    let address = self.comfy_address.clone();
+                    let address = crate::comfy::connect_address(&self.comfy_address);
                     let (tx, rx) = std::sync::mpsc::channel();
                     std::thread::spawn(move || {
                         let _ = tx.send(crate::comfy::check(&address));
@@ -3489,7 +3489,7 @@ impl Reader {
     /// Where the AI parts are made changed: the running work is dropped, saved
     /// parts of the other place stay as they are.
     fn place_changed(&mut self) {
-        let address = self.comfy_place.then(|| self.comfy_address.clone());
+        let address = self.comfy_place.then(|| crate::comfy::connect_address(&self.comfy_address));
         if crate::ai_loop::comfy() == address {
             return;
         }
@@ -3509,9 +3509,10 @@ impl Reader {
         }
     }
 
-    /// Keeps the typed address if it can be one; false (and says why) if not.
+    /// Keeps the typed address if it can be one (or none: this PC's); false (and
+    /// says why) if not.
     fn save_comfy_address(&mut self, text: &str) -> bool {
-        let Some(address) = crate::comfy::parse_address(text) else {
+        let Some(address) = crate::comfy::kept_address(text) else {
             self.comfy_check = None;
             self.comfy_status = crate::i18n::tr("アドレスの形が違います（例: 127.0.0.1:8188）").into();
             return false;
@@ -5498,10 +5499,11 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         .unwrap_or(4);
     // Where the AI parts are made: this PC unless ComfyUI was chosen.
     let comfy_place = settings.setting("ai_place").ok().flatten().as_deref() == Some("comfy");
+    // "" until one is typed: the field shows its hint.
     let comfy_address = settings.setting("ai_comfy_address").ok().flatten()
-        .and_then(|a| crate::comfy::parse_address(&a))
-        .unwrap_or_else(|| crate::comfy::DEFAULT_ADDRESS.to_owned());
-    crate::ai_loop::set_comfy(comfy_place.then(|| comfy_address.clone()));
+        .and_then(|a| crate::comfy::kept_address(&a))
+        .unwrap_or_default();
+    crate::ai_loop::set_comfy(comfy_place.then(|| crate::comfy::connect_address(&comfy_address)));
     let no_update_check = std::env::args().any(|a| a == "--no-update-check");
     let mut updates = crate::app_update::Updates::new(data, &log, &settings, no_update_check);
     if recovery == crate::app_update::Recovery::GaveUp {

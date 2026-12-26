@@ -62,7 +62,7 @@ impl Model {
     /// Parts made in ComfyUI are kept apart from this PC's.
     fn variant_at(self, comfy: bool, faces: bool, fast17: bool) -> &'static str {
         if comfy {
-            return if faces { "ai-loop-comfy-face-1" } else { "ai-loop-comfy-1" };
+            return if faces { "ai-loop-comfy-face-1" } else { COMFY_BODY };
         }
         if self == Self::Wan13B && fast17 {
             return if faces { "ai-loop-wan13b-face-17f-1" } else { "ai-loop-wan13b-17f-1" };
@@ -224,6 +224,43 @@ pub struct Draft {
     pub eye_rects: Vec<(usize, usize, usize, usize)>,
     /// A whole CG as one part: `finish` puts its lines back more readily.
     pub whole: bool,
+    /// The part shows a face (`shows_face`); ComfyUI gets other words for one without.
+    pub face: bool,
+}
+
+/// Whether a part shows a face: at least half of one of these boxes (the motion
+/// analysis' faces, the finder's eyes and mouths) lies in it. Boxes and part are
+/// (x, y, w, h) in the same coordinates.
+pub fn shows_face(part: [f64; 4], boxes: &[[f64; 4]]) -> bool {
+    boxes.iter().any(|b| {
+        let w = (part[0] + part[2]).min(b[0] + b[2]) - part[0].max(b[0]);
+        let h = (part[1] + part[3]).min(b[1] + b[3]) - part[1].max(b[1]);
+        w > 0. && h > 0. && w * h >= 0.5 * b[2] * b[3]
+    })
+}
+
+/// The variant of a draft's own part. ComfyUI is sent words without a face for a
+/// part with none, so those are filed apart: ones made before (with eyes or a
+/// mouth grown on them) are made again. Every other part keeps its variant.
+fn part_variant(variant: &str, face: bool) -> std::borrow::Cow<'_, str> {
+    match variant.strip_prefix(COMFY_BODY) {
+        Some(rest) if !face => format!("{COMFY_NOFACE}{rest}").into(),
+        _ => variant.into(),
+    }
+}
+
+/// ComfyUI's body parts with a face, and those without one.
+const COMFY_BODY: &str = "ai-loop-comfy-1";
+const COMFY_NOFACE: &str = "ai-loop-comfy-noface-1";
+
+/// Where the parts filed on a page under a variant sit, those without a face
+/// (`part_variant`) included.
+fn filed_rects(c: &crate::ai_cache::Cache, page: &str, variant: &str) -> Vec<[f64; 4]> {
+    let mut parts = c.page_parts(page, variant);
+    if let Some(rest) = variant.strip_prefix(COMFY_BODY) {
+        parts.extend(c.page_parts(page, &format!("{COMFY_NOFACE}{rest}")));
+    }
+    parts.into_iter().map(|(r, _)| r).collect()
 }
 
 /// An eye in a face box: an ellipse (centre, half length along the eye,
@@ -1641,7 +1678,7 @@ pub fn saved_rects(sf: &ScreenFiles, data: &Path) -> (Vec<[f64; 4]>, Vec<[f64; 4
         let mut out = Vec::new();
         for (&i, &(x, y, w, _)) in order.iter().zip(&rects) {
             let scale = w / f64::from(files[i].width);
-            for (p, _) in cache.page_parts(&page_id(&sf.files[i], files[i].width, files[i].height), variant) {
+            for p in filed_rects(&cache, &page_id(&sf.files[i], files[i].width, files[i].height), variant) {
                 out.push([x + p[0] * scale, y + p[1] * scale, p[2] * scale, p[3] * scale]);
             }
         }
@@ -1808,7 +1845,7 @@ impl Keep {
     /// drafts take these places (see `saved_rects`).
     pub fn rects(&self, data: &Path, variant: &str) -> Vec<[f64; 4]> {
         let Ok(cache) = crate::ai_cache::Cache::open(data) else { return Vec::new() };
-        let on = |variant: &str| -> Vec<[f64; 4]> { cache.page_parts(&self.page, variant).into_iter().map(|(r, _)| r.map(|v| v * self.scale)).collect() };
+        let on = |variant: &str| -> Vec<[f64; 4]> { filed_rects(&cache, &self.page, variant).into_iter().map(|r| r.map(|v| v * self.scale)).collect() };
         self.chosen.as_deref().map(on).filter(|rects| !rects.is_empty()).unwrap_or_else(|| on(variant))
     }
 
@@ -1823,7 +1860,7 @@ impl Keep {
             let (from, at) = on_page(c, &[(self.page.clone(), 0., 0., 1., self.width / self.scale)], &spot, variant)?;
             fit_raw(&c.peek(&from, variant)?, at, to)
         };
-        if let Some(raw) = self.chosen.as_deref().and_then(|v| filed(cache?, v)).filter(suits) {
+        if let Some(raw) = self.chosen.as_deref().and_then(|v| filed(cache?, &part_variant(v, d.face))).filter(suits) {
             return Some(raw);
         }
         if self.redo.is_some() {
@@ -1937,6 +1974,7 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
                 return;
             }
             if let Some(c) = &cache {
+                let variant = &*part_variant(variant, d.face);
                 let filed = match &keep {
                     Some(k) => k.save(c, d, key, variant, raw),
                     None => c.put(key, variant, raw, &look(d)).and_then(|()| match spot {
@@ -2029,11 +2067,12 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
         // Don't reopen/decode the source pages merely to confirm its position.
         let exact_hits: Vec<_> = waiting.iter().map(|d| {
             let key = key(d);
-            let raw = cache.as_ref().and_then(|c| c.read(&key, variant)).filter(|raw| raw_layout(raw).is_some());
+            let raw = cache.as_ref().and_then(|c| c.read(&key, &part_variant(variant, d.face))).filter(|raw| raw_layout(raw).is_some());
             (key, raw)
         }).collect();
         // Parts chosen for the page before they were filed by page are, once.
-        let filed_by_page = saved.is_none() || cache.as_ref().is_some_and(|c| c.index.peek_motion(PLACED, variant).ok().flatten().is_some());
+        let variants: Vec<_> = waiting.iter().map(|d| part_variant(variant, d.face)).collect();
+        let filed_by_page = saved.is_none() || cache.as_ref().is_some_and(|c| variants.iter().all(|v| c.index.peek_motion(PLACED, v).ok().flatten().is_some()));
         let all_exact = !hidden && filed_by_page && !exact_hits.is_empty() && exact_hits.iter().all(|(_, raw)| raw.is_some());
         let placed = if all_exact { None } else if given.is_some() { given } else { match (&screen, waiting.first()) {
             (Some(sf), Some(first)) => match place(sf, first) {
@@ -2063,6 +2102,7 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
             if stop.load(Ordering::Relaxed) {
                 return;
             }
+            let variant = &*part_variant(variant, d.face);
             if let Some(k) = &keep {
                 // Nothing found is filed or linked anywhere.
                 match k.find(&d, &key, variant, raw, cache.as_ref(), store.as_ref()) {
@@ -2127,13 +2167,16 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
                     hits.push((n, d, raw));
                 }
                 None => {
-                    say(format!("AIループ: パーツ{n} 保存なし {key} rect={:?}{}", d.rect, if spot.is_some() { " ページ位置あり" } else { " 下絵で保存" }));
+                    let faceless = if is_remote && !faces && !d.face { " 顔なし" } else { "" };
+                    say(format!("AIループ: パーツ{n} 保存なし {key} rect={:?}{}{faceless}", d.rect, if spot.is_some() { " ページ位置あり" } else { " 下絵で保存" }));
                     todo.push((n, d, key));
                 }
             }
         }
         if let (Some(c), true) = (cache.as_ref().filter(|_| !ahead && !filed_by_page), !spots.is_empty() && spots.iter().all(Option::is_some)) {
-            let _ = c.index.put_motion(PLACED, variant, b"1");
+            for v in &variants {
+                let _ = c.index.put_motion(PLACED, v, b"1");
+            }
         }
         // Cache hits are finalized in parallel and each is sent immediately,
         // rather than waiting for the slowest part or showing its draft first.
@@ -2232,7 +2275,7 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
                         if fresh {
                             let path = dir.join(format!("save-part-{n}.rgb"));
                             if raw_layout(&raw).is_some() && std::fs::write(&path, &raw).is_ok() {
-                                staged_preview.push((key.clone(), path, look(d), spots[*n].clone()));
+                                staged_preview.push((key.clone(), path, look(d), spots[*n].clone(), d.face));
                             }
                         }
                         !gone
@@ -2317,7 +2360,8 @@ pub fn saved_variant(base: &str, id: u64) -> String {
 pub struct PreviewSave {
     _scratch: RerunScratch,
     base: &'static str,
-    parts: Vec<(String, PathBuf, Vec<u8>, Option<Spot>)>,
+    /// Key, raw frames, look, place on its page, shows a face (`part_variant`).
+    parts: Vec<(String, PathBuf, Vec<u8>, Option<Spot>, bool)>,
 }
 
 impl PreviewSave {
@@ -2325,9 +2369,10 @@ impl PreviewSave {
     // only after every part is on disk, so a failed save preserves the prior one.
     pub fn persist(&self, data: &Path, id: u64) -> Result<(), String> {
         let cache = crate::ai_cache::Cache::open(data)?;
-        let variant = saved_variant(self.base, id);
+        let chosen = saved_variant(self.base, id);
         let mut seen: std::collections::HashMap<&str, &Path> = std::collections::HashMap::new();
-        for (key, path, look, spot) in &self.parts {
+        for (key, path, look, spot, face) in &self.parts {
+            let variant = part_variant(&chosen, *face);
             let raw = std::fs::read(path).map_err(|_| "preview part missing")?;
             if let Some(previous) = seen.insert(key, path) {
                 if std::fs::read(previous).map_err(|_| "preview part missing")? != raw {
@@ -2342,7 +2387,9 @@ impl PreviewSave {
             }
         }
         if self.parts.iter().all(|part| part.3.is_some()) {
-            cache.index.put_motion(PLACED, &variant, b"1")?;
+            for part in &self.parts {
+                cache.index.put_motion(PLACED, &part_variant(&chosen, part.4), b"1")?;
+            }
         }
         Ok(())
     }
@@ -2357,7 +2404,7 @@ fn selected_preview_keeps_exact_frames_and_older_selection_on_failure() {
     let raw = encode_raw(2, 2, 70, &[vec![82; 12], vec![97; 12]]);
     let staged = dir.0.join("test.rgb");
     std::fs::write(&staged, &raw).unwrap();
-    let preview = PreviewSave { _scratch: dir, base: "ai-loop-test", parts: vec![("a".into(), staged.clone(), vec![0; 8], Some(Spot { page: "page/a".into(), rect: [1., 2., 3., 4.], shift: (0, 0) }))] };
+    let preview = PreviewSave { _scratch: dir, base: "ai-loop-test", parts: vec![("a".into(), staged.clone(), vec![0; 8], Some(Spot { page: "page/a".into(), rect: [1., 2., 3., 4.], shift: (0, 0) }), true)] };
     let cache = crate::ai_cache::Cache::open(&data).unwrap();
     if let Err(error) = preview.persist(&data, 12) {
         assert!(error.contains("ディスク"), "{error}");
@@ -2541,6 +2588,8 @@ struct Server {
     stdin: Option<std::process::ChildStdin>,
     lines: mpsc::Receiver<String>,
     pack: PathBuf,
+    /// The bridge to ComfyUI, not the tool.
+    remote: bool,
 }
 
 /// The tool went down with the GPU (92: its wait for the GPU timed out, else an abort in the
@@ -2601,7 +2650,7 @@ impl Server {
                 }
             }
         });
-        Ok(Self { child, stdin, lines, weights_cached: false, pack: pack.to_path_buf() })
+        Ok(Self { child, stdin, lines, weights_cached: false, pack: pack.to_path_buf(), remote: remote.is_some() })
     }
 }
 
@@ -2638,6 +2687,14 @@ fn write_draft(dir: &Path, n: usize, d: &Draft) -> Result<(PathBuf, PathBuf), St
     Ok((gif, png))
 }
 
+/// One part's line of a batch: "GIF PNG OUT CKPT", the tool's. Only the ComfyUI
+/// bridge is told of a part without a face, in a field after those.
+fn job_line(paths: [&Path; 4], noface: bool) -> String {
+    let [gif, png, base, ckpt] = paths.map(|p| p.display().to_string());
+    let noface = if noface { format!("\t{}", crate::comfy::NO_FACE) } else { String::new() };
+    format!("{gif}\t{png}\t{base}\t{ckpt}{noface}\n")
+}
+
 /// Sends the parts to the tool as one batch and hands each over as the tool
 /// reports it: `part(index in todo, raw frames or its error)`; false stops.
 #[allow(clippy::too_many_arguments)]
@@ -2662,13 +2719,13 @@ fn run_batch(server: &mut Server, dir: &Path, ckpt_dir: &Path, todo: &[(usize, D
             })
         })?;
     }
-    for ((n, _, key), (gif, png)) in todo.iter().zip(written) {
+    for ((n, d, key), (gif, png)) in todo.iter().zip(written) {
         let base = dir.join(format!("part{n}-ai"));
         let out = base.with_extension("rgb");
         let _ = std::fs::remove_file(&out);
         // The denoise state after each step, by draft: a part stopped for the GPU goes on from there.
         let ckpt = ckpt_dir.join(format!("{}.ckpt", key.rsplit('/').next().unwrap_or(key)));
-        batch += &format!("{}\t{}\t{}\t{}\n", gif.display(), png.display(), base.display(), ckpt.display());
+        batch += &job_line([&gif, &png, &base, &ckpt], server.remote && !d.face);
         outs.push(out);
     }
     let stdin = server.stdin.as_mut().ok_or("tool input closed")?;
@@ -2749,7 +2806,7 @@ mod tests {
             let child = std::process::Command::new("cmd.exe")
                 .args(["/d", "/c", "exit", "0"]).creation_flags(0x0800_0000).spawn().unwrap();
             let (_tx, lines) = mpsc::channel();
-            let worker = Server { weights_cached: true, child, stdin: None, lines, pack: PathBuf::new() };
+            let worker = Server { weights_cached: true, child, stdin: None, lines, pack: PathBuf::new(), remote: false };
             (worker, Some((std::fs::File::open(std::env::current_exe().unwrap()).unwrap(), crate::gpu::lend())))
         };
         let long = Duration::from_secs(1);
@@ -2782,6 +2839,44 @@ mod tests {
         }
         assert!(!crate::gpu::lent());
         assert!(take_warm_worker(Some(&key(0))).is_none());
+    }
+
+    #[test]
+    fn a_face_is_one_whose_box_lies_half_in_the_part() {
+        let part = [100., 100., 100., 100.];
+        assert!(!shows_face(part, &[]));
+        assert!(shows_face(part, &[[120., 120., 40., 40.]]));
+        assert!(shows_face(part, &[[0., 0., 10., 10.], [80., 120., 40., 40.]]), "half in");
+        assert!(!shows_face(part, &[[79., 120., 40., 40.]]), "less than half in");
+        assert!(!shows_face(part, &[[200., 100., 40., 40.]]), "beside it");
+    }
+
+    #[test]
+    fn comfyui_parts_without_a_face_are_filed_apart() {
+        for (variant, without) in [
+            ("ai-loop-comfy-1", "ai-loop-comfy-noface-1"),
+            ("ai-loop-comfy-1-expr40", "ai-loop-comfy-noface-1-expr40"),
+            ("ai-loop-comfy-1-page-0000000000000007", "ai-loop-comfy-noface-1-page-0000000000000007"),
+        ] {
+            assert_eq!(part_variant(variant, true), variant);
+            assert_eq!(part_variant(variant, false), without);
+            assert_eq!(part_variant(without, false), without);
+        }
+        assert_eq!(Model::AniSora.variant_at(true, false, false), COMFY_BODY);
+        // This PC's parts and face crops stay under their own.
+        for comfy in [false, true] {
+            let faces = Model::AniSora.variant_at(comfy, true, false);
+            assert_eq!(part_variant(faces, false), faces);
+        }
+        let local = Model::AniSora.variant_at(false, false, false);
+        assert_eq!(part_variant(local, false), local);
+    }
+
+    #[test]
+    fn only_the_comfyui_bridge_is_told_of_a_part_without_a_face() {
+        let paths = ["a.gif", "a.png", "a-ai", "a.ckpt"].map(Path::new);
+        assert_eq!(job_line(paths, false), "a.gif\ta.png\ta-ai\ta.ckpt\n");
+        assert_eq!(job_line(paths, true), "a.gif\ta.png\ta-ai\ta.ckpt\tnoface\n");
     }
 
     #[test]
@@ -2825,7 +2920,7 @@ mod tests {
         let frame = vec![90; 32 * 32 * 3];
         let d = Draft { cue: 0, area: Area { x: 0, y: 0, w: 32, h: 32 }, rect: (0, 0, 32, 32),
             clean: frame.clone(), frames: vec![frame.clone(); 2], eyes: 0, mouths: 0,
-            eye_rects: Vec::new(), whole: false };
+            eye_rects: Vec::new(), whole: false, face: true };
         let cache = crate::ai_cache::Cache::open(&dir).unwrap();
         cache.put(&key(&d), model.variant(false, false), &encode_raw(32, 32, 80, &[frame.clone(), frame]), &look(&d)).unwrap();
         drop(cache);
@@ -2865,7 +2960,7 @@ mod tests {
         let page = data.join("sample.zip").join("1.png");
         assert_eq!(crate::prefetch::loaded_size(400, 3200), (200, 1600));
         let draft = |colour: [u8; 3], y: usize| Draft { cue: 0, area: Area { x: 0, y: 0, w: 400, h: 3200 }, rect: (100, y, 64, 64),
-            clean: solid(colour), frames: vec![solid(colour); 2], eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: false };
+            clean: solid(colour), frames: vec![solid(colour); 2], eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: false, face: true };
         let part = |colour: [u8; 3]| encode_raw(64, 64, 80, &[solid(colour), solid(colour)]);
         // The reader's: one under the draft's key, one filed on the page, and one
         // made while the page showed uncolored.
@@ -2965,7 +3060,7 @@ mod tests {
         let draft = |shade: u8, x: u32| {
             let frame = vec![shade; 32 * 32 * 3];
             Draft { cue: 0, area: Area { x, y: 0, w: 32, h: 32 }, rect: (0, 0, 32, 32),
-                clean: frame.clone(), frames: vec![frame; 2], eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: false }
+                clean: frame.clone(), frames: vec![frame; 2], eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: false, face: true }
         };
         let (saved, missing) = (draft(90, 0), draft(30, 40));
         let frame = vec![90; 32 * 32 * 3];
@@ -3044,7 +3139,7 @@ mod tests {
         for y in r.1..r.1 + r.3 {
             clean.extend_from_slice(&shown.rgb[(y * shown.width as usize + r.0) * 3..(y * shown.width as usize + r.0 + r.2) * 3]);
         }
-        Draft { cue: 0, area: Area { x: 0, y: 0, w: shown.width, h: shown.height }, rect: r, clean, frames: Vec::new(), eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: false }
+        Draft { cue: 0, area: Area { x: 0, y: 0, w: shown.width, h: shown.height }, rect: r, clean, frames: Vec::new(), eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: false, face: true }
     }
 
     #[test]
@@ -3126,7 +3221,7 @@ mod tests {
         let s = crate::store::Store::open(&dir.join("t.sqlite3")).unwrap();
         let (rw, rh) = (64, 48);
         let img: Vec<u8> = (0..rw * rh * 3).map(|i| (i * 7 % 251) as u8).collect();
-        let d = Draft { cue: 0, area: Area { x: 0, y: 0, w: 64, h: 48 }, rect: (0, 0, rw, rh), clean: img.clone(), frames: vec![img.clone(); FRAMES], eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: false };
+        let d = Draft { cue: 0, area: Area { x: 0, y: 0, w: 64, h: 48 }, rect: (0, 0, rw, rh), clean: img.clone(), frames: vec![img.clone(); FRAMES], eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: false, face: true };
         let k = key(&d);
         assert!(k.starts_with("ai-loop/64x48-"));
         s.put_motion(&k, "v", b"raw").unwrap();
@@ -3177,7 +3272,7 @@ mod tests {
         // A sharp 8x8 checker drafted at full size; the AI returns its 2x2 average.
         let (rw, rh) = (8, 8);
         let clean: Vec<u8> = (0..rw * rh).flat_map(|i| if (i % rw + i / rw) % 2 == 0 { [200, 40, 40] } else { [40, 200, 40] }).collect();
-        let d = Draft { cue: 0, area: Area { x: 0, y: 0, w: 8, h: 8 }, rect: (0, 0, rw, rh), clean: clean.clone(), frames: vec![clean.clone(); FRAMES], eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: false };
+        let d = Draft { cue: 0, area: Area { x: 0, y: 0, w: 8, h: 8 }, rect: (0, 0, rw, rh), clean: clean.clone(), frames: vec![clean.clone(); FRAMES], eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: false, face: true };
         let ai = vec![shrink(&clean, rw, rh, 2, 2); 37];
         let out = finish(&ai, 2, 2, &d, false);
         assert_eq!(out.len(), 37);
@@ -3213,7 +3308,7 @@ mod tests {
         // to the draft's first (match_tone), so a part and a whole CG both keep it.
         let (rw, rh) = (8, 8);
         let clean: Vec<u8> = (0..rw * rh).flat_map(|i| if (i % rw + i / rw) % 2 == 0 { [200, 40, 40] } else { [40, 200, 40] }).collect();
-        let part = Draft { cue: 0, area: Area { x: 0, y: 0, w: 8, h: 8 }, rect: (0, 0, rw, rh), clean: clean.clone(), frames: vec![clean.clone(); FRAMES], eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: false };
+        let part = Draft { cue: 0, area: Area { x: 0, y: 0, w: 8, h: 8 }, rect: (0, 0, rw, rh), clean: clean.clone(), frames: vec![clean.clone(); FRAMES], eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: false, face: true };
         let ai: Vec<u8> = shrink(&clean, rw, rh, 2, 2).iter().map(|&v| v + 30).collect();
         let contrast = |d: &Draft| {
             let out = finish(&[ai.clone()], 2, 2, d, false);
@@ -3284,7 +3379,7 @@ mod tests {
             .map(|p| rgb(p).into_raw()).collect();
         assert!(direct || frames.len() == FRAMES);
         let (w, h, _, ai) = decode(&std::fs::read(dir.join("part0-ai.rgb")).unwrap()).unwrap();
-        let d = Draft { cue: 0, area: Area { x: 0, y: 0, w: rw as u32, h: rh as u32 }, rect: (0, 0, rw, rh), clean: clean.into_raw(), frames, eyes: 0, mouths: 0, eye_rects: Vec::new(), whole };
+        let d = Draft { cue: 0, area: Area { x: 0, y: 0, w: rw as u32, h: rh as u32 }, rect: (0, 0, rw, rh), clean: clean.into_raw(), frames, eyes: 0, mouths: 0, eye_rects: Vec::new(), whole, face: true };
         let runs: &[(&str, bool, bool)] = if direct { &[("nofollow", true, false), ("fin", true, true)] } else { &[("old", false, false), ("new", true, false)] };
         for &(name, detail, follow) in runs {
             let t = std::time::Instant::now();
@@ -3350,7 +3445,7 @@ mod tests {
     #[test]
     fn preview_holds_one_loop_of_the_draft_in_bgra() {
         let frames: Vec<Vec<u8>> = (0..FRAMES as u8).map(|k| vec![k, 1, 2]).collect();
-        let d = Draft { cue: 0, area: crate::layout::Area { x: 0, y: 0, w: 1, h: 1 }, rect: (0, 0, 1, 1), clean: vec![0, 1, 2], frames, eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: false };
+        let d = Draft { cue: 0, area: crate::layout::Area { x: 0, y: 0, w: 1, h: 1 }, rect: (0, 0, 1, 1), clean: vec![0, 1, 2], frames, eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: false, face: true };
         let p = preview(&d, false);
         assert_eq!(p.len(), TOOL_CLIP - TOOL_XFADE);
         assert_eq!(p[0], vec![2, 1, 0, 255]);

@@ -133,10 +133,20 @@ fn addresses() {
 }
 
 #[test]
+fn an_empty_address_field_means_this_pc() {
+    assert_eq!(kept_address("  ").as_deref(), Some(""));
+    assert_eq!(connect_address(""), DEFAULT_ADDRESS);
+    assert_eq!(kept_address("192.168.1.20").as_deref(), Some("192.168.1.20:8188"));
+    assert_eq!(connect_address("192.168.1.20:8188"), "192.168.1.20:8188");
+    assert_eq!(kept_address("a b"), None);
+}
+
+#[test]
 fn the_built_in_workflow_takes_every_value_and_points_only_at_its_own_nodes() {
     let mut workflow = Json::parse(WORKFLOW).unwrap();
     let images: Vec<String> = (0..5).map(|k| format!("ccm/{k}.png [temp]")).collect();
-    assert_eq!(fill(&mut workflow, &images, (272, 384), 7, "a \"quoted\"\nprompt").unwrap(), "17");
+    assert_eq!(fill(&mut workflow, &images, (272, 384), 7).unwrap(), "17");
+    fill_prompts(&mut workflow, 0, true);
     let Json::Map(nodes) = &workflow else { panic!() };
     for (id, node) in nodes {
         let Some(Json::Map(inputs)) = node.get("inputs") else { panic!("{id}") };
@@ -151,7 +161,8 @@ fn the_built_in_workflow_takes_every_value_and_points_only_at_its_own_nodes() {
     assert_eq!(input("9", "width"), Json::Number("272".into()));
     assert_eq!(input("9", "height"), Json::Number("384".into()));
     assert_eq!(input("12", "noise_seed"), Json::Number("7".into()));
-    assert_eq!(input("7", "text"), Json::Text("a \"quoted\"\nprompt".into()));
+    assert_eq!(input("7", "text"), Json::Text(PROMPT.trim().into()));
+    assert_eq!(input("8", "text"), Json::Text(PROMPT_NO_FACE.into()));
     assert_eq!(Json::parse(&workflow.to_string()).unwrap(), workflow);
 }
 
@@ -175,7 +186,54 @@ fn the_size_asked_keeps_the_tools_shape_and_takes_faces_smaller() {
 fn a_workflow_without_a_named_node_is_refused() {
     let mut workflow = Json::parse(r#"{"1":{"class_type":"LoadImage","inputs":{},"_meta":{"title":"CCM key 0"}}}"#).unwrap();
     let images = vec![String::new(); 5];
-    assert!(fill(&mut workflow, &images, (384, 384), 0, "").unwrap_err().contains("CCM key 1"));
+    assert!(fill(&mut workflow, &images, (384, 384), 0).unwrap_err().contains("CCM key 1"));
+}
+
+/// Both prompt nodes are filled whatever the part (ComfyUI then keeps both
+/// encodings); only the wiring says which one is used.
+#[test]
+fn a_part_without_a_face_is_wired_to_words_without_one() {
+    for face in [true, false] {
+        let mut workflow = Json::parse(WORKFLOW).unwrap();
+        fill_prompts(&mut workflow, 50, face);
+        let input = |id: &str, name: &str| workflow.get(id).unwrap().get("inputs").unwrap().get(name).unwrap().clone();
+        let text = |id: &str| input(id, "text").text().unwrap().to_owned();
+        assert!(text("7").ends_with(" The blink and the mouth movement are clearly visible."));
+        assert_eq!(text("8"), PROMPT_NO_FACE);
+        for word in ["blink", "mouth", "lips", "eye"] {
+            assert!(!PROMPT_NO_FACE.to_lowercase().contains(word), "{word}");
+        }
+        for name in ["positive", "negative"] {
+            assert_eq!(input("9", name).list().unwrap()[0].text(), Some(if face { "7" } else { "8" }), "{name}");
+        }
+    }
+}
+
+#[test]
+fn a_workflow_with_one_prompt_node_gets_each_parts_words_in_it() {
+    let one = r#"{"7":{"class_type":"CLIPTextEncode","inputs":{"text":""},"_meta":{"title":"CCM prompt"}},"9":{"class_type":"CCMKeys","inputs":{"positive":["7",0]}}}"#;
+    for (face, words) in [(true, PROMPT.trim()), (false, PROMPT_NO_FACE)] {
+        let mut workflow = Json::parse(one).unwrap();
+        fill_prompts(&mut workflow, 0, face);
+        assert_eq!(workflow.get("7").unwrap().get("inputs").unwrap().get("text").unwrap().text(), Some(words));
+        assert_eq!(workflow.get("9").unwrap().get("inputs").unwrap().get("positive").unwrap().list().unwrap()[0].text(), Some("7"));
+    }
+}
+
+#[test]
+fn the_field_after_a_job_lines_four_says_the_part_has_no_face() {
+    let fake = Fake::start(Mode::Done);
+    let parts = Parts::new("noface");
+    let mut lines = parts.batch(2);
+    lines[2] += &format!("\t{NO_FACE}");
+    assert!(bridge(&[&fake.address], lines).ends_with("JOB ok\n"));
+    let seen = fake.seen.lock().unwrap();
+    let wired: Vec<String> = seen.iter().filter(|r| r.0 == "POST /prompt").map(|r| {
+        let sent = Json::parse(std::str::from_utf8(&r.1).unwrap()).unwrap();
+        let link = sent.get("prompt").unwrap().get("9").unwrap().get("inputs").unwrap().get("positive").unwrap().list().unwrap()[0].clone();
+        link.text().unwrap().to_owned()
+    }).collect();
+    assert_eq!(wired, ["7", "8"]);
 }
 
 #[test]

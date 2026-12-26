@@ -7,8 +7,9 @@
 //! The workflow is ComfyUI's API format. Its nodes are found by their titles:
 //! "CCM key 0" to "CCM key 4" (pictures at 0, 1/4, 1/2, 3/4 and the end of the
 //! loop; the first and last are the original), "CCM size", "CCM seed",
-//! "CCM prompt" and "CCM output" (the frames of the whole loop, the closing
-//! frame included). `ComiColorMate-data/comfyui/workflow.json` replaces the
+//! "CCM prompt" (words for a part with a face), "CCM prompt no face" (optional)
+//! and "CCM output" (the frames of the whole loop, the closing frame
+//! included). `ComiColorMate-data/comfyui/workflow.json` replaces the
 //! built-in one. The built-in one (AniSora V3.2 as two Q4 GGUF models with 4-step
 //! LoRAs, 1 + 1 steps) needs the custom nodes ComfyUI-GGUF and CCMKeys there.
 
@@ -24,9 +25,14 @@ use std::time::{Duration, Instant};
 mod draft_gif;
 
 pub const FLAG: &str = "--comfy-bridge";
+/// The field after a job line's four for a part that shows no face.
+pub const NO_FACE: &str = "noface";
 pub const DEFAULT_ADDRESS: &str = "127.0.0.1:8188";
 const WORKFLOW: &str = include_str!("comfy_workflow.json");
 const PROMPT: &str = include_str!("../ai-loop/prompts/anisora-general-motion.txt");
+/// For a part with no face. The general text's blink and lips alone grew eyes and
+/// mouths on bellies and hands, so nothing here speaks of a face's parts.
+const PROMPT_NO_FACE: &str = "Continue the moment shown in this anime panel. Follow the direction and timing of the supplied motion, but redraw the in-between motion naturally. Preserve the composition, character design, line art and muted colors. This is a close view of a body and clothes with no face in it: skin and cloth keep their drawn shapes and markings. Something already moving should carry through naturally; quiet areas should stay still. Fixed camera, no cuts, no new objects or text. aesthetic score: 5.5. motion score: 3.0. There is no text in the video.";
 /// One part, waiting in ComfyUI's queue included (under the app's own limit).
 const PART_LIMIT: Duration = Duration::from_secs(390);
 const BODY_LIMIT: u64 = 64 << 20;
@@ -58,6 +64,17 @@ pub fn parse_address(text: &str) -> Option<String> {
         None => 8188,
     };
     (!host.is_empty()).then(|| format!("{host}:{port}"))
+}
+
+/// What is kept of the address field: "" for an empty one (this PC's ComfyUI),
+/// else "host:port"; None when it cannot be an address.
+pub fn kept_address(text: &str) -> Option<String> {
+    if text.trim().is_empty() { Some(String::new()) } else { parse_address(text) }
+}
+
+/// Where to connect with what was kept.
+pub fn connect_address(kept: &str) -> String {
+    if kept.is_empty() { DEFAULT_ADDRESS } else { kept }.to_owned()
 }
 
 /// Asks the server who it is: "ComfyUI <version> / <GPU>".
@@ -175,7 +192,7 @@ fn batch(o: &Options, jobs: &[String], closed: &AtomicBool, out: &mut impl Write
         }
         let fields: Vec<&str> = job.trim_end().split('\t').collect();
         let result = match fields[..] {
-            [gif, png, base, ..] => submit(o, &workflow, i, Path::new(gif), Path::new(png), Path::new(base)),
+            [gif, png, base, ref more @ ..] => submit(o, &workflow, i, Path::new(gif), Path::new(png), Path::new(base), !more.contains(&NO_FACE)),
             _ => Err(Fail::Part("bad job line".to_owned())),
         };
         match result {
@@ -268,9 +285,50 @@ fn key_pictures(gif: &Path, png: &Path, face: bool) -> Result<(Vec<Vec<u8>>, (us
     Ok((keys, size, loop_s))
 }
 
+/// Puts the words into "CCM prompt" and, where the workflow has it, "CCM prompt
+/// no face", both every time: ComfyUI keeps the encodings of the last request's
+/// nodes only, and each takes about 19 s. A part with no face is wired to the
+/// second; without that node its words go into the first.
+fn fill_prompts(workflow: &mut Json, expression: u8, face: bool) {
+    let Json::Map(nodes) = workflow else { return };
+    let titled = |title: &str| nodes.iter()
+        .find(|(_, node)| node.get("_meta").and_then(|m| m.get("title")).and_then(Json::text) == Some(title))
+        .map(|(id, _)| id.clone());
+    let (first, second) = (titled("CCM prompt"), titled("CCM prompt no face"));
+    let mut with_face = PROMPT.trim().to_owned();
+    if expression > 0 {
+        with_face += " The blink and the mouth movement are clearly visible.";
+    }
+    for (id, node) in nodes.iter_mut() {
+        let Some(inputs) = node.get_mut("inputs") else { continue };
+        let words = if Some(&*id) == first.as_ref() {
+            if face || second.is_some() { with_face.as_str() } else { PROMPT_NO_FACE }
+        } else if Some(&*id) == second.as_ref() {
+            PROMPT_NO_FACE
+        } else {
+            // A link to the first prompt's node: [id, output].
+            if let (false, Some(first), Some(second), Json::Map(inputs)) = (face, &first, &second, inputs) {
+                for (_, value) in inputs.iter_mut() {
+                    if let Json::List(link) = value {
+                        if link.len() == 2 && link[0].text() == Some(first.as_str()) {
+                            link[0] = Json::Text(second.clone());
+                        }
+                    }
+                }
+            }
+            continue;
+        };
+        for name in ["text", "prompt", "value"] {
+            if inputs.get(name).is_some() {
+                inputs.set(name, Json::Text(words.to_owned()));
+            }
+        }
+    }
+}
+
 /// Puts this part's pictures and values into the workflow's titled nodes;
 /// returns the output node's id.
-fn fill(workflow: &mut Json, images: &[String], size: (usize, usize), seed: u64, prompt: &str) -> Result<String, String> {
+fn fill(workflow: &mut Json, images: &[String], size: (usize, usize), seed: u64) -> Result<String, String> {
     let Json::Map(nodes) = workflow else { return Err("ワークフローの形が違います".to_owned()) };
     let mut keys = [false; 5];
     let mut output = None;
@@ -297,13 +355,6 @@ fn fill(workflow: &mut Json, images: &[String], size: (usize, usize), seed: u64,
                     }
                 }
             }
-            "CCM prompt" => {
-                for name in ["text", "prompt", "value"] {
-                    if inputs.get(name).is_some() {
-                        inputs.set(name, Json::Text(prompt.to_owned()));
-                    }
-                }
-            }
             _ => {}
         }
     }
@@ -314,7 +365,7 @@ fn fill(workflow: &mut Json, images: &[String], size: (usize, usize), seed: u64,
 }
 
 /// Uploads the part's pictures and queues its workflow.
-fn submit(o: &Options, workflow: &Json, index: usize, gif: &Path, png: &Path, base: &Path) -> Result<Sent, Fail> {
+fn submit(o: &Options, workflow: &Json, index: usize, gif: &Path, png: &Path, base: &Path, face: bool) -> Result<Sent, Fail> {
     let (keys, size, loop_s) = key_pictures(gif, png, o.face).map_err(Fail::Part)?;
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
     let mut names = Vec::with_capacity(keys.len());
@@ -322,11 +373,8 @@ fn submit(o: &Options, workflow: &Json, index: usize, gif: &Path, png: &Path, ba
         names.push(upload(&o.address, &format!("ccm-{stamp}-{index}-{k}.png"), picture).map_err(Fail::Server)?);
     }
     let mut workflow = workflow.clone();
-    let mut prompt = PROMPT.trim().to_owned();
-    if o.expression > 0 {
-        prompt += " The blink and the mouth movement are clearly visible.";
-    }
-    let output = fill(&mut workflow, &names, size, o.seed, &prompt).map_err(Fail::Server)?;
+    let output = fill(&mut workflow, &names, size, o.seed).map_err(Fail::Server)?;
+    fill_prompts(&mut workflow, o.expression, face);
     let body = Json::Map(vec![("prompt".to_owned(), workflow)]).to_string();
     let (status, reply) = http(&o.address, "POST", "/prompt", Some("application/json"), body.as_bytes(), Duration::from_secs(30)).map_err(Fail::Server)?;
     let reply = String::from_utf8_lossy(&reply).into_owned();

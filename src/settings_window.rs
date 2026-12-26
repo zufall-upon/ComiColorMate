@@ -1081,15 +1081,19 @@ fn build(hwnd: Handle) {
     combo(hwnd, x0 + 92, 592, full - 92, ID_COMFY_PLACE, t);
     label(hwnd, tr("アドレス"), x0, 627, 90, t);
     // WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL
-    create(hwnd, "EDIT", "", 0x00800000 | 0x00010000 | 0x80, x0 + 92, 624, full - 92, 24, ID_COMFY_ADDRESS, t);
-    button(hwnd, tr("つながるか確かめる"), x0 + 92, 654, 170, ID_COMFY_CHECK, t);
-    create(hwnd, "STATIC", "", 0, x0, 686, full, 34, ID_COMFY_STATE, t);
-    create(hwnd, "STATIC", tr("ComfyUIを選ぶと、読んでいるページや作り置きする本の絵を、このアドレスに送ります。"), 0, x0, 722, full, 34, ID_LABEL, t);
+    let address = create(hwnd, "EDIT", "", 0x00800000 | 0x00010000 | 0x80, x0 + 92, 624, full - 92, 24, ID_COMFY_ADDRESS, t);
+    // Where an empty field connects, shown grey in it (also while it has the focus).
+    let hint = wide(tr("127.0.0.1:8188（このPC）"));
+    unsafe { SendMessageW(address, 0x1501, 1, hint.as_ptr() as isize) }; // EM_SETCUEBANNER
+    create(hwnd, "STATIC", tr("別のPCを使うときは、192.168.1.20:8188 のように入力します。"), 0, x0 + 92, 652, full - 92, 34, ID_LABEL, t);
+    button(hwnd, tr("つながるか確かめる"), x0 + 92, 690, 170, ID_COMFY_CHECK, t);
+    create(hwnd, "STATIC", "", 0, x0, 722, full, 34, ID_COMFY_STATE, t);
+    create(hwnd, "STATIC", tr("ComfyUIを選ぶと、読んでいるページや作り置きする本の絵を、このアドレスに送ります。"), 0, x0, 758, full, 34, ID_LABEL, t);
     // Also in the tray menu, under a name every language can read.
-    heading(hwnd, "表示言語 / Language / 显示语言", 764, t);
-    combo(hwnd, x0, 790, 200, ID_LANG, t);
-    heading(hwnd, tr("設定画面の色"), 824, t);
-    combo(hwnd, x0, 850, 200, ID_THEME, t);
+    heading(hwnd, "表示言語 / Language / 显示语言", 800, t);
+    combo(hwnd, x0, 826, 200, ID_LANG, t);
+    heading(hwnd, tr("設定画面の色"), 860, t);
+    combo(hwnd, x0, 886, 200, ID_THEME, t);
 
     // データ
     let t = TAB_DATA;

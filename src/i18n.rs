@@ -592,6 +592,8 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("このPC", "This PC", "本机"),
     ("アドレス", "Address", "地址"),
     ("つながるか確かめる", "Test the connection", "测试连接"),
+    ("127.0.0.1:8188（このPC）", "127.0.0.1:8188 (this PC)", "127.0.0.1:8188（本机）"),
+    ("別のPCを使うときは、192.168.1.20:8188 のように入力します。", "For another PC, type its address, like 192.168.1.20:8188.", "使用另一台电脑时，请像 192.168.1.20:8188 这样输入地址。"),
     ("ComfyUIを選ぶと、読んでいるページや作り置きする本の絵を、このアドレスに送ります。", "With ComfyUI, pictures of the pages you read and of books made ahead are sent to this address.", "选择 ComfyUI 后，正在阅读的页面和预先制作的书的图片会发送到此地址。"),
     ("アドレスの形が違います（例: 127.0.0.1:8188）", "Not an address (example: 127.0.0.1:8188)", "地址格式不对（例: 127.0.0.1:8188）"),
     ("つながりました: {}", "Connected: {}", "已连接: {}"),

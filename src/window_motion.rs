@@ -1726,6 +1726,16 @@ pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole:
                 .collect();
             work.into_iter().map(|h| h.join().ok().flatten()).collect()
         });
+        // Every face on the screen, by the motion analysis' boxes and the eyes and
+        // mouths found in them: a part holding none is made with words without a
+        // face in ComfyUI (the patch's own counts say nothing about one part).
+        let seen: Vec<[f64; 4]> = rigs.iter().flatten().flat_map(|(_, _, patch, scene, eyes, mouths)| {
+            let (ax, ay) = (f64::from(patch.area.x), f64::from(patch.area.y));
+            let boxes = scene.faces.iter().map(|f| (f.x as usize, f.y as usize, f.w as usize, f.h as usize))
+                .chain(eyes.iter().map(|e| (e.x, e.y, e.w, e.h)))
+                .chain(mouths.iter().map(|m| (m.x, m.y, m.w, m.h)));
+            boxes.map(move |(x, y, w, h)| [ax + x as f64, ay + y as f64, w as f64, h as f64])
+        }).collect();
         // Faces only: (draft cue, the face on the screen, its square in the cue).
         let mut face_squares: Vec<(usize, [f64; 4], (usize, usize, usize, usize))> = Vec::new();
         for (i, cue, patch, scene, eyes, mouths) in rigs.into_iter().flatten() {
@@ -1809,6 +1819,7 @@ pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole:
             return;
         }
         // The drafted cues side by side; their parts go out in the cues' order.
+        let seen = &seen;
         let drawn: Vec<Vec<Draft>> = std::thread::scope(|sc| {
             let work: Vec<_> = rigged.iter_mut().enumerate().filter_map(|(j, (i, cue, patch, eyes, mouths))| {
             let rects: Vec<_> = ranked.iter().filter(|(k, _)| *k == j).map(|(_, r)| *r).collect();
@@ -1829,7 +1840,7 @@ pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole:
             };
             let mut parts: Vec<Draft> = rects
                 .iter()
-                .map(|&r| Draft { cue: *i, area: patch.area, rect: r, clean: rgb(&patch.clean, r), frames: Vec::with_capacity(FRAMES), eyes: eyes.len(), mouths: mouths.len(), eye_rects: eyes.iter().map(|e| (e.x, e.y, e.w, e.h)).collect(), whole: whole(*i) && !faces })
+                .map(|&r| Draft { face: faces || crate::ai_loop::shows_face([f64::from(patch.area.x) + r.0 as f64, f64::from(patch.area.y) + r.1 as f64, r.2 as f64, r.3 as f64], seen), cue: *i, area: patch.area, rect: r, clean: rgb(&patch.clean, r), frames: Vec::with_capacity(FRAMES), eyes: eyes.len(), mouths: mouths.len(), eye_rects: eyes.iter().map(|e| (e.x, e.y, e.w, e.h)).collect(), whole: whole(*i) && !faces })
                 .collect();
             for k in 0..FRAMES {
                 // A blink or an open mouth: the warp reads from a page with the
@@ -2294,6 +2305,29 @@ mod tests {
         let (empty,note)=run(true,"");
         assert!(empty.is_empty());
         assert!(note.contains("検出できなかった"));
+    }
+
+    #[test]
+    fn a_part_has_a_face_only_when_a_face_box_lies_in_it() {
+        use crate::ai_loop::Drafting;
+        let (w, h) = (384, 128);
+        let bgra = [74, 137, 184, 255].repeat(w * h);
+        // Two areas side by side, each one whole part; only the first has a face box.
+        let cue = |x: u32, boxes: &str| {
+            let area = Area { x, y: 0, w: 192, h: 128 };
+            let spec = format!("P calm 0 0 192 128 1 1 ff ff 96 64 100 0{boxes}");
+            let motion = Scene::parse(&spec, area.w, area.h).unwrap();
+            Cue::grounded(area, area, "calm").unwrap().with_scene(Some(std::sync::Arc::new(motion)))
+        };
+        let cues = [cue(0, " | F 24 24 24 24"), cue(192, "")];
+        let run = |faces| {
+            let rx = ai_drafts_from(&bgra, w as u32, h as u32, &cues, &[true, true], faces, std::path::PathBuf::new(), None, Vec::new());
+            assert!(matches!(rx.recv().unwrap(), Drafting::Count(..)));
+            rx.iter().map(|m| match m { Drafting::Part(d) => (d.cue, d.face), _ => panic!("unexpected message") }).collect::<Vec<_>>()
+        };
+        assert_eq!(run(false), [(0, true), (1, false)]);
+        // Faces only: every part is a face.
+        assert_eq!(run(true), [(0, true)]);
     }
 
     #[test]

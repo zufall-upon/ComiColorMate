@@ -26,6 +26,19 @@
       "title": "CCM prompt"
     }
   },
+  "8": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "clip": [
+        "6",
+        0
+      ],
+      "text": "Subtle smooth movement following the keyframes. Preserve the original drawing, fine ink lines and colors. Fixed camera."
+    },
+    "_meta": {
+      "title": "CCM prompt no face"
+    }
+  },
   "9": {
     "class_type": "CCMKeys",
     "inputs": {
