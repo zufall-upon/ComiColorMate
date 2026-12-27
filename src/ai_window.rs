@@ -152,6 +152,8 @@ pub struct View {
     pub binding_mode: usize,
     pub binding_generation: Option<u64>,
     pub binding_label: String,
+    /// The page's own choice, when it is another than the menu's.
+    pub page_make: Option<&'static str>,
     pub prompt_busy: bool,
     pub prompt_label: String,
     /// The folder prebuild also runs while the reader is in front.
@@ -268,6 +270,8 @@ const ID_SAVE_PAGE: usize = 49;
 const ID_SETUP: usize = 51;
 const ID_PAGE_GUIDE: usize = 52;
 const ID_MAKE_NOTE: usize = 53;
+/// `ID_MAKE_NOTE` under the menu for reading, where a page's own choice shows too.
+const ID_MENU_NOTE: usize = 91;
 const ID_LABEL: usize = 90;
 const ID_HALVES: usize = 60;
 const ID_EXPORT_SOURCE: usize = 62;
@@ -479,7 +483,7 @@ fn role(id: usize) -> Role {
 }
 fn tone(id: usize) -> Tone {
     match id {
-        ID_GUIDE | ID_PAGE_GUIDE | ID_MAKE_NOTE | ID_BIND_LABEL | ID_PROMPT_STATUS | ID_RUN_CHOICES => Tone::Note,
+        ID_GUIDE | ID_PAGE_GUIDE | ID_MAKE_NOTE | ID_MENU_NOTE | ID_BIND_LABEL | ID_PROMPT_STATUS | ID_RUN_CHOICES => Tone::Note,
         _ => look::part(id).unwrap_or(Tone::Text),
     }
 }
@@ -523,7 +527,7 @@ fn build(hwnd: Handle) {
     label(hwnd, tr("AI生成補完"), x0, 4, 96);
     combo(hwnd, x0 + 98, 4, full - 98, ID_MODE, &make_names(&["オフ"]));
     tip(ID_MODE, tr("「顔のみ」は顔だけをAIで作り、体はアプリの動きのままなので、早くできます。「高画質」は時間がかかりますが、線がくっきりします"));
-    create(hwnd, "STATIC", tr(MAKE_NOTE), 0, 0, x0, 31, full, 34, ID_MAKE_NOTE);
+    create(hwnd, "STATIC", tr(MAKE_NOTE), 0, 0, x0, 31, full, 34, ID_MENU_NOTE);
     label(hwnd, tr("AIで動かす所"), x0, 69, 96);
     combo(hwnd, x0 + 98, 69, full - 98, ID_PARTS, &[tr("全部（時間がかかる）"), tr("大きい4か所だけ（早い）")]);
     tip(ID_PARTS, tr("1画面に動く人物や顔がたくさんあるときの決め方です。AIで作らない所は、軽い動きのままです。作り置きと本の書き出しにも使います。中止した書き出しは、これを変えると最初から作り直します"));
@@ -779,6 +783,11 @@ pub fn refresh(view: &View) {
     }
     if first || old.as_ref().is_some_and(|o| o.binding_mode != view.binding_mode) {
         set_combo(ID_BIND_MODE, view.binding_mode);
+    }
+    if first || old.as_ref().is_some_and(|o| o.page_make != view.page_make) {
+        set_text(ID_MENU_NOTE, &view.page_make.map_or_else(|| tr(MAKE_NOTE).to_owned(), |make| {
+            crate::i18n::trf("このページ専用の設定: {}\nメニューに合わせるには「解除」を押してください。", &[&tr(make)])
+        }));
     }
     if first || old.as_ref().is_some_and(|o| o.binding_label != view.binding_label) {
         set_text(ID_BIND_LABEL, &view.binding_label);

@@ -206,6 +206,8 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("この本", "This book", "本书"),
     ("割り当て", "Assign", "应用"),
     ("解除", "Clear", "清除"),
+    ("このページ専用の設定: {}\nメニューに合わせるには「解除」を押してください。", "This page only: {}\nPress Clear to follow the menu.", "仅此页的设置：{}\n要与菜单一致，请点击“清除”。"),
+    ("メニューの選択を優先中", "Following the menu", "正在按菜单选择"),
     ("ページの設定を適用中", "Using page tuning", "当前使用页面设置"),
     ("本の設定を適用中", "Using book tuning", "当前使用书籍设置"),
     ("割り当てなし", "No assignment", "未应用"),

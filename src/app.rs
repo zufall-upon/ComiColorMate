@@ -462,6 +462,27 @@ pub fn page_tuning_binding(data: &Path, value: &str) -> Option<TuningBinding> {
     Some((tuning, made.or(make), prompt, saved))
 }
 
+/// A page's choice while the menu's goes before it: made as that says, and not shown
+/// from the motion saved for the page. Its sliders and text stay.
+fn menu_over_page((tuning, make, prompt, saved): TuningBinding, menu: Option<AiMake>) -> TuningBinding {
+    match menu {
+        Some(menu) if make != Some(menu) => (tuning, Some(menu), prompt, None),
+        _ => (tuning, make, prompt, saved),
+    }
+}
+
+#[test]
+fn the_menu_goes_before_a_pages_own_choice_and_its_saved_motion() {
+    let tuning = crate::ai_window::Tuning { blend: 90, expression: 15 };
+    let page = (tuning, Some(AiMake::LocalFaces), Some(3), Some(7));
+    assert_eq!(menu_over_page(page, None), page);
+    assert_eq!(menu_over_page(page, Some(AiMake::ComfyHq)), (tuning, Some(AiMake::ComfyHq), Some(3), None));
+    // What the page has already: its saved motion.
+    assert_eq!(menu_over_page(page, Some(AiMake::LocalFaces)), page);
+    // A page with sliders of its own only follows the menu anyway.
+    assert_eq!(menu_over_page((tuning, None, None, None), Some(AiMake::ComfyBody)).1, Some(AiMake::ComfyBody));
+}
+
 fn encode_tuning_binding(tuning: &crate::ai_window::Tuning, make: Option<AiMake>, prompt: Option<u64>) -> String {
     let prompt = prompt.map_or_else(|| "-".to_owned(), |id| format!("{id:016x}"));
     format!("{};{};{prompt}", tuning.encode(), make.map_or(0, AiMake::code))
@@ -755,6 +776,9 @@ struct Reader {
     ai_binding_source: Option<usize>,
     ai_bound_expression: u8,
     ai_bound_make: Option<AiMake>,
+    /// Chosen in the menu while a page with a choice of its own (this key) was open: it
+    /// goes before that one until another page comes. What is saved stays as it is.
+    ai_menu_make: Option<(String, AiMake)>,
     ai_binding_make: Option<AiMake>,
     ai_prompt_active: Option<u64>,
     ai_prompt_bound: Option<u64>,
@@ -1396,10 +1420,19 @@ impl Reader {
 
     fn restore_tuning_binding(&mut self) {
         self.migrate_book_binding();
+        let page = self.current_tuning_key(0);
+        // Another page, or the menu itself changed since (a book's preset).
+        if page.is_some() && self.ai_menu_make.as_ref().is_some_and(|(key, make)| Some(key) != page.as_ref() || *make != self.motion_profile.ai_make) {
+            self.ai_menu_make = None;
+        }
+        let menu = self.ai_menu_make.as_ref().map(|(_, make)| *make);
         let found = [0].into_iter().find_map(|scope| {
             let key = self.current_tuning_key(scope)?;
             let value = self.settings.setting(&key).ok().flatten()?;
-            page_tuning_binding(self.log.parent()?, &value).map(|(tuning, make, prompt, saved)| (scope, tuning, make, prompt, saved))
+            page_tuning_binding(self.log.parent()?, &value).map(|binding| {
+                let (tuning, make, prompt, saved) = menu_over_page(binding, menu);
+                (scope, tuning, make, prompt, saved)
+            })
         });
         self.ai_binding_source = found.map(|(scope, _, _, _, _)| scope);
         self.ai_tuning = found.map_or(self.ai_tuning_free, |(_, values, _, _, _)| values);
@@ -1714,6 +1747,7 @@ impl Reader {
             }
             if task.generation == self.generation {
                 if result.is_ok() {
+                    self.ai_menu_make = None;
                     self.restore_tuning_binding();
                     // Keep the already displayed preview alive even when its
                     // explicit generation range differs from the old default.
@@ -1791,9 +1825,18 @@ impl Reader {
                 if let Some(make) = i.checked_sub(1).and_then(|i| AiMake::ALL.get(i)) {
                     profile.ai_make = *make;
                     self.set_batch_make(*make);
+                    // The page open now too, though it has a choice of its own.
+                    self.ai_menu_make = self.ai_binding_source.and(self.current_tuning_key(0)).map(|key| (key, *make));
                 }
                 profile.ai_draft_only = false;
+                let shown = self.generation;
                 self.handle_profile_change(crate::settings_window::Change::Profile(profile));
+                // (Nothing else changed: the menu said so already.)
+                if i != 0 && self.generation == shown && self.page_make() != self.motion_profile.ai_make {
+                    self.last_motion_scene = None;
+                    self.invalidate("AI menu");
+                    self.next_capture = Instant::now();
+                }
             }
             Change::Gentle(on) => {
                 profile.ai_gentle = on;
@@ -1878,6 +1921,7 @@ impl Reader {
             Change::SaveBinding(generation) | Change::ClearBinding(generation) => {
                 if generation == self.generation && self.view.is_some() {
                     if let Some(key) = self.current_tuning_key(0) {
+                        self.ai_menu_make = None;
                         let old = (self.ai_bound_expression, self.page_make(), self.effective_prompt().map(|p| p.id), self.ai_saved_preview);
                         let result = if matches!(change, Change::SaveBinding(_)) {
                             self.settings.save_setting(&key, &encode_tuning_binding(&self.ai_tuning, self.ai_binding_make, self.ai_prompt_draft))
@@ -2126,7 +2170,9 @@ impl Reader {
             binding_mode: self.ai_binding_make.map_or(0, |make| 1 + make.index()),
             binding_generation: (self.view.is_some() && self.current_tuning_key(0).is_some())
                 .then_some(self.generation),
+            page_make: self.ai_bound_make.filter(|make| mode != 0 && *make != p.ai_make).map(AiMake::label),
             binding_label: tr(match self.ai_binding_source {
+                Some(0) if self.ai_menu_make.is_some() => "メニューの選択を優先中",
                 Some(0) => "ページの設定を適用中",
                 Some(1) => "本の設定を適用中",
                 _ => "割り当てなし",
@@ -5688,6 +5734,7 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         ai_binding_source: None,
         ai_bound_expression: ai_tuning_free.expression,
         ai_bound_make: None,
+        ai_menu_make: None,
         ai_binding_make: None,
         ai_prompt_active,
         ai_prompt_bound: None,
