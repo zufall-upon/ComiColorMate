@@ -36,6 +36,10 @@ Attention makes a table of weights for some heads at a time, with its sums in
 32 bits; ggml's flash attention took 13 times as long for a body
 (block-bench.cpp). The whole block's time is the first number of block_parts_ms.
 
+CCM_BLOCK_TABLE_MB is the largest such table (420): the worker sets 210 on a 12 GB card,
+which halves a body's heads at a time and takes 485 MB of work buffer instead of 677. The
+result is the same to the byte, and a block took as long.
+
 To compare: CCM_BLOCK_HEADS (heads at a time in self attention), CCM_BLOCK_EXACT=0
 (its sums in 16 bits), CCM_BLOCK_FINE (matrices kept away from integer dot
 products: 63 the attention's, 192 the FFN's).

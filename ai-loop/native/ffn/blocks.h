@@ -289,8 +289,10 @@ struct Stack{
   graphs.reset();work.reset();io.reset();L=0;expecting=0;
   io=std::make_unique<Pool>();
   x=io->add(GGML_TYPE_F32,D,tokens);co=io->add(GGML_TYPE_F32,C,1,tokens);si=io->add(GGML_TYPE_F32,C,1,tokens);e=io->add(GGML_TYPE_F32,D,6,N);io->place(be.b,"the tokens");
-  // As many heads at once as fit a table of 420 MB (10 for a body, all 40 for a face).
-  int64_t heads=H;while(heads>5&&heads*tokens*tokens*4>420000000)heads/=2;
+  // As many heads at once as fit a table of 420 MB (10 for a body, all 40 for a face), or of the
+  // MB the worker asks for (210 on a 12 GB card: 5 for a body).
+  const int64_t table=int64_t(env("CCM_BLOCK_TABLE_MB",420))*1000000;
+  int64_t heads=H;while(heads>5&&heads*tokens*tokens*4>table)heads/=2;
   if(const int n=env("CCM_BLOCK_HEADS",0);n>0&&H%n==0)heads=n;
   const bool exact=env("CCM_BLOCK_EXACT",1)!=0;
   graphs=std::make_unique<Context>(N*(ggml_graph_overhead_custom(256,false)+200*ggml_tensor_overhead()));work=std::make_unique<Alloc>(be.b);

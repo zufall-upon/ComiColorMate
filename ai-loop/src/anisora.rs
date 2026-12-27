@@ -415,10 +415,10 @@ fn vram_budget(gp: &gpu::Gpu, model: Model) -> Result<(f64, f64), String> {
     Ok((total, others))
 }
 
-// A 12 GB card (Model::small_card) runs the fast path only, with whole blocks in ggml: 9.66 GB at
-// most in the app's logs from an RX 6950 XT when nothing loads ahead (a body never does there; a
-// face does from PRELOAD_FACE_GB on, and took 10.3). The desktop and the app leave about that much,
-// so there is no margin: Windows is left to move the last few hundred MB of the others out.
+// A 12 GB card (Model::small_card) runs the fast path only, with whole blocks in ggml, a smaller
+// work buffer and the decoder after the stack: 9.16 GB for a body and 9.12 for a face, measured on
+// an RX 6950 XT with 4.3 GB held by another process. With the larger card's 9.66 the weights did not
+// all stay in VRAM there. (A face loads ahead from PRELOAD_FACE_GB on, and took 10.3.)
 const SMALL_FREE_GB: f64 = 9.4;
 const SMALL_LIMIT_GB: f64 = 9.8;
 
@@ -762,6 +762,8 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
         // Before ccm-ffn.dll is loaded, which reads it: whole blocks or an error, never the
         // half DirectML way it would open by itself.
         std::env::set_var("CCM_BLOCKS", "1");
+        // A smaller work buffer, for fewer heads at a time (a body's 485 MB instead of 677).
+        std::env::set_var("CCM_BLOCK_TABLE_MB", "210");
     }
     let mut quick = a.serve && model == Model::AniSora && !a.fast17
         && a.stop_file.is_some() && reuse.is_none() && m.frames == 29 && m.calls_per_step == 40
@@ -1134,7 +1136,8 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
                 stacks.push(s);
             }
         }
-        if quick && loading_dec.is_none() {
+        // On a 12 GB card the decoder waits until the stack has left.
+        if quick && !small && loading_dec.is_none() {
             loading_dec = Some(scope.spawn(decoder));
         }
         for sname in stacks {
