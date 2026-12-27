@@ -289,16 +289,18 @@ fn a_workflow_without_a_named_node_is_refused() {
     assert!(fill(&mut workflow, &images, (384, 384), 0).unwrap_err().contains("CCM key 1"));
 }
 
-/// Both prompt nodes are filled whatever the part (ComfyUI then keeps both
-/// encodings); only the wiring says which one is used.
+/// Every prompt node is filled the same whatever the part and the book's setting
+/// (ComfyUI then keeps all the encodings); only the wiring says which one is used.
 #[test]
 fn a_part_without_a_face_is_wired_to_words_without_one() {
-    for (built_in, face) in [(WORKFLOW, true), (WORKFLOW, false), (WORKFLOW_HQ, true), (WORKFLOW_HQ, false), (LOW_ONLY[0], true), (LOW_ONLY[0], false)] {
+    for (built_in, face, expression) in [WORKFLOW, WORKFLOW_HQ, LOW_ONLY[0]].into_iter().flat_map(|w| [(w, true, 0), (w, true, 50), (w, false, 0), (w, false, 50)]) {
         let mut workflow = Json::parse(built_in).unwrap();
-        fill_prompts(&mut workflow, 50, face);
+        fill_prompts(&mut workflow, expression, face);
         let input = |id: &str, name: &str| workflow.get(id).unwrap().get("inputs").unwrap().get(name).unwrap().clone();
         let text = |id: &str| input(id, "text").text().unwrap().to_owned();
-        assert!(text("7").ends_with(" The blink and the mouth movement are clearly visible."));
+        assert_eq!(text("7"), PROMPT.trim());
+        assert_eq!(text(LIVELY), format!("{} The blink and the mouth movement are clearly visible.", PROMPT.trim()));
+        assert_eq!(input(LIVELY, "clip"), input("7", "clip"));
         assert_eq!(text("8"), PROMPT_NO_FACE);
         for word in ["blink", "mouth", "lips", "eye"] {
             assert!(!PROMPT_NO_FACE.to_lowercase().contains(word), "{word}");
@@ -306,7 +308,7 @@ fn a_part_without_a_face_is_wired_to_words_without_one() {
         // What the frames are made with: the built-in ones straight from the prompt's
         // node, the kept ones through their unused "CCM use body" switch.
         let used = if built_in == LOW_ONLY[0] { ("30", "on_false") } else { ("9", "positive") };
-        assert_eq!(input(used.0, used.1).list().unwrap()[0].text(), Some(if face { "7" } else { "8" }));
+        assert_eq!(input(used.0, used.1).list().unwrap()[0].text(), Some(match (face, expression) { (false, _) => "8", (true, 0) => "7", _ => LIVELY }));
     }
 }
 

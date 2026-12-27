@@ -6,13 +6,6 @@
 //! never two mixed, so no line doubles. Where the draft rests nothing changes.
 
 const CELL: usize = 8;
-/// What is left between a draft's cell and its place in the AI's frame (`cost`, 0-255)
-/// when they show the same thing, and when they do not.
-const ALIKE: f32 = 10.;
-const DIFFERENT: f32 = 18.;
-/// Pixels between a cell's motion and its whole face's that a turning head explains.
-const ASTRAY: f32 = 3.;
-
 /// A luma picture.
 struct Gray {
     w: usize,
@@ -190,8 +183,7 @@ fn ease(v: &[[f32; 2]], gw: usize, gh: usize) -> Vec<[f32; 2]> {
 
 /// `ai` (looping RGB frames, w x h) moved onto the pose of `drafts` (as many, the
 /// same size) wherever the draft is away from `rest` (its still picture) or was
-/// within two frames. `faces` (x, y, w, h): where the AI's eyes and mouth may differ
-/// from the draft's (`around_what_differs`).
+/// within two frames. `faces` (x, y, w, h) each move as one (`faces_as_one`).
 pub fn follow(ai: &[Vec<u8>], drafts: &[Vec<u8>], rest: &[u8], w: usize, h: usize, faces: &[[f64; 4]]) -> Vec<Vec<u8>> {
     let n = ai.len();
     if n == 0 || drafts.len() != n || w < 64 || h < 64 || rest.len() != w * h * 3 || ai.iter().chain(drafts).any(|f| f.len() != w * h * 3) {
@@ -218,7 +210,7 @@ pub fn follow(ai: &[Vec<u8>], drafts: &[Vec<u8>], rest: &[u8], w: usize, h: usiz
             return Vec::new();
         }
         let (draft, made) = (Gray::new(&drafts[i], w, h).levels(), Gray::new(&ai[i], w, h).levels());
-        let f = around_what_differs(&draft[0], &made[0], field(&draft, &made, 0, &on), |g| near(i, g) + 2., gw, gh, faces);
+        let f = faces_as_one(field(&draft, &made, 0, &on), &on, gw, faces);
         let v: Vec<[f32; 2]> = f.iter().zip(&on).map(|(d, k)| [d[0] * k, d[1] * k]).collect();
         // The draft tears along the edge of what it moves; the AI's lines bend there instead.
         // Under half a pixel is the search's own noise: left alone, those lines stay as sharp.
@@ -230,44 +222,72 @@ pub fn follow(ai: &[Vec<u8>], drafts: &[Vec<u8>], rest: &[u8], w: usize, h: usiz
     ai.iter().zip(&shift).map(|(f, v)| if v.is_empty() { f.clone() } else { warp(f, v, w, h) }).collect()
 }
 
-/// The field `v` from `draft` to `made`, but where even the best place found looks
-/// different (the AI shut an eye or opened a mouth the draft has not), or is further
-/// than the draft moves there (`most`, pixels) and unlike the rest of the face, the
-/// motion of the face as a whole: matched all the same, lids bent and smeared, and hair
-/// landed in an eye. (A whole face further off than that is one the AI moved late: left
-/// where it was, it stood for some frames and then jumped.)
-/// In `faces` only: a body is often drawn otherwise all over, and there this took half of
-/// a sleeve's motion away and made a bowing figure jump from one frame to the next.
-fn around_what_differs(draft: &Gray, made: &Gray, v: Vec<[f32; 2]>, most: impl Fn(usize) -> f32, gw: usize, gh: usize, faces: &[[f64; 4]]) -> Vec<[f32; 2]> {
-    let centre = |i: usize| (((i % gw * CELL + CELL / 2) as i32).min(draft.w as i32 - 1), ((i / gw * CELL + CELL / 2) as i32).min(draft.h as i32 - 1));
-    let face = |i: usize| {
-        let (x, y) = (f64::from(centre(i).0), f64::from(centre(i).1));
-        faces.iter().position(|b| x >= b[0] && x < b[0] + b[2] && y >= b[1] && y < b[1] + b[3])
-    };
-    // How each face as a whole goes: the median of its cells.
-    let whole: Vec<[f32; 2]> = (0..faces.len()).map(|k| {
-        let cells: Vec<[f32; 2]> = (0..v.len()).filter(|&i| face(i) == Some(k)).map(|i| v[i]).collect();
-        [0, 1].map(|c| {
-            let mut l: Vec<f32> = cells.iter().map(|d| d[c]).collect();
-            l.sort_by(f32::total_cmp);
-            l.get(l.len() / 2).copied().unwrap_or(0.)
-        })
-    }).collect();
-    let trust: Vec<f32> = v.iter().enumerate().map(|(i, d)| {
-        let Some(k) = face(i) else { return 1. };
-        if d[0].hypot(d[1]) > most(i) && (d[0] - whole[k][0]).hypot(d[1] - whole[k][1]) > ASTRAY {
-            return 0.;
+/// The field `v` with the moving cells (`on` above 0) of each of `faces` (x, y, w, h)
+/// following one motion: a shift with a turn, growth and slant, fitted to them all
+/// with the odd ones out counting little. Cell by cell, an eye the AI shut or a mouth
+/// it opened was matched with the draft's all the same, and flat skin and hair with
+/// whatever was near: lids twisted and holes came in the hair. A median for the face
+/// lost the sway about the neck.
+/// In `faces` only: a body bends, and one motion would take that away.
+fn faces_as_one(mut v: Vec<[f32; 2]>, on: &[f32], gw: usize, faces: &[[f64; 4]]) -> Vec<[f32; 2]> {
+    let mut left: Vec<usize> = (0..v.len()).filter(|&i| on[i] > 0.).collect();
+    for b in faces {
+        let (cells, others): (Vec<usize>, Vec<usize>) = left.into_iter().partition(|&i| {
+            let (x, y) = ((i % gw * CELL + CELL / 2) as f64, (i / gw * CELL + CELL / 2) as f64);
+            x >= b[0] && x < b[0] + b[2] && y >= b[1] && y < b[1] + b[3]
+        });
+        left = others;
+        // Too few to tell a face's motion from an eye's.
+        if cells.len() < 16 {
+            continue;
         }
-        let c = centre(i);
-        let left = cost(draft, made, c, (d[0].round() as i32, d[1].round() as i32), 4);
-        ((DIFFERENT - left) / (DIFFERENT - ALIKE)).clamp(0., 1.)
-    }).collect();
-    v.iter().enumerate().map(|(i, d)| match face(i) {
-        Some(k) if trust[i] < 1. => [0, 1].map(|c| trust[i] * d[c] + (1. - trust[i]) * whole[k][c]),
-        _ => *d,
-    }).collect()
+        let (x0, x1) = cells.iter().fold((usize::MAX, 0), |a, &i| (a.0.min(i % gw), a.1.max(i % gw)));
+        let (y0, y1) = cells.iter().fold((usize::MAX, 0), |a, &i| (a.0.min(i / gw), a.1.max(i / gw)));
+        let half = (x1 - x0).max(y1 - y0).max(1) as f32 / 2.;
+        let place = |i: usize| [1., ((i % gw) as f32 - (x0 + x1) as f32 / 2.) / half, ((i / gw) as f32 - (y0 + y1) as f32 / 2.) / half];
+        // From the median, each round trusting the cells by how near the last fit they are.
+        let mut fit = [[0f32; 2]; 3];
+        fit[0] = [0, 1].map(|c| {
+            let mut l: Vec<f32> = cells.iter().map(|&i| v[i][c]).collect();
+            l.sort_by(f32::total_cmp);
+            l[l.len() / 2]
+        });
+        let motion = |fit: &[[f32; 2]; 3], i: usize| [0, 1].map(|c| place(i).iter().zip(fit).map(|(t, f)| t * f[c]).sum::<f32>());
+        for _ in 0..10 {
+            // The least squares' equations, solved below: three terms, then x and y.
+            // (A little added to the turn's keeps it still where the cells do not tell.)
+            let small = cells.len() as f32 * 0.01;
+            let mut a = [[1e-3, 0., 0., 0., 0.], [0., small, 0., 0., 0.], [0., 0., small, 0., 0.]];
+            for &i in &cells {
+                let (t, m) = (place(i), motion(&fit, i));
+                let off = (v[i][0] - m[0]).hypot(v[i][1] - m[1]) / 2.;
+                let k = 1. / (1. + off * off);
+                let row = [t[0], t[1], t[2], v[i][0], v[i][1]];
+                for (a, t) in a.iter_mut().zip(t) {
+                    for (a, r) in a.iter_mut().zip(row) {
+                        *a += k * t * r;
+                    }
+                }
+            }
+            for p in 0..3 {
+                let by = a[p][p];
+                let pivot = a[p].map(|x| x / by);
+                a[p] = pivot;
+                for (_, row) in a.iter_mut().enumerate().filter(|(r, _)| *r != p) {
+                    let k = row[p];
+                    for (x, y) in row.iter_mut().zip(pivot) {
+                        *x -= k * y;
+                    }
+                }
+            }
+            fit = a.map(|r| [r[3], r[4]]);
+        }
+        for &i in &cells {
+            v[i] = motion(&fit, i);
+        }
+    }
+    v
 }
-
 /// `f` read at each pixel's place plus its motion (Catmull-Rom, so lines stay sharp).
 fn warp(f: &[u8], v: &[[f32; 2]], w: usize, h: usize) -> Vec<u8> {
     let (gw, gh) = (w.div_ceil(CELL), h.div_ceil(CELL));
@@ -356,42 +376,26 @@ mod tests {
     }
 
     #[test]
-    fn an_eye_the_ai_shut_moves_with_the_face_around_it() {
-        // Shapes all over; the draft shows a dark disc in the middle that the AI's has not.
-        let (gw, gh) = (W.div_ceil(CELL), H.div_ceil(CELL));
-        let face = |dx: f32, eye: bool| {
-            let px: Vec<u8> = (0..W * H).flat_map(|i| {
-                let (x, y) = ((i % W) as f32 - dx, (i / W) as f32);
-                let v = if (x - 80.).hypot(y - 64.) < 14. {
-                    if eye { 20. + 60. * ((x * 0.9).sin() * (y * 0.7).cos()).abs() } else { 225. }
-                } else {
-                    // (Never the same twice: a pattern that repeats fits in more places than one.)
-                    150. + 30. * (x * 0.31 + (y * 0.17).sin() * 2.).sin() * (y * 0.23).cos() + 40. * (x * x * 0.0021 + y * 0.11).sin()
-                };
-                [v as u8; 3]
-            }).collect();
-            Gray::new(&px, W, H)
-        };
-        let (draft, made) = (face(0., true), face(3., false));
-        let all = vec![1f32; gw * gh];
-        let found = field(&face(0., true).levels(), &face(3., false).levels(), 0, &all);
-        let whole = [[0., 0., W as f64, H as f64]];
-        let kept = around_what_differs(&draft, &made, found, |_| 8., gw, gh, &whole);
-        for (x, y) in [(9, 7), (10, 7), (9, 8), (10, 8)] {
-            let d = kept[y * gw + x];
-            assert!((d[0] - 3.).abs() < 1. && d[1].abs() < 1., "{d:?}");
+    fn a_face_moves_as_one_and_an_eye_the_ai_shut_with_it() {
+        let (gw, gh) = (20, 16);
+        let cell = |x: usize, y: usize| y * gw + x;
+        let whole = [[0., 0., (gw * CELL) as f64, (gh * CELL) as f64]];
+        let on = vec![1f32; gw * gh];
+        // A head swaying about its neck: further at the top than at the chin.
+        let sway: Vec<[f32; 2]> = (0..gw * gh).map(|i| [12. - (i / gw) as f32 * 0.5, (i % gw) as f32 * 0.5 - 4.]).collect();
+        let mut found = sway.clone();
+        // Eyes matched with something else, each cell its own way.
+        for (k, (x, y)) in [(5, 7), (6, 7), (5, 8), (6, 8), (13, 7), (14, 7), (13, 8), (14, 8)].into_iter().enumerate() {
+            found[cell(x, y)] = [[-20., 9.], [18., -14.], [3., 25.], [-7., -18.]][k % 4];
         }
-        // A face the AI moved late is further off than the draft moves: it still goes as one,
-        // and only a cell that goes elsewhere is brought back to it.
-        let mut late = vec![[30., 0.]; gw * gh];
-        late[2 * gw + 3] = [-20., 12.];
-        let kept = around_what_differs(&draft, &made, late, |_| 8., gw, gh, &whole);
-        assert!(kept.iter().all(|d| *d == [30., 0.]), "{kept:?}");
-        // Away from a face the field stays as it was found.
-        let found = vec![[30., 0.]; gw * gh];
-        assert_eq!(around_what_differs(&draft, &made, found.clone(), |_| 8., gw, gh, &[]), found);
+        let one = faces_as_one(found.clone(), &on, gw, &whole);
+        for (i, (got, want)) in one.iter().zip(&sway).enumerate() {
+            assert!((got[0] - want[0]).hypot(got[1] - want[1]) < 0.8, "cell {i}: {got:?} for {want:?}");
+        }
+        // Outside a face, and where the draft rests, the field stays as it was found.
+        assert_eq!(faces_as_one(found.clone(), &on, gw, &[]), found);
+        assert_eq!(faces_as_one(found.clone(), &vec![0.; gw * gh], gw, &whole), found);
     }
-
     #[test]
     fn a_result_already_on_the_draft_or_a_still_draft_is_left_alone() {
         let rest = picture(80., 64.);

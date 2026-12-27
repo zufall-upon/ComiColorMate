@@ -366,47 +366,53 @@ fn key_pictures(gif: &Path, png: &Path, face: bool, count: usize, pixels: Option
     Ok((keys, size, loop_s))
 }
 
+/// The node added beside "CCM prompt" with the words for a livelier face.
+const LIVELY: &str = "ccm-lively";
+
 /// Puts the words into "CCM prompt" and, where the workflow has it, "CCM prompt
-/// no face", both every time: ComfyUI keeps the encodings of the last request's
-/// nodes only, and each takes about 19 s. A part with no face is wired to the
-/// second; without that node its words go into the first.
+/// no face"; those for a livelier face go into a copy of the first (`LIVELY`).
+/// All of them every time: ComfyUI keeps the encodings of the last request's nodes
+/// only, and each takes about 19 s (books differ in `expression`). The part is wired
+/// to the one it needs; with no node for a part without a face, its words go into
+/// the first.
 fn fill_prompts(workflow: &mut Json, expression: u8, face: bool) {
     let Json::Map(nodes) = workflow else { return };
     let titled = |title: &str| nodes.iter()
         .find(|(_, node)| node.get("_meta").and_then(|m| m.get("title")).and_then(Json::text) == Some(title))
-        .map(|(id, _)| id.clone());
-    let (first, second) = (titled("CCM prompt"), titled("CCM prompt no face"));
-    let mut with_face = PROMPT.trim().to_owned();
-    if expression > 0 {
-        with_face += " The blink and the mouth movement are clearly visible.";
-    }
-    for (id, node) in nodes.iter_mut() {
-        let Some(inputs) = node.get_mut("inputs") else { continue };
-        let words = if Some(&*id) == first.as_ref() {
-            if face || second.is_some() { with_face.as_str() } else { PROMPT_NO_FACE }
-        } else if Some(&*id) == second.as_ref() {
-            PROMPT_NO_FACE
-        } else {
-            // A link to the first prompt's node: [id, output].
-            if let (false, Some(first), Some(second), Json::Map(inputs)) = (face, &first, &second, inputs) {
-                for (_, value) in inputs.iter_mut() {
-                    if let Json::List(link) = value {
-                        if link.len() == 2 && link[0].text() == Some(first.as_str()) {
-                            link[0] = Json::Text(second.clone());
-                        }
-                    }
-                }
-            }
-            continue;
-        };
+        .cloned();
+    let (Some((first, mut lively)), second) = (titled("CCM prompt"), titled("CCM prompt no face").map(|(id, _)| id)) else { return };
+    fn say(node: &mut Json, words: &str) {
+        let Some(inputs) = node.get_mut("inputs") else { return };
         for name in ["text", "prompt", "value"] {
             if inputs.get(name).is_some() {
                 inputs.set(name, Json::Text(words.to_owned()));
             }
         }
     }
+    let used = match &second {
+        Some(second) if !face => second.as_str(),
+        _ if face && expression > 0 => LIVELY,
+        _ => first.as_str(),
+    };
+    for (id, node) in nodes.iter_mut() {
+        if *id == first {
+            say(node, if face || second.is_some() { PROMPT.trim() } else { PROMPT_NO_FACE });
+        } else if Some(&*id) == second.as_ref() {
+            say(node, PROMPT_NO_FACE);
+        } else if let Some(Json::Map(inputs)) = node.get_mut("inputs") {
+            // A link to the first prompt's node: [id, output].
+            for (_, value) in inputs.iter_mut() {
+                if let Json::List(link) = value {
+                    if link.len() == 2 && link[0].text() == Some(first.as_str()) {
+                        link[0] = Json::Text(used.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    say(&mut lively, &format!("{} The blink and the mouth movement are clearly visible.", PROMPT.trim()));
+    nodes.push((LIVELY.to_owned(), lively));
 }
-
 /// Puts this part's pictures and values into the workflow's titled nodes;
 /// returns the output node's id.
 fn fill(workflow: &mut Json, images: &[String], size: (usize, usize), seed: u64) -> Result<String, String> {
