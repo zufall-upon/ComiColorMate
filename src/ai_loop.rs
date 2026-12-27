@@ -832,8 +832,14 @@ pub fn mouth_amount(k: usize) -> f32 {
     bump(5, 15).max(bump(27, 37))
 }
 
+/// How far the drafts' mouths open at a strength (percent): ComfyUI's keep to the
+/// drafts, so its words alone change little. This PC's tool has a way of its own.
+pub fn mouth_strength(make: AiMake, expression: u8) -> f32 {
+    if make.comfy() { 1. + 1.4 * f32::from(expression.min(100)) / 100. } else { 1. }
+}
+
 /// A BGRA patch (`pw` wide) with the mouths opened by `f` (0 as drawn, 1
-/// the most): from the upper lip down the picture is pulled down by up to a
+/// the usual most): from the upper lip down the picture is pulled down by `f` times a
 /// quarter of the mouth's height, fading out to the sides and under the
 /// mouth, so the lower lip drops and the inside of the mouth grows.
 pub fn open_mouth(clean: &[u8], pw: usize, mouths: &[Mouth], f: f32) -> Vec<u8> {
@@ -843,7 +849,9 @@ pub fn open_mouth(clean: &[u8], pw: usize, mouths: &[Mouth], f: f32) -> Vec<u8> 
         let (w, h) = (m.w as f32, m.h as f32);
         let cx = m.x as f32 + w / 2.;
         let (top, bottom) = (m.y as f32 + 0.35 * h, (m.y + m.h) as f32);
-        let (fall, reach, amp) = (0.8 * h, 0.65 * w, 0.25 * h * f);
+        let amp = 0.25 * h * f;
+        // Wider for the widest: rows must not cross.
+        let (fall, reach) = ((0.8 * h).max(1.7 * amp), 0.65 * w);
         let (x0, x1) = ((cx - reach).max(0.) as usize, ((cx + reach).ceil() as usize).min(pw));
         let (y0, y1) = (top.max(0.) as usize, ((bottom + fall).ceil() as usize).min(ph));
         for y in y0..y1 {
@@ -1491,7 +1499,7 @@ pub struct ScreenFiles {
 fn check_drafts(p: &Placed, cues: &[crate::panel_motion::Cue], whole: &[bool], make: AiMake, data: &Path, shown: &[Draft]) -> String {
     let d = &p.drawn;
     let bgra: Vec<u8> = d.rgb.chunks_exact(3).flat_map(|c| [c[2], c[1], c[0], 255]).collect();
-    let rx = crate::window::ai_drafts_from(&bgra, d.width, d.height, cues, whole, make, data.to_path_buf(), None, Vec::new());
+    let rx = crate::window::ai_drafts_from(&bgra, d.width, d.height, cues, whole, make, 0, data.to_path_buf(), None, Vec::new());
     let Ok(Drafting::Count(n, ..)) = rx.recv() else { return "下絵なし".into() };
     let hidden: Vec<Draft> = rx.iter().take(n).filter_map(|m| match m {
         Drafting::Part(d) => Some(d),
@@ -1602,6 +1610,8 @@ pub struct Prebuild {
     /// For each cue (window::ai_drafts_from).
     pub whole: Vec<bool>,
     pub make: AiMake,
+    /// The strength of blinks and mouths the page is read with, or its parts would not be found.
+    pub expression: u8,
     pub colored: Option<Vec<Option<Arc<crate::prefetch::Prepared>>>>,
 }
 
@@ -1633,7 +1643,7 @@ fn prebuild_drafts(p: Prebuild, data: PathBuf) -> Result<(mpsc::Receiver<Draftin
     let rects = crate::prefetch::page_rects(sf.width, sf.height, &refs);
     let pages = frames.iter().zip(&sf.files).zip(rects).map(|((f, path), r)| (page_id(path, f.width, f.height), r.0, r.1, r.2 / f64::from(f.width), r.2)).collect();
     let bgra: Vec<u8> = drawn.rgb.chunks_exact(3).flat_map(|c| [c[2], c[1], c[0], 255]).collect();
-    let rx = crate::window::ai_drafts_from(&bgra, drawn.width, drawn.height, &p.cues, &p.whole, p.make, data, None, Vec::new());
+    let rx = crate::window::ai_drafts_from(&bgra, drawn.width, drawn.height, &p.cues, &p.whole, p.make, p.expression, data, None, Vec::new());
     Ok((rx, Placed { drawn, pages, fit: (0, 0, 0.), shown: None }))
 }
 
@@ -1899,24 +1909,26 @@ pub fn fit_raw(raw: &[u8], from: [f64; 4], to: [f64; 4]) -> Option<Vec<u8>> {
 /// `util`: model-specific GPU duty, with 1.0 denoting unpaced Wan inference.
 /// `screen`: the page files on screen, to file and find parts by page.
 /// Without a reliable page match the draft's own key still identifies the part.
-pub fn start(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, drafts: mpsc::Receiver<Drafting>, util: f32, screen: Option<ScreenFiles>, fast17: bool, fresh: bool, expression: u8, prompt: Option<crate::ai_prompt::Context>, saved: Option<u64>) -> Job {
-    launch(data, model, make, exe, util, screen, false, fast17, fresh, expression.min(100), prompt, saved, false, None, Box::new(move |_| Ok((drafts, None))))
+/// `noise`: another motion than the settings' own (a preview made again).
+pub fn start(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, drafts: mpsc::Receiver<Drafting>, util: f32, screen: Option<ScreenFiles>, fast17: bool, fresh: bool, expression: u8, prompt: Option<crate::ai_prompt::Context>, saved: Option<u64>, noise: Option<u64>) -> Job {
+    launch(data, model, make, exe, util, screen, false, fast17, fresh, expression.min(100), prompt, saved, false, None, noise, Box::new(move |_| Ok((drafts, None))))
 }
 
 /// Makes the AI parts of a screen not shown yet and saves them (filed by page):
 /// nothing goes on screen; the log and Finished come back.
-pub fn prebuild(data: PathBuf, model: Model, exe: PathBuf, util: f32, job: Prebuild) -> Job {
+/// `prompt`: the one the page is read with, as `Prebuild::expression`.
+pub fn prebuild(data: PathBuf, model: Model, exe: PathBuf, util: f32, job: Prebuild, prompt: Option<crate::ai_prompt::Context>) -> Job {
     let screen = ScreenFiles { check: None, capture: None, ..job.screen.clone() };
-    launch(data, model, job.make, Some(exe), util, Some(screen), true, job.screen.fast17, false, 0, None, None, false, None, Box::new(move |data| prebuild_drafts(job, data).map(|(rx, p)| (rx, Some(p)))))
+    launch(data, model, job.make, Some(exe), util, Some(screen), true, job.screen.fast17, false, job.expression.min(100), prompt, None, false, None, None, Box::new(move |data| prebuild_drafts(job, data).map(|(rx, p)| (rx, Some(p)))))
 }
 
 /// The next screen's saved AI parts, finished off screen from its page files, so the
 /// page starts with them when it comes (CPU only: nothing is generated or filed; parts
 /// not saved yet are left to the page's own AI loop).
-pub fn ahead(data: PathBuf, model: Model, exe: PathBuf, job: Prebuild, expression: u8, prompt: Option<crate::ai_prompt::Context>) -> Job {
+pub fn ahead(data: PathBuf, model: Model, exe: PathBuf, job: Prebuild, prompt: Option<crate::ai_prompt::Context>) -> Job {
     let screen = ScreenFiles { check: None, capture: None, ..job.screen.clone() };
     let fast17 = job.screen.fast17;
-    launch(data, model, job.make, Some(exe), 0.5, Some(screen), false, fast17, false, expression.min(100), prompt, None, true, None, Box::new(move |data| prebuild_drafts(job, data).map(|(rx, p)| (rx, Some(p)))))
+    launch(data, model, job.make, Some(exe), 0.5, Some(screen), false, fast17, false, job.expression.min(100), prompt, None, true, None, None, Box::new(move |data| prebuild_drafts(job, data).map(|(rx, p)| (rx, Some(p)))))
 }
 
 /// A page of a book export: where its parts are looked up and filed. They share the
@@ -2006,7 +2018,7 @@ impl Keep {
 /// ones (`Keep`), else made and saved for the reader too. Parts come as
 /// `Event::Part` / `CachedPart`, then `Finished`.
 pub fn export(data: PathBuf, model: Model, make: AiMake, exe: PathBuf, util: f32, drafts: mpsc::Receiver<Drafting>, fast17: bool, expression: u8, prompt: Option<crate::ai_prompt::Context>, keep: Keep) -> Job {
-    launch(data, model, make, Some(exe), util, None, false, fast17, false, expression.min(100), prompt, None, false, Some(keep), Box::new(move |_| Ok((drafts, None))))
+    launch(data, model, make, Some(exe), util, None, false, fast17, false, expression.min(100), prompt, None, false, Some(keep), None, Box::new(move |_| Ok((drafts, None))))
 }
 
 type Drafts = Box<dyn FnOnce(PathBuf) -> Result<(mpsc::Receiver<Drafting>, Option<Placed>), String> + Send>;
@@ -2014,7 +2026,7 @@ type Drafts = Box<dyn FnOnce(PathBuf) -> Result<(mpsc::Receiver<Drafting>, Optio
 /// `hidden`: a prebuild (no previews or parts sent). `ahead`: only saved parts,
 /// finished and sent, nothing filed or generated (see `ahead`). `keep`: a book
 /// export's page (see `export`).
-fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util: f32, screen: Option<ScreenFiles>, hidden: bool, fast17: bool, fresh: bool, expression: u8, prompt: Option<crate::ai_prompt::Context>, saved: Option<u64>, ahead: bool, keep: Option<Keep>, drafts: Drafts) -> Job {
+fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util: f32, screen: Option<ScreenFiles>, hidden: bool, fast17: bool, fresh: bool, expression: u8, prompt: Option<crate::ai_prompt::Context>, saved: Option<u64>, ahead: bool, keep: Option<Keep>, noise: Option<u64>, drafts: Drafts) -> Job {
     let cancel = Arc::new(AtomicBool::new(false));
     let gpu_free = Arc::new(AtomicBool::new(false));
     let (tx, events) = mpsc::channel();
@@ -2028,18 +2040,19 @@ fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util:
     let meter = progress.clone();
     // Read once: the address stays the same for the whole run. A book export
     // hands over the tool of its own choice, also for a page with another place.
-    let remote = make.comfy().then(|| Remote { address: comfy(), workflow: Remote::own_workflow(&data, make.hq()), hq: make.hq(), shares_gpu: COMFY_SHARES_GPU.load(Ordering::Relaxed) });
-    // The bridge sends the standard words: its parts are not a text's.
-    let prompt = prompt.filter(|_| remote.is_none());
+    let remote = make.comfy().then(|| Remote { address: comfy(), workflow: own_workflow(&data, make.hq()), hq: make.hq(), shares_gpu: COMFY_SHARES_GPU.load(Ordering::Relaxed), seed: comfy_seed() });
+    let own = remote.as_ref().map(|r| own_tag(r.workflow.as_deref().map(|text| crate::ai_prompt::digest(text.as_bytes())), r.seed)).unwrap_or_default();
+    // A book export's new motion, or a preview's; else the user's own number.
+    let seed = keep.as_ref().and_then(|k| k.redo).or(noise);
     let is_remote = remote.is_some();
     let making = Arc::new(AtomicBool::new(false));
     let busy = making.clone();
     let problem = Arc::new(std::sync::Mutex::new(None));
     let why = problem.clone();
-    let own = std::env::current_exe().ok();
+    let app = std::env::current_exe().ok();
     let exe = exe.and_then(|given| match &remote {
-        Some(_) => own,
-        None if own.as_ref() == Some(&given) => local_exe(&data),
+        Some(_) => app,
+        None if app.as_ref() == Some(&given) => local_exe(&data),
         None => Some(given),
     });
     std::thread::spawn(move || {
@@ -2058,7 +2071,7 @@ fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util:
         };
         let faces = make.faces();
         let base_variant = model.variant(make, fast17);
-        let tuned = saved.map_or_else(|| tuned_variant(base_variant, expression, prompt.as_ref()), |id| chosen_variant(&data, base_variant, make, id));
+        let tuned = saved.map_or_else(|| tuned_variant(base_variant, make, expression, prompt.as_ref(), &own), |id| chosen_variant(&data, base_variant, make, id));
         let variant = tuned.as_str();
         let say = |s: String| {
             let _ = tx.send(Event::Log(s));
@@ -2335,7 +2348,7 @@ fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util:
         let own_gpu = remote.as_ref().is_some_and(|r| !r.shares_gpu);
         let always = AtomicBool::new(true);
         let gpu_free = if own_gpu { &always } else { &*gpu };
-        let warm = (remote.is_none() && model == Model::AniSora && faces && !fast17 && prompt.is_none() && keep.is_none())
+        let warm = (remote.is_none() && model == Model::AniSora && faces && !fast17 && prompt.is_none() && keep.is_none() && noise.is_none())
             .then(|| WarmKey { exe: exe.clone(), pack: pack.clone(), stop: stop_file.clone(),
                 util: util.to_bits(), expression });
         busy.store(remote.is_some() && !todo.is_empty(), Ordering::Relaxed);
@@ -2361,7 +2374,7 @@ fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util:
                 };
                 let _ = std::fs::create_dir_all(&dir);
                 let _ = std::fs::remove_file(&stop_file);
-                match Server::spawn(&exe, model, &pack, &stop_file, faces, fast17, util, expression, prompt.as_ref(), warm.is_some(), keep.as_ref().and_then(|k| k.redo), remote.as_ref()) {
+                match Server::spawn(&exe, model, &pack, &stop_file, faces, fast17, util, expression, prompt.as_ref(), warm.is_some(), seed, remote.as_ref()) {
                     Ok(s) => server = Some((s, turn)),
                     Err(e) => {
                         say(format!("AIループ: ツールを起動できません {e}"));
@@ -2460,8 +2473,16 @@ fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util:
     Job { model, progress, cancel, gpu_free, want, leases, events, gpu_error, remote: is_remote, making, problem }
 }
 
-/// The variant of the parts made with a text or an expression of the user's.
-pub fn tuned_variant(base: &str, expression: u8, prompt: Option<&crate::ai_prompt::Context>) -> String {
+/// The variant of the parts made with a text or an expression of the user's, and with
+/// what they changed of ComfyUI's recipe (`comfy_tag`).
+pub fn tuned_variant(base: &str, make: AiMake, expression: u8, prompt: Option<&crate::ai_prompt::Context>, own: &str) -> String {
+    if make.comfy() {
+        // A text and the expression both count there.
+        let text = prompt.map(|p| format!("-text{:016x}", p.id)).unwrap_or_default();
+        // ("-expr" once, when every strength was made alike.)
+        let lively = if expression > 0 { format!("-live{expression}") } else { String::new() };
+        return format!("{base}{text}{lively}{own}");
+    }
     match prompt {
         Some(prompt) => format!("{base}-text{:016x}", prompt.id),
         None if expression > 0 => format!("{base}-expr{expression}"),
@@ -2655,20 +2676,76 @@ fn worker_progress(line: &str) -> Option<f32> {
 /// A running tool with the turn (the lock file) and the GPU, dropped in that order.
 /// (ComfyUI takes no turn and no GPU.)
 type WorkerTurn = (Server, Option<(std::fs::File, crate::gpu::Lease)>);
-/// Where ComfyUI is, which quality, and the user's own workflow if there is one.
+/// Where ComfyUI is, which quality, and the user's own workflow and seed if there are some.
 struct Remote {
     address: String,
-    workflow: Option<PathBuf>,
+    /// Its text: what was read is what is sent and what the parts are named by.
+    workflow: Option<String>,
+    seed: Option<u64>,
     hq: bool,
     /// On this PC's GPU: parts take the app's turn for it, as this PC's tool.
     shares_gpu: bool,
 }
 
-impl Remote {
-    /// The user's own workflow of this quality, in the app's data folder.
-    fn own_workflow(data: &Path, hq: bool) -> Option<PathBuf> {
-        Some(data.join("comfyui").join(if hq { "workflow_hq.json" } else { "workflow.json" })).filter(|p| p.is_file())
+/// Where the user's own workflow of this quality is, in the app's data folder.
+pub fn workflow_path(data: &Path, hq: bool) -> PathBuf {
+    data.join("comfyui").join(if hq { "workflow_hq.json" } else { "workflow.json" })
+}
+
+/// The user's own workflow, unless it says the same as the built-in one.
+pub fn own_workflow(data: &Path, hq: bool) -> Option<String> {
+    let bytes = std::fs::read(workflow_path(data, hq)).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned()).filter(|text| !crate::comfy::is_standard(text, hq))
+}
+
+/// The user's own seed for ComfyUI; 0 is none (the workflow's own).
+static COMFY_SEED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub fn set_comfy_seed(seed: u64) {
+    COMFY_SEED.store(seed, Ordering::Relaxed);
+}
+pub fn comfy_seed() -> Option<u64> {
+    Some(COMFY_SEED.load(Ordering::Relaxed)).filter(|seed| *seed != 0)
+}
+
+/// Names the parts of a changed recipe apart from the standard's; "" for the standard.
+fn own_tag(workflow: Option<u64>, seed: Option<u64>) -> String {
+    if workflow.is_none() && seed.is_none() {
+        return String::new();
     }
+    format!("-own{:016x}", crate::ai_prompt::digest(format!("{workflow:?} {seed:?}").as_bytes()))
+}
+
+/// The user's own workflow in use: its name for the parts, and what it takes or why it
+/// cannot be used.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Own {
+    digest: u64,
+    pub takes: Result<crate::comfy::Takes, crate::comfy::Flaw>,
+}
+
+/// None: the built-in one. Asked often: the file is read again only when it changed.
+pub fn own_state(data: &Path, hq: bool) -> Option<Own> {
+    type Read = (PathBuf, std::time::SystemTime, u64, Option<Own>);
+    static READ: std::sync::Mutex<[Option<Read>; 2]> = std::sync::Mutex::new([None, None]);
+    let path = workflow_path(data, hq);
+    let m = path.metadata().ok()?;
+    let (at, size) = (m.modified().ok()?, m.len());
+    let mut read = READ.lock().unwrap_or_else(|e| e.into_inner());
+    let slot = &mut read[usize::from(hq)];
+    if let Some((_, _, _, own)) = slot.as_ref().filter(|(p, t, s, _)| (p, *t, *s) == (&path, at, size)) {
+        return own.clone();
+    }
+    let own = own_workflow(data, hq).map(|text| Own { digest: crate::ai_prompt::digest(text.as_bytes()), takes: crate::comfy::inspect(&text) });
+    *slot = Some((path, at, size, own.clone()));
+    own
+}
+
+/// What the user changed of ComfyUI's recipe, as the parts are named by it.
+pub fn comfy_tag(data: &Path, make: AiMake) -> String {
+    if !make.comfy() {
+        return String::new();
+    }
+    own_tag(own_state(data, make.hq()).map(|own| own.digest), comfy_seed())
 }
 #[derive(PartialEq)]
 struct WarmKey {
@@ -2745,6 +2822,9 @@ struct Server {
 fn missing_text(line: &str) -> Option<String> {
     let (kind, name) = line.strip_prefix(crate::comfy::MISSING)?.trim().split_once(' ')?;
     Some(crate::i18n::trf(match kind {
+        "workflow" => return Some(crate::comfy::Flaw::explain(name)),
+        "refused" => "ComfyUIがワークフローを受け付けませんでした: {}",
+        "failed" => "ComfyUIで作っている途中にエラーが出ました: {}",
         "node" => "ComfyUIにノード「{}」がありません。docs\\comfyui の手引きを見て追加してください。",
         "model" => "ComfyUIにモデル「{}」がありません。docs\\comfyui の手引きを見て入れてください。",
         _ => return None,
@@ -2766,15 +2846,18 @@ impl Server {
         use std::process::Stdio;
         let mut command = std::process::Command::new(exe);
         if let Some(remote) = remote {
-            // A user's own text is an encoding for this PC's model: ComfyUI gets
-            // the standard words.
             command.arg(crate::comfy::FLAG).arg(&remote.address).arg("--stop-file").arg(stop_file);
             if faces { command.arg(crate::comfy::FACE); }
             if remote.hq { command.arg(crate::comfy::HQ); }
             if remote.shares_gpu { command.arg(crate::comfy::FREE); }
-            if let Some(workflow) = &remote.workflow { command.arg("--workflow").arg(workflow); }
+            if let Some(workflow) = &remote.workflow {
+                let path = stop_file.with_file_name("workflow.json");
+                std::fs::write(&path, workflow).map_err(|e| e.to_string())?;
+                command.arg("--workflow").arg(path);
+            }
+            if let Some(words) = prompt { command.arg(crate::comfy::WORDS).arg(&words.path); }
             if expression > 0 { command.arg("--expression").arg(expression.to_string()); }
-            if let Some(seed) = seed { command.arg("--seed").arg(seed.to_string()); }
+            if let Some(seed) = seed.or(remote.seed) { command.arg("--seed").arg(seed.to_string()); }
         } else {
             if let Some(prompt) = prompt { command.arg("--ani-custom-text").arg(&prompt.path); }
             if let Some(seed) = seed { command.arg("--seed").arg(seed.to_string()); }
@@ -3077,6 +3160,42 @@ mod tests {
         assert!(!tiny((120, 120), 400, 3200));
     }
 
+    /// At 0 the drafts are what they were; the widest mouth keeps its rows in order.
+    #[test]
+    fn the_strength_opens_comfyuis_drafts_mouths_wider() {
+        for make in AiMake::ALL {
+            assert_eq!(mouth_strength(make, 0), 1.);
+            assert_eq!(mouth_strength(make, 100) > 1., make.comfy());
+        }
+        // Rows of rising brightness: they stay in order however wide the mouth.
+        let (w, h) = (80, 120);
+        let img: Vec<u8> = (0..h).flat_map(|y| [y as u8 * 2; 4].repeat(w)).collect();
+        let mouths = [Mouth { x: 25, y: 40, w: 30, h: 20 }];
+        let column = |f: f32| -> Vec<u8> { open_mouth(&img, w, &mouths, f).chunks_exact(4 * w).map(|row| row[40 * 4]).collect() };
+        let (usual, wide) = (column(1.), column(mouth_strength(AiMake::ComfyBody, 100)));
+        assert!(wide.windows(2).all(|r| r[0] <= r[1]), "{wide:?}");
+        assert!(wide[60] < usual[60] && usual[60] < 120);
+    }
+
+    /// Another name makes what was saved anew: only what the user changed has one.
+    #[test]
+    fn what_the_user_changed_of_comfyuis_recipe_is_filed_apart() {
+        let text = crate::ai_prompt::Context { id: 0xab, path: PathBuf::new() };
+        let comfy = |expression, prompt, own: &str| tuned_variant(COMFY_BODY, AiMake::ComfyBody, expression, prompt, own);
+        assert_eq!(comfy(0, None, &own_tag(None, None)), COMFY_BODY);
+        assert_eq!(comfy(40, None, ""), "ai-loop-comfy-1-live40");
+        let own = [own_tag(Some(1), None), own_tag(Some(2), None), own_tag(None, Some(1)), own_tag(Some(1), Some(1))];
+        let names: std::collections::HashSet<String> = own.iter().map(|own| comfy(0, None, own))
+            .chain([comfy(0, None, ""), comfy(41, None, ""), comfy(0, Some(&text), ""), comfy(41, Some(&text), "")]).collect();
+        assert_eq!(names.len(), 8);
+        // Those without a face keep all of it.
+        assert_eq!(part_variant(&comfy(41, Some(&text), &own[0]), false), comfy(41, Some(&text), &own[0]).replace(COMFY_BODY, COMFY_NOFACE));
+        // This PC's names are as they were.
+        let local = Model::AniSora.variant(AiMake::LocalBody, false);
+        assert_eq!(tuned_variant(local, AiMake::LocalBody, 30, None, ""), format!("{local}-expr30"));
+        assert_eq!(tuned_variant(local, AiMake::LocalBody, 30, Some(&text), ""), format!("{local}-text00000000000000ab"));
+    }
+
     #[test]
     fn comfyui_parts_without_a_face_are_filed_apart() {
         for (variant, without) in [
@@ -3156,7 +3275,7 @@ mod tests {
         tx.send(Drafting::Count(1, String::new(), 0)).unwrap();
         tx.send(Drafting::Part(d)).unwrap();
         drop(tx);
-        let job = start(dir.clone(), model, AiMake::LocalBody, Some(dir.join("worker-does-not-exist.exe")), rx, 0.75, None, false, false, 0, None, None);
+        let job = start(dir.clone(), model, AiMake::LocalBody, Some(dir.join("worker-does-not-exist.exe")), rx, 0.75, None, false, false, 0, None, None, None);
         let mut cache_parts = 0;
         loop {
             match job.events.recv_timeout(std::time::Duration::from_secs(5)).unwrap() {
@@ -3301,7 +3420,7 @@ mod tests {
         tx.send(Drafting::Part(saved)).unwrap();
         tx.send(Drafting::Part(missing)).unwrap();
         drop(tx);
-        let job = launch(dir.clone(), model, AiMake::LocalBody, Some(dir.join("worker-does-not-exist.exe")), 0.5, None, false, false, false, 0, None, None, true, None,
+        let job = launch(dir.clone(), model, AiMake::LocalBody, Some(dir.join("worker-does-not-exist.exe")), 0.5, None, false, false, false, 0, None, None, true, None, None,
             Box::new(move |_| Ok((rx, None))));
         let mut cache_parts = 0;
         loop {
@@ -3354,7 +3473,7 @@ mod tests {
             }
             drop(tx);
             // Looked up only (`ahead`): nothing is made in place of a missing one.
-            let job = launch(dir.clone(), model, make, Some(dir.join("no-tool.exe")), 0.5, None, false, false, false, 0, None, Some(id), true, None,
+            let job = launch(dir.clone(), model, make, Some(dir.join("no-tool.exe")), 0.5, None, false, false, false, 0, None, Some(id), true, None, None,
                 Box::new(move |_| Ok((rx, None))));
             let mut found = 0;
             loop {

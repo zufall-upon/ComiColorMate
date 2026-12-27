@@ -308,7 +308,7 @@ impl<'a> AiRun<'a> {
         let Some((tuning, make, prompt, saved)) = own else { return (choice, None) };
         choice.make = make.unwrap_or(choice.make);
         choice.expression = tuning.expression;
-        choice.prompt = prompt.and_then(|id| crate::ai_prompt::context(&self.data, id));
+        choice.prompt = prompt.and_then(|id| crate::ai_prompt::context(&self.data, id, choice.make.comfy()));
         choice.saved = saved;
         (choice, Some(tuning.blend))
     }
@@ -329,10 +329,7 @@ impl<'a> AiRun<'a> {
         wait_turn(stop, gate)?;
         let path = self.book.join(page.name);
         let (mut choice, blend) = self.page_choice(&path);
-        // ComfyUI takes no text of the user's (Reader::effective_prompt).
-        if choice.make.comfy() {
-            choice.prompt = None;
-        } else if self.choice.make.comfy() && (crate::ai_loop::Model::available(&self.data, &mut None, choice.make).is_err() || crate::ai_loop::local_exe(&self.data).is_none()) {
+        if !choice.make.comfy() && self.choice.make.comfy() && (crate::ai_loop::Model::available(&self.data, &mut None, choice.make).is_err() || crate::ai_loop::local_exe(&self.data).is_none()) {
             // Chosen for this page, but this PC cannot: never sent elsewhere instead.
             crate::record(self.log, &format!("書き出し AI: {} は「このPC」で作るページですが、このPCでは作れないので軽い動きにします", page.name));
             return Ok(AiParts { planned: panels.len(), ..AiParts::default() });
@@ -342,10 +339,10 @@ impl<'a> AiRun<'a> {
         let variant = choice.model.variant(choice.make, choice.fast17);
         let chosen = choice.saved.map(|id| crate::ai_loop::chosen_variant(&self.data, variant, choice.make, id));
         let keep = crate::ai_loop::Keep::new(&path, page.original, choice.redo, chosen);
-        let tuned = crate::ai_loop::tuned_variant(variant, choice.expression, choice.prompt.as_ref());
+        let tuned = crate::ai_loop::tuned_variant(variant, choice.make, choice.expression, choice.prompt.as_ref(), &crate::ai_loop::comfy_tag(&self.data, choice.make));
         // With none made that way yet, where the others sit, as on screen.
         let places = [tuned.as_str(), variant].iter().map(|v| keep.rects(&self.data, v)).find(|p| !p.is_empty()).unwrap_or_default();
-        let drafts = crate::window::ai_drafts_from(&bgra, width, height, cues, &whole, choice.make, self.data.clone(), None, places);
+        let drafts = crate::window::ai_drafts_from(&bgra, width, height, cues, &whole, choice.make, choice.expression, self.data.clone(), None, places);
         let job = crate::ai_loop::export(self.data.clone(), choice.model, choice.make, choice.exe.clone(), choice.model.gpu_duty(choice.gentle), drafts, choice.fast17, choice.expression, choice.prompt.clone(), keep);
         self.gpu.busy.store(true, Ordering::Release);
         let collected = self.collect(&job, stop, gate);
@@ -699,6 +696,8 @@ fn recipe(params: &Params) -> Result<String, String> {
         if ai.make.comfy() != crate::settings::old_place() {
             motion += if ai.make.comfy() { " comfy" } else { " pc" };
         }
+        // ComfyUI's recipe, where the user changed it.
+        motion += &crate::ai_loop::comfy_tag(params.db.parent().unwrap_or(Path::new("")), ai.make);
         motion.push_str(&format!(
             " ai-{}-f{}-e{}-p{prompt:016x}-b{}-x{}-w{}{}-c{}",
             ai.model.id(), u8::from(ai.make.faces()), ai.expression, t.ai_blend, u8::from(t.ai_fast), u8::from(ai.fast17), if ai.redo { "-anew" } else { "" },
@@ -1163,7 +1162,7 @@ mod tests {
         let cue = rigged::cue();
         // The part the reader made before, for the face square of this page.
         let bgra: Vec<u8> = drawn.rgb.chunks_exact(3).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
-        let drafts = crate::window::ai_drafts_from(&bgra, 120, 180, std::slice::from_ref(&cue), &[false], AiMake::LocalFaces, dir.clone(), None, Vec::new());
+        let drafts = crate::window::ai_drafts_from(&bgra, 120, 180, std::slice::from_ref(&cue), &[false], AiMake::LocalFaces, 0, dir.clone(), None, Vec::new());
         let drafts: Vec<_> = drafts.iter().filter_map(|d| match d {
             crate::ai_loop::Drafting::Part(d) => Some(d),
             crate::ai_loop::Drafting::Count(..) => None,

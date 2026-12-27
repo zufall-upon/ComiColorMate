@@ -410,6 +410,8 @@ struct ReplayKey {
     expression: u8,
     prompt: Option<u64>,
     saved: Option<u64>,
+    /// ai_loop::comfy_tag.
+    recipe: String,
 }
 
 struct ReplayScreen {
@@ -460,6 +462,55 @@ pub fn page_tuning_binding(data: &Path, value: &str) -> Option<TuningBinding> {
     let (tuning, make, prompt, saved) = decode_tuning_binding(value)?;
     let made = saved.and_then(|id| crate::ai_loop::chosen_parts(data, id)).map(|(made, _)| made);
     Some((tuning, made.or(make), prompt, saved))
+}
+
+/// Setting: the file name of the user's own workflow, to show.
+fn workflow_name_key(hq: bool) -> &'static str {
+    if hq { "ai_comfy_workflow_hq_name" } else { "ai_comfy_workflow_name" }
+}
+
+/// What of the app's settings the user's workflow does not take, in words for the screen.
+fn workflow_limits(takes: crate::comfy::Takes) -> Option<&'static str> {
+    Some(match (takes.words, takes.seed) {
+        (true, true) => return None,
+        (false, true) => "「CCM prompt」がないので、アプリの文と、まばたき・口の動きは効きません。",
+        (true, false) => "「CCM seed」がないので、シードは効きません。",
+        (false, false) => "「CCM prompt」と「CCM seed」がないので、アプリの文・まばたき・口の動き・シードは効きません。",
+    })
+}
+
+/// Puts the user's workflow in its place, or takes it away (None). The one before is kept
+/// beside it under another name: it may be the only copy.
+fn set_workflow(data: &Path, hq: bool, text: Option<&String>) -> std::io::Result<()> {
+    let path = crate::ai_loop::workflow_path(data, hq);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    if path.is_file() {
+        std::fs::rename(&path, path.with_extension("previous.json"))?;
+    }
+    text.map_or(Ok(()), |text| std::fs::write(&path, text))
+}
+
+#[test]
+fn a_workflow_is_put_in_place_and_taken_away_but_never_lost() {
+    let data = std::env::temp_dir().join(format!("ccm-own-workflow-{}", std::process::id()));
+    let standard = crate::comfy::standard_workflow(true);
+    let mine = standard.replace("Fixed camera", "Slow zoom");
+    let tag = || crate::ai_loop::comfy_tag(&data, AiMake::ComfyHq);
+    assert_eq!(tag(), "");
+    set_workflow(&data, true, Some(&mine)).unwrap();
+    assert!(tag().starts_with("-own"));
+    // The other quality and this PC's parts are not touched by it.
+    assert_eq!(crate::ai_loop::comfy_tag(&data, AiMake::ComfyBody), "");
+    assert_eq!(crate::ai_loop::comfy_tag(&data, AiMake::LocalBody), "");
+    set_workflow(&data, true, None).unwrap();
+    assert_eq!(tag(), "");
+    assert_eq!(std::fs::read_to_string(data.join("comfyui").join("workflow_hq.previous.json")).unwrap(), mine);
+    // The same as the built-in one, put there by hand: nothing is made anew.
+    set_workflow(&data, true, Some(&format!("{standard}\n\n"))).unwrap();
+    assert_eq!(tag(), "");
+    let _ = std::fs::remove_dir_all(data);
 }
 
 /// A page's choice while the menu's goes before it: made as that says, and not shown
@@ -576,8 +627,8 @@ impl ReplayCache {
 struct AiAhead {
     pages: Vec<String>,
     cues: Vec<crate::panel_motion::Cue>,
-    /// (expression, prompt, saved preview) the parts were looked up with.
-    tuning: (u8, Option<u64>, Option<u64>),
+    /// (expression, prompt, saved preview, ComfyUI's recipe) the parts were looked up with.
+    tuning: (u8, Option<u64>, Option<u64>, String),
     whole: Vec<bool>,
     make: AiMake,
     job: Option<crate::ai_loop::Job>,
@@ -766,6 +817,11 @@ struct Reader {
     replay_cache: ReplayCache,
     ai_rerun: Option<u64>,
     ai_rerun_expression: u8,
+    /// The last preview's page and choices.
+    ai_last_rerun: Option<(u64, (AiMake, u8, Option<u64>, String))>,
+    /// The last line of ComfyUI's own settings window, and when it was refreshed.
+    comfy_note: String,
+    comfy_view_at: Instant,
     ai_saved_preview: Option<u64>,
     ai_save_task: Option<PagePreviewTask>,
     ai_save_status: Option<&'static str>,
@@ -953,27 +1009,33 @@ impl Reader {
         self.ai_bound_make.unwrap_or(self.motion_profile.ai_make)
     }
 
-    /// The choice kept for one of these page files, wherever they are on screen.
-    fn files_make(&self, pages: &[String]) -> Option<AiMake> {
-        pages.iter().find_map(|page| {
+    /// The choices kept for these page files, wherever they are on screen.
+    fn files_bindings(&self, pages: &[String]) -> Vec<TuningBinding> {
+        pages.iter().filter_map(|page| {
             let key = crate::export_job::page_choice_key(self.ai_binding_salt, page);
-            page_tuning_binding(self.log.parent()?, &self.settings.setting(&key).ok().flatten()?)?.1
-        })
+            page_tuning_binding(self.log.parent()?, &self.settings.setting(&key).ok().flatten()?)
+        }).collect()
     }
 
+    /// The text chosen for the page (it may be one for the other place only).
+    fn prompt_choice(&self) -> Option<u64> {
+        if self.ai_binding_source.is_some() { self.ai_prompt_bound } else { self.ai_prompt_active }
+    }
+
+    /// Its form for where the page's parts are made.
     fn effective_prompt(&self) -> Option<crate::ai_prompt::Context> {
-        // The user's text is encoded for this PC's model: ComfyUI takes none.
-        if self.page_make().comfy() {
-            return None;
-        }
-        let id = if self.ai_binding_source.is_some() { self.ai_prompt_bound } else { self.ai_prompt_active }?;
-        crate::ai_prompt::context(self.log.parent()?, id)
+        crate::ai_prompt::context(self.log.parent()?, self.prompt_choice()?, self.page_make().comfy())
+    }
+
+    /// What the user changed of ComfyUI's recipe for these parts.
+    fn recipe(&self, make: AiMake) -> String {
+        self.log.parent().map(|data| crate::ai_loop::comfy_tag(data, make)).unwrap_or_default()
     }
 
     fn replay_key(&self) -> Option<ReplayKey> {
         let c = self.candidate.as_ref()?;
         Some(ReplayKey { book: self.book.clone(), exact: c.exact.clone(),
-            area: c.area, profile: self.page_motion_profile(), expression: self.ai_bound_expression, prompt: self.effective_prompt().map(|p| p.id), saved: self.ai_saved_preview })
+            area: c.area, profile: self.page_motion_profile(), expression: self.ai_bound_expression, prompt: self.effective_prompt().map(|p| p.id), saved: self.ai_saved_preview, recipe: self.recipe(self.page_make()) })
     }
 
     fn remember_ai_replay(&mut self) {
@@ -1202,7 +1264,7 @@ impl Reader {
             crate::record(&self.log, "AIループ: ComiColorMate-AiLoop.exe がありません（ComiColorMate-data\\ai-pack）。下絵のみで動かします");
         }
         let expression = if fresh { self.ai_rerun_expression } else { self.ai_bound_expression };
-        let prompt = if fresh { self.ai_prompt_draft.and_then(|id| crate::ai_prompt::context(&data, id)) } else { self.effective_prompt() };
+        let prompt = if fresh { self.ai_prompt_draft.and_then(|id| crate::ai_prompt::context(&data, id, make.comfy())) } else { self.effective_prompt() };
         let fast17 = self.motion_profile.ai_fast17 && model.supports_fast17(&data);
         // NeeView's page files on screen: parts are filed by page too (prebuild).
         let screen = match (&self.pages, &self.view, self.motion_screen) {
@@ -1223,8 +1285,18 @@ impl Reader {
         if fresh || exe.is_none() {
             self.ai_hold = None;
         }
-        let job = Some(crate::ai_loop::start(data.clone(), model, make, exe, self.platform.ai_drafts(&cues, &whole, make, data, screen.clone()), model.gpu_duty(self.motion_profile.ai_gentle), screen, fast17, fresh, expression, prompt.clone(), if fresh { None } else { self.ai_saved_preview }));
-        let preview_choice = fresh.then_some((expression, prompt.map(|p| p.id)));
+        // A preview asked for with nothing changed would only be what is shown already.
+        let noise = if fresh {
+            let asked = (make, expression, prompt.as_ref().map(|p| p.id), self.recipe(make));
+            let shown = (self.page_make(), self.ai_bound_expression, self.effective_prompt().map(|p| p.id), self.recipe(self.page_make()));
+            let again = asked == shown || self.ai_last_rerun.as_ref().is_some_and(|(g, last)| *g == self.generation && *last == asked);
+            self.ai_last_rerun = Some((self.generation, asked));
+            again.then(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |t| t.as_millis() as u64))
+        } else {
+            None
+        };
+        let job = Some(crate::ai_loop::start(data.clone(), model, make, exe, self.platform.ai_drafts(&cues, &whole, make, expression, data, screen.clone()), model.gpu_duty(self.motion_profile.ai_gentle), screen, fast17, fresh, expression, prompt.clone(), if fresh { None } else { self.ai_saved_preview }, noise));
+        let preview_choice = fresh.then_some((expression, self.ai_prompt_draft));
         self.ai_loop = Some(AiLoopRun { job, draft_only, make, fresh, preview_choice, replay_base, ..AiLoopRun::idle(self.generation, play.cues.len()) });
     }
 
@@ -1287,15 +1359,16 @@ impl Reader {
         };
         let whole = whole_cues(&screen.cues, &screen.places, screen.illustration, screen.width, screen.height);
         let prompt = self.effective_prompt();
-        let tuning = (self.ai_bound_expression, prompt.as_ref().map(|p| p.id), self.ai_saved_preview);
+        let tuning = (self.ai_bound_expression, prompt.as_ref().map(|p| p.id), self.ai_saved_preview, self.recipe(make));
         let fast17 = self.motion_profile.ai_fast17 && model.supports_fast17(&data);
         let job = crate::ai_loop::ahead(data, model, exe, crate::ai_loop::Prebuild {
             screen: crate::ai_loop::ScreenFiles { fast17, files: screen.pages.clone(), width: screen.width, height: screen.height, view: (screen.width, 0), background: screen.background, check: None, capture: None },
             cues: screen.cues.clone(),
             whole: whole.clone(),
             make,
+            expression: tuning.0,
             colored,
-        }, tuning.0, prompt);
+        }, prompt);
         self.ai_ahead = Some(AiAhead { pages: screen.pages, cues: screen.cues, tuning, whole, make, job: Some(job), planned: None, parts: Vec::new(), finished: false });
     }
 
@@ -1306,7 +1379,7 @@ impl Reader {
         if pages.view != ahead.pages {
             return false;
         }
-        let tuning = (self.ai_bound_expression, self.effective_prompt().map(|p| p.id), self.ai_saved_preview);
+        let tuning = (self.ai_bound_expression, self.effective_prompt().map(|p| p.id), self.ai_saved_preview, self.recipe(make));
         let mut cues = play.cues.clone();
         for (i, cue) in &play.pending {
             if let Some(c) = cues.get_mut(*i) {
@@ -1439,7 +1512,7 @@ impl Reader {
         self.ai_bound_make = found.and_then(|(_, _, make, _, _)| make);
         self.ai_prompt_bound = found.and_then(|(_, _, _, prompt, _)| prompt);
         self.ai_saved_preview = found.and_then(|(scope, _, _, _, saved)| if scope == 0 { saved } else { None });
-        self.ai_prompt_draft = self.effective_prompt().map(|p| p.id);
+        self.ai_prompt_draft = self.prompt_choice();
         self.ai_binding_make = self.ai_bound_make;
         self.ai_bound_expression = self.ai_tuning.expression;
         crate::window::set_ai_blend(self.ai_tuning.blend);
@@ -1619,7 +1692,7 @@ impl Reader {
                 gentle: self.motion_profile.ai_gentle,
                 fast17: self.motion_profile.ai_fast17 && model.supports_fast17(&data),
                 expression: self.ai_tuning_free.expression,
-                prompt: self.ai_prompt_active.and_then(|id| crate::ai_prompt::context(&data, id)),
+                prompt: self.ai_prompt_active.and_then(|id| crate::ai_prompt::context(&data, id, make.comfy())),
                 redo,
                 saved: None,
                 pages: Some(self.ai_binding_salt),
@@ -1766,7 +1839,7 @@ impl Reader {
         }) {
             self.ai_prompt_task = None;
             match result {
-                Ok(id) => self.set_custom_prompt(Some(id)),
+                Ok(id) => self.change_prompt(|_, pc| *pc = Some(id)),
                 Err(()) => self.ai_prompt_status = Some("変換できませんでした。準備と文章を確認してください。"),
             }
         }
@@ -1774,6 +1847,10 @@ impl Reader {
         let any = !changes.is_empty();
         for c in changes {
             self.handle_ai_change(c);
+        }
+        if crate::comfy_window::hwnd() != 0 && (any || self.comfy_view_at.elapsed() > Duration::from_millis(500)) {
+            crate::comfy_window::refresh(&self.comfy_view());
+            self.comfy_view_at = Instant::now();
         }
         if crate::ai_window::hwnd() != 0 && (any || self.ai_view_at.elapsed() > Duration::from_millis(500)) {
             let view = self.ai_view();
@@ -1790,6 +1867,117 @@ impl Reader {
             && self.playback.as_ref().is_some_and(|p| p.cues.iter().any(|c| c.effect.scene.is_some()))
             && self.candidate.as_ref().is_some_and(|c| c.scan_complete && c.waiting_cues.is_empty());
         ready.then_some(self.generation)
+    }
+
+    /// Changes the text for one of the two places; the other's stays.
+    fn change_prompt(&mut self, change: impl FnOnce(&mut crate::comfy::Words, &mut Option<u64>)) {
+        let data = self.log.parent().unwrap().to_path_buf();
+        let (mut words, mut pc) = self.ai_prompt_draft.map(|id| crate::ai_prompt::both(&data, id)).unwrap_or_default();
+        change(&mut words, &mut pc);
+        match crate::ai_prompt::choose(&data, &words, pc) {
+            Ok(id) => self.set_custom_prompt(id),
+            Err(()) => self.ai_prompt_status = Some("保存できませんでした。"),
+        }
+    }
+
+    /// The words and the seed of ComfyUI's own settings window.
+    fn apply_comfy(&mut self, words: crate::comfy::Words, seed: u64) {
+        let page_has_own = self.ai_binding_source.is_some();
+        let before = self.comfy_view();
+        let mut failed = false;
+        // Not for the seed alone: the words shown may be the page's, not every page's.
+        if words != before.words {
+            self.change_prompt(|w, _| *w = words);
+            failed = self.ai_prompt_status.is_some();
+        }
+        if seed != before.seed {
+            crate::ai_loop::set_comfy_seed(seed);
+            if let Err(e) = self.settings.save_setting("ai_comfy_seed", &seed.to_string()) {
+                self.error(e, Instant::now());
+                failed = true;
+            }
+            self.recipe_changed(None);
+        }
+        self.comfy_note = crate::i18n::tr(if failed {
+            "保存できませんでした。"
+        } else if page_has_own {
+            "適用しました。表示中のページには専用の設定があります。このページの文も変えるには「割り当て」を押してください。"
+        } else if self.book_preset.is_some() {
+            "適用しました。文をこの作品のプリセットに残すには、「変更を保存」を押してください。"
+        } else {
+            "適用しました。次に作る動きから使います。"
+        }).to_owned();
+    }
+
+    /// ComfyUI makes the parts another way now (of this quality, or both): the page shown
+    /// is made anew, or found again, under its own name.
+    fn recipe_changed(&mut self, hq: Option<bool>) {
+        let make = self.page_make();
+        if make.comfy() && hq.is_none_or(|hq| hq == make.hq()) && self.candidate.is_some() {
+            self.last_motion_scene = None;
+            self.invalidate("AI recipe");
+            self.platform.suspend_capture(); // a still page gives no new frame
+            self.next_capture = Instant::now();
+        }
+    }
+
+    /// Takes a copy of the user's workflow, if it can be used.
+    fn pick_workflow(&mut self, hq: bool, path: &Path) {
+        let read = std::fs::metadata(path).and_then(|m| if m.len() > 4 << 20 { Err(std::io::Error::other("> 4 MB")) } else { std::fs::read(path) });
+        let text = match read {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            Err(e) => {
+                self.comfy_note = trf("ファイルを読めません: {}", &[&e]);
+                return;
+            }
+        };
+        if let Err(flaw) = crate::comfy::inspect(&text) {
+            self.comfy_note = trf("使えないファイルです。前のままにしました。\n{}", &[&flaw.text()]);
+            return;
+        }
+        let standard = crate::comfy::is_standard(&text, hq);
+        let data = self.log.parent().unwrap().to_path_buf();
+        if let Err(e) = set_workflow(&data, hq, (!standard).then_some(&text)) {
+            self.comfy_note = trf("変えられませんでした: {}", &[&e]);
+            return;
+        }
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        if let Err(e) = self.settings.save_setting(workflow_name_key(hq), &name) {
+            self.error(e, Instant::now());
+        }
+        self.comfy_note = if standard {
+            crate::i18n::tr("標準と同じ内容なので、標準のワークフローを使います。").to_owned()
+        } else {
+            trf("このワークフローを使います: {}\nComfyUIで直したときは、もう一度選んでください。", &[&name])
+        };
+        self.recipe_changed(Some(hq));
+    }
+
+    /// What ComfyUI's own settings window shows.
+    fn comfy_view(&self) -> crate::comfy_window::View {
+        let data = self.log.parent().unwrap();
+        let own = [false, true].map(|hq| crate::ai_loop::own_state(data, hq));
+        let state = [false, true].map(|hq| match &own[usize::from(hq)] {
+            None => crate::i18n::tr("標準のワークフローを使っています。").to_owned(),
+            Some(own) => match &own.takes {
+                Err(flaw) => flaw.text(),
+                Ok(takes) => {
+                    let name = self.settings.setting(workflow_name_key(hq)).ok().flatten().unwrap_or_else(|| "workflow.json".to_owned());
+                    let name = trf("自分のワークフロー: {}", &[&name]);
+                    match workflow_limits(*takes) {
+                        Some(limits) => format!("{name}\n{}", crate::i18n::tr(limits)),
+                        None => name,
+                    }
+                }
+            },
+        });
+        crate::comfy_window::View {
+            words: self.ai_prompt_draft.map(|id| crate::ai_prompt::both(data, id).0).unwrap_or_default(),
+            seed: crate::ai_loop::comfy_seed().unwrap_or(0),
+            own: own.map(|own| own.is_some()),
+            state,
+            status: self.comfy_note.clone(),
+        }
     }
 
     fn set_custom_prompt(&mut self, prompt: Option<u64>) {
@@ -1916,7 +2104,24 @@ impl Reader {
                     self.ai_prompt_status = Some("セットアップ案内を開けませんでした。");
                 }
             }
-            Change::ResetPrompt => { self.ai_prompt_import = None; self.set_custom_prompt(None); }
+            Change::ResetPrompt => { self.ai_prompt_import = None; self.change_prompt(|_, pc| *pc = None); }
+            Change::OpenComfy => crate::comfy_window::open(&self.comfy_view()),
+            Change::ComfyApply { words, seed } => self.apply_comfy(words, seed),
+            Change::ComfyPick(hq, path) => self.pick_workflow(hq, &path),
+            Change::ComfyExport(hq, path) => {
+                self.comfy_note = match std::fs::write(&path, crate::comfy::standard_workflow(hq)) {
+                    Ok(()) => trf("書き出しました: {}\nComfyUIの画面に落とすと開けます。直したら「エクスポート（API）」で保存して、「選ぶ…」で選んでください。", &[&path.file_name().unwrap_or_default().to_string_lossy()]),
+                    Err(e) => trf("書き出せませんでした: {}", &[&e]),
+                };
+            }
+            Change::ComfyReset(hq) => {
+                let data = self.log.parent().unwrap().to_path_buf();
+                self.comfy_note = match set_workflow(&data, hq, None) {
+                    Ok(()) => crate::i18n::tr("標準のワークフローに戻しました。").to_owned(),
+                    Err(e) => trf("変えられませんでした: {}", &[&e]),
+                };
+                self.recipe_changed(Some(hq));
+            }
             Change::SavePagePreview(generation) => self.start_save_page_preview(generation),
             Change::SaveBinding(generation) | Change::ClearBinding(generation) => {
                 if generation == self.generation && self.view.is_some() {
@@ -2157,8 +2362,15 @@ impl Reader {
         } else {
             tr("次の画面を準備しています（着色と動きの解析）。")
         };
+        let page_comfy = self.page_make().comfy();
+        let own_words = self.ai_prompt_draft.is_some_and(|id| crate::ai_prompt::context(self.log.parent().unwrap(), id, page_comfy).is_some());
+        let takes_words = !page_comfy || crate::ai_loop::own_state(self.log.parent().unwrap(), self.page_make().hq())
+            .is_none_or(|own| own.takes.is_ok_and(|takes| takes.words));
         crate::ai_window::View {
             ai_ready: model.is_ok(),
+            comfy: page_comfy,
+            // This PC's text says all by itself; ComfyUI's is added to.
+            expression_on: if page_comfy { takes_words } else { !own_words },
             rerun_generation: self.rerun_generation(),
             save_page_generation: (self.ai_save_task.is_none() && self.current_tuning_key(0).is_some()
                 && fresh_run.is_some_and(|r| r.finished && r.preview_save.is_some())).then_some(self.generation),
@@ -2180,9 +2392,13 @@ impl Reader {
             prompt_busy: self.ai_prompt_task.is_some(),
             prompt_label: tr(self.ai_prompt_status.unwrap_or(if self.ai_prompt_task.is_some() {
                 "自由文を変換中…"
-            } else if self.ai_binding_source.is_some() && self.effective_prompt().map(|p| p.id) != self.ai_prompt_draft {
+            } else if self.ai_binding_source.is_some() && self.prompt_choice() != self.ai_prompt_draft {
                 "この画面に使うには再生成または割り当て"
-            } else if self.ai_prompt_draft.is_some() {
+            } else if !takes_words {
+                "文と、まばたき・口の動きは、このワークフローでは効きません"
+            } else if own_words && page_comfy {
+                "ComfyUIに自分の文を送ります"
+            } else if own_words {
                 "自由文を使用（まばたき・口の動きの調整は無効）"
             } else {
                 "標準プロンプトを使用"
@@ -2532,7 +2748,8 @@ impl Reader {
         }) else { return };
         let names: Vec<_> = screen.pages.iter().map(|p| p.rsplit(['\\', '/']).next().unwrap_or_default().to_owned()).collect();
         // A page's own choice holds here too: it says where its picture may go.
-        let own = self.files_make(&screen.pages);
+        let bindings = self.files_bindings(&screen.pages);
+        let own = bindings.iter().find_map(|(_, make, _, _)| *make);
         let make = own.unwrap_or(match &self.batch {
             Some(b) if screen.batch => b.make,
             _ => self.motion_profile.ai_make,
@@ -2591,6 +2808,17 @@ impl Reader {
         }
         crate::record(&self.log, &format!("AI作り置き: 開始 {names:?}{} {} 残り{}画面", if whole.contains(&true) { " 1枚絵まるごと" } else { "" }, make.label(), self.prebuild_queue.len()));
         let fast17 = self.motion_profile.ai_fast17 && model.supports_fast17(&data);
+        // As the page will be read: its own values and text, else those of every page (a
+        // folder's books have nothing of the open book's preset).
+        let (expression, prompt) = match bindings.first() {
+            Some((tuning, _, prompt, _)) => (tuning.expression, *prompt),
+            None if screen.batch => {
+                let g = self.globals();
+                (g.tuning.expression, g.prompt)
+            }
+            None => (self.ai_tuning_free.expression, self.ai_prompt_active),
+        };
+        let prompt = prompt.and_then(|id| crate::ai_prompt::context(&data, id, make.comfy()));
         let job = crate::ai_loop::prebuild(
             data,
             model,
@@ -2601,8 +2829,10 @@ impl Reader {
                 cues: screen.cues.clone(),
                 whole,
                 make,
+                expression,
                 colored,
             },
+            prompt,
         );
         self.prebuild = Some(PrebuildRun { job, screen, lending: None });
     }
@@ -3047,6 +3277,7 @@ impl Reader {
         crate::i18n::set(crate::i18n::choose(Some(value)));
         self.platform.set_language(i);
         crate::welcome::reopen(i);
+        crate::comfy_window::reopen(&self.comfy_view());
         if crate::settings_window::hwnd() != 0 {
             crate::settings_window::close();
             let view = self.settings_view();
@@ -3259,6 +3490,7 @@ impl Reader {
         crate::gif_record::exclude_from_capture(crate::settings_window::hwnd(), true);
         crate::gif_record::exclude_from_capture(crate::ai_window::hwnd(), true);
         crate::gif_record::exclude_from_capture(crate::welcome::hwnd(), true);
+        crate::gif_record::exclude_from_capture(crate::comfy_window::hwnd(), true);
         match take {
             Take::Mp4(seconds) => crate::gif_record::start_mp4(area, seconds, stop.clone(), tx),
             Take::Gif | Take::Webp => crate::gif_record::start(area, take == Take::Webp, stop.clone(), tx),
@@ -3325,6 +3557,7 @@ impl Reader {
             crate::gif_record::exclude_from_capture(crate::settings_window::hwnd(), false);
             crate::gif_record::exclude_from_capture(crate::ai_window::hwnd(), false);
             crate::gif_record::exclude_from_capture(crate::welcome::hwnd(), false);
+            crate::gif_record::exclude_from_capture(crate::comfy_window::hwnd(), false);
         }
     }
     fn poll_gif(&mut self) {
@@ -5658,6 +5891,7 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         .and_then(|a| crate::comfy::kept_address(&a))
         .unwrap_or_default();
     crate::ai_loop::set_comfy(crate::comfy::connect_address(&comfy_address));
+    crate::ai_loop::set_comfy_seed(settings.setting("ai_comfy_seed").ok().flatten().and_then(|s| s.parse().ok()).unwrap_or(0));
     let no_update_check = std::env::args().any(|a| a == "--no-update-check");
     let mut updates = crate::app_update::Updates::new(data, &log, &settings, no_update_check);
     if recovery == crate::app_update::Recovery::GaveUp {
@@ -5725,6 +5959,9 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         replay_cache: ReplayCache::default(),
         ai_rerun: None,
         ai_rerun_expression: 0,
+        ai_last_rerun: None,
+        comfy_note: String::new(),
+        comfy_view_at: now,
         ai_saved_preview: None,
         ai_save_task: None,
         ai_save_status: None,
@@ -5961,7 +6198,7 @@ mod scheduling_tests {
         let on = MotionProfile { ai_loop: true, ai_draft_only: false, ..Default::default() };
         let off = MotionProfile { ai_loop: false, ..on };
         let area = Area { x: 5, y: 2, w: 8, h: 8 };
-        let key = || ReplayKey { book: "sample".into(), exact: "page pixels".into(), area, profile: on, expression: 0, prompt: None, saved: None };
+        let key = || ReplayKey { book: "sample".into(), exact: "page pixels".into(), area, profile: on, expression: 0, prompt: None, saved: None, recipe: String::new() };
         let part = crate::ai_loop::Part {
             cue: 0, area, rect: (0, 0, 8, 8), frame_ms: 80,
             frames: vec![vec![33; 8 * 8 * 4]].into(), shown: std::time::Instant::now(),

@@ -9,7 +9,9 @@
 //! start of the loop to its end; the first and last are the original),
 //! "CCM size", "CCM seed", "CCM prompt" (words for a part with a face),
 //! "CCM prompt no face" (optional) and "CCM output" (the frames of the whole
-//! loop, the closing frame included; any number). There are two built-in ones
+//! loop, the closing frame included; any number). A user's own workflow keeps its
+//! own words, seed and size, unless the app was given some (`Words`, `--seed`).
+//! There are two built-in ones
 //! of AniSora V3.2 (HIGH and LOW, Q4) with the LightX2V LoRAs, needing the custom
 //! nodes ComfyUI-GGUF and CCMKeys there. Both make 29 frames from 5 keys, for every
 //! part: the model moves about as far from one frame to the next however many
@@ -37,6 +39,8 @@ pub const FLAG: &str = "--comfy-bridge";
 pub const NO_FACE: &str = "noface";
 /// The bridge's option for face crops, made smaller.
 pub const FACE: &str = "--face";
+/// The bridge's option for a file with the user's own words (`Words`).
+pub const WORDS: &str = "--words";
 /// The bridge's option for the higher quality.
 pub const HQ: &str = "--hq";
 /// The bridge's option for a ComfyUI on this PC's GPU: after each batch the
@@ -126,7 +130,9 @@ struct Options {
     stop_file: Option<PathBuf>,
     workflow: Option<PathBuf>,
     expression: u8,
-    seed: u64,
+    /// None: the workflow's own.
+    seed: Option<u64>,
+    words: Words,
     /// The parts are face crops.
     face: bool,
     /// The higher quality: its workflow, sizes and time limit.
@@ -140,7 +146,7 @@ impl Options {
     fn parse(args: &[String]) -> Result<Self, String> {
         let mut args = args.iter();
         let address = args.next().and_then(|a| parse_address(a)).ok_or("bad ComfyUI address")?;
-        let mut o = Self { address, stop_file: None, workflow: None, expression: 0, seed: 0, face: false, hq: false, free: false };
+        let mut o = Self { address, stop_file: None, workflow: None, expression: 0, seed: None, words: Words::default(), face: false, hq: false, free: false };
         while let Some(arg) = args.next() {
             if arg == FREE {
                 o.free = true;
@@ -159,7 +165,8 @@ impl Options {
                 "--stop-file" => o.stop_file = Some(value.into()),
                 "--workflow" => o.workflow = Some(value.into()),
                 "--expression" => o.expression = value.parse().map_err(|_| "bad --expression")?,
-                "--seed" => o.seed = value.parse().map_err(|_| "bad --seed")?,
+                "--seed" => o.seed = Some(value.parse().map_err(|_| "bad --seed")?),
+                WORDS => o.words = std::fs::read_to_string(value).ok().and_then(|text| Words::decode(&text)).ok_or("bad --words")?.0,
                 _ => return Err(format!("unknown option {arg}")),
             }
         }
@@ -198,7 +205,11 @@ enum Fail {
     Server(String),
     /// The server lacks a node or a model ("node" or "model", and its name).
     Missing(&'static str, String),
+    /// The server does not take the workflow (what it says about it).
+    Refused(String),
     Part(String),
+    /// The workflow stopped with an error while making the part.
+    Broken(String),
 }
 
 fn run(options: &Result<Options, String>, mut lines: impl Iterator<Item = String>, closed: &AtomicBool, out: &mut impl Write) {
@@ -236,7 +247,11 @@ fn batch(o: &Options, jobs: &[String], closed: &AtomicBool, out: &mut impl Write
         None if o.hq => WORKFLOW_HQ,
         None => WORKFLOW,
     };
-    let workflow = Json::parse(text.trim_start_matches('\u{feff}')).ok_or("ワークフローが JSON ではありません")?;
+    if let Err(flaw) = inspect(text) {
+        say(out, &format!("{MISSING}workflow {}", flaw.code()));
+        return Err(format!("ワークフローを使えません: {}", flaw.code()));
+    }
+    let workflow = parse_workflow(text).ok_or("ワークフローが JSON ではありません")?;
     let stopped = || closed.load(Ordering::Relaxed) || o.stop_file.as_ref().is_some_and(|f| f.exists());
     // Every part is queued before the first result is waited for: ComfyUI makes
     // the next one while the last one's frames come over the network.
@@ -256,7 +271,12 @@ fn batch(o: &Options, jobs: &[String], closed: &AtomicBool, out: &mut impl Write
         };
         match result {
             Ok(part) => sent.push(Ok(part)),
-            Err(Fail::Part(e)) => sent.push(Err(e)),
+            Err(Fail::Part(e) | Fail::Broken(e)) => sent.push(Err(e)),
+            Err(Fail::Refused(e)) => {
+                cancel(o, &sent);
+                say(out, &format!("{MISSING}refused {e}"));
+                return Err(format!("ComfyUI がワークフローを受け付けません: {e}"));
+            }
             Err(Fail::Server(e)) => {
                 cancel(o, &sent);
                 return Err(format!("ComfyUI を使えません: {e}"));
@@ -282,12 +302,16 @@ fn batch(o: &Options, jobs: &[String], closed: &AtomicBool, out: &mut impl Write
         match result {
             Ok(()) => say(out, &format!("PART {i} ok")),
             Err(Fail::Part(e)) => say(out, &format!("PART {i} error {e}")),
+            Err(Fail::Broken(e)) => {
+                say(out, &format!("{MISSING}failed {e}"));
+                say(out, &format!("PART {i} error ComfyUI のエラー: {e}"));
+            }
             Err(Fail::Server(e)) => {
                 cancel(o, &sent[i..]);
                 return Err(format!("ComfyUI を使えません: {e}"));
             }
             // Only queueing finds these.
-            Err(Fail::Missing(_, name)) => {
+            Err(Fail::Missing(_, name) | Fail::Refused(name)) => {
                 cancel(o, &sent[i..]);
                 return Err(format!("ComfyUI を使えません: {name}"));
             }
@@ -366,39 +390,195 @@ fn key_pictures(gif: &Path, png: &Path, face: bool, count: usize, pixels: Option
     Ok((keys, size, loop_s))
 }
 
-/// The node added beside "CCM prompt" with the words for a livelier face.
+/// The words for ComfyUI's own text encoder as the user set them in the app, sent as
+/// they are. An empty one is not set: the standard words, or a user's own workflow's.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Words {
+    pub face: String,
+    pub no_face: String,
+}
+
+impl Words {
+    pub const STANDARD: [&'static str; 2] = [PROMPT, PROMPT_NO_FACE];
+    /// Characters of each.
+    pub const LIMIT: usize = 4096;
+
+    pub fn is_empty(&self) -> bool {
+        self.face.trim().is_empty() && self.no_face.trim().is_empty()
+    }
+
+    /// The file's text; `pc` is the text encoded for this PC kept with them.
+    pub fn encode(&self, pc: Option<u64>) -> String {
+        let mut map = vec![("face".to_owned(), Json::Text(self.face.clone())), ("no_face".to_owned(), Json::Text(self.no_face.clone()))];
+        if let Some(pc) = pc {
+            map.push(("pc".to_owned(), Json::Text(format!("{pc:016x}"))));
+        }
+        Json::Map(map).to_string()
+    }
+
+    pub fn decode(text: &str) -> Option<(Self, Option<u64>)> {
+        let json = Json::parse(text)?;
+        let field = |name: &str| json.get(name)?.text().filter(|t| t.chars().count() <= Self::LIMIT).map(str::to_owned);
+        let pc = match json.get("pc") {
+            Some(pc) => Some(u64::from_str_radix(pc.text()?, 16).ok()?),
+            None => None,
+        };
+        Some((Self { face: field("face")?, no_face: field("no_face")? }, pc))
+    }
+}
+
+/// Why a file cannot be used as a workflow.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Flaw {
+    NotJson,
+    /// ComfyUI's own file, not its export for the API.
+    NotApi,
+    /// No node with this title.
+    Title(String),
+    /// The titled node has no input of this name.
+    Input(String, &'static str),
+}
+
+impl Flaw {
+    /// For the bridge's line and the log.
+    fn code(&self) -> String {
+        match self {
+            Self::NotJson => "json".to_owned(),
+            Self::NotApi => "api".to_owned(),
+            Self::Title(title) => format!("title/{title}"),
+            Self::Input(title, input) => format!("input/{title}/{input}"),
+        }
+    }
+
+    /// In the screen's language.
+    pub fn text(&self) -> String {
+        Self::explain(&self.code())
+    }
+
+    /// The same from the bridge's line.
+    pub fn explain(code: &str) -> String {
+        use crate::i18n::{tr, trf};
+        let mut parts = code.splitn(3, '/');
+        match (parts.next(), parts.next(), parts.next()) {
+            (Some("title"), Some(title), None) => trf("ワークフローに、タイトルが「{}」のノードがありません。", &[&title]),
+            (Some("input"), Some(title), Some(input)) => trf("ワークフローの「{}」のノードに、入力「{}」がありません。", &[&title, &input]),
+            (Some("api"), ..) => tr("ComfyUIの「エクスポート（API）」で保存したファイルを選んでください。普通に保存したファイルは使えません。").to_owned(),
+            _ => tr("ワークフローのファイルとして読めません（JSONではありません）。").to_owned(),
+        }
+    }
+}
+
+/// What of the app's a workflow can take (those it can do without).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Takes {
+    /// "CCM prompt": the words and the strength of blinks and mouths.
+    pub words: bool,
+    /// "CCM prompt no face".
+    pub no_face: bool,
+    pub seed: bool,
+}
+
+fn parse_workflow(text: &str) -> Option<Json> {
+    Json::parse(text.trim_start_matches('\u{feff}'))
+}
+
+/// Whether the text can be used as a workflow, and what it takes.
+pub fn inspect(text: &str) -> Result<Takes, Flaw> {
+    let workflow = parse_workflow(text).ok_or(Flaw::NotJson)?;
+    let Json::Map(nodes) = &workflow else { return Err(Flaw::NotApi) };
+    if nodes.is_empty() || nodes.iter().any(|(_, node)| node.get("class_type").and_then(Json::text).is_none()) {
+        return Err(Flaw::NotApi);
+    }
+    let count = key_count(&workflow)?;
+    for title in (0..count).map(|k| format!("CCM key {k}")) {
+        if titled(&workflow, &title).and_then(|(_, node)| node.get("inputs")?.get("image")).is_none() {
+            return Err(Flaw::Input(title, "image"));
+        }
+    }
+    let (_, output) = titled(&workflow, "CCM output").ok_or_else(|| Flaw::Title("CCM output".to_owned()))?;
+    if output.get("inputs").and_then(|i| i.get("images")).is_none() {
+        return Err(Flaw::Input("CCM output".to_owned(), "images"));
+    }
+    let takes_words = |title: &str| titled(&workflow, title).is_some_and(|(_, node)| words_input(node).is_some());
+    Ok(Takes {
+        words: takes_words("CCM prompt"),
+        no_face: takes_words("CCM prompt no face"),
+        seed: titled(&workflow, "CCM seed").and_then(|(_, node)| node.get("inputs"))
+            .is_some_and(|inputs| SEED_INPUTS.iter().any(|name| inputs.get(name).is_some())),
+    })
+}
+
+/// The built-in workflow, its words and seed as they are sent.
+pub fn standard_workflow(hq: bool) -> &'static str {
+    if hq { WORKFLOW_HQ } else { WORKFLOW }
+}
+
+/// Whether the file says the same as a built-in workflow (saved again unchanged).
+pub fn is_standard(text: &str, hq: bool) -> bool {
+    text.trim_start_matches('\u{feff}').trim() == standard_workflow(hq).trim()
+        || parse_workflow(text).is_some_and(|w| Some(w) == parse_workflow(standard_workflow(hq)))
+}
+
+const SEED_INPUTS: [&str; 3] = ["seed", "noise_seed", "value"];
+const WORDS_INPUTS: [&str; 3] = ["text", "prompt", "value"];
+
+fn titled<'a>(workflow: &'a Json, title: &str) -> Option<&'a (String, Json)> {
+    let Json::Map(nodes) = workflow else { return None };
+    nodes.iter().find(|(_, node)| node.get("_meta").and_then(|m| m.get("title")).and_then(Json::text) == Some(title))
+}
+
+/// A node's words and the input they are in; None when they come from another node.
+fn words_input(node: &Json) -> Option<(&'static str, &str)> {
+    let inputs = node.get("inputs")?;
+    WORDS_INPUTS.into_iter().find_map(|name| Some((name, inputs.get(name)?.text()?)))
+}
+
+/// The nodes added beside "CCM prompt": the words for a sure blink, and for a mouth that
+/// talks too. How wide it opens is the drafts' (ai_loop::mouth_strength), for each percent;
+/// a blend of the words' encodings (ConditioningAverage) lost the blink in between.
+const BLINKS: &str = "ccm-blinks";
 const LIVELY: &str = "ccm-lively";
+/// The strength (percent) from which the character is said to talk.
+const TALKS_AT: u8 = 50;
+/// Said before the other words: after them it changed next to nothing (measured).
+const BLINK_WORDS: &str = "The eyes close completely in a slow blink and open wide again.";
+const MOUTH_WORDS: &str = "The character is talking: the mouth opens wide and closes again and again, with clear lip movement.";
 
 /// Puts the words into "CCM prompt" and, where the workflow has it, "CCM prompt
-/// no face"; those for a livelier face go into a copy of the first (`LIVELY`).
+/// no face"; those for a livelier face go into copies of the first.
 /// All of them every time: ComfyUI keeps the encodings of the last request's nodes
 /// only, and each takes about 19 s (books differ in `expression`). The part is wired
 /// to the one it needs; with no node for a part without a face, its words go into
-/// the first.
-fn fill_prompts(workflow: &mut Json, expression: u8, face: bool) {
-    let Json::Map(nodes) = workflow else { return };
-    let titled = |title: &str| nodes.iter()
-        .find(|(_, node)| node.get("_meta").and_then(|m| m.get("title")).and_then(Json::text) == Some(title))
-        .cloned();
-    let (Some((first, mut lively)), second) = (titled("CCM prompt"), titled("CCM prompt no face").map(|(id, _)| id)) else { return };
-    fn say(node: &mut Json, words: &str) {
-        let Some(inputs) = node.get_mut("inputs") else { return };
-        for name in ["text", "prompt", "value"] {
-            if inputs.get(name).is_some() {
-                inputs.set(name, Json::Text(words.to_owned()));
-            }
+/// the first. `own`: the user's workflow, whose words stay unless the app has some.
+fn fill_prompts(workflow: &mut Json, own: bool, words: &Words, expression: u8, face: bool) {
+    let Some((first, plain)) = titled(workflow, "CCM prompt").cloned() else { return };
+    let second = titled(workflow, "CCM prompt no face").cloned();
+    let kept = |node: &Json| words_input(node).map(|(_, text)| text.to_owned()).filter(|text| own && !text.trim().is_empty());
+    let with_face = Some(&words.face).filter(|w| !w.trim().is_empty()).cloned()
+        .or_else(|| kept(&plain)).unwrap_or_else(|| PROMPT.trim().to_owned());
+    let without = Some(&words.no_face).filter(|w| !w.trim().is_empty()).cloned()
+        // One node for all parts: its words are meant for all of them, unless they are the standard's.
+        .or_else(|| kept(second.as_ref().map_or(&plain, |(_, node)| node)).filter(|text| second.is_some() || text.trim() != PROMPT.trim()))
+        .unwrap_or_else(|| PROMPT_NO_FACE.to_owned());
+    let say = |node: &mut Json, words: &str| {
+        let Some((name, _)) = words_input(node) else { return };
+        if let Some(inputs) = node.get_mut("inputs") {
+            inputs.set(name, Json::Text(words.to_owned()));
         }
-    }
-    let used = match &second {
-        Some(second) if !face => second.as_str(),
-        _ if face && expression > 0 => LIVELY,
-        _ => first.as_str(),
     };
+    let used = match &second {
+        Some((second, _)) if !face => second.as_str(),
+        None if !face => first.as_str(),
+        _ if expression == 0 => first.as_str(),
+        _ if expression < TALKS_AT => BLINKS,
+        _ => LIVELY,
+    };
+    let Json::Map(nodes) = workflow else { return };
     for (id, node) in nodes.iter_mut() {
         if *id == first {
-            say(node, if face || second.is_some() { PROMPT.trim() } else { PROMPT_NO_FACE });
-        } else if Some(&*id) == second.as_ref() {
-            say(node, PROMPT_NO_FACE);
+            say(node, if face || second.is_some() { &with_face } else { &without });
+        } else if second.as_ref().is_some_and(|(second, _)| id == second) {
+            say(node, &without);
         } else if let Some(Json::Map(inputs)) = node.get_mut("inputs") {
             // A link to the first prompt's node: [id, output].
             for (_, value) in inputs.iter_mut() {
@@ -410,12 +590,15 @@ fn fill_prompts(workflow: &mut Json, expression: u8, face: bool) {
             }
         }
     }
-    say(&mut lively, &format!("{} The blink and the mouth movement are clearly visible.", PROMPT.trim()));
+    let (mut blinks, mut lively) = (plain.clone(), plain);
+    say(&mut blinks, &format!("{BLINK_WORDS} {with_face}"));
+    say(&mut lively, &format!("{BLINK_WORDS} {MOUTH_WORDS} {BLINK_WORDS} {with_face}"));
+    nodes.push((BLINKS.to_owned(), blinks));
     nodes.push((LIVELY.to_owned(), lively));
 }
 /// Puts this part's pictures and values into the workflow's titled nodes;
 /// returns the output node's id.
-fn fill(workflow: &mut Json, images: &[String], size: (usize, usize), seed: u64) -> Result<String, String> {
+fn fill(workflow: &mut Json, images: &[String], size: (usize, usize), seed: Option<u64>) -> Result<String, String> {
     let Json::Map(nodes) = workflow else { return Err("ワークフローの形が違います".to_owned()) };
     let mut keys = vec![false; images.len()];
     let mut output = None;
@@ -436,8 +619,8 @@ fn fill(workflow: &mut Json, images: &[String], size: (usize, usize), seed: u64)
                 inputs.set("height", Json::Number(size.1.to_string()));
             }
             "CCM seed" => {
-                for name in ["seed", "noise_seed", "value"] {
-                    if inputs.get(name).is_some() {
+                for name in SEED_INPUTS {
+                    if let Some(seed) = seed.filter(|_| inputs.get(name).is_some()) {
                         inputs.set(name, Json::Number(seed.to_string()));
                     }
                 }
@@ -452,22 +635,21 @@ fn fill(workflow: &mut Json, images: &[String], size: (usize, usize), seed: u64)
 }
 
 /// The workflow's "CCM key N" nodes, counted from 0.
-fn key_count(workflow: &Json) -> Result<usize, String> {
-    let Json::Map(nodes) = workflow else { return Err("ワークフローの形が違います".to_owned()) };
+fn key_count(workflow: &Json) -> Result<usize, Flaw> {
+    let Json::Map(nodes) = workflow else { return Err(Flaw::NotApi) };
     let numbers: Vec<usize> = nodes.iter()
         .filter_map(|(_, node)| node.get("_meta")?.get("title")?.text()?.strip_prefix("CCM key ")?.parse().ok())
         .collect();
     let count = numbers.iter().max().map_or(0, |last| last + 1).max(2);
     match (0..count).find(|k| !numbers.contains(k)) {
-        Some(k) => Err(format!("ワークフローに「CCM key {k}」がありません")),
+        Some(k) => Err(Flaw::Title(format!("CCM key {k}"))),
         None => Ok(count),
     }
 }
 
 /// The pixels of the workflow's "CCM size", if it states them.
 fn asked_pixels(workflow: &Json) -> Option<usize> {
-    let Json::Map(nodes) = workflow else { return None };
-    let (_, node) = nodes.iter().find(|(_, node)| node.get("_meta").and_then(|m| m.get("title")).and_then(Json::text) == Some("CCM size"))?;
+    let (_, node) = titled(workflow, "CCM size")?;
     let side = |name: &str| match node.get("inputs")?.get(name)? {
         Json::Number(n) => n.parse::<usize>().ok().filter(|n| (16..=4096).contains(n)),
         _ => None,
@@ -500,10 +682,30 @@ fn lacking(reply: &str) -> Option<(&'static str, String)> {
     })
 }
 
+/// What a refused workflow says is wrong, in one line: "KSampler: message (details)".
+fn refusal(reply: &str) -> Option<String> {
+    let reply = Json::parse(reply)?;
+    let said = |e: &Json| {
+        let part = |name: &str| e.get(name).and_then(Json::text).filter(|t| !t.is_empty());
+        Some(match (part("message")?, part("details")) {
+            (message, Some(details)) => format!("{message} ({details})"),
+            (message, None) => message.to_owned(),
+        })
+    };
+    let node = match reply.get("node_errors") {
+        Some(Json::Map(nodes)) => nodes.iter().find_map(|(id, node)| {
+            let why = said(node.get("errors")?.list()?.first()?)?;
+            Some(format!("{} [{id}]: {why}", node.get("class_type").and_then(Json::text).unwrap_or("?")))
+        }),
+        _ => None,
+    };
+    node.or_else(|| said(reply.get("error")?)).map(|text| text.chars().take(300).collect())
+}
+
 /// Uploads the part's pictures and queues its workflow.
 fn submit(o: &Options, workflow: &Json, index: usize, gif: &Path, png: &Path, base: &Path, face: bool) -> Result<Sent, Fail> {
-    let count = key_count(workflow).map_err(Fail::Server)?;
-    let pixels = asked_pixels(workflow).filter(|_| o.hq);
+    let count = key_count(workflow).map_err(|flaw| Fail::Refused(flaw.code()))?;
+    let pixels = asked_pixels(workflow);
     let (keys, size, loop_s) = key_pictures(gif, png, o.face, count, pixels).map_err(Fail::Part)?;
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
     let mut names = Vec::with_capacity(keys.len());
@@ -512,7 +714,7 @@ fn submit(o: &Options, workflow: &Json, index: usize, gif: &Path, png: &Path, ba
     }
     let mut workflow = workflow.clone();
     let output = fill(&mut workflow, &names, size, o.seed).map_err(Fail::Server)?;
-    fill_prompts(&mut workflow, o.expression, face);
+    fill_prompts(&mut workflow, o.workflow.is_some(), &o.words, o.expression, face);
     let body = Json::Map(vec![("prompt".to_owned(), workflow)]).to_string();
     let (status, reply) = http(&o.address, "POST", "/prompt", Some("application/json"), body.as_bytes(), Duration::from_secs(30)).map_err(Fail::Server)?;
     let reply = String::from_utf8_lossy(&reply).into_owned();
@@ -521,7 +723,7 @@ fn submit(o: &Options, workflow: &Json, index: usize, gif: &Path, png: &Path, ba
         if let Some((kind, name)) = lacking(&reply) {
             return Err(Fail::Missing(kind, name));
         }
-        return Err(Fail::Server(format!("ComfyUI がワークフローを受け付けません（{status}）: {}", reply.chars().take(600).collect::<String>())));
+        return Err(Fail::Refused(refusal(&reply).unwrap_or_else(|| format!("HTTP {status}: {}", reply.chars().take(300).collect::<String>()))));
     };
     Ok(Sent { id, output, base: base.to_path_buf(), loop_s })
 }
@@ -593,7 +795,7 @@ fn wait(o: &Options, id: &str, stopped: &dyn Fn() -> bool) -> Result<Json, Fail>
                     all.iter().filter_map(Json::list).find(|m| m.first().and_then(Json::text) == Some("execution_error"))
                         .and_then(|m| m.get(1)).and_then(|m| m.get("exception_message")).and_then(Json::text)
                 }).unwrap_or("実行が中断されました");
-                return Err(Fail::Part(format!("ComfyUI のエラー: {}", why.chars().take(400).collect::<String>())));
+                return Err(Fail::Broken(why.chars().take(300).collect::<String>()));
             }
             return Ok(entry.clone());
         }

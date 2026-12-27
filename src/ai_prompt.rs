@@ -1,7 +1,11 @@
-//! Private, optional offline text encoding. No raw text is consumed by the renderer.
+//! The user's own words for the AI. For this PC they are encoded offline by an optional
+//! tool (`{id}.f16`; no raw text is consumed by the renderer). ComfyUI encodes them
+//! itself: it gets them as they are (`{id}.words.json`, which can name an encoding for
+//! this PC too, so that one id stands for both wherever a text is chosen).
 use std::{hash::{Hash, Hasher}, io::{Read, Write}, path::{Path, PathBuf},
     process::{Command, Stdio}, sync::mpsc, time::{SystemTime, UNIX_EPOCH}};
 use std::os::windows::process::CommandExt;
+use crate::comfy::Words;
 
 const TEXT_LIMIT: usize = 16 * 1024;
 const CONTEXT_LEN: u64 = 5_242_880;
@@ -14,10 +18,44 @@ pub struct Context {
 
 fn lab(data: &Path) -> PathBuf { data.join("prompt-lab") }
 
-pub fn context(data: &Path, id: u64) -> Option<Context> {
+fn encoded(data: &Path, id: u64) -> Option<Context> {
     let path = lab(data).join(format!("{id:016x}.f16"));
     path.metadata().is_ok_and(|m| m.is_file() && m.len() == CONTEXT_LEN)
         .then_some(Context { id, path })
+}
+
+fn words_path(data: &Path, id: u64) -> PathBuf { lab(data).join(format!("{id:016x}.words.json")) }
+
+/// What the id stands for: the words for ComfyUI, and the encoding for this PC.
+pub fn both(data: &Path, id: u64) -> (Words, Option<u64>) {
+    if encoded(data, id).is_some() { return (Words::default(), Some(id)); }
+    std::fs::read_to_string(words_path(data, id)).ok().and_then(|text| Words::decode(&text)).unwrap_or_default()
+}
+
+/// The text chosen as `id`, for where the parts are made; None: the standard words.
+/// Its own id names what is made with it, so it is the same whatever the other place has.
+pub fn context(data: &Path, id: u64, comfy: bool) -> Option<Context> {
+    let (words, pc) = both(data, id);
+    if !comfy { return encoded(data, pc?); }
+    (!words.is_empty()).then(|| Context { id: digest(words.encode(None).as_bytes()), path: words_path(data, id) })
+}
+
+/// One id for both texts; None when there is neither.
+pub fn choose(data: &Path, words: &Words, pc: Option<u64>) -> Result<Option<u64>, ()> {
+    if words.is_empty() { return Ok(pc); }
+    let text = words.encode(pc);
+    let id = digest(text.as_bytes());
+    let path = words_path(data, id);
+    std::fs::create_dir_all(lab(data)).map_err(|_| ())?;
+    if std::fs::read(&path).ok().as_deref() != Some(text.as_bytes()) {
+        std::fs::write(&path, text).map_err(|_| ())?;
+    }
+    Ok(Some(id))
+}
+
+/// A name that stays the same in every version (FNV-1a).
+pub fn digest(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3))
 }
 
 
@@ -146,4 +184,26 @@ pub fn start(data: &Path, imported: Option<&Path>) -> Result<mpsc::Receiver<Resu
         let _ = tx.send(result);
     });
     Ok(rx)
+}
+
+#[test]
+fn one_id_stands_for_the_words_and_the_encoding() {
+    let data = std::env::temp_dir().join(format!("ccm-words-{}", std::process::id()));
+    std::fs::create_dir_all(lab(&data)).unwrap();
+    let words = |face: &str| Words { face: face.into(), no_face: String::new() };
+    let pc = 0x12u64;
+    std::fs::File::create(lab(&data).join(format!("{pc:016x}.f16"))).unwrap().set_len(CONTEXT_LEN).unwrap();
+    assert_eq!(choose(&data, &Words::default(), None), Ok(None));
+    assert_eq!(choose(&data, &Words::default(), Some(pc)), Ok(Some(pc)));
+    let id = choose(&data, &words("笑う \"smile\""), Some(pc)).unwrap().unwrap();
+    assert_eq!(both(&data, id), (words("笑う \"smile\""), Some(pc)));
+    // This PC's parts keep the name they had with the encoding alone.
+    assert_eq!(context(&data, id, false).unwrap().id, pc);
+    // ComfyUI's do not change their name with it.
+    let alone = choose(&data, &words("笑う \"smile\""), None).unwrap().unwrap();
+    assert_ne!(alone, id);
+    assert_eq!(context(&data, id, true).unwrap().id, context(&data, alone, true).unwrap().id);
+    assert!(context(&data, alone, false).is_none());
+    assert!(context(&data, pc, true).is_none());
+    let _ = std::fs::remove_dir_all(data);
 }

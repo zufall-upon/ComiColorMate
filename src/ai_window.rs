@@ -156,6 +156,10 @@ pub struct View {
     pub page_make: Option<&'static str>,
     pub prompt_busy: bool,
     pub prompt_label: String,
+    /// The parts are made in ComfyUI: the way to its own settings shows.
+    pub comfy: bool,
+    /// The strength of blinks and mouths has an effect.
+    pub expression_on: bool,
     /// The folder prebuild also runs while the reader is in front.
     pub while_reading: bool,
     pub folder: String,
@@ -194,6 +198,13 @@ pub enum Change {
     ApplyPrompt,
     ResetPrompt,
     OpenPromptSetup,
+    /// ComfyUI's own settings (crate::comfy_window).
+    OpenComfy,
+    ComfyApply { words: crate::comfy::Words, seed: u64 },
+    /// Of the higher quality's workflow (true) or the usual one's.
+    ComfyPick(bool, PathBuf),
+    ComfyExport(bool, PathBuf),
+    ComfyReset(bool),
     WhileReading(bool),
     Folder(String),
     Depth(usize),
@@ -269,6 +280,7 @@ const ID_PROMPT_STATUS: usize = 48;
 const ID_SAVE_PAGE: usize = 49;
 const ID_SETUP: usize = 51;
 const ID_PAGE_GUIDE: usize = 52;
+const ID_COMFY: usize = 54;
 const ID_MAKE_NOTE: usize = 53;
 /// `ID_MAKE_NOTE` under the menu for reading, where a page's own choice shows too.
 const ID_MENU_NOTE: usize = 91;
@@ -353,7 +365,7 @@ pub fn take_changes() -> Vec<Change> {
     CHANGES.lock().map(|mut c| std::mem::take(&mut *c)).unwrap_or_default()
 }
 
-fn push(change: Change) {
+pub fn push(change: Change) {
     if let Ok(mut c) = CHANGES.lock() {
         c.push(change);
     }
@@ -536,6 +548,9 @@ fn build(hwnd: Handle) {
     tip(ID_GENTLE, tr("GPUを休ませながら作ります。発熱・音・画面の重さは減り、時間は長くなります"));
     // Only while there is no pack (refresh).
     button(hwnd, tr("パックを入れる…"), x0 + full - 150, 96, 150, ID_SETUP);
+    // In its place while ComfyUI is chosen (refresh).
+    button(hwnd, tr("ComfyUIの作り方…"), x0 + full - 150, 96, 150, ID_COMFY);
+    tip(ID_COMFY, tr("ComfyUIに送る文・使うワークフロー・シードを変えます"));
 
     building(Some(0));
     heading(hwnd, tr("動きの見え方"), 127);
@@ -560,7 +575,7 @@ fn build(hwnd: Handle) {
     button(hwnd, tr("解除"), x0 + full - 62, 285, 62, ID_BIND_CLEAR);
     tip(ID_BIND_CLEAR, tr("このページ専用の設定をやめます"));
     button(hwnd, tr("試しに再生成"), x0, 316, (full - 8) / 2, ID_RERUN);
-    tip(ID_RERUN, tr("いまの設定で、このページの動きを作り直して見せます。保存するまで前の結果は残ります"));
+    tip(ID_RERUN, tr("いまの設定で、このページの動きを作り直して見せます。何も変えずに押すと、別の動きになります。保存するまで前の結果は残ります"));
     button(hwnd, tr("このページに保存"), x0 + (full + 8) / 2, 316, (full - 8) / 2, ID_SAVE_PAGE);
     tip(ID_SAVE_PAGE, tr("試した動きを、このページの保存済みの動きと入れ替えます"));
     button(hwnd, tr("ファイル・自由文…"), x0, 347, (full - 8) / 2, ID_PROMPT_ADVANCED);
@@ -695,6 +710,9 @@ fn show_tab(tab: usize) {
     // The way to the packs shows only while there is none (refresh).
     if UI.with(|ui| ui.borrow().view.as_ref().is_some_and(|v| !v.no_pack)) {
         unsafe { ShowWindow(ctl(ID_SETUP), 0); }
+    }
+    if UI.with(|ui| ui.borrow().view.as_ref().is_none_or(|v| !v.comfy)) {
+        unsafe { ShowWindow(ctl(ID_COMFY), 0); }
     }
 }
 
@@ -834,14 +852,20 @@ pub fn refresh(view: &View) {
         let here = on_page(PAGE_AI, UI.with(|ui| ui.borrow().tab), view.export.running);
         unsafe { ShowWindow(ctl(ID_SETUP), if view.no_pack && here { 5 } else { 0 }); }
     }
+    if changed(&|v| v.comfy) {
+        let here = on_page(PAGE_AI, UI.with(|ui| ui.borrow().tab), view.export.running);
+        unsafe { ShowWindow(ctl(ID_COMFY), if view.comfy && here { 5 } else { 0 }); }
+    }
     let on = view.ai_ready && view.mode != 0;
-    enable(ID_GENTLE, on);
+    // ComfyUI paces itself.
+    enable(ID_GENTLE, on && !view.comfy);
     enable(ID_FAST, on);
     enable(ID_RERUN, on && view.rerun_generation.is_some());
     enable(ID_SAVE_PAGE, on && view.save_page_generation.is_some());
-    for id in [ID_BLEND, ID_EXPRESSION, ID_TUNING_RESET] {
+    for id in [ID_BLEND, ID_TUNING_RESET] {
         enable(id, on);
     }
+    enable(ID_EXPRESSION, on && view.expression_on);
     for id in [ID_BIND_SCOPE, ID_BIND_MODE] {
         enable(id, on);
     }
@@ -941,11 +965,13 @@ fn prompt_menu() {
         ("ファイルを読み込む", Change::ImportTuning, on),
         ("ファイルに書き出す", Change::ExportTuning, on),
         ("", Change::OpenPromptSetup, false),
-        ("自由文の準備ガイド", Change::OpenPromptSetup, true),
-        ("標準文を編集", Change::EditPrompt, can_edit),
-        ("変換して適用", Change::ApplyPrompt, can_edit),
-        ("標準文に戻す", Change::ResetPrompt, can_edit),
-        ("自由文付きで書き出す", Change::ExportPromptTuning, can_edit),
+        ("ComfyUIの文・ワークフロー・シード…", Change::OpenComfy, true),
+        ("", Change::OpenPromptSetup, false),
+        ("このPCの自由文: 準備ガイド", Change::OpenPromptSetup, true),
+        ("このPCの自由文: 編集", Change::EditPrompt, can_edit),
+        ("このPCの自由文: 変換して適用", Change::ApplyPrompt, can_edit),
+        ("このPCの自由文: 標準に戻す", Change::ResetPrompt, can_edit),
+        ("このPCの自由文: 付けて書き出す", Change::ExportPromptTuning, can_edit),
     ];
     let menu = unsafe { CreatePopupMenu() };
     if menu == 0 { return; }
@@ -978,6 +1004,7 @@ fn command(id: usize, code: u32) {
         ID_WHILE if clicked => push(Change::WhileReading(get_check(ID_WHILE))),
         ID_FAST if clicked => push(Change::Fast(get_check(ID_FAST))),
         ID_DEPTH if selected => push(Change::Depth(combo_selection(ID_DEPTH).unwrap_or(0).min(2))),
+        ID_COMFY if clicked => push(Change::OpenComfy),
         ID_SETUP if clicked => crate::settings_window::select_tab(crate::settings_window::TAB_SETUP),
         ID_START if clicked => push(Change::Start),
         ID_TUNING_RESET if clicked => push(Change::ResetTuning),

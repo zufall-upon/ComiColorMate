@@ -88,12 +88,21 @@ unsafe extern "system" {
 }
 
 fn dialog(owner: isize, save: bool) -> Option<PathBuf> {
+    file_dialog(owner, save, "ComiColorMate preset", SUFFIX, "comicolormate")
+}
+
+/// A ComfyUI workflow to use, or where to write one named `name`.
+pub fn workflow_dialog(owner: isize, save: bool, name: &str) -> Option<PathBuf> {
+    file_dialog(owner, save, "ComfyUI workflow", "json", name)
+}
+
+fn file_dialog(owner: isize, save: bool, kind: &str, suffix: &str, name: &str) -> Option<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
-    let filter: Vec<u16> = "ComiColorMate preset (*.ccmpreset)\0*.ccmpreset\0\0".encode_utf16().collect();
-    let ext: Vec<u16> = SUFFIX.encode_utf16().chain(Some(0)).collect();
+    let filter: Vec<u16> = format!("{kind} (*.{suffix})\0*.{suffix}\0\0").encode_utf16().collect();
+    let ext: Vec<u16> = suffix.encode_utf16().chain(Some(0)).collect();
     let mut file = vec![0u16; 32_768];
     if save {
-        for (cell, c) in file.iter_mut().zip("comicolormate.ccmpreset".encode_utf16()) { *cell = c; }
+        for (cell, c) in file.iter_mut().zip(format!("{name}.{suffix}").encode_utf16()) { *cell = c; }
     }
     // OFN_DONTADDTORECENT | EXPLORER | NOCHANGEDIR | PATHMUSTEXIST,
     // plus OVERWRITEPROMPT for export, FILEMUSTEXIST for import.

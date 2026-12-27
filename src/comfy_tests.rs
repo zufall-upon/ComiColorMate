@@ -177,8 +177,8 @@ fn the_built_in_and_the_kept_workflows_take_every_value_and_point_only_at_their_
         assert_eq!(key_count(&workflow), Ok(count));
         assert_eq!(asked_pixels(&workflow), Some(pixels));
         let images: Vec<String> = (0..count).map(|k| format!("ccm/{k}.png [temp]")).collect();
-        assert_eq!(fill(&mut workflow, &images, (272, 384), 7).unwrap(), "17");
-        fill_prompts(&mut workflow, 0, true);
+        assert_eq!(fill(&mut workflow, &images, (272, 384), Some(7)).unwrap(), "17");
+        fill_prompts(&mut workflow, false, &Words::default(), 0, true);
         let Json::Map(nodes) = &workflow else { panic!() };
         for (id, node) in nodes {
             let Some(Json::Map(inputs)) = node.get("inputs") else { panic!("{id}") };
@@ -279,28 +279,30 @@ fn the_size_asked_keeps_the_tools_shape() {
         assert_eq!(face.0.cmp(&face.1), shape.0.cmp(&shape.1));
         assert!((256 * 256..=304 * 224).contains(&(face.0 * face.1)), "{face:?}");
     }
-    assert!(Options::parse(&["127.0.0.1".into(), FREE.into(), "--seed".into(), "3".into()]).is_ok_and(|o| o.free && o.seed == 3));
+    assert!(Options::parse(&["127.0.0.1".into(), FREE.into(), "--seed".into(), "3".into()]).is_ok_and(|o| o.free && o.seed == Some(3)));
 }
 
 #[test]
 fn a_workflow_without_a_named_node_is_refused() {
     let mut workflow = Json::parse(r#"{"1":{"class_type":"LoadImage","inputs":{},"_meta":{"title":"CCM key 0"}}}"#).unwrap();
     let images = vec![String::new(); 5];
-    assert!(fill(&mut workflow, &images, (384, 384), 0).unwrap_err().contains("CCM key 1"));
+    assert!(fill(&mut workflow, &images, (384, 384), None).unwrap_err().contains("CCM key 1"));
 }
 
 /// Every prompt node is filled the same whatever the part and the book's setting
 /// (ComfyUI then keeps all the encodings); only the wiring says which one is used.
 #[test]
 fn a_part_without_a_face_is_wired_to_words_without_one() {
-    for (built_in, face, expression) in [WORKFLOW, WORKFLOW_HQ, LOW_ONLY[0]].into_iter().flat_map(|w| [(w, true, 0), (w, true, 50), (w, false, 0), (w, false, 50)]) {
+    for (built_in, face, expression) in [WORKFLOW, WORKFLOW_HQ, LOW_ONLY[0]].into_iter()
+        .flat_map(|w| [(w, true, 0), (w, true, 1), (w, true, 49), (w, true, 50), (w, true, 100), (w, false, 0), (w, false, 50)]) {
         let mut workflow = Json::parse(built_in).unwrap();
-        fill_prompts(&mut workflow, expression, face);
+        fill_prompts(&mut workflow, false, &Words::default(), expression, face);
         let input = |id: &str, name: &str| workflow.get(id).unwrap().get("inputs").unwrap().get(name).unwrap().clone();
         let text = |id: &str| input(id, "text").text().unwrap().to_owned();
         assert_eq!(text("7"), PROMPT.trim());
-        assert_eq!(text(LIVELY), format!("{} The blink and the mouth movement are clearly visible.", PROMPT.trim()));
-        assert_eq!(input(LIVELY, "clip"), input("7", "clip"));
+        assert_eq!(text(LIVELY), format!("{BLINK_WORDS} {MOUTH_WORDS} {BLINK_WORDS} {}", PROMPT.trim()));
+        assert_eq!(text(BLINKS), format!("{BLINK_WORDS} {}", PROMPT.trim()));
+        assert_eq!((input(LIVELY, "clip"), input(BLINKS, "clip")), (input("7", "clip"), input("7", "clip")));
         assert_eq!(text("8"), PROMPT_NO_FACE);
         for word in ["blink", "mouth", "lips", "eye"] {
             assert!(!PROMPT_NO_FACE.to_lowercase().contains(word), "{word}");
@@ -308,7 +310,7 @@ fn a_part_without_a_face_is_wired_to_words_without_one() {
         // What the frames are made with: the built-in ones straight from the prompt's
         // node, the kept ones through their unused "CCM use body" switch.
         let used = if built_in == LOW_ONLY[0] { ("30", "on_false") } else { ("9", "positive") };
-        assert_eq!(input(used.0, used.1).list().unwrap()[0].text(), Some(match (face, expression) { (false, _) => "8", (true, 0) => "7", _ => LIVELY }));
+        assert_eq!(input(used.0, used.1).list().unwrap()[0].text(), Some(match (face, expression) { (false, _) => "8", (true, 0) => "7", (true, 1..=49) => BLINKS, _ => LIVELY }));
     }
 }
 
@@ -317,10 +319,116 @@ fn a_workflow_with_one_prompt_node_gets_each_parts_words_in_it() {
     let one = r#"{"7":{"class_type":"CLIPTextEncode","inputs":{"text":""},"_meta":{"title":"CCM prompt"}},"9":{"class_type":"CCMKeys","inputs":{"positive":["7",0]}}}"#;
     for (face, words) in [(true, PROMPT.trim()), (false, PROMPT_NO_FACE)] {
         let mut workflow = Json::parse(one).unwrap();
-        fill_prompts(&mut workflow, 0, face);
+        fill_prompts(&mut workflow, true, &Words::default(), 0, face);
         assert_eq!(workflow.get("7").unwrap().get("inputs").unwrap().get("text").unwrap().text(), Some(words));
         assert_eq!(workflow.get("9").unwrap().get("inputs").unwrap().get("positive").unwrap().list().unwrap()[0].text(), Some("7"));
     }
+}
+
+/// A workflow of the user's keeps its words; those written in the app come before them.
+#[test]
+fn a_users_workflow_keeps_its_words_until_the_app_has_some() {
+    let mine = WORKFLOW.replace(&Json::Text(PROMPT.trim().into()).to_string(), "\"my own words\"");
+    assert_ne!(mine, WORKFLOW);
+    let sent = |own: bool, words: &Words, expression: u8, face: bool| {
+        let mut workflow = Json::parse(&mine).unwrap();
+        fill_prompts(&mut workflow, own, words, expression, face);
+        ["7", LIVELY, "8"].map(|id| workflow.get(id).unwrap().get("inputs").unwrap().get("text").unwrap().text().unwrap().to_owned())
+    };
+    assert_eq!(sent(true, &Words::default(), 0, true), ["my own words".to_owned(), format!("{BLINK_WORDS} {MOUTH_WORDS} {BLINK_WORDS} my own words"), PROMPT_NO_FACE.to_owned()]);
+    let words = Words { face: "she \"laughs\"\n笑う".into(), no_face: String::new() };
+    assert_eq!(sent(true, &words, 40, true), [words.face.clone(), format!("{BLINK_WORDS} {MOUTH_WORDS} {BLINK_WORDS} {}", words.face), PROMPT_NO_FACE.to_owned()]);
+    let words = Words { no_face: "cloth in the wind".into(), ..words };
+    for own in [true, false] {
+        assert_eq!(sent(own, &words, 0, false)[2], "cloth in the wind");
+        assert_eq!(sent(own, &words, 0, false)[0], words.face);
+    }
+    // One node for every part: the user's words in it are for the parts without a face too.
+    let one = r#"{"7":{"class_type":"CLIPTextEncode","inputs":{"text":"mine"},"_meta":{"title":"CCM prompt"}}}"#;
+    let mut workflow = Json::parse(one).unwrap();
+    fill_prompts(&mut workflow, true, &Words::default(), 0, false);
+    assert_eq!(workflow.get("7").unwrap().get("inputs").unwrap().get("text").unwrap().text(), Some("mine"));
+}
+
+/// A node that only gives words to an encoder after it.
+#[test]
+fn words_from_another_kind_of_node_take_the_strength_too() {
+    let text = r#"{"7":{"class_type":"PrimitiveString","inputs":{"value":""},"_meta":{"title":"CCM prompt"}},"9":{"class_type":"CLIPTextEncode","inputs":{"text":["7",0]}}}"#;
+    for (expression, used) in [(0, "7"), (40, BLINKS), (60, LIVELY)] {
+        let mut workflow = Json::parse(text).unwrap();
+        fill_prompts(&mut workflow, true, &Words::default(), expression, true);
+        assert_eq!(workflow.get("9").unwrap().get("inputs").unwrap().get("text").unwrap().list().unwrap()[0].text(), Some(used), "{expression}");
+    }
+}
+
+#[test]
+fn a_workflow_file_is_taken_or_refused_with_what_it_lacks() {
+    let all = Takes { words: true, no_face: true, seed: true };
+    for text in [WORKFLOW, WORKFLOW_HQ].into_iter().chain(LOW_ONLY) {
+        assert_eq!(inspect(text), Ok(all));
+        assert_eq!(inspect(&format!("\u{feff}{text}")), Ok(all));
+    }
+    assert_eq!(inspect("not json"), Err(Flaw::NotJson));
+    // ComfyUI's own file, not its export for the API.
+    assert_eq!(inspect(r#"{"nodes":[],"links":[],"version":0.4}"#), Err(Flaw::NotApi));
+    let without = |title: &str| WORKFLOW.replace(&format!("\"{title}\""), "\"x\"");
+    assert_eq!(inspect(&without("CCM key 2")), Err(Flaw::Title("CCM key 2".into())));
+    assert_eq!(inspect(&without("CCM output")), Err(Flaw::Title("CCM output".into())));
+    assert_eq!(inspect(&without("CCM prompt")), Ok(Takes { words: false, ..all }));
+    assert_eq!(inspect(&without("CCM seed")), Ok(Takes { seed: false, ..all }));
+    let flaw = Flaw::Input("CCM key 1".into(), "image");
+    assert_eq!(flaw.text(), Flaw::explain("input/CCM key 1/image"));
+    assert!(flaw.text().contains("CCM key 1") && flaw.text().contains("image"));
+}
+
+/// What the app writes out as the standard is what it sends: words, seed and size.
+#[test]
+fn the_exported_standard_is_what_is_sent() {
+    for hq in [false, true] {
+        let text = standard_workflow(hq);
+        assert!(is_standard(text, hq) && !is_standard(text, !hq));
+        assert!(is_standard(&Json::parse(text).unwrap().to_string(), hq));
+        assert!(!is_standard(&text.replace("Fixed camera", "Zoom"), hq));
+        let mut sent = Json::parse(text).unwrap();
+        fill_prompts(&mut sent, false, &Words::default(), 0, true);
+        let words = |w: &Json, id: &str| w.get(id).unwrap().get("inputs").unwrap().get("text").unwrap().clone();
+        let file = Json::parse(text).unwrap();
+        assert_eq!((words(&file, "7"), words(&file, "8")), (words(&sent, "7"), words(&sent, "8")));
+        assert_eq!(file.get("12").unwrap().get("inputs").unwrap().get("noise_seed"), Some(&Json::Number("0".into())));
+    }
+}
+
+#[test]
+fn the_seed_is_the_workflows_own_until_one_is_given() {
+    let mine = WORKFLOW.replace("\"noise_seed\": 0", "\"noise_seed\": 5");
+    for (seed, sent) in [(None, "5"), (Some(9), "9")] {
+        let mut workflow = Json::parse(&mine).unwrap();
+        fill(&mut workflow, &vec![String::new(); 5], (352, 288), seed).unwrap();
+        assert_eq!(workflow.get("12").unwrap().get("inputs").unwrap().get("noise_seed"), Some(&Json::Number(sent.into())));
+    }
+}
+
+#[test]
+fn the_words_file_goes_to_comfyui_as_written() {
+    let fake = Fake::start(Mode::Done);
+    let parts = Parts::new("words");
+    let words = Words { face: "a \"calm\" smile\n瞬き".into(), no_face: "cloth".into() };
+    assert_eq!(Words::decode(&words.encode(Some(7))), Some((words.clone(), Some(7))));
+    let file = parts.0.join("words.json");
+    std::fs::write(&file, words.encode(None)).unwrap();
+    assert!(bridge(&[&fake.address, WORDS, &file.to_string_lossy()], parts.batch(1)).ends_with("JOB ok\n"));
+    let seen = fake.seen.lock().unwrap();
+    let sent = seen.iter().find(|r| r.0 == "POST /prompt").unwrap();
+    let sent = Json::parse(std::str::from_utf8(&sent.1).unwrap()).unwrap();
+    let text = |id: &str| sent.get("prompt").unwrap().get(id).unwrap().get("inputs").unwrap().get("text").unwrap().text().unwrap().to_owned();
+    assert_eq!([text("7"), text("8")], [words.face, words.no_face]);
+}
+
+#[test]
+fn a_refused_workflow_says_which_node_and_why() {
+    let reply = r#"{"error":{"type":"prompt_outputs_failed_validation","message":"Prompt outputs failed validation","details":""},"node_errors":{"12":{"class_type":"KSampler","errors":[{"type":"value_bigger_than_max","message":"Value 200 bigger than max of 100","details":"cfg"}]}}}"#;
+    assert_eq!(refusal(reply).unwrap(), "KSampler [12]: Value 200 bigger than max of 100 (cfg)");
+    assert_eq!(refusal(r#"{"error":{"message":"No prompt provided","details":""},"node_errors":[]}"#).unwrap(), "No prompt provided");
 }
 
 #[test]
@@ -408,7 +516,7 @@ fn a_failed_job_is_reported_for_its_part_only() {
     let fake = Fake::start(Mode::Fails);
     let parts = Parts::new("fails");
     let out = bridge(&[&fake.address], parts.batch(1));
-    assert_eq!(out, "PART 0 error ComfyUI のエラー: out of memory \nPROGRESS 1 1\nJOB ok\n");
+    assert_eq!(out, "MISSING failed out of memory \nPART 0 error ComfyUI のエラー: out of memory \nPROGRESS 1 1\nJOB ok\n");
 }
 
 #[test]

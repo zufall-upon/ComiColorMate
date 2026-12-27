@@ -53,16 +53,42 @@ ComfyUIを終了してから入れます。`ComfyUI` は、ComfyUIをインス�
 
 画面の高さの約9%より小さいパーツは作らず、アプリの動きのままにします。
 
-### 4. 軽い方（LOWだけ）に替える
+### 4. 作り方を変える
 
-VRAMが足りないときに試せます。HIGHのモデル2つ（表の「標準だけ」）は要りません。`ComiColorMate-data` の中に `comfyui` フォルダーを作り、このフォルダーのファイルを名前を変えて置きます。元に戻すには消します。
+「AI生成補完・作り置き…」の「ComfyUIの作り方…」、または設定の「導入」タブのアドレスのそばの「作り方…」で開きます。変えたら「適用」を押し、「試しに再生成」で今のページの動きを作り直して見比べます。気に入ったら「このページに保存」で残せます。
 
-| このファイルを | この名前で置く |
+変えた条件で作った動きは、標準の動きとは別に保存します。標準に戻すと、前に作った動きをまた使います。
+
+- **文**: 書いたとおりにComfyUIへ送ります。顔が写っている所と、写っていない所で別々に書けます。英語がおすすめです。「標準の文を入れる」で標準の文が入るので、そこから直せます。文を変えた最初の1回は、文の読み込みで約19秒長くかかりました。
+- **シード**: 同じ文のまま、別の動きにします。0は標準です。番号を決めずに試すだけなら、何も変えずに「試しに再生成」を押せば、毎回別の動きになります。
+- **まばたき・口の動き**: AI生成補完の画面のつまみです。0%が標準です。上げるほど下絵の口を大きく開け、50%からは「話している」という文も加えます。まばたきの文は1%から加わります。効き方は絵によって違います。
+- **ワークフロー**: 「体と顔・顔のみ」用と「体と顔（高画質）」用を別々に選べます。
+
+**軽い方（LOWだけ）にする**: VRAMが足りないときに試せます。HIGHのモデル2つ（表の「標準だけ」）は要りません。「使うワークフロー」の「選ぶ…」で、このフォルダーの次のファイルを選びます。「標準に戻す」で戻ります。
+
+| 使う所 | ファイル |
 | --- | --- |
-| [`workflow_low_only.json`](workflow_low_only.json) | `ComiColorMate-data/comfyui/workflow.json` |
-| [`workflow_hq_low_only.json`](workflow_hq_low_only.json) | `ComiColorMate-data/comfyui/workflow_hq.json` |
+| 体と顔・顔のみ | [`workflow_low_only.json`](workflow_low_only.json) |
+| 体と顔（高画質） | [`workflow_hq_low_only.json`](workflow_hq_low_only.json) |
 
-自分で作ったワークフロー（API形式）も、同じ名前で置けば使えます。ノードの名前（`_meta` の `title`）で見分けるので、`CCM key 0` から始まる下絵の `LoadImage`、`CCM size`、`CCM seed`、`CCM prompt`、`CCM output` を残してください。替える前に作って保存した動きは、そのまま使われます。
+**自分で直したワークフローを使う**
+
+1. 「標準を書き出す…」で標準のワークフローを保存し、ComfyUIの画面に落として開きます。
+2. ステップ数、LoRA、モデル、大きさなどを直します。
+3. ComfyUIのメニューの「エクスポート（API）」で保存し、「選ぶ…」で選びます。直すたびに選び直してください。
+
+ComiColorMateは、ノードのタイトルで絵や文の入れ場所を見分けます。タイトルは変えないでください。
+
+| タイトル | 役目 | ないとき |
+| --- | --- | --- |
+| `CCM key 0`、`CCM key 1`… | 下絵の画像。0から続きの番号で2枚以上。枚数を変えると、下絵の枚数も変わります | 使えません |
+| `CCM output` | できた画像の出口（入力 `images`） | 使えません |
+| `CCM size` | 作る大きさ（`width`、`height`）。縦横の比は、絵に合わせて変えます | ワークフローの大きさのまま |
+| `CCM prompt` | 文と「まばたき・口の動き」の入れ場所 | アプリの文と「まばたき・口の動き」は効きません |
+| `CCM prompt no face` | 顔が写っていない所の文の入れ場所 | `CCM prompt` に入れます |
+| `CCM seed` | シードの入れ場所 | アプリのシードは効きません |
+
+アプリの文の欄が空のときは、ワークフローの中の文を使います。シードが0のときは、ワークフローの中のシードを使います。
 
 ### 5. うまくいかないとき
 
@@ -122,16 +148,42 @@ To use a ComfyUI on another PC, start it with `--listen` so other PCs can connec
 
 Parts smaller than about 9% of the screen's height are not made; they keep the app's motion.
 
-### 4. Change to the light one (LOW only)
+### 4. Change how it is made
 
-Try this when VRAM runs out. The two HIGH models ("standard only" in the table) are not needed. Make a `comfyui` folder in `ComiColorMate-data` and put these files there under new names. Delete them to go back.
+Open "ComfyUI settings…" in "AI generation and make-ahead…", or "Settings…" beside the address on the settings' Setup tab. After a change, press "Apply", then "Regenerate preview" to make the open page's motion again and compare. "Save to this page" keeps it.
 
-| This file | Under this name |
+Motion made with your changes is saved apart from the standard motion. Go back to the standard and the earlier motion is used again.
+
+- **Prompt**: sent to ComfyUI as you write it, with separate text for parts that show a face and parts that do not. English is recommended. "Put in the standard" fills in the standard text to start from. The first part after a change of text took about 19 seconds longer.
+- **Seed**: another motion from the same text. 0 is the standard. To just try, press "Regenerate preview" with nothing changed: each time gives another motion.
+- **Blink & mouth cue**: the slider on the AI generation screen. 0% is the standard. Higher values open the mouth wider in the drafts, and from 50% the text also says the character is talking. Text about blinking is added from 1%. The effect depends on the picture.
+- **Workflow**: chosen separately for "Body+face, face only" and "Body and face (HQ)".
+
+**The light one (LOW only)**: try this when VRAM runs out. The two HIGH models ("standard only" in the table) are not needed. Under "Workflow", press "Choose…" and pick these files from this folder. "Use standard" goes back.
+
+| For | File |
 | --- | --- |
-| [`workflow_low_only.json`](workflow_low_only.json) | `ComiColorMate-data/comfyui/workflow.json` |
-| [`workflow_hq_low_only.json`](workflow_hq_low_only.json) | `ComiColorMate-data/comfyui/workflow_hq.json` |
+| Body+face, face only | [`workflow_low_only.json`](workflow_low_only.json) |
+| Body and face (HQ) | [`workflow_hq_low_only.json`](workflow_hq_low_only.json) |
 
-A workflow of your own (API format) works under the same names. Nodes are found by their names (`title` in `_meta`), so keep the drafts' `LoadImage` nodes from `CCM key 0` on, `CCM size`, `CCM seed`, `CCM prompt` and `CCM output`. Motion saved before the change goes on being used.
+**A workflow you edited yourself**
+
+1. Save the standard workflow with "Export standard…" and drop the file onto ComfyUI's page to open it.
+2. Change the steps, LoRA, model, size and so on.
+3. Save it with "Export (API)" in ComfyUI's menu and pick it with "Choose…". Choose it again after each edit.
+
+ComiColorMate finds where pictures and text go by the nodes' titles. Do not rename these.
+
+| Title | What it is for | Without it |
+| --- | --- | --- |
+| `CCM key 0`, `CCM key 1`… | The draft pictures, numbered from 0 without gaps, two or more. With more or fewer of them, that many drafts are sent | Cannot be used |
+| `CCM output` | Where the finished pictures come out (input `images`) | Cannot be used |
+| `CCM size` | The size to make (`width`, `height`). Its shape is changed to suit the picture | The workflow's size stays |
+| `CCM prompt` | Takes the prompt and the blink & mouth cue | The app's prompt and blink & mouth cue have no effect |
+| `CCM prompt no face` | Takes the prompt for parts without a face | It goes into `CCM prompt` |
+| `CCM seed` | Takes the seed | The app's seed has no effect |
+
+While the app's prompt is empty, the text in your workflow is used. While the seed is 0, the workflow's own seed is used.
 
 ### 5. When it does not work
 
@@ -191,16 +243,42 @@ A workflow of your own (API format) works under the same names. Nodes are found 
 
 小于画面高度约 9% 的部件不会生成，保持应用自身的动作。
 
-### 4. 换成轻量版（仅 LOW）
+### 4. 更改生成方式
 
-显存不足时可以尝试。不需要两个 HIGH 模型（表中的"仅标准"）。在 `ComiColorMate-data` 中新建 `comfyui` 文件夹，将本文件夹中的文件改名放入。删除即可恢复。
+在"AI生成补全・预先生成…"中打开"ComfyUI 生成设置…"，或在设置的"安装"标签页中点击地址旁的"生成设置…"。更改后按"应用"，再按"预览重新生成"重新生成当前页面的动画进行比较。满意后可按"保存到此页"保留。
 
-| 将此文件 | 以此名称放置 |
+用更改后的条件生成的动画会与标准动画分开保存。恢复标准后，会继续使用之前生成的动画。
+
+- **提示词**：按您所写的内容原样发送给 ComfyUI。有脸的部分和没有脸的部分可以分别填写。建议使用英语。可用"填入标准提示词"填入后再修改。更改提示词后的第一次生成约多花 19 秒。
+- **种子**：提示词不变，生成不同的动画。0 为标准。只想试试时，不改任何设置直接按"预览重新生成"，每次都会得到不同的动画。
+- **眨眼与口部动作**：AI 生成画面上的滑块。0% 为标准。数值越高，草图中的嘴张得越大；从 50% 起还会加入"正在说话"的提示词。眨眼的提示词从 1% 起加入。效果因画面而异。
+- **工作流**："身体和脸／仅脸部"与"身体和脸（高画质）"可分别选择。
+
+**轻量版（仅 LOW）**：显存不足时可以尝试。不需要两个 HIGH 模型（表中的"仅标准"）。在工作流一栏中按"选择…"，选择本文件夹中的以下文件。按"恢复标准"即可恢复。
+
+| 用途 | 文件 |
 | --- | --- |
-| [`workflow_low_only.json`](workflow_low_only.json) | `ComiColorMate-data/comfyui/workflow.json` |
-| [`workflow_hq_low_only.json`](workflow_hq_low_only.json) | `ComiColorMate-data/comfyui/workflow_hq.json` |
+| 身体和脸／仅脸部 | [`workflow_low_only.json`](workflow_low_only.json) |
+| 身体和脸（高画质） | [`workflow_hq_low_only.json`](workflow_hq_low_only.json) |
 
-自己制作的工作流（API 格式）以相同名称放置也可使用。应用按节点名称（`_meta` 的 `title`）识别，请保留从 `CCM key 0` 开始的草图 `LoadImage`、`CCM size`、`CCM seed`、`CCM prompt`、`CCM output`。更换前已保存的动作会继续使用。
+**使用自己修改的工作流**
+
+1. 用"导出标准…"保存标准工作流，将文件拖入 ComfyUI 页面打开。
+2. 修改步数、LoRA、模型、尺寸等。
+3. 用 ComfyUI 菜单中的"导出（API）"保存，再按"选择…"选取。每次修改后请重新选择。
+
+ComiColorMate 通过节点标题识别图片和提示词的位置，请勿更改以下标题。
+
+| 标题 | 作用 | 没有时 |
+| --- | --- | --- |
+| `CCM key 0`、`CCM key 1`… | 草图图片，从 0 开始连续编号，至少两张。数量改变时，发送的草图数量也随之改变 | 无法使用 |
+| `CCM output` | 成品图片的出口（输入 `images`） | 无法使用 |
+| `CCM size` | 生成尺寸（`width`、`height`）。长宽比会按画面调整 | 保持工作流的尺寸 |
+| `CCM prompt` | 接收提示词和眨眼与口部动作 | 应用的提示词和眨眼与口部动作无效 |
+| `CCM prompt no face` | 接收没有脸的部分的提示词 | 填入 `CCM prompt` |
+| `CCM seed` | 接收种子 | 应用的种子无效 |
+
+应用中的提示词为空时，使用工作流中的提示词。种子为 0 时，使用工作流自带的种子。
 
 ### 5. 无法使用时
 

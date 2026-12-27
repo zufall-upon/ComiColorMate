@@ -16,6 +16,8 @@ mod avif;
 #[cfg(windows)]
 mod browser;
 mod comfy;
+#[cfg(windows)]
+mod comfy_window;
 #[cfg(any(windows, test))]
 mod cover;
 mod effects;

@@ -374,6 +374,10 @@ pub fn is_settings(hwnd: Handle) -> bool {
     if hwnd != 0 && hwnd == crate::welcome::hwnd() {
         return true;
     }
+    let comfy = crate::comfy_window::hwnd();
+    if comfy != 0 && hwnd != 0 && (hwnd == comfy || unsafe { GetParent(hwnd) } == comfy) {
+        return true;
+    }
     let own = HWND.load(Ordering::Relaxed);
     (own != 0 && (hwnd == own || unsafe { GetParent(hwnd) } == own)) || crate::ai_window::is_own(hwnd)
 }
@@ -465,6 +469,7 @@ const ID_COMFY_ADDRESS: usize = 423;
 const ID_COMFY_SHARES_GPU: usize = 426;
 const ID_COMFY_CHECK: usize = 424;
 const ID_COMFY_STATE: usize = 425;
+const ID_COMFY_OPEN: usize = 427;
 const ID_MODEL: usize = 300;
 const ID_STRENGTH: usize = 301;
 const ID_DEVICE: usize = 302;
@@ -1086,6 +1091,7 @@ fn build(hwnd: Handle) {
     unsafe { SendMessageW(address, 0x1501, 1, hint.as_ptr() as isize) }; // EM_SETCUEBANNER
     create(hwnd, "STATIC", tr("別のPCを使うときは、192.168.1.20:8188 のように入力します。"), 0, x0 + 92, 660, full - 92, 34, ID_LABEL, t);
     button(hwnd, tr("つながるか確かめる"), x0 + 92, 698, 170, ID_COMFY_CHECK, t);
+    button(hwnd, tr("作り方…"), x0 + 270, 698, full - 270, ID_COMFY_OPEN, t);
     create(hwnd, "STATIC", "", 0, x0, 730, full, 34, ID_COMFY_STATE, t);
     check(hwnd, tr("ComfyUIをこのPCのGPUで動かしている"), x0, 768, full, ID_COMFY_SHARES_GPU, t);
     create(hwnd, "STATIC", tr("オンにすると、AIで作る間は着色と動き解析のモデルをGPUから外します。"), 0, x0 + 18, 792, full - 18, 34, ID_LABEL, t);
@@ -1848,6 +1854,7 @@ fn command(id: usize, code: u32) {
             }
         }
         ID_COMFY_SHARES_GPU if clicked => push(Change::ComfySharesGpu(get_check(ID_COMFY_SHARES_GPU))),
+        ID_COMFY_OPEN if clicked => crate::ai_window::push(crate::ai_window::Change::OpenComfy),
         ID_COMFY_CHECK if clicked => push(Change::ComfyCheck(get_text(ID_COMFY_ADDRESS))),
         ID_PREFETCH if selected => {
             if let Some(i) = combo_selection(ID_PREFETCH).filter(|i| *i != view.prefetch_pages) {
@@ -2275,6 +2282,18 @@ mod tests {
             pump(300);
             shot_of(crate::welcome::hwnd(), format!("{code}-welcome.png"));
             crate::welcome::close();
+            // The standard, then a workflow of the user's with less in it.
+            let mut comfy = crate::comfy_window::View { state: [0, 1].map(|_| tr("標準のワークフローを使っています。").to_owned()), ..Default::default() };
+            crate::comfy_window::open(&comfy);
+            pump(300);
+            shot_of(crate::comfy_window::hwnd(), format!("{code}-comfy.png"));
+            comfy.own = [false, true];
+            comfy.state[1] = format!("{}\n{}", crate::i18n::trf("自分のワークフロー: {}", &[&"my-workflow.json"]), tr("「CCM prompt」と「CCM seed」がないので、アプリの文・まばたき・口の動き・シードは効きません。"));
+            comfy.status = crate::i18n::trf("書き出しました: {}\nComfyUIの画面に落とすと開けます。直したら「エクスポート（API）」で保存して、「選ぶ…」で選んでください。", &[&"ccm-workflow.json"]);
+            crate::comfy_window::refresh(&comfy);
+            pump(300);
+            shot_of(crate::comfy_window::hwnd(), format!("{code}-comfy-own.png"));
+            crate::comfy_window::close();
             open(View { height, ..sample() });
             let ai = crate::ai_window::View {
                 ai_ready: true, mode: 2, rerun_generation: Some(1), binding_generation: Some(1),
@@ -2297,6 +2316,11 @@ mod tests {
                     toggle_more(part);
                 }
             }
+            // ComfyUI chosen: the way to its settings, and nothing that does not work there.
+            crate::ai_window::refresh(&crate::ai_window::View { mode: 4, comfy: true, expression_on: true, no_pack: false, prompt_label: tr("ComfyUIに自分の文を送ります").into(), ..ai.clone() });
+            show_tab(TAB_AI);
+            pump(250);
+            shot(format!("{code}-ai-comfy.png"));
             // "更新" with something to say, then NeeView's old script too.
             let data = dir.join("sample-data");
             std::fs::create_dir_all(&data).unwrap();

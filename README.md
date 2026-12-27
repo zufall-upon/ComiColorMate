@@ -57,6 +57,8 @@ AI生成補完の動きを、自分で用意したComfyUI（同じPCでも、自
 
 モデル（約27.5 GB）と、同梱の小さなノードをComfyUIに入れる必要があります。**[ComfyUIの用意のしかた](docs/comfyui/README.md)** を見て入れたら、設定の「導入」タブでアドレスを確かめ、「AI生成補完・作り置き…」で「ComfyUI・」で始まる項目を選びます。読んでいるページの絵が、暗号化されない通信でそのComfyUIに送られます。
 
+送る文、使うワークフロー、シード、まばたき・口の動きの強さは、アプリの画面で変えられます。標準のワークフローを書き出してComfyUIで直し、自分のワークフローとして使うこともできます。
+
 ## English
 
 ComiColorMate adds soft colors to black-and-white manga in NeeView, Chrome, Edge and Firefox while keeping the original lines and shading, and animates characters and sound effects in the panels. It is a portable app for Windows x64. Everything runs on your PC (only if you choose a ComfyUI you set up yourself are pictures sent to it), and your files are never changed.
@@ -99,6 +101,8 @@ v0.6.0 and earlier do not have this: exit the app and extract the new ZIP over y
 The AI motion can be made by a ComfyUI you set up yourself, on the same PC or another one at home, with the Index-AniSora V3.2 model. On a Radeon RX 7900 XTX (24 GB, Linux) a body part took about 8 seconds, and about 17 in high quality. Other GPUs and ComfyUI on Windows are untested.
 
 ComfyUI needs the models (about 27.5 GB) and a small node that comes with the app. Follow **[Setting up ComfyUI](docs/comfyui/README.md#english)**, test the address on the Setup tab in Settings, then choose an item starting with "ComfyUI:" in the AI generation window. Pictures of the pages you read are sent to that ComfyUI over an unencrypted connection.
+
+You can change the prompt, the workflow, the seed and the strength of blinks and mouths on the app's screen. You can also export the standard workflow, edit it in ComfyUI and use it as your own.
 
 ## 简体中文
 
