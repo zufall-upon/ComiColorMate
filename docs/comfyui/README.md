@@ -55,9 +55,9 @@ ComfyUIを終了してから入れます。`ComfyUI` は、ComfyUIをインス�
 
 ### 4. 作り方を変える
 
-「AI生成補完・作り置き…」の「ComfyUIの作り方…」、または設定の「導入」タブのアドレスのそばの「作り方…」で開きます。変えたら「適用」を押し、「試しに再生成」で今のページの動きを作り直して見比べます。気に入ったら「このページに保存」で残せます。
+「AI生成補完・作り置き…」の「ComfyUIの作り方…」、または設定の「導入」タブのアドレスのそばの「作り方…」で開きます。文とシードは、変えたら「適用」を押します。ワークフローは、選ぶとすぐに使います。どちらも、表示中のページから作り直し、できた動きは自動で保存します。変えた条件で作った動きは、標準の動きとは別に保存します。標準に戻すと、前に作った動きをまた使います。
 
-変えた条件で作った動きは、標準の動きとは別に保存します。標準に戻すと、前に作った動きをまた使います。
+「AI生成」タブの「試しに再生成」で作った動きは、お試しなので自動では保存しません。気に入ったら、そばの「このページに保存」を押してください。「割り当て」で専用の設定にしたページの文を変えるには、「適用」のあとで「割り当て」も押します。
 
 - **文**: 書いたとおりにComfyUIへ送ります。顔が写っている所と、写っていない所で別々に書けます。英語がおすすめです。「標準の文を入れる」で標準の文が入るので、そこから直せます。文を変えた最初の1回は、文の読み込みで約19秒長くかかりました。
 - **シード**: 同じ文のまま、別の動きにします。0は標準です。番号を決めずに試すだけなら、何も変えずに「試しに再生成」を押せば、毎回別の動きになります。
@@ -150,9 +150,9 @@ Parts smaller than about 9% of the screen's height are not made; they keep the a
 
 ### 4. Change how it is made
 
-Open "ComfyUI settings…" in "AI generation and make-ahead…", or "Settings…" beside the address on the settings' Setup tab. After a change, press "Apply", then "Regenerate preview" to make the open page's motion again and compare. "Save to this page" keeps it.
+Open "ComfyUI settings…" in "AI generation and make-ahead…", or "Settings…" beside the address on the settings' Setup tab. After changing the prompt or the seed, press "Apply". A workflow is used as soon as you choose it. Either way the open page is made again first, and finished motion is saved automatically. Motion made with your changes is saved apart from the standard motion. Go back to the standard and the earlier motion is used again.
 
-Motion made with your changes is saved apart from the standard motion. Go back to the standard and the earlier motion is used again.
+Motion made with "Regenerate preview" on the AI tab is a trial and is not saved automatically. If you like it, press "Save to this page" beside it. To change the prompt of a page that has settings of its own, press "Assign" there after "Apply".
 
 - **Prompt**: sent to ComfyUI as you write it, with separate text for parts that show a face and parts that do not. English is recommended. "Put in the standard" fills in the standard text to start from. The first part after a change of text took about 19 seconds longer.
 - **Seed**: another motion from the same text. 0 is the standard. To just try, press "Regenerate preview" with nothing changed: each time gives another motion.
@@ -245,9 +245,9 @@ While the app's prompt is empty, the text in your workflow is used. While the se
 
 ### 4. 更改生成方式
 
-在"AI生成补全・预先生成…"中打开"ComfyUI 生成设置…"，或在设置的"安装"标签页中点击地址旁的"生成设置…"。更改后按"应用"，再按"预览重新生成"重新生成当前页面的动画进行比较。满意后可按"保存到此页"保留。
+在"AI生成补全・预先生成…"中打开"ComfyUI 生成设置…"，或在设置的"安装"标签页中点击地址旁的"生成设置…"。更改提示词或种子后按"应用"。工作流在选择后立即使用。两者都会从当前页面开始重新生成，完成的动画会自动保存。用更改后的条件生成的动画会与标准动画分开保存。恢复标准后，会继续使用之前生成的动画。
 
-用更改后的条件生成的动画会与标准动画分开保存。恢复标准后，会继续使用之前生成的动画。
+用"AI生成"标签页的"预览重新生成"生成的动画只是试用，不会自动保存。满意时请按旁边的"保存到此页"。要更改已有专用设置的页面的提示词，请在"应用"之后再按"AI生成"标签页中的"应用"。
 
 - **提示词**：按您所写的内容原样发送给 ComfyUI。有脸的部分和没有脸的部分可以分别填写。建议使用英语。可用"填入标准提示词"填入后再修改。更改提示词后的第一次生成约多花 19 秒。
 - **种子**：提示词不变，生成不同的动画。0 为标准。只想试试时，不改任何设置直接按"预览重新生成"，每次都会得到不同的动画。

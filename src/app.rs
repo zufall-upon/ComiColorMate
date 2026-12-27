@@ -1881,6 +1881,11 @@ impl Reader {
     fn apply_comfy(&mut self, words: crate::comfy::Words, seed: u64) {
         let page_has_own = self.ai_binding_source.is_some();
         let before = self.comfy_view();
+        if words == before.words && seed == before.seed {
+            self.comfy_note = crate::i18n::tr("変えた所はありません。").to_owned();
+            return;
+        }
+        let making = self.motion_profile.ai_loop && !self.motion_profile.ai_draft_only && self.page_make().comfy();
         let mut failed = false;
         // Not for the seed alone: the words shown may be the page's, not every page's.
         if words != before.words {
@@ -1905,8 +1910,10 @@ impl Reader {
             "適用しました。表示中のページには専用の設定があります。このページの文も変えるには「割り当て」を押してください。"
         } else if self.book_preset.is_some() {
             "適用しました。文をこの作品のプリセットに残すには、「変更を保存」を押してください。"
+        } else if making {
+            "適用しました。表示中のページから作り直し、できた動きは自動で保存します。"
         } else {
-            "適用しました。次に作る動きから使います。"
+            "適用しました。「ComfyUI・」の項目で次に作る動きから使います。"
         }).to_owned();
     }
 

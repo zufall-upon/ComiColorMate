@@ -229,7 +229,7 @@ fn build(window: Handle, s: f32) {
         let c = create("EDIT", "", 0x0080_0000 | 0x0001_0000 | 0x0020_0000 | 0x4 | 0x40 | 0x1000, x, y, full, h, id);
         SendMessageW(c, 0x00C5, Words::LIMIT, 0); // EM_LIMITTEXT
     };
-    create("STATIC", tr("変えた条件で作った動きは、標準の動きとは別に保存します。標準に戻すと、前に作った動きをまた使います。"), 0, x, 10, full, 34, look::ID_NOTE);
+    create("STATIC", tr("変えた条件で作った動きは、標準とは別に自動で保存します。標準に戻すと、前に作った動きをまた使います。"), 0, x, 10, full, 34, look::ID_NOTE);
     heading(tr("ComfyUIに送る文"), 48);
     create("STATIC", tr("顔が写っている所"), 0, x, 75, full, 18, ID_TEXT);
     words(94, 92, ID_FACE);
