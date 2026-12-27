@@ -764,6 +764,11 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
         std::env::set_var("CCM_BLOCKS", "1");
         // A smaller work buffer, for fewer heads at a time (a body's 485 MB instead of 677).
         std::env::set_var("CCM_BLOCK_TABLE_MB", "210");
+        // Such a card can be much slower than the RX 6950 XT, and has no other way to go on:
+        // twice the usual time for a block before its weights count as outside VRAM.
+        if std::env::var_os("CCM_BLOCK_SLOW_MS").is_none() {
+            std::env::set_var("CCM_BLOCK_SLOW_MS", if a.face { "760" } else { "1600" });
+        }
     }
     let mut quick = a.serve && model == Model::AniSora && !a.fast17
         && a.stop_file.is_some() && reuse.is_none() && m.frames == 29 && m.calls_per_step == 40
@@ -1136,7 +1141,8 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
                 stacks.push(s);
             }
         }
-        // On a 12 GB card the decoder waits until the stack has left.
+        // On a 12 GB card the decoder is read after the denoising: the stack has left by then,
+        // or stays for the next faces where both fit.
         if quick && !small && loading_dec.is_none() {
             loading_dec = Some(scope.spawn(decoder));
         }

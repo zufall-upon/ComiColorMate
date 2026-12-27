@@ -38,7 +38,9 @@ Attention makes a table of weights for some heads at a time, with its sums in
 
 CCM_BLOCK_TABLE_MB is the largest such table (420): the worker sets 210 on a 12 GB card,
 which halves a body's heads at a time and takes 485 MB of work buffer instead of 677. The
-result is the same to the byte, and a block took as long.
+result is the same to the byte, and a block took as long. CCM_BLOCK_SLOW_MS is the time for one
+block above which its weights count as outside VRAM (800 for a body, 380 for a face): the worker
+doubles it on a 12 GB card. A body's block whose weights were outside took 5504 ms.
 
 To compare: CCM_BLOCK_HEADS (heads at a time in self attention), CCM_BLOCK_EXACT=0
 (its sums in 16 bits), CCM_BLOCK_FINE (matrices kept away from integer dot
