@@ -38,7 +38,7 @@ fn assets() -> Option<PathBuf> {
     Some(std::env::current_exe().ok()?.parent()?.join("tools").join("anisora-fast"))
 }
 
-/// The fast files are in place (the worker uses them on a card with 16 GB or more).
+/// The fast files are in place (the worker uses them on a card with 16 GB or more, or 12).
 pub fn ready(data: &Path) -> bool {
     let h = pack_dir(data).join("hybrid");
     let len = |name: &str| std::fs::metadata(h.join(name)).map_or(0, |m| m.len());

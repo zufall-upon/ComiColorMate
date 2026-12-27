@@ -35,4 +35,10 @@ impl Model {
             Self::Wan13B => 7.0,
         }
     }
+
+    /// A 12 GB card (Windows shows a little less than its 12.9 decimal GB; 11 GB cards end at
+    /// 11.8). AniSora fits there only with the fast files, see SMALL_FREE_GB in anisora.rs.
+    pub fn small_card(self, card_gb: f64) -> bool {
+        self == Self::AniSora && (12.0..self.free_gb() + 1.).contains(&card_gb)
+    }
 }

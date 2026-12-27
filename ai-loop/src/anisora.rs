@@ -405,13 +405,52 @@ impl Drop for NotBusy {
     }
 }
 
+/// (The card's dedicated VRAM, what the other processes use), when enough is free.
 fn vram_budget(gp: &gpu::Gpu, model: Model) -> Result<(f64, f64), String> {
     let (total, others) = gp.vram().ok_or("VRAM不足を確かめられません（GPUのパフォーマンスカウンタが読めない）")?;
-    let free = total - others;
-    if free < model.free_gb() {
-        return Err(format!("VRAM不足: 他のプロセスが {others:.1} GB 使用中、空き {free:.1} GB（{}は{} GB必要）", model.name(), model.free_gb()));
+    let (free, need) = (total - others, needed_gb(model, total));
+    if free < need {
+        return Err(format!("VRAM不足: 他のプロセスが {others:.1} GB 使用中、空き {free:.1} GB（{}は{need} GB必要）", model.name()));
     }
     Ok((total, others))
+}
+
+// A 12 GB card (Model::small_card) runs the fast path only, with whole blocks in ggml and nothing
+// loaded ahead: 9.66 GB at most in 17 runs on an RX 6950 XT. The desktop and the app leave about
+// that much, so there is no margin, and Windows moves the last few hundred MB of the others out.
+const SMALL_FREE_GB: f64 = 9.4;
+const SMALL_LIMIT_GB: f64 = 9.8;
+
+fn needed_gb(model: Model, total: f64) -> f64 {
+    if model.small_card(total) { SMALL_FREE_GB } else { model.free_gb() }
+}
+
+/// The guard's limit on this card: never past what the other processes leave (less a margin).
+fn card_limit(model: Model, total: f64, others: f64) -> f64 {
+    if model.small_card(total) { (total - others).max(SMALL_LIMIT_GB) } else { total - others - VRAM_MARGIN_GB }
+}
+
+/// Without the fast path a 12 GB card has no room: the DirectML stack takes 10.7 GB.
+fn no_room_for_directml(why: &str) -> String {
+    format!("VRAM不足: 12GBのGPUでは高速版が必要ですが、使えません（{why}）")
+}
+
+#[test]
+fn a_12_gb_card_gets_the_fast_paths_room_and_larger_ones_keep_theirs() {
+    let ani = Model::AniSora;
+    // An RTX 4070 and an RX 6700 XT; then 11 GB, 16 GB, and the other model.
+    for total in [12.58, 12.87] {
+        assert_eq!(needed_gb(ani, total), SMALL_FREE_GB);
+        assert_eq!(card_limit(ani, total, total - SMALL_FREE_GB), SMALL_LIMIT_GB);
+        assert!((card_limit(ani, total, 2.0) - (total - 2.0)).abs() < 1e-9);
+        // Nothing is loaded ahead or kept beside the decoder there.
+        assert!(card_limit(ani, total, 1.5) < PRELOAD_FACE_GB);
+    }
+    for total in [11.81, 13.0, 15.5, 17.16] {
+        assert_eq!(needed_gb(ani, total), 12.0);
+        assert!((card_limit(ani, total, 2.85) - (total - 2.85 - 0.5)).abs() < 1e-9);
+    }
+    assert_eq!(needed_gb(Model::Wan13B, 12.87), 7.0);
 }
 
 /// App instances also take tool.lock, but a standalone job only takes this
@@ -716,17 +755,18 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
     // 1 s step rest is skipped. Faces only, for the app's warm worker, the face stack also stays
     // between batches and CLIP runs on the CPU.
     // The v0.5.1 update (overlay) only swaps the tables and the face graph: the same path.
+    let small = gp.vram().is_some_and(|(total, _)| model.small_card(total));
     let mut quick = a.serve && model == Model::AniSora && !a.fast17
         && a.stop_file.is_some() && reuse.is_none() && m.frames == 29 && m.calls_per_step == 40
-        && fast_card(&gp) && !NO_VULKAN_FFN.load(std::sync::atomic::Ordering::Relaxed);
+        && (small || fast_card(&gp)) && !NO_VULKAN_FFN.load(std::sync::atomic::Ordering::Relaxed);
     let resident = quick && tuned_face && std::env::var_os("CCM_FFN_REUSE").is_some();
     if quick {
         duty.vram_limit = RESIDENT_VRAM_LIMIT_GB;
     }
     {
         let (total, others) = vram_budget(&gp, model)?;
-        // The guard follows the card: never past what the other processes leave (less a margin).
-        duty.vram_limit = duty.vram_limit.min(total - others - VRAM_MARGIN_GB);
+        // The guard follows the card.
+        duty.vram_limit = duty.vram_limit.min(card_limit(model, total, others));
         let must_rest = quick && crate::pace::must_rest(&pack_dir, &gp.name);
         if must_rest { put(&mut brec, "must_rest", "true".into()); }
         // Duty::call still checks memory at every call.
@@ -845,8 +885,14 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
     let transformer = |name: &str| api.session(&env, &pack_dir.join(name), device, false, 4);
     // The fast stack: DirectML with the Vulkan FFN.
     let hybrid_dir = pack_dir.join("hybrid");
-    let fast_stack = model == Model::AniSora && fast_card(&gp) && m.frames == 29 && m.calls_per_step == 40 && reuse.is_none()
+    let fast_stack = model == Model::AniSora && (small || fast_card(&gp)) && m.frames == 29 && m.calls_per_step == 40 && reuse.is_none()
         && hybrid_dir.join("ffn-up.q4").is_file() && hybrid_dir.join("ffn-down.q4").is_file();
+    if small && !fast_stack {
+        return Err(no_room_for_directml("「高速版にする」で作るファイルがありません"));
+    }
+    if small && NO_VULKAN_FFN.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(no_room_for_directml("Vulkan"));
+    }
     let open_hybrid = |l: usize, limit: f64, text: &[u16], picture: bool| {
         let cache_weights = a.serve && tuned_face && limit >= 12.0 && a.stop_file.is_some() && l == 960
             && std::env::var_os("CCM_FFN_REUSE").is_some();
@@ -976,7 +1022,7 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
                 if overlap {
                     stop()?;
                     let (total, others) = vram_budget(&gp, model)?;
-                    duty.vram_limit = duty.vram_limit.min(total - others - VRAM_MARGIN_GB);
+                    duty.vram_limit = duty.vram_limit.min(card_limit(model, total, others));
                     if duty.vram_limit >= 12. && crate::free_ram_gb() >= 12. {
                         put(&mut brec, "prefetch_stack", "true".into());
                         loading_stack = Some(scope.spawn(|| transformer(&g.stack)));
@@ -1158,7 +1204,7 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
                         if stack.is_none() && hybrid.is_none() {
                             stop()?;
                             let (total, others) = vram_budget(&gp, model)?;
-                            duty.vram_limit = duty.vram_limit.min(total - others - VRAM_MARGIN_GB);
+                            duty.vram_limit = duty.vram_limit.min(card_limit(model, total, others));
                             put(&mut p.rec, "vram_others_before_stack_gb", format!("{others:.2}"));
                             let tl = Instant::now();
                             // What loaded beside the encoder, unless the first stack turned out to be another.
@@ -1170,14 +1216,21 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
                                 None => None,
                             };
                             let ffn = if fast_stack && !NO_VULKAN_FFN.load(std::sync::atomic::Ordering::Relaxed)
-                                && (ahead.is_some() || duty.vram_limit >= 11.5) {
+                                && (ahead.is_some() || small || duty.vram_limit >= 11.5) {
                                 match ahead.unwrap_or_else(|| open_hybrid(l, duty.vram_limit, &p.ctx, true)) {
+                                    // The older format, its blocks half in DirectML, takes 12.3 GB.
+                                    Ok(opened) if small && !opened.whole() => {
+                                        opened.free();
+                                        NO_VULKAN_FFN.store(true, std::sync::atomic::Ordering::Relaxed);
+                                        return Err(no_room_for_directml("ggml"));
+                                    }
                                     Ok(opened) => Some(opened),
                                     Err(e) => {
                                         // Not every card shares its memory with Vulkan: this job keeps DirectML.
                                         println!("Vulkan FFN unavailable, DirectML stack used: {e}");
                                         put(&mut p.rec, "vulkan_ffn_error", json_str(&e));
                                         NO_VULKAN_FFN.store(true, std::sync::atomic::Ordering::Relaxed);
+                                        if small { return Err(no_room_for_directml(&e)); }
                                         None
                                     }
                                 }

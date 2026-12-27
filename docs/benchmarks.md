@@ -9,7 +9,7 @@ ComiColorMate's AI generation runs an image-to-video model on your PC. These num
 ### What runs
 
 - **Model:** Index-AniSora V3.1 (based on Wan2.1 I2V 14B), with the LightX2V step distillation LoRA merged. Transformer weights are 4-bit (block size 32), the rest float16. Details: [AniSora notice](../third-party/AniSora-NOTICE.txt).
-- **Runtime:** ONNX Runtime with DirectML, and ggml on Vulkan for the transformer blocks (the "Make faster" files, 16 GB of dedicated VRAM or more). No CUDA, no ROCm, no Python.
+- **Runtime:** ONNX Runtime with DirectML, and ggml on Vulkan for the transformer blocks (the "Make faster" files, 16 GB of dedicated VRAM or more, or 12 GB). No CUDA, no ROCm, no Python.
 - **Per part:** 29 frames (5 key frames given to the model), 2 denoising steps, 40 transformer blocks per step.
 
 ### Test PC
@@ -46,7 +46,7 @@ ComiColorMateのAI生成補完は、画像から動画を作るAIモデルを手
 ### 動かしているもの
 
 - **モデル:** Index-AniSora V3.1（Wan2.1 I2V 14Bがベース）に、LightX2Vのステップ蒸留LoRAを合わせたもの。Transformerの重みは4ビット（ブロック32）、それ以外はfloat16です。詳しくは [AniSoraの表記](../third-party/AniSora-NOTICE.txt)。
-- **実行環境:** ONNX Runtime＋DirectMLと、Transformerのブロックを計算するggml（Vulkan）。後者は「高速版にする」で作るファイルで、専用VRAM 16GB以上のときに使われます。CUDA・ROCm・Pythonは使いません。
+- **実行環境:** ONNX Runtime＋DirectMLと、Transformerのブロックを計算するggml（Vulkan）。後者は「高速版にする」で作るファイルで、専用VRAMが16GB以上か12GBのときに使われます。CUDA・ROCm・Pythonは使いません。
 - **1パーツ:** 29コマ（モデルに渡すキーフレームは5枚）、2ステップ、1ステップあたりTransformerのブロック40個。
 
 ### 測定したPC

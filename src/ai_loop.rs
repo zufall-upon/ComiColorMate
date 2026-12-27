@@ -48,13 +48,23 @@ impl Model {
             return Ok(Self::AniSora);
         }
         let model = Self::installed(data).ok_or_else(|| tr("「このPC」で作るには、AI生成補完パックが必要です。"))?;
-        if *card_gb.get_or_insert_with(crate::gpu::largest_vram_gb) < model.free_gb() + 1. {
-            return Err(tr(match model {
-                Self::AniSora => "このPCのGPUは専用VRAMが足りません（「このPC」で作るには13GB以上が必要です）。",
-                Self::Wan13B => "このPCのGPUは専用VRAMが足りません（Wan 1.3Bには約8GB以上が必要です）。",
-            }));
-        }
+        let card = *card_gb.get_or_insert_with(crate::gpu::largest_vram_gb);
+        model.fits(card, || crate::fast_pack::ready(data)).map_err(tr)?;
         Ok(model)
+    }
+
+    /// Whether a card of this size can run it; `fast`: the fast files are in place.
+    fn fits(self, card_gb: f64, fast: impl FnOnce() -> bool) -> Result<(), &'static str> {
+        if self.small_card(card_gb) {
+            return if fast() { Ok(()) } else { Err("VRAM 12GBのGPUでは高速版が必要です。設定の「導入」タブの「高速版にする」を押してください。") };
+        }
+        if card_gb < self.free_gb() + 1. {
+            return Err(match self {
+                Self::AniSora => "このPCのGPUは専用VRAMが足りません（「このPC」で作るには12GB以上が必要です）。",
+                Self::Wan13B => "このPCのGPUは専用VRAMが足りません（Wan 1.3Bには約8GB以上が必要です）。",
+            });
+        }
+        Ok(())
     }
 
     pub fn supports_fast17(self, data: &Path) -> bool {
@@ -3049,6 +3059,19 @@ fn run_batch(server: &mut Server, dir: &Path, ckpt_dir: &Path, todo: &[(usize, D
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_12_gb_card_needs_the_fast_files_and_a_larger_one_does_not() {
+        for card in [12.58, 12.87] {
+            assert_eq!(Model::AniSora.fits(card, || true), Ok(()));
+            assert!(Model::AniSora.fits(card, || false).is_err_and(|e| e.contains("高速版にする")));
+        }
+        assert!(Model::AniSora.fits(11.81, || true).is_err_and(|e| e.contains("12GB以上")));
+        for card in [13.0, 17.16] {
+            assert_eq!(Model::AniSora.fits(card, || false), Ok(()));
+        }
+        assert_eq!(Model::Wan13B.fits(8.5, || false), Ok(()));
+    }
 
     #[test]
     fn only_a_gpu_crash_makes_the_tool_rest() {

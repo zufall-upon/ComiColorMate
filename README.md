@@ -22,14 +22,14 @@ AI生成補完は Radeon（RX 6950 XT）で動作確認済み / AI animation tes
 
 NeeView・Chrome・Edge・Firefoxで開いた白黒漫画に、元の線と明るさを生かした淡い色をつけ、コマの人物や擬音を動かすWindows x64用のポータブルアプリです。処理はすべて手元のPCで行い（自分で用意したComfyUIを選んだときだけ、絵をそこへ送ります）、原本は書き換えません。
 
-AI生成補完（試験的）では、画像から動画を作るAI（Index-AniSora V3.1、Wan2.1 14Bベース）を、WindowsのDirectMLで動かします。専用VRAM 16GB以上のGPUでは、TransformerのブロックをVulkanで計算します。CUDAもROCmもPythonも使いません。RX 6950 XTで、体のパーツ1つ（352×288・29コマ・2ステップ）が、読み込みを含めて約25秒です。
+AI生成補完（試験的）では、画像から動画を作るAI（Index-AniSora V3.1、Wan2.1 14Bベース）を、WindowsのDirectMLで動かします。「高速版にする」を押すと（専用VRAM 16GB以上か12GBのGPU）、TransformerのブロックをVulkanで計算します。CUDAもROCmもPythonも使いません。RX 6950 XTで、体のパーツ1つ（352×288・29コマ・2ステップ）が、読み込みを含めて約25秒です。
 
 ### 使い方
 
 1. ZIPを展開して `ComiColorMate.exe` を起動します。タスクトレイにComiColorMateのアイコンが出ます。初回は小さな窓で、言語・着色・コマの動きを選びます。`motion-lite` フォルダーはexeの隣に置いたままにしてください。
 2. NeeViewか対応ブラウザで白黒ページを開くと色がつき、コマが動きます。オフラインでも使えます（ネットにつながるときは、新しい版をGitHubに自動で確かめます）。
 3. GPUでより細かく動かしたいときは、設定の「導入」タブでGPUパックをダウンロードし、「着色」タブの「使うGPU・CPU」でGPUを選びます。
-4. AI生成補完を使うときは、設定の「導入」タブでAI生成補完パック（約11.4 GB）をダウンロードし、タスクトレイのメニューの「AI生成補完・作り置き…」でオンにします。専用VRAMが13GB以上のGPUが必要です。動きのパーツをAI（Index-AniSora）が裏で作り、できたものは保存されて次からすぐ表示されます。同じ画面からフォルダーの本をまとめて作り置きすることもできます。専用VRAMが16GB以上なら、「導入」タブの「高速版にする」で速くなります（試験的）。
+4. AI生成補完を使うときは、設定の「導入」タブでAI生成補完パック（約11.4 GB）をダウンロードし、タスクトレイのメニューの「AI生成補完・作り置き…」でオンにします。専用VRAMが12GB以上のGPUが必要です。動きのパーツをAI（Index-AniSora）が裏で作り、できたものは保存されて次からすぐ表示されます。同じ画面からフォルダーの本をまとめて作り置きすることもできます。専用VRAMが16GB以上なら、「導入」タブの「高速版にする」で速くなります（試験的）。12GBのGPUでは「高速版にする」が必須です（実物の12GBのGPUでは未確認）。
 
 着色とアニメーションのオン・オフは全作品共通です。特定の作品だけ止めたいときは、設定の「この作品」タブで「この作品では着色しない／アニメしない」を選びます。
 
@@ -67,14 +67,14 @@ AI生成補完の動きを、自分で用意したComfyUI（同じPCでも、自
 
 ComiColorMate adds soft colors to black-and-white manga in NeeView, Chrome, Edge and Firefox while keeping the original lines and shading, and animates characters and sound effects in the panels. It is a portable app for Windows x64. Everything runs on your PC (only if you choose a ComfyUI you set up yourself are pictures sent to it), and your files are never changed.
 
-The AI animation (experimental) runs an image-to-video model (Index-AniSora V3.1, based on Wan2.1 14B) on Windows with DirectML, plus Vulkan for the transformer blocks on GPUs with 16 GB of dedicated VRAM. No CUDA, no ROCm, no Python. On an RX 6950 XT, one body part (352 × 288, 29 frames, 2 steps) takes about 25 seconds including loading.
+The AI animation (experimental) runs an image-to-video model (Index-AniSora V3.1, based on Wan2.1 14B) on Windows with DirectML, plus Vulkan for the transformer blocks after "Make faster" (GPUs with 16 GB or more of dedicated VRAM, or 12 GB). No CUDA, no ROCm, no Python. On an RX 6950 XT, one body part (352 × 288, 29 frames, 2 steps) takes about 25 seconds including loading.
 
 ### Getting started
 
 1. Extract the ZIP and run `ComiColorMate.exe`. The ComiColorMate icon appears in the system tray. The first time, a small window asks for the language, the coloring and how much the panels move. Keep the `motion-lite` folder next to the EXE.
 2. Open a black-and-white page in NeeView or a supported browser. It is colored and its panels move. It works offline (when online, it automatically asks GitHub for new versions).
 3. For finer GPU motion, download the GPU pack on the Setup tab in Settings, then choose your GPU under GPU / CPU on the Coloring tab.
-4. For AI generation, download the AI generation pack (about 11.4 GB) on the Setup tab in Settings, then turn it on in "AI generation and make-ahead…" in the system tray menu. It needs a GPU with 13 GB or more of dedicated VRAM. The AI (Index-AniSora) makes the moving parts in the background; finished parts are saved and show at once next time. The same window can also make them ahead for the books in a folder. With 16 GB or more of dedicated VRAM, "Make faster" on the Setup tab speeds it up (experimental).
+4. For AI generation, download the AI generation pack (about 11.4 GB) on the Setup tab in Settings, then turn it on in "AI generation and make-ahead…" in the system tray menu. It needs a GPU with 12 GB or more of dedicated VRAM. The AI (Index-AniSora) makes the moving parts in the background; finished parts are saved and show at once next time. The same window can also make them ahead for the books in a folder. With 16 GB or more of dedicated VRAM, "Make faster" on the Setup tab speeds it up (experimental). A 12 GB GPU cannot do without it (not yet tested on a real 12 GB card).
 
 Color and animation are turned on or off for all books at once. To skip one book, tick "Don't color this title" or "Don't animate this title" on the This title tab in Settings.
 
@@ -112,14 +112,14 @@ You can change the prompt, the workflow, the seed and the strength of blinks and
 
 ComiColorMate 为在 NeeView、Chrome、Edge、Firefox 中打开的黑白漫画加上保留原有线条和明暗的淡色，并让分格中的人物和拟声词动起来。这是 Windows x64 便携版应用。所有处理都在本机完成（仅当选择自行准备的 ComfyUI 时，图片才会发送到该处），不会修改原文件。
 
-AI 动画补全（实验性）在 Windows 上通过 DirectML 运行图生视频模型（Index-AniSora V3.1，基于 Wan2.1 14B）；专用显存 16GB 以上的 GPU 还会用 Vulkan 计算 Transformer 块。无需 CUDA、ROCm、Python。在 RX 6950 XT 上，一个身体部分（352×288、29 帧、2 步）含加载约 25 秒。
+AI 动画补全（实验性）在 Windows 上通过 DirectML 运行图生视频模型（Index-AniSora V3.1，基于 Wan2.1 14B）；启用加速版后（专用显存 16GB 以上或 12GB 的 GPU），会用 Vulkan 计算 Transformer 块。无需 CUDA、ROCm、Python。在 RX 6950 XT 上，一个身体部分（352×288、29 帧、2 步）含加载约 25 秒。
 
 ### 使用方法
 
 1. 解压 ZIP 并运行 `ComiColorMate.exe`。系统托盘会出现 ComiColorMate 图标。首次启动时，可在小窗口中选择语言、上色和分格动画。请把 `motion-lite` 文件夹保留在 exe 旁边。
 2. 在 NeeView 或支持的浏览器中打开黑白页面，即可上色并让分格动起来。可离线使用（联网时会自动向 GitHub 检查新版本）。
 3. 想用 GPU 获得更细致的动画时，在设置的"安装"标签页下载 GPU 包，再在"上色"标签页的"使用的GPU/CPU"中选择 GPU。
-4. 使用 AI 生成补全时，在设置的"安装"标签页下载 AI 生成补全包（约 11.4 GB），再在系统托盘菜单的"AI生成补全・预先生成…"中开启。需要专用显存 13GB 以上的 GPU。AI（Index-AniSora）会在后台生成动作部件，完成后会保存，下次立即显示。在同一窗口中还可以为文件夹中的书预先生成。专用显存 16GB 以上时，可在"安装"标签页按"启用加速版"提速（实验性）。
+4. 使用 AI 生成补全时，在设置的"安装"标签页下载 AI 生成补全包（约 11.4 GB），再在系统托盘菜单的"AI生成补全・预先生成…"中开启。需要专用显存 12GB 以上的 GPU。AI（Index-AniSora）会在后台生成动作部件，完成后会保存，下次立即显示。在同一窗口中还可以为文件夹中的书预先生成。专用显存 16GB 以上时，可在"安装"标签页按"启用加速版"提速（实验性）。12GB 的 GPU 必须启用加速版（尚未在真实的 12GB 显卡上确认）。
 
 上色和动画的开关对所有作品通用。只想停用某部作品时，在设置的"此作品"标签页中勾选"此作品不上色"或"此作品不播放动画"。
 

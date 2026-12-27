@@ -310,7 +310,7 @@ const MOTIONS: [&str; 2] = ["なし（静止画だけ）", "軽い動き（AIな
 #[cfg(test)]
 pub const LISTED: [&str; 5] = [MOTIONS[0], MOTIONS[1], MAKE_NOTE, "オフ", "上の選択と同じ"];
 /// What the AI's choices need, readable before one is taken.
-const MAKE_NOTE: &str = "このPC: VRAM 13GB以上とAI生成補完パックが必要です。\nComfyUI: 別に用意が必要です。絵をそのサーバーに送ります。";
+const MAKE_NOTE: &str = "このPC: VRAM 12GB以上とAI生成補完パックが必要です。\nComfyUI: 別に用意が必要です。絵をそのサーバーに送ります。";
 const QUALITIES: [&str; 3] = ["高画質", "標準", "小さめ"];
 const LIMITS: [&str; 4] = ["なし", "2MB", "1MB", "512KB"];
 const OUTPUTS: [&str; 2] = ["1冊にまとめる（zip）", "ページごとの画像（フォルダー）"];

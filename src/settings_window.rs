@@ -1644,7 +1644,7 @@ pub fn refresh(view: &View) {
         let (text, _) = state(true, Pack::AiLoop, "AI生成補完 Wan 1.3B・VRAM8GB要", "4.83 GB");
         (text, tr("場所を開く"))
     } else {
-        state(view.ai_model.is_some(), Pack::AiLoop, "AI生成補完パック・VRAM13GB要", "11.4 GB")
+        state(view.ai_model.is_some(), Pack::AiLoop, "AI生成補完パック・VRAM12GB要", "11.4 GB")
     };
     set_text(ID_AI_STATE, &text);
     set_text(ID_AI_BTN, btn);
@@ -1653,9 +1653,9 @@ pub fn refresh(view: &View) {
         use crate::fast_pack::Status;
         let (text, btn, on) = match &view.fast {
             Status::NoPack => (tr("AI生成の高速版（試験的）: AI生成補完パックを入れると使えます。").to_owned(), "高速版にする", false),
-            Status::Off => (tr("AI生成の高速版（試験的）: 専用VRAM 16GB以上のGPUで速くなります。手元のパックから約3.2GBのファイルを作ります。").to_owned(), "高速版にする", true),
+            Status::Off => (tr("AI生成の高速版（試験的）: VRAM 16GB以上のGPUで速くなり、12GBのGPUでは必須です。手元のパックから約3.2GBのファイルを作ります。").to_owned(), "高速版にする", true),
             Status::Making(p) => (trf("AI生成の高速版を作っています… {}%", &[&(p / 10)]), "高速版にする", false),
-            Status::On => (tr("AI生成の高速版を使っています（専用VRAM 16GB以上のGPUのとき）。").to_owned(), "元に戻す", true),
+            Status::On => (tr("AI生成の高速版を使っています（VRAMが16GB以上か12GBのGPUのとき）。").to_owned(), "元に戻す", true),
             Status::Failed(e) => (trf("AI生成の高速版を作れませんでした: {}", &[e]), "高速版にする", true),
         };
         set_text(ID_FAST_STATE, &text);

@@ -12,7 +12,7 @@ AI-finished seamless loop (about 3 s at 12 fps). A single image alone also works
   No Python and no new crates (same pinned `image` / `windows` versions as the app).
 - GPU: the adapter with the most dedicated VRAM (never the integrated GPU), `--adapter N` to force.
   Every GPU call is followed by a pause of `call * (1/util - 1)` (`--util`, default 0.95).
-  Stops with exit code 91 when this process uses more than 12.5 GB dedicated or 1.5 GB shared GPU memory,
+  Stops with exit code 91 when this process uses more than 12.5 GB dedicated (less on a smaller or busier card) or 1.5 GB shared GPU memory,
   90 when free RAM is below 6 GB. One run at a time (lock file in %TEMP%).
   While a stack still loads on another thread its uploads count as shared memory: our calls then wait until
   that is under 1.5 GB again (`upload_wait_s`) instead of ending the run. Once it has loaded the limit ends it.
