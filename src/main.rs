@@ -26,6 +26,7 @@ mod export;
 mod export_job;
 mod fast_pack;
 mod follow;
+mod stray;
 #[cfg(any(windows, test))]
 mod frame_pool;
 #[cfg(windows)]

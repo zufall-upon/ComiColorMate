@@ -26,6 +26,19 @@
       "title": "CCM prompt"
     }
   },
+  "8": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "clip": [
+        "6",
+        0
+      ],
+      "text": "Smooth precise movement following the keyframes. Preserve the original outlines, shapes, fabric folds and colors. Fixed camera."
+    },
+    "_meta": {
+      "title": "CCM prompt no face"
+    }
+  },
   "9": {
     "class_type": "CCMKeys",
     "inputs": {
@@ -38,7 +51,7 @@
         0
       ],
       "images": [
-        "208",
+        "204",
         0
       ],
       "vae": [
@@ -48,7 +61,7 @@
       "width": 432,
       "height": 352,
       "length": 65,
-      "positions": "0,8,16,24,32,40,48,56,64",
+      "positions": "0,16,32,48,64",
       "batch_size": 1
     },
     "_meta": {
@@ -117,225 +130,16 @@
       ]
     }
   },
-  "100": {
-    "class_type": "LoadImage",
-    "inputs": {
-      "image": "ccm-hq-example-0.png"
-    },
-    "_meta": {
-      "title": "CCM key 0"
-    }
-  },
-  "101": {
-    "class_type": "LoadImage",
-    "inputs": {
-      "image": "ccm-hq-example-1.png"
-    },
-    "_meta": {
-      "title": "CCM key 1"
-    }
-  },
-  "201": {
-    "class_type": "ImageBatch",
-    "inputs": {
-      "image1": [
-        "100",
-        0
-      ],
-      "image2": [
-        "101",
-        0
-      ]
-    }
-  },
-  "102": {
-    "class_type": "LoadImage",
-    "inputs": {
-      "image": "ccm-hq-example-2.png"
-    },
-    "_meta": {
-      "title": "CCM key 2"
-    }
-  },
-  "202": {
-    "class_type": "ImageBatch",
-    "inputs": {
-      "image1": [
-        "201",
-        0
-      ],
-      "image2": [
-        "102",
-        0
-      ]
-    }
-  },
-  "103": {
-    "class_type": "LoadImage",
-    "inputs": {
-      "image": "ccm-hq-example-3.png"
-    },
-    "_meta": {
-      "title": "CCM key 3"
-    }
-  },
-  "203": {
-    "class_type": "ImageBatch",
-    "inputs": {
-      "image1": [
-        "202",
-        0
-      ],
-      "image2": [
-        "103",
-        0
-      ]
-    }
-  },
-  "104": {
-    "class_type": "LoadImage",
-    "inputs": {
-      "image": "ccm-hq-example-4.png"
-    },
-    "_meta": {
-      "title": "CCM key 4"
-    }
-  },
-  "204": {
-    "class_type": "ImageBatch",
-    "inputs": {
-      "image1": [
-        "203",
-        0
-      ],
-      "image2": [
-        "104",
-        0
-      ]
-    }
-  },
-  "40": {
-    "class_type": "LoraLoaderModelOnly",
-    "inputs": {
-      "model": [
-        "10",
-        0
-      ],
-      "lora_name": "wan2.2_i2v_lightx2v_4steps_lora_v1_low_noise.safetensors",
-      "strength_model": 1.0
-    }
-  },
   "17": {
     "class_type": "PreviewImage",
     "inputs": {
       "images": [
-        "64",
+        "14",
         0
       ]
     },
     "_meta": {
       "title": "CCM output"
-    }
-  },
-  "105": {
-    "class_type": "LoadImage",
-    "inputs": {
-      "image": "ccm-hq-example-5.png"
-    },
-    "_meta": {
-      "title": "CCM key 5"
-    }
-  },
-  "205": {
-    "class_type": "ImageBatch",
-    "inputs": {
-      "image1": [
-        "204",
-        0
-      ],
-      "image2": [
-        "105",
-        0
-      ]
-    }
-  },
-  "106": {
-    "class_type": "LoadImage",
-    "inputs": {
-      "image": "ccm-hq-example-6.png"
-    },
-    "_meta": {
-      "title": "CCM key 6"
-    }
-  },
-  "206": {
-    "class_type": "ImageBatch",
-    "inputs": {
-      "image1": [
-        "205",
-        0
-      ],
-      "image2": [
-        "106",
-        0
-      ]
-    }
-  },
-  "107": {
-    "class_type": "LoadImage",
-    "inputs": {
-      "image": "ccm-hq-example-7.png"
-    },
-    "_meta": {
-      "title": "CCM key 7"
-    }
-  },
-  "207": {
-    "class_type": "ImageBatch",
-    "inputs": {
-      "image1": [
-        "206",
-        0
-      ],
-      "image2": [
-        "107",
-        0
-      ]
-    }
-  },
-  "108": {
-    "class_type": "LoadImage",
-    "inputs": {
-      "image": "ccm-hq-example-8.png"
-    },
-    "_meta": {
-      "title": "CCM key 8"
-    }
-  },
-  "208": {
-    "class_type": "ImageBatch",
-    "inputs": {
-      "image1": [
-        "207",
-        0
-      ],
-      "image2": [
-        "108",
-        0
-      ]
-    }
-  },
-  "8": {
-    "class_type": "CLIPTextEncode",
-    "inputs": {
-      "clip": [
-        "6",
-        0
-      ],
-      "text": "Smooth precise movement following the keyframes. Preserve the original outlines, shapes, fabric folds and colors. Fixed camera."
-    },
-    "_meta": {
-      "title": "CCM prompt no face"
     }
   },
   "30": {
@@ -368,216 +172,112 @@
       ]
     }
   },
-  "60": {
-    "class_type": "ImageFromBatch",
+  "40": {
+    "class_type": "LoraLoaderModelOnly",
     "inputs": {
-      "image": [
-        "14",
+      "model": [
+        "10",
         0
       ],
-      "batch_index": 64,
-      "length": 1
+      "lora_name": "wan2.2_i2v_lightx2v_4steps_lora_v1_low_noise.safetensors",
+      "strength_model": 1
     }
   },
-  "301": {
-    "class_type": "ImageFromBatch",
+  "100": {
+    "class_type": "LoadImage",
     "inputs": {
-      "image": [
-        "14",
-        0
-      ],
-      "batch_index": 8,
-      "length": 1
+      "image": "ccm-hq-example-0.png"
+    },
+    "_meta": {
+      "title": "CCM key 0"
     }
   },
-  "311": {
+  "101": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "ccm-hq-example-1.png"
+    },
+    "_meta": {
+      "title": "CCM key 1"
+    }
+  },
+  "102": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "ccm-hq-example-2.png"
+    },
+    "_meta": {
+      "title": "CCM key 2"
+    }
+  },
+  "103": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "ccm-hq-example-3.png"
+    },
+    "_meta": {
+      "title": "CCM key 3"
+    }
+  },
+  "104": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "ccm-hq-example-4.png"
+    },
+    "_meta": {
+      "title": "CCM key 4"
+    }
+  },
+  "201": {
     "class_type": "ImageBatch",
     "inputs": {
       "image1": [
-        "60",
+        "100",
         0
       ],
       "image2": [
-        "301",
+        "101",
         0
       ]
     }
   },
-  "302": {
-    "class_type": "ImageFromBatch",
-    "inputs": {
-      "image": [
-        "14",
-        0
-      ],
-      "batch_index": 16,
-      "length": 1
-    }
-  },
-  "312": {
+  "202": {
     "class_type": "ImageBatch",
     "inputs": {
       "image1": [
-        "311",
+        "201",
         0
       ],
       "image2": [
-        "302",
+        "102",
         0
       ]
     }
   },
-  "303": {
-    "class_type": "ImageFromBatch",
-    "inputs": {
-      "image": [
-        "14",
-        0
-      ],
-      "batch_index": 24,
-      "length": 1
-    }
-  },
-  "313": {
+  "203": {
     "class_type": "ImageBatch",
     "inputs": {
       "image1": [
-        "312",
+        "202",
         0
       ],
       "image2": [
-        "303",
+        "103",
         0
       ]
     }
   },
-  "304": {
-    "class_type": "ImageFromBatch",
-    "inputs": {
-      "image": [
-        "14",
-        0
-      ],
-      "batch_index": 32,
-      "length": 1
-    }
-  },
-  "314": {
+  "204": {
     "class_type": "ImageBatch",
     "inputs": {
       "image1": [
-        "313",
+        "203",
         0
       ],
       "image2": [
-        "304",
+        "104",
         0
       ]
-    }
-  },
-  "305": {
-    "class_type": "ImageFromBatch",
-    "inputs": {
-      "image": [
-        "14",
-        0
-      ],
-      "batch_index": 40,
-      "length": 1
-    }
-  },
-  "315": {
-    "class_type": "ImageBatch",
-    "inputs": {
-      "image1": [
-        "314",
-        0
-      ],
-      "image2": [
-        "305",
-        0
-      ]
-    }
-  },
-  "306": {
-    "class_type": "ImageFromBatch",
-    "inputs": {
-      "image": [
-        "14",
-        0
-      ],
-      "batch_index": 48,
-      "length": 1
-    }
-  },
-  "316": {
-    "class_type": "ImageBatch",
-    "inputs": {
-      "image1": [
-        "315",
-        0
-      ],
-      "image2": [
-        "306",
-        0
-      ]
-    }
-  },
-  "307": {
-    "class_type": "ImageFromBatch",
-    "inputs": {
-      "image": [
-        "14",
-        0
-      ],
-      "batch_index": 56,
-      "length": 1
-    }
-  },
-  "317": {
-    "class_type": "ImageBatch",
-    "inputs": {
-      "image1": [
-        "316",
-        0
-      ],
-      "image2": [
-        "307",
-        0
-      ]
-    }
-  },
-  "318": {
-    "class_type": "ImageBatch",
-    "inputs": {
-      "image1": [
-        "317",
-        0
-      ],
-      "image2": [
-        "60",
-        0
-      ]
-    }
-  },
-  "63": {
-    "class_type": "FrameInterpolationModelLoader",
-    "inputs": {
-      "model_name": "rife_v4.26.safetensors"
-    }
-  },
-  "64": {
-    "class_type": "FrameInterpolate",
-    "inputs": {
-      "interp_model": [
-        "63",
-        0
-      ],
-      "images": [
-        "318",
-        0
-      ],
-      "multiplier": 7
     }
   }
 }

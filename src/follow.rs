@@ -245,6 +245,37 @@ pub fn poses(ai: &[Vec<u8>], drafts: &[Vec<u8>], w: usize, h: usize) -> Vec<Vec<
     out
 }
 
+/// A pose over shut eyes: found between a lid of the draft and an eye the AI has
+/// open, it is wrong there and bent the lid. Around each of `boxes` (x, y, w, h on
+/// the w x h copy) the cells take the middle of those just outside.
+pub fn steady(pose: &mut [[f32; 2]], w: usize, h: usize, boxes: &[[f32; 4]]) {
+    let (gw, gh) = (w.div_ceil(CELL), h.div_ceil(CELL));
+    if pose.len() != gw * gh {
+        return;
+    }
+    for b in boxes {
+        let (mx, my) = (b[2] * 0.4, b[3] * 0.4);
+        let cell = |v: f32, n: usize| ((v / CELL as f32).floor().max(0.) as usize).min(n - 1);
+        let (x0, x1, y0, y1) = (cell(b[0] - mx, gw), cell(b[0] + b[2] + mx, gw), cell(b[1] - my, gh), cell(b[1] + b[3] + my, gh));
+        let ring: Vec<[f32; 2]> = (y0.saturating_sub(1)..(y1 + 2).min(gh))
+            .flat_map(|y| (x0.saturating_sub(1)..(x1 + 2).min(gw)).map(move |x| (x, y)))
+            .filter(|&(x, y)| x < x0 || x > x1 || y < y0 || y > y1)
+            .map(|(x, y)| pose[y * gw + x])
+            .collect();
+        if ring.is_empty() {
+            continue;
+        }
+        let middle = [0, 1].map(|c| {
+            let mut v: Vec<f32> = ring.iter().map(|d| d[c]).collect();
+            v.sort_by(f32::total_cmp);
+            v[v.len() / 2]
+        });
+        for y in y0..=y1 {
+            pose[y * gw + x0..=y * gw + x1].fill(middle);
+        }
+    }
+}
+
 /// `hi` (RGB, hw x hh) read where `pose`, found on its w x h copy, says: the
 /// draft's lines moved onto the AI's.
 pub fn onto(hi: &[u8], hw: usize, hh: usize, pose: &[[f32; 2]], w: usize, h: usize) -> Vec<u8> {
@@ -377,5 +408,16 @@ mod tests {
         assert!(follow(&drafts, &still, &rest, W, H) == drafts);
         // Counts or sizes that do not match: as they came.
         assert!(follow(&drafts, &still[..3], &rest, W, H) == drafts);
+    }
+
+    #[test]
+    fn the_pose_over_an_eye_is_the_faces() {
+        let (gw, gh) = (20, 15);
+        let mut pose = vec![[2f32, -1.]; gw * gh];
+        pose[7 * gw + 10] = [9., 9.];
+        pose[0] = [5., 5.];
+        steady(&mut pose, gw * CELL, gh * CELL, &[[78., 54., 14., 10.]]);
+        assert_eq!(pose[7 * gw + 10], [2., -1.]);
+        assert_eq!(pose[0], [5., 5.], "only around the eye");
     }
 }

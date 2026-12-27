@@ -172,7 +172,7 @@ fn an_empty_address_field_means_this_pc() {
 
 #[test]
 fn the_built_in_and_the_kept_workflows_take_every_value_and_point_only_at_their_own_nodes() {
-    for (built_in, count, pixels) in [(WORKFLOW, 9, 352 * 288), (WORKFLOW_HQ, 9, 432 * 352), (REPLACEMENT, 5, 352 * 288)] {
+    for (built_in, count, pixels) in [(WORKFLOW, 5, 352 * 288), (WORKFLOW_HQ, 5, 432 * 352), (REPLACEMENT, 5, 352 * 288)] {
         let mut workflow = Json::parse(built_in).unwrap();
         assert_eq!(key_count(&workflow), Ok(count));
         assert_eq!(asked_pixels(&workflow), Some(pixels));
@@ -212,15 +212,12 @@ fn the_built_in_workflows_put_every_key_last_in_its_group_of_frames() {
             other => panic!("{id}.{name}: {other:?}"),
         };
         let keys: Vec<usize> = input(9, "positions").text().unwrap().split(',').map(|p| p.parse().unwrap()).collect();
-        assert_eq!(keys.len(), 9);
+        assert_eq!(keys.len(), 5);
         assert!(keys.windows(2).all(|k| k[0] < k[1]) && keys.iter().all(|k| k % 4 == 0), "{keys:?}");
-        assert_eq!((keys[0], keys[8]), (0, number(9, "length") - 1));
-        // Each picture is taken where its key was put; the loop's first is the last
-        // key's (the same drawing), as sharp as the rest.
-        for k in 1..8 {
-            assert_eq!(number(300 + k, "batch_index"), keys[k]);
-        }
-        assert_eq!(number(60, "batch_index"), keys[8]);
+        assert_eq!((keys[0], keys[4]), (0, number(9, "length") - 1));
+        // Every made frame is shown: with only those at the keys kept, a blink or
+        // a word between two keys was lost.
+        assert_eq!(input(17, "images").list().unwrap()[0].text(), Some("14"));
     }
 }
 
@@ -234,18 +231,18 @@ fn the_higher_qualitys_sizes_follow_its_workflow() {
 }
 
 #[test]
-fn the_higher_quality_sends_nine_pictures_at_its_size_and_keeps_every_frame() {
+fn the_higher_quality_sends_its_pictures_at_its_size() {
     let fake = Fake::start(Mode::Done);
     let parts = Parts::new("hq");
     let out = bridge(&[&fake.address, HQ], parts.batch(1));
     assert_eq!(out, "PART 0 ok\nPROGRESS 1 1\nJOB ok\n");
     let seen = fake.seen.lock().unwrap();
-    assert_eq!(seen.iter().filter(|r| r.0 == "POST /upload/image").count(), 9);
+    assert_eq!(seen.iter().filter(|r| r.0 == "POST /upload/image").count(), 5);
     let prompt = seen.iter().find(|r| r.0 == "POST /prompt").unwrap();
     let sent = Json::parse(std::str::from_utf8(&prompt.1).unwrap()).unwrap();
     let input = |id: &str, name: &str| sent.get("prompt").unwrap().get(id).unwrap().get("inputs").unwrap().get(name).unwrap().clone();
     assert_eq!(input("9", "width"), Json::Number("384".into()));
-    assert_eq!(input("63", "model_name"), Json::Text("rife_v4.26.safetensors".into()));
+    assert_eq!(input("9", "length"), Json::Number("65".into()));
 }
 
 #[test]
@@ -345,10 +342,10 @@ fn parts_come_back_as_the_tools_raw_frames() {
 
     let seen = fake.seen.lock().unwrap();
     let uploads: Vec<_> = seen.iter().filter(|r| r.0 == "POST /upload/image").collect();
-    assert_eq!(uploads.len(), 18);
-    // The nine pictures: the original, the draft every eighth round the loop,
+    assert_eq!(uploads.len(), 10);
+    // The five pictures: the original, the draft every quarter round the loop,
     // the original again.
-    let red_green: Vec<[u8; 2]> = uploads[..9].iter().map(|(_, body)| {
+    let red_green: Vec<[u8; 2]> = uploads[..5].iter().map(|(_, body)| {
         let start = body.windows(4).position(|w| w == b"\x89PNG").unwrap();
         let p = image::load_from_memory(&body[start..]).unwrap().to_rgb8();
         assert_eq!(p.dimensions(), (320, 320));
@@ -356,9 +353,9 @@ fn parts_come_back_as_the_tools_raw_frames() {
         [p[0], p[1]]
     }).collect();
     assert_eq!(red_green[0], [9, 250]);
-    assert_eq!(red_green[8], [9, 250]);
-    for k in 1..8 {
-        assert!(red_green[k][0].abs_diff(k as u8 * 30) <= 6 && red_green[k][1] < 10, "{k}: {:?}", red_green[k]);
+    assert_eq!(red_green[4], [9, 250]);
+    for k in 1..4 {
+        assert!(red_green[k][0].abs_diff(k as u8 * 60) <= 6 && red_green[k][1] < 10, "{k}: {:?}", red_green[k]);
     }
     let prompt = seen.iter().find(|r| r.0 == "POST /prompt").unwrap();
     let sent = Json::parse(std::str::from_utf8(&prompt.1).unwrap()).unwrap();

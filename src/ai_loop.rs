@@ -237,21 +237,22 @@ pub struct Draft {
     pub eye_rects: Vec<(usize, usize, usize, usize)>,
     /// A whole CG as one part: `finish` puts its lines back more readily.
     pub whole: bool,
-    /// The part holds an open eye (`shows_face`); ComfyUI gets the words without
-    /// a face for one that does not.
+    /// The part shows a face (`shows_face`); ComfyUI gets other words for one without.
     pub face: bool,
+    /// Where the AI may draw eyes and mouths (`stray::lively`, patch-local); found
+    /// anywhere else in an AI frame they give way to the draft.
+    pub lively: Vec<[f64; 4]>,
 }
 
-/// What `shows_face` looks at: the finder's open eyes, and nothing when it
-/// found none (a sleeping or bowed face, an eye close-up: no face words). The
-/// motion analysis' face boxes only where there is no finder.
-pub fn face_word_boxes(finder: bool, eyes: &[Eye], faces: impl Iterator<Item = (usize, usize, usize, usize)>) -> Vec<(usize, usize, usize, usize)> {
-    if finder { eyes.iter().map(|e| (e.x, e.y, e.w, e.h)).collect() } else { faces.collect() }
+/// What `shows_face` looks at: every face the motion analysis or the finder
+/// knows of, by its box, an eye or a mouth. Any one will do: with open eyes asked
+/// for, most drawn faces got no blink or mouth movement (the finder misses them).
+pub fn face_word_boxes<'a>(faces: impl Iterator<Item = (usize, usize, usize, usize)> + 'a, eyes: &'a [Eye], mouths: &'a [Mouth]) -> impl Iterator<Item = (usize, usize, usize, usize)> + 'a {
+    faces.chain(eyes.iter().map(|e| (e.x, e.y, e.w, e.h))).chain(mouths.iter().map(|m| (m.x, m.y, m.w, m.h)))
 }
 
 /// Whether a part gets the words with a face: at least half of one of these
-/// boxes (the finder's open eyes; the motion analysis' faces without the finder)
-/// lies in it. Boxes and part are (x, y, w, h) in the same coordinates.
+/// boxes lies in it. Boxes and part are (x, y, w, h) in the same coordinates.
 pub fn shows_face(part: [f64; 4], boxes: &[[f64; 4]]) -> bool {
     boxes.iter().any(|b| {
         let w = (part[0] + part[2]).min(b[0] + b[2]) - part[0].max(b[0]);
@@ -278,12 +279,14 @@ fn faceless(variant: &str) -> Option<String> {
 }
 
 /// ComfyUI's body parts with a face, and those without one; the higher
-/// quality's apart from both.
-const COMFY_BODY: &str = "ai-loop-comfy-3";
+/// quality's apart from both. Those with a face moved on to 4 when their blinks and
+/// mouths came back (5 keys, every made frame shown); one without a face made
+/// before looks no different and is kept.
+const COMFY_BODY: &str = "ai-loop-comfy-4";
 const COMFY_NOFACE: &str = "ai-loop-comfy-noface-3";
-const COMFY_HQ: &str = "ai-loop-comfy-hq-3";
+const COMFY_HQ: &str = "ai-loop-comfy-hq-4";
 const COMFY_HQ_NOFACE: &str = "ai-loop-comfy-hq-noface-3";
-const COMFY_FACE: &str = "ai-loop-comfy-face-3";
+const COMFY_FACE: &str = "ai-loop-comfy-face-4";
 const BODY_VARIANTS: [(&str, &str); 3] = [(COMFY_BODY, COMFY_NOFACE), (COMFY_HQ, COMFY_HQ_NOFACE), (COMFY_FACE, "ai-loop-comfy-face-noface-3")];
 /// The higher quality's time for one part, above the bridge's own limit
 /// (comfy::HQ_PART_LIMIT).
@@ -1265,7 +1268,30 @@ fn finish_with(ai: &[Vec<u8>], w: usize, h: usize, d: &Draft, detail: bool, dire
     // they were, a couple of pixels off at a sway's ends, they showed double).
     let followed = (direct && follow && ai.len() <= d.frames.len()).then(|| crate::follow::follow(ai, &lows, &shrink(&d.clean, rw, rh, w, h), w, h));
     let ai = followed.as_deref().unwrap_or(ai);
-    let poses = if direct && follow && ai.len() > d.frames.len() { crate::follow::poses(ai, &lows, w, h) } else { Vec::new() };
+    let mut poses = if direct && follow && ai.len() > d.frames.len() { crate::follow::poses(ai, &lows, w, h) } else { Vec::new() };
+    let (sx, sy) = (w as f32 / rw as f32, h as f32 / rh as f32);
+    let eyes: Vec<[f32; 4]> = d.eye_rects.iter()
+        .map(|e| [(e.0 as f32 - d.rect.0 as f32) * sx, (e.1 as f32 - d.rect.1 as f32) * sy, e.2 as f32 * sx, e.3 as f32 * sy])
+        .filter(|e| e[0] + e[2] > 0. && e[1] + e[3] > 0. && e[0] < w as f32 && e[1] < h as f32)
+        .collect();
+    for (o, pose) in poses.iter_mut().enumerate() {
+        if blink_amount(direct_frame(o, ai.len(), d.frames.len())) > 0. {
+            crate::follow::steady(pose, w, h, &eyes);
+        }
+    }
+    let soft = |img: &[u8]| soften(&img.iter().map(|&v| f32::from(v)).collect::<Vec<_>>(), w, h);
+    let held = direct.then(|| {
+        let free: Vec<[f64; 4]> = d.lively.iter().map(|b| {
+            let (sx, sy) = (w as f64 / rw as f64, h as f64 / rh as f64);
+            [(b[0] - d.rect.0 as f64) * sx, (b[1] - d.rect.1 as f64) * sy, b[2] * sx, b[3] * sy]
+        }).collect();
+        let plain = |img: &[u8]| -> Vec<f32> {
+            if !gray { return soft(img) }
+            soft(&img.chunks_exact(3).flat_map(|p| [(0.299 * f32::from(p[0]) + 0.587 * f32::from(p[1]) + 0.114 * f32::from(p[2])).round() as u8; 3]).collect::<Vec<_>>())
+        };
+        let pairs: Vec<_> = ai.iter().zip(&lows).map(|(a, low)| (plain(&match_tone(a, low)), plain(low))).collect();
+        crate::stray::hold(&pairs, w, h, &free)
+    }).flatten();
     ai.iter()
         .enumerate()
         .map(|(o, a)| {
@@ -1294,8 +1320,7 @@ fn finish_with(ai: &[Vec<u8>], w: usize, h: usize, d: &Draft, detail: bool, dire
             let toned = match_tone(a, &low);
             let a = &toned;
             // How closely the AI kept to the draft: 1 = same, 0 = redrawn.
-            let sa = soften(&a.iter().map(|&v| f32::from(v)).collect::<Vec<_>>(), w, h);
-            let sl = soften(&low.iter().map(|&v| f32::from(v)).collect::<Vec<_>>(), w, h);
+            let (sa, sl) = (soft(a), soft(&low));
             let mut keep = vec![0f32; w * h];
             for (i, k) in keep.iter_mut().enumerate() {
                 let (x, y) = (i % w, i / w);
@@ -1320,14 +1345,13 @@ fn finish_with(ai: &[Vec<u8>], w: usize, h: usize, d: &Draft, detail: bool, dire
                     }
                 }
             }
-            // The higher quality keeps of the AI's frames only those at its keys and
-            // makes the rest between them, so a blink (400 ms) falls through: the
-            // draft's own is laid over the eyes.
+            // Whether the AI blinks is up to chance: where the finder knows the
+            // eyes, the draft's own blink is laid over them, once a loop for sure.
             let blink = direct && ai.len() > d.frames.len() && blink_amount(ia) > 0.;
             let mut out = vec![255u8; rw * rh * 4];
             std::thread::scope(|s| {
                 for (band, chunk) in out.chunks_mut(rows_per * rw * 4).enumerate() {
-                    let (xt, yt, low, keep) = (&xt, &yt, &low, &keep);
+                    let (xt, yt, low, keep, held) = (&xt, &yt, &low, &keep, held.as_ref());
                     let (da, db) = (da, db);
                     s.spawn(move || {
                         for (r, row) in chunk.chunks_exact_mut(rw * 4).enumerate() {
@@ -1340,11 +1364,12 @@ fn finish_with(ai: &[Vec<u8>], w: usize, h: usize, d: &Draft, detail: bool, dire
                                     let top = p(x0, y0) + tx * (p(x1, y0) - p(x0, y0));
                                     top + ty * (p(x0, y1) + tx * (p(x1, y1) - p(x0, y1)) - top)
                                 };
-                                let k = {
-                                    let p = |xx: usize, yy: usize| keep[yy * w + xx];
+                                let share = |of: &[f32]| {
+                                    let p = |xx: usize, yy: usize| of[yy * w + xx];
                                     let top = p(x0, y0) + tx * (p(x1, y0) - p(x0, y0));
                                     top + ty * (p(x0, y1) + tx * (p(x1, y1) - p(x0, y1)) - top)
                                 };
+                                let k = share(keep);
                                 let mut v = [0f32; 3];
                                 for (c, vc) in v.iter_mut().enumerate() {
                                     let o = (y * rw + x) * 3 + c;
@@ -1352,7 +1377,7 @@ fn finish_with(ai: &[Vec<u8>], w: usize, h: usize, d: &Draft, detail: bool, dire
                                     let fine = hi - lerp(low, c, 3);
                                     *vc = lerp(a, c, 3) + k * fine;
                                 }
-                                let lid = if blink { eye_weight(d, x, y) } else { 0. };
+                                let lid = if blink { eye_weight(d, x, y) } else { 0. }.max(held.map_or(0., |held| share(held)));
                                 if lid > 0. {
                                     for (c, vc) in v.iter_mut().enumerate() {
                                         *vc += lid * (f32::from(da[(y * rw + x) * 3 + c]) - *vc);
@@ -2976,12 +3001,15 @@ mod tests {
     fn a_face_is_one_whose_box_lies_half_in_the_part() {
         let part = [100., 100., 100., 100.];
         assert!(!shows_face(part, &[]));
-        // A face the finder saw no open eyes in gets no face words.
+        // Any one of a face's box, an eye or a mouth counts: a face the finder saw
+        // no open eyes in blinks and speaks too.
         let face = [(120, 120, 40, 40)];
-        assert!(face_word_boxes(true, &[], face.into_iter()).is_empty());
-        assert_eq!(face_word_boxes(false, &[], face.into_iter()), face);
-        let eye = Eye::turned(130., 130., 8., 5., 0., 320, 240, [0; 4], [0; 4]);
-        assert_eq!(face_word_boxes(true, &[eye], std::iter::empty()), [(eye.x, eye.y, eye.w, eye.h)]);
+        let (eye, mouth) = (Eye::turned(130., 130., 8., 5., 0., 320, 240, [0; 4], [0; 4]), Mouth { x: 140, y: 150, w: 12, h: 6 });
+        let boxes = |faces: &[(usize, usize, usize, usize)], eyes: &[Eye], mouths: &[Mouth]| face_word_boxes(faces.iter().copied(), eyes, mouths).collect::<Vec<_>>();
+        assert!(boxes(&[], &[], &[]).is_empty());
+        assert_eq!(boxes(&face, &[], &[]), face);
+        assert_eq!(boxes(&[], &[eye], &[]), [(eye.x, eye.y, eye.w, eye.h)]);
+        assert_eq!(boxes(&[], &[], &[mouth]), [(140, 150, 12, 6)]);
         assert!(shows_face(part, &[[120., 120., 40., 40.]]));
         assert!(shows_face(part, &[[0., 0., 10., 10.], [80., 120., 40., 40.]]), "half in");
         assert!(!shows_face(part, &[[79., 120., 40., 40.]]), "less than half in");
@@ -3002,7 +3030,7 @@ mod tests {
             }
             f
         }).collect();
-        let d = Draft { cue: 0, area: Area { x: 0, y: 0, w: w as u32, h: h as u32 }, rect: (0, 0, w, h), clean: grey.clone(), frames: drafts, eyes: 1, mouths: 0, eye_rects: vec![(2, 2, 4, 4)], whole: false, face: true };
+        let d = Draft { cue: 0, area: Area { x: 0, y: 0, w: w as u32, h: h as u32 }, rect: (0, 0, w, h), clean: grey.clone(), frames: drafts, eyes: 1, mouths: 0, eye_rects: vec![(2, 2, 4, 4)], whole: false, face: true, lively: Vec::new() };
         let at = |out: &[u8], x: usize, y: usize| out[(y * w + x) * 4];
         let out = finish(&vec![grey.clone(); 56], w, h, &d, true);
         let shut = (0..56).find(|&o| direct_frame(o, 56, FRAMES) == 19).unwrap();
@@ -3018,12 +3046,12 @@ mod tests {
     #[test]
     fn comfyui_parts_without_a_face_are_filed_apart() {
         for (variant, without) in [
-            ("ai-loop-comfy-3", "ai-loop-comfy-noface-3"),
-            ("ai-loop-comfy-3-expr40", "ai-loop-comfy-noface-3-expr40"),
-            ("ai-loop-comfy-3-page-0000000000000007", "ai-loop-comfy-noface-3-page-0000000000000007"),
+            ("ai-loop-comfy-4", "ai-loop-comfy-noface-3"),
+            ("ai-loop-comfy-4-expr40", "ai-loop-comfy-noface-3-expr40"),
+            ("ai-loop-comfy-4-page-0000000000000007", "ai-loop-comfy-noface-3-page-0000000000000007"),
             // The higher quality's, apart from the usual ones.
-            ("ai-loop-comfy-hq-3", "ai-loop-comfy-hq-noface-3"),
-            ("ai-loop-comfy-hq-3-page-0000000000000007", "ai-loop-comfy-hq-noface-3-page-0000000000000007"),
+            ("ai-loop-comfy-hq-4", "ai-loop-comfy-hq-noface-3"),
+            ("ai-loop-comfy-hq-4-page-0000000000000007", "ai-loop-comfy-hq-noface-3-page-0000000000000007"),
         ] {
             assert_eq!(part_variant(variant, true), variant);
             assert_eq!(part_variant(variant, false), without);
@@ -3086,7 +3114,7 @@ mod tests {
         let frame = vec![90; 32 * 32 * 3];
         let d = Draft { cue: 0, area: Area { x: 0, y: 0, w: 32, h: 32 }, rect: (0, 0, 32, 32),
             clean: frame.clone(), frames: vec![frame.clone(); 2], eyes: 0, mouths: 0,
-            eye_rects: Vec::new(), whole: false, face: true };
+            eye_rects: Vec::new(), whole: false, face: true, lively: Vec::new() };
         let cache = crate::ai_cache::Cache::open(&dir).unwrap();
         cache.put(&key(&d), model.variant(false, false), &encode_raw(32, 32, 80, &[frame.clone(), frame]), &look(&d)).unwrap();
         drop(cache);
@@ -3126,7 +3154,7 @@ mod tests {
         let page = data.join("sample.zip").join("1.png");
         assert_eq!(crate::prefetch::loaded_size(400, 3200), (200, 1600));
         let draft = |colour: [u8; 3], y: usize| Draft { cue: 0, area: Area { x: 0, y: 0, w: 400, h: 3200 }, rect: (100, y, 64, 64),
-            clean: solid(colour), frames: vec![solid(colour); 2], eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: false, face: true };
+            clean: solid(colour), frames: vec![solid(colour); 2], eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: false, face: true, lively: Vec::new() };
         let part = |colour: [u8; 3]| encode_raw(64, 64, 80, &[solid(colour), solid(colour)]);
         // The reader's: one under the draft's key, one filed on the page, and one
         // made while the page showed uncolored.
@@ -3226,7 +3254,7 @@ mod tests {
         let draft = |shade: u8, x: u32| {
             let frame = vec![shade; 32 * 32 * 3];
             Draft { cue: 0, area: Area { x, y: 0, w: 32, h: 32 }, rect: (0, 0, 32, 32),
-                clean: frame.clone(), frames: vec![frame; 2], eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: false, face: true }
+                clean: frame.clone(), frames: vec![frame; 2], eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: false, face: true, lively: Vec::new() }
         };
         let (saved, missing) = (draft(90, 0), draft(30, 40));
         let frame = vec![90; 32 * 32 * 3];
@@ -3305,7 +3333,7 @@ mod tests {
         for y in r.1..r.1 + r.3 {
             clean.extend_from_slice(&shown.rgb[(y * shown.width as usize + r.0) * 3..(y * shown.width as usize + r.0 + r.2) * 3]);
         }
-        Draft { cue: 0, area: Area { x: 0, y: 0, w: shown.width, h: shown.height }, rect: r, clean, frames: Vec::new(), eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: false, face: true }
+        Draft { cue: 0, area: Area { x: 0, y: 0, w: shown.width, h: shown.height }, rect: r, clean, frames: Vec::new(), eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: false, face: true, lively: Vec::new() }
     }
 
     #[test]
@@ -3387,7 +3415,7 @@ mod tests {
         let s = crate::store::Store::open(&dir.join("t.sqlite3")).unwrap();
         let (rw, rh) = (64, 48);
         let img: Vec<u8> = (0..rw * rh * 3).map(|i| (i * 7 % 251) as u8).collect();
-        let d = Draft { cue: 0, area: Area { x: 0, y: 0, w: 64, h: 48 }, rect: (0, 0, rw, rh), clean: img.clone(), frames: vec![img.clone(); FRAMES], eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: false, face: true };
+        let d = Draft { cue: 0, area: Area { x: 0, y: 0, w: 64, h: 48 }, rect: (0, 0, rw, rh), clean: img.clone(), frames: vec![img.clone(); FRAMES], eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: false, face: true, lively: Vec::new() };
         let k = key(&d);
         assert!(k.starts_with("ai-loop/64x48-"));
         s.put_motion(&k, "v", b"raw").unwrap();
@@ -3438,7 +3466,7 @@ mod tests {
         // A sharp 8x8 checker drafted at full size; the AI returns its 2x2 average.
         let (rw, rh) = (8, 8);
         let clean: Vec<u8> = (0..rw * rh).flat_map(|i| if (i % rw + i / rw) % 2 == 0 { [200, 40, 40] } else { [40, 200, 40] }).collect();
-        let d = Draft { cue: 0, area: Area { x: 0, y: 0, w: 8, h: 8 }, rect: (0, 0, rw, rh), clean: clean.clone(), frames: vec![clean.clone(); FRAMES], eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: false, face: true };
+        let d = Draft { cue: 0, area: Area { x: 0, y: 0, w: 8, h: 8 }, rect: (0, 0, rw, rh), clean: clean.clone(), frames: vec![clean.clone(); FRAMES], eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: false, face: true, lively: Vec::new() };
         let ai = vec![shrink(&clean, rw, rh, 2, 2); 37];
         let out = finish(&ai, 2, 2, &d, false);
         assert_eq!(out.len(), 37);
@@ -3474,7 +3502,7 @@ mod tests {
         // to the draft's first (match_tone), so a part and a whole CG both keep it.
         let (rw, rh) = (8, 8);
         let clean: Vec<u8> = (0..rw * rh).flat_map(|i| if (i % rw + i / rw) % 2 == 0 { [200, 40, 40] } else { [40, 200, 40] }).collect();
-        let part = Draft { cue: 0, area: Area { x: 0, y: 0, w: 8, h: 8 }, rect: (0, 0, rw, rh), clean: clean.clone(), frames: vec![clean.clone(); FRAMES], eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: false, face: true };
+        let part = Draft { cue: 0, area: Area { x: 0, y: 0, w: 8, h: 8 }, rect: (0, 0, rw, rh), clean: clean.clone(), frames: vec![clean.clone(); FRAMES], eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: false, face: true, lively: Vec::new() };
         let ai: Vec<u8> = shrink(&clean, rw, rh, 2, 2).iter().map(|&v| v + 30).collect();
         let contrast = |d: &Draft| {
             let out = finish(&[ai.clone()], 2, 2, d, false);
@@ -3545,7 +3573,7 @@ mod tests {
             .map(|p| rgb(p).into_raw()).collect();
         assert!(direct || frames.len() == FRAMES);
         let (w, h, _, ai) = decode(&std::fs::read(dir.join("part0-ai.rgb")).unwrap()).unwrap();
-        let d = Draft { cue: 0, area: Area { x: 0, y: 0, w: rw as u32, h: rh as u32 }, rect: (0, 0, rw, rh), clean: clean.into_raw(), frames, eyes: 0, mouths: 0, eye_rects: Vec::new(), whole, face: true };
+        let d = Draft { cue: 0, area: Area { x: 0, y: 0, w: rw as u32, h: rh as u32 }, rect: (0, 0, rw, rh), clean: clean.into_raw(), frames, eyes: 0, mouths: 0, eye_rects: Vec::new(), whole, face: true, lively: Vec::new() };
         let runs: &[(&str, bool, bool)] = if direct { &[("nofollow", true, false), ("fin", true, true)] } else { &[("old", false, false), ("new", true, false)] };
         for &(name, detail, follow) in runs {
             let t = std::time::Instant::now();
@@ -3611,7 +3639,7 @@ mod tests {
     #[test]
     fn preview_holds_one_loop_of_the_draft_in_bgra() {
         let frames: Vec<Vec<u8>> = (0..FRAMES as u8).map(|k| vec![k, 1, 2]).collect();
-        let d = Draft { cue: 0, area: crate::layout::Area { x: 0, y: 0, w: 1, h: 1 }, rect: (0, 0, 1, 1), clean: vec![0, 1, 2], frames, eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: false, face: true };
+        let d = Draft { cue: 0, area: crate::layout::Area { x: 0, y: 0, w: 1, h: 1 }, rect: (0, 0, 1, 1), clean: vec![0, 1, 2], frames, eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: false, face: true, lively: Vec::new() };
         let p = preview(&d, false);
         assert_eq!(p.len(), TOOL_CLIP - TOOL_XFADE);
         assert_eq!(p[0], vec![2, 1, 0, 255]);

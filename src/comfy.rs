@@ -10,10 +10,10 @@
 //! "CCM size", "CCM seed", "CCM prompt" (words for a part with a face),
 //! "CCM prompt no face" (optional) and "CCM output" (the frames of the whole
 //! loop, the closing frame included; any number). There are two built-in ones
-//! for a 16 GB card: AniSora V3.2's LOW model (Q4) with the LightX2V LoRA, 9
-//! keys, 57 frames (every 7th made frame at the keys, RIFE v4.26 between, so a
-//! ComfyUI with FrameInterpolate and that model), needing the custom nodes
-//! ComfyUI-GGUF and CCMKeys there:
+//! for a 16 GB card: AniSora V3.2's LOW model (Q4) with the LightX2V LoRA, 5
+//! keys, 65 frames, all of them shown (9 keys left the model no room to blink or
+//! speak, and frames made by RIFE between the keys dropped what it did), needing
+//! the custom nodes ComfyUI-GGUF and CCMKeys there:
 //! - the usual one: 2 steps at 352x288;
 //!   `ComiColorMate-data/comfyui/workflow.json` replaces it
 //!   (docs/comfyui/workflow_24gb.json: both models, 5 keys, 29 frames, faster);

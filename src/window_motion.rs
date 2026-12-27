@@ -1757,15 +1757,23 @@ pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole:
                 .collect();
             work.into_iter().map(|h| h.join().ok().flatten()).collect()
         });
-        // The open eyes the finder found on the screen (level faces, not drawn
-        // shut). ComfyUI is asked for a blink and mouth movement only for a part
-        // holding one: face words grew mouths on sleeves, made lips of the
-        // wrinkles under eyes in close-ups and opened sleeping mouths wide. The
-        // motion analysis' face boxes count only without the finder.
-        let seen: Vec<[f64; 4]> = rigs.iter().flatten().flat_map(|(_, _, patch, scene, eyes, _)| {
+        // Every face on the screen, by the motion analysis' boxes and the eyes and
+        // mouths the finder found: ComfyUI is asked for a blink and mouth movement
+        // for a part holding any of them. Not only where open eyes were found: the
+        // finder misses most drawn faces, and those then hardly blinked or spoke.
+        let seen: Vec<[f64; 4]> = rigs.iter().flatten().flat_map(|(_, _, patch, scene, eyes, mouths)| {
             let (ax, ay) = (f64::from(patch.area.x), f64::from(patch.area.y));
             let faces = scene.faces.iter().map(|f| (f.x as usize, f.y as usize, f.w as usize, f.h as usize));
-            crate::ai_loop::face_word_boxes(finder.is_some(), eyes, faces).into_iter().map(move |(x, y, w, h)| [ax + x as f64, ay + y as f64, w as f64, h as f64])
+            crate::ai_loop::face_word_boxes(faces, eyes, mouths).map(move |(x, y, w, h)| [ax + x as f64, ay + y as f64, w as f64, h as f64])
+        }).collect();
+        let lively: Vec<[f64; 4]> = rigs.iter().flatten().flat_map(|(_, _, patch, scene, eyes, mouths)| {
+            let (ax, ay) = (f64::from(patch.area.x), f64::from(patch.area.y));
+            let on_screen = move |x: usize, y: usize, w: usize, h: usize| [ax + x as f64, ay + y as f64, w as f64, h as f64];
+            crate::stray::lively(
+                scene.faces.iter().map(|f| on_screen(f.x as usize, f.y as usize, f.w as usize, f.h as usize)),
+                eyes.iter().map(|e| on_screen(e.x, e.y, e.w, e.h)),
+                mouths.iter().map(|m| on_screen(m.x, m.y, m.w, m.h)),
+            )
         }).collect();
         // Faces only: (draft cue, the face on the screen, its square in the cue).
         let mut face_squares: Vec<(usize, [f64; 4], (usize, usize, usize, usize))> = Vec::new();
@@ -1850,7 +1858,7 @@ pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole:
             return;
         }
         // The drafted cues side by side; their parts go out in the cues' order.
-        let seen = &seen;
+        let (seen, lively) = (&seen, &lively);
         let drawn: Vec<Vec<Draft>> = std::thread::scope(|sc| {
             let work: Vec<_> = rigged.iter_mut().enumerate().filter_map(|(j, (i, cue, patch, eyes, mouths))| {
             let rects: Vec<_> = ranked.iter().filter(|(k, _)| *k == j).map(|(_, r)| *r).collect();
@@ -1871,7 +1879,8 @@ pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole:
             };
             let mut parts: Vec<Draft> = rects
                 .iter()
-                .map(|&r| Draft { face: crate::ai_loop::shows_face([f64::from(patch.area.x) + r.0 as f64, f64::from(patch.area.y) + r.1 as f64, r.2 as f64, r.3 as f64], seen), cue: *i, area: patch.area, rect: r, clean: rgb(&patch.clean, r), frames: Vec::with_capacity(FRAMES), eyes: eyes.len(), mouths: mouths.len(), eye_rects: eyes.iter().map(|e| (e.x, e.y, e.w, e.h)).collect(), whole: whole(*i) && !faces })
+                .map(|&r| Draft { face: faces || crate::ai_loop::shows_face([f64::from(patch.area.x) + r.0 as f64, f64::from(patch.area.y) + r.1 as f64, r.2 as f64, r.3 as f64], seen), cue: *i, area: patch.area, rect: r, clean: rgb(&patch.clean, r), frames: Vec::with_capacity(FRAMES), eyes: eyes.len(), mouths: mouths.len(), eye_rects: eyes.iter().map(|e| (e.x, e.y, e.w, e.h)).collect(), whole: whole(*i) && !faces,
+                    lively: lively.iter().map(|b| [b[0] - f64::from(patch.area.x), b[1] - f64::from(patch.area.y), b[2], b[3]]).collect() })
                 .collect();
             for k in 0..FRAMES {
                 // A blink or an open mouth: the warp reads from a page with the
