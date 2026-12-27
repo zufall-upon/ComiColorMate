@@ -284,8 +284,13 @@ fn typed(view: &View) -> (Words, u64) {
     };
     (words, get_text(ID_SEED).trim().parse().unwrap_or(0))
 }
+/// The words set, as `typed` gives them (the standard ones are not set).
+fn set(view: &View) -> Words {
+    let own = view.own.contains(&true);
+    Words { face: meant(&view.words.face, Words::STANDARD[0], own), no_face: meant(&view.words.no_face, Words::STANDARD[1], own) }
+}
 fn unapplied() -> bool {
-    VIEW.with(|v| v.borrow().clone()).is_some_and(|view| typed(&view) != (view.words.clone(), view.seed))
+    VIEW.with(|v| v.borrow().clone()).is_some_and(|view| typed(&view) != (set(&view), view.seed))
 }
 
 /// Shows `view`; what is typed stays unless the words themselves changed.
@@ -435,7 +440,12 @@ mod tests {
         let standard = Words::STANDARD[0];
         assert_eq!(shown("", standard, true), "");
         assert_eq!(meant("", standard, true), "");
-        // The standard ones can be asked for there.
+        // The standard ones can be asked for there; back at the standard workflow they are
+        // no choice left to apply.
         assert_eq!(meant(standard, standard, true), standard.trim());
+        let mut view = View { words: Words { face: standard.trim().to_owned(), no_face: String::new() }, own: [true, false], ..View::default() };
+        assert_eq!(set(&view).face, standard.trim());
+        view.own = [false; 2];
+        assert_eq!(set(&view), Words::default());
     }
 }

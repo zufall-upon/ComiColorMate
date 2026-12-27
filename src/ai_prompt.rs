@@ -32,11 +32,20 @@ pub fn both(data: &Path, id: u64) -> (Words, Option<u64>) {
     std::fs::read_to_string(words_path(data, id)).ok().and_then(|text| Words::decode(&text)).unwrap_or_default()
 }
 
-/// The text chosen as `id`, for where the parts are made; None: the standard words.
-/// Its own id names what is made with it, so it is the same whatever the other place has.
-pub fn context(data: &Path, id: u64, comfy: bool) -> Option<Context> {
-    let (words, pc) = both(data, id);
-    if !comfy { return encoded(data, pc?); }
+/// The text chosen as `id`, for where the parts are made; None: the standard words, or a
+/// workflow that takes none. Its own id names what is made with it, so it is the same
+/// whatever the other place has.
+pub fn context(data: &Path, id: u64, make: crate::settings::AiMake) -> Option<Context> {
+    let (mut words, pc) = both(data, id);
+    if !make.comfy() { return encoded(data, pc?); }
+    if !crate::ai_loop::takes_words(data, make) { return None; }
+    // The standard words said once more are no other text, unless a workflow of the
+    // user's would use its own instead.
+    if crate::ai_loop::own_state(data, make.hq()).is_none() {
+        for (set, standard) in [&mut words.face, &mut words.no_face].into_iter().zip(Words::STANDARD) {
+            if set.trim() == standard.trim() { set.clear(); }
+        }
+    }
     (!words.is_empty()).then(|| Context { id: digest(words.encode(None).as_bytes()), path: words_path(data, id) })
 }
 
@@ -51,6 +60,19 @@ pub fn choose(data: &Path, words: &Words, pc: Option<u64>) -> Result<Option<u64>
         std::fs::write(&path, text).map_err(|_| ())?;
     }
     Ok(Some(id))
+}
+
+/// `id` with `change` made to it.
+fn changed(data: &Path, id: Option<u64>, change: &impl Fn(&mut Words, &mut Option<u64>)) -> Result<Option<u64>, ()> {
+    let (mut words, mut pc) = id.map(|id| both(data, id)).unwrap_or_default();
+    change(&mut words, &mut pc);
+    choose(data, &words, pc)
+}
+
+/// The text of every page and the one being edited (a page's own may differ) after a
+/// change of one place's: each keeps what it has for the other.
+pub fn change(data: &Path, active: Option<u64>, draft: Option<u64>, change: impl Fn(&mut Words, &mut Option<u64>)) -> Result<[Option<u64>; 2], ()> {
+    Ok([changed(data, active, &change)?, changed(data, draft, &change)?])
 }
 
 /// A name that stays the same in every version (FNV-1a).
@@ -186,6 +208,32 @@ pub fn start(data: &Path, imported: Option<&Path>) -> Result<mpsc::Receiver<Resu
     Ok(rx)
 }
 
+/// A page with a text of its own is open: what every page has for the other place stays.
+#[test]
+fn changing_one_places_text_leaves_the_others() {
+    let data = std::env::temp_dir().join(format!("ccm-change-{}", std::process::id()));
+    std::fs::create_dir_all(lab(&data)).unwrap();
+    let words = |face: &str| Words { face: face.into(), no_face: String::new() };
+    let encoding = |id: u64| {
+        std::fs::File::create(lab(&data).join(format!("{id:016x}.f16"))).unwrap().set_len(CONTEXT_LEN).unwrap();
+        Some(id)
+    };
+    let (x, y) = (encoding(0x12), encoding(0x34));
+    let what = |ids: [Option<u64>; 2]| ids.map(|id| id.map(|id| both(&data, id)).unwrap_or_default());
+    // ComfyUI's words, while the page has nothing or another text for this PC.
+    let set = |w: &mut Words, _: &mut Option<u64>| w.face = "smile".into();
+    assert_eq!(what(change(&data, x, None, set).unwrap()), [(words("smile"), x), (words("smile"), None)]);
+    assert_eq!(what(change(&data, x, y, set).unwrap()), [(words("smile"), x), (words("smile"), y)]);
+    // This PC's back to the standard, while every page has words for ComfyUI.
+    let all = choose(&data, &words("wave"), x).unwrap();
+    let clear = |_: &mut Words, pc: &mut Option<u64>| *pc = None;
+    assert_eq!(what(change(&data, all, y, clear).unwrap()), [(words("wave"), None), (Words::default(), None)]);
+    let _ = std::fs::remove_dir_all(data);
+}
+
+#[cfg(test)]
+use crate::settings::AiMake;
+
 #[test]
 fn one_id_stands_for_the_words_and_the_encoding() {
     let data = std::env::temp_dir().join(format!("ccm-words-{}", std::process::id()));
@@ -198,12 +246,12 @@ fn one_id_stands_for_the_words_and_the_encoding() {
     let id = choose(&data, &words("笑う \"smile\""), Some(pc)).unwrap().unwrap();
     assert_eq!(both(&data, id), (words("笑う \"smile\""), Some(pc)));
     // This PC's parts keep the name they had with the encoding alone.
-    assert_eq!(context(&data, id, false).unwrap().id, pc);
+    assert_eq!(context(&data, id, AiMake::LocalBody).unwrap().id, pc);
     // ComfyUI's do not change their name with it.
     let alone = choose(&data, &words("笑う \"smile\""), None).unwrap().unwrap();
     assert_ne!(alone, id);
-    assert_eq!(context(&data, id, true).unwrap().id, context(&data, alone, true).unwrap().id);
-    assert!(context(&data, alone, false).is_none());
-    assert!(context(&data, pc, true).is_none());
+    assert_eq!(context(&data, id, AiMake::ComfyBody).unwrap().id, context(&data, alone, AiMake::ComfyBody).unwrap().id);
+    assert!(context(&data, alone, AiMake::LocalBody).is_none());
+    assert!(context(&data, pc, AiMake::ComfyBody).is_none());
     let _ = std::fs::remove_dir_all(data);
 }

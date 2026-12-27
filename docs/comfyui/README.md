@@ -86,7 +86,7 @@ ComiColorMateは、ノードのタイトルで絵や文の入れ場所を見分�
 | `CCM size` | 作る大きさ（`width`、`height`）。縦横の比は、絵に合わせて変えます | ワークフローの大きさのまま |
 | `CCM prompt` | 文と「まばたき・口の動き」の入れ場所 | アプリの文と「まばたき・口の動き」は効きません |
 | `CCM prompt no face` | 顔が写っていない所の文の入れ場所 | `CCM prompt` に入れます |
-| `CCM seed` | シードの入れ場所 | アプリのシードは効きません |
+| `CCM seed` | シードの入れ場所 | アプリのシードは効かず、何も変えずに作り直しても同じ動きになります |
 
 アプリの文の欄が空のときは、ワークフローの中の文を使います。シードが0のときは、ワークフローの中のシードを使います。
 
@@ -181,7 +181,7 @@ ComiColorMate finds where pictures and text go by the nodes' titles. Do not rena
 | `CCM size` | The size to make (`width`, `height`). Its shape is changed to suit the picture | The workflow's size stays |
 | `CCM prompt` | Takes the prompt and the blink & mouth cue | The app's prompt and blink & mouth cue have no effect |
 | `CCM prompt no face` | Takes the prompt for parts without a face | It goes into `CCM prompt` |
-| `CCM seed` | Takes the seed | The app's seed has no effect |
+| `CCM seed` | Takes the seed | The app's seed has no effect, and making it again with nothing changed gives the same motion |
 
 While the app's prompt is empty, the text in your workflow is used. While the seed is 0, the workflow's own seed is used.
 
@@ -276,7 +276,7 @@ ComiColorMate 通过节点标题识别图片和提示词的位置，请勿更改
 | `CCM size` | 生成尺寸（`width`、`height`）。长宽比会按画面调整 | 保持工作流的尺寸 |
 | `CCM prompt` | 接收提示词和眨眼与口部动作 | 应用的提示词和眨眼与口部动作无效 |
 | `CCM prompt no face` | 接收没有脸的部分的提示词 | 填入 `CCM prompt` |
-| `CCM seed` | 接收种子 | 应用的种子无效 |
+| `CCM seed` | 接收种子 | 应用的种子无效，不改任何设置重新生成也是同样的动画 |
 
 应用中的提示词为空时，使用工作流中的提示词。种子为 0 时，使用工作流自带的种子。
 

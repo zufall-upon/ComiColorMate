@@ -308,7 +308,7 @@ impl<'a> AiRun<'a> {
         let Some((tuning, make, prompt, saved)) = own else { return (choice, None) };
         choice.make = make.unwrap_or(choice.make);
         choice.expression = tuning.expression;
-        choice.prompt = prompt.and_then(|id| crate::ai_prompt::context(&self.data, id, choice.make.comfy()));
+        choice.prompt = prompt.and_then(|id| crate::ai_prompt::context(&self.data, id, choice.make));
         choice.saved = saved;
         (choice, Some(tuning.blend))
     }
@@ -339,7 +339,7 @@ impl<'a> AiRun<'a> {
         let variant = choice.model.variant(choice.make, choice.fast17);
         let chosen = choice.saved.map(|id| crate::ai_loop::chosen_variant(&self.data, variant, choice.make, id));
         let keep = crate::ai_loop::Keep::new(&path, page.original, choice.redo, chosen);
-        let tuned = crate::ai_loop::tuned_variant(variant, choice.make, choice.expression, choice.prompt.as_ref(), &crate::ai_loop::comfy_tag(&self.data, choice.make));
+        let tuned = crate::ai_loop::tuned_variant(variant, choice.make, crate::ai_loop::strength(&self.data, choice.make, choice.expression), choice.prompt.as_ref(), &crate::ai_loop::comfy_tag(&self.data, choice.make));
         // With none made that way yet, where the others sit, as on screen.
         let places = [tuned.as_str(), variant].iter().map(|v| keep.rects(&self.data, v)).find(|p| !p.is_empty()).unwrap_or_default();
         let drafts = crate::window::ai_drafts_from(&bgra, width, height, cues, &whole, choice.make, choice.expression, self.data.clone(), None, places);

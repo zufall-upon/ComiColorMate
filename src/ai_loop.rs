@@ -2027,6 +2027,7 @@ type Drafts = Box<dyn FnOnce(PathBuf) -> Result<(mpsc::Receiver<Drafting>, Optio
 /// finished and sent, nothing filed or generated (see `ahead`). `keep`: a book
 /// export's page (see `export`).
 fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util: f32, screen: Option<ScreenFiles>, hidden: bool, fast17: bool, fresh: bool, expression: u8, prompt: Option<crate::ai_prompt::Context>, saved: Option<u64>, ahead: bool, keep: Option<Keep>, noise: Option<u64>, drafts: Drafts) -> Job {
+    let expression = strength(&data, make, expression);
     let cancel = Arc::new(AtomicBool::new(false));
     let gpu_free = Arc::new(AtomicBool::new(false));
     let (tx, events) = mpsc::channel();
@@ -2740,6 +2741,17 @@ pub fn own_state(data: &Path, hq: bool) -> Option<Own> {
     own
 }
 
+/// Whether the app's words and strength reach where the parts are made: not into a
+/// workflow of the user's without a place for them.
+pub fn takes_words(data: &Path, make: AiMake) -> bool {
+    !make.comfy() || own_state(data, make.hq()).is_none_or(|own| own.takes.is_ok_and(|takes| takes.words))
+}
+
+/// The strength of blinks and mouths as it takes effect there, the drafts' mouths included.
+pub fn strength(data: &Path, make: AiMake, expression: u8) -> u8 {
+    if expression > 0 && takes_words(data, make) { expression.min(100) } else { 0 }
+}
+
 /// What the user changed of ComfyUI's recipe, as the parts are named by it.
 pub fn comfy_tag(data: &Path, make: AiMake) -> String {
     if !make.comfy() {
@@ -3175,6 +3187,36 @@ mod tests {
         let (usual, wide) = (column(1.), column(mouth_strength(AiMake::ComfyBody, 100)));
         assert!(wide.windows(2).all(|r| r[0] <= r[1]), "{wide:?}");
         assert!(wide[60] < usual[60] && usual[60] < 120);
+    }
+
+    /// What the screen says has no effect has none, and back at the standard workflow the
+    /// standard's motion is found again.
+    #[test]
+    fn a_workflow_without_a_place_for_words_gets_no_strength_and_the_standard_words_are_no_other_text() {
+        use crate::ai_prompt::{choose, context};
+        let data = std::env::temp_dir().join(format!("ccm-takes-{}", std::process::id()));
+        std::fs::create_dir_all(data.join("comfyui")).unwrap();
+        let [face, no_face] = crate::comfy::Words::STANDARD.map(|w| w.trim().to_owned());
+        let standard = choose(&data, &crate::comfy::Words { face: face.clone(), no_face: no_face.clone() }, None).unwrap().unwrap();
+        let half = choose(&data, &crate::comfy::Words { face: "smile".into(), no_face }, None).unwrap().unwrap();
+        let smile = choose(&data, &crate::comfy::Words { face: "smile".into(), ..Default::default() }, None).unwrap().unwrap();
+        let name = |make: AiMake, id, e| tuned_variant(COMFY_BODY, make, strength(&data, make, e), context(&data, id, make).as_ref(), "");
+        let (body, hq) = (AiMake::ComfyBody, *AiMake::ALL.iter().find(|m| m.hq()).unwrap());
+        assert_eq!(name(body, standard, 0), COMFY_BODY);
+        assert_eq!(name(body, half, 0), name(body, smile, 0));
+        assert_ne!(name(body, smile, 0), COMFY_BODY);
+        // A workflow of the user's that takes words: the standard ones can be asked for.
+        let own = crate::comfy::standard_workflow(false).replace("\"CCM seed\"", "\"my seed\"");
+        std::fs::write(workflow_path(&data, false), &own).unwrap();
+        assert_ne!(name(body, standard, 0), COMFY_BODY);
+        assert_eq!(strength(&data, body, 50), 50);
+        // The other quality's is still the built-in one.
+        assert_eq!(name(hq, standard, 0), COMFY_BODY);
+        // One that takes none.
+        std::fs::write(workflow_path(&data, false), own.replace("\"CCM prompt\"", "\"my prompt\"")).unwrap();
+        assert_eq!(name(body, smile, 50), COMFY_BODY);
+        assert_eq!((strength(&data, body, 50), strength(&data, hq, 50), strength(&data, AiMake::LocalBody, 50)), (0, 50, 50));
+        let _ = std::fs::remove_dir_all(data);
     }
 
     /// Another name makes what was saved anew: only what the user changed has one.

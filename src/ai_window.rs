@@ -575,7 +575,7 @@ fn build(hwnd: Handle) {
     button(hwnd, tr("解除"), x0 + full - 62, 285, 62, ID_BIND_CLEAR);
     tip(ID_BIND_CLEAR, tr("このページ専用の設定をやめます"));
     button(hwnd, tr("試しに再生成"), x0, 316, (full - 8) / 2, ID_RERUN);
-    tip(ID_RERUN, tr("いまの設定で、このページの動きを作り直して見せます。何も変えずに押すと、別の動きになります。保存するまで前の結果は残ります"));
+    tip(ID_RERUN, tr("いまの設定で、このページの動きを作り直して見せます。何も変えずに押すと、別の動きになります（「CCM seed」のないワークフローを除く）。保存するまで前の結果は残ります"));
     button(hwnd, tr("このページに保存"), x0 + (full + 8) / 2, 316, (full - 8) / 2, ID_SAVE_PAGE);
     tip(ID_SAVE_PAGE, tr("試した動きを、このページの保存済みの動きと入れ替えます"));
     button(hwnd, tr("ファイル・自由文…"), x0, 347, (full - 8) / 2, ID_PROMPT_ADVANCED);

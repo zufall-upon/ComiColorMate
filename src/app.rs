@@ -474,7 +474,7 @@ fn workflow_limits(takes: crate::comfy::Takes) -> Option<&'static str> {
     Some(match (takes.words, takes.seed) {
         (true, true) => return None,
         (false, true) => "「CCM prompt」がないので、アプリの文と、まばたき・口の動きは効きません。",
-        (true, false) => "「CCM seed」がないので、シードは効きません。",
+        (true, false) => "「CCM seed」がないので、シードは効かず、作り直しても同じ動きです。",
         (false, false) => "「CCM prompt」と「CCM seed」がないので、アプリの文・まばたき・口の動き・シードは効きません。",
     })
 }
@@ -1024,7 +1024,7 @@ impl Reader {
 
     /// Its form for where the page's parts are made.
     fn effective_prompt(&self) -> Option<crate::ai_prompt::Context> {
-        crate::ai_prompt::context(self.log.parent()?, self.prompt_choice()?, self.page_make().comfy())
+        crate::ai_prompt::context(self.log.parent()?, self.prompt_choice()?, self.page_make())
     }
 
     /// What the user changed of ComfyUI's recipe for these parts.
@@ -1264,7 +1264,7 @@ impl Reader {
             crate::record(&self.log, "AIループ: ComiColorMate-AiLoop.exe がありません（ComiColorMate-data\\ai-pack）。下絵のみで動かします");
         }
         let expression = if fresh { self.ai_rerun_expression } else { self.ai_bound_expression };
-        let prompt = if fresh { self.ai_prompt_draft.and_then(|id| crate::ai_prompt::context(&data, id, make.comfy())) } else { self.effective_prompt() };
+        let prompt = if fresh { self.ai_prompt_draft.and_then(|id| crate::ai_prompt::context(&data, id, make)) } else { self.effective_prompt() };
         let fast17 = self.motion_profile.ai_fast17 && model.supports_fast17(&data);
         // NeeView's page files on screen: parts are filed by page too (prebuild).
         let screen = match (&self.pages, &self.view, self.motion_screen) {
@@ -1692,7 +1692,7 @@ impl Reader {
                 gentle: self.motion_profile.ai_gentle,
                 fast17: self.motion_profile.ai_fast17 && model.supports_fast17(&data),
                 expression: self.ai_tuning_free.expression,
-                prompt: self.ai_prompt_active.and_then(|id| crate::ai_prompt::context(&data, id, make.comfy())),
+                prompt: self.ai_prompt_active.and_then(|id| crate::ai_prompt::context(&data, id, make)),
                 redo,
                 saved: None,
                 pages: Some(self.ai_binding_salt),
@@ -1870,12 +1870,9 @@ impl Reader {
     }
 
     /// Changes the text for one of the two places; the other's stays.
-    fn change_prompt(&mut self, change: impl FnOnce(&mut crate::comfy::Words, &mut Option<u64>)) {
-        let data = self.log.parent().unwrap().to_path_buf();
-        let (mut words, mut pc) = self.ai_prompt_draft.map(|id| crate::ai_prompt::both(&data, id)).unwrap_or_default();
-        change(&mut words, &mut pc);
-        match crate::ai_prompt::choose(&data, &words, pc) {
-            Ok(id) => self.set_custom_prompt(id),
+    fn change_prompt(&mut self, change: impl Fn(&mut crate::comfy::Words, &mut Option<u64>)) {
+        match crate::ai_prompt::change(self.log.parent().unwrap(), self.ai_prompt_active, self.ai_prompt_draft, change) {
+            Ok([active, draft]) => self.set_custom_prompt(active, draft),
             Err(()) => self.ai_prompt_status = Some("保存できませんでした。"),
         }
     }
@@ -1887,7 +1884,11 @@ impl Reader {
         let mut failed = false;
         // Not for the seed alone: the words shown may be the page's, not every page's.
         if words != before.words {
-            self.change_prompt(|w, _| *w = words);
+            self.change_prompt(|w, _| {
+                // Only what was typed: the rest may be the page's.
+                if words.face != before.words.face { w.face.clone_from(&words.face); }
+                if words.no_face != before.words.no_face { w.no_face.clone_from(&words.no_face); }
+            });
             failed = self.ai_prompt_status.is_some();
         }
         if seed != before.seed {
@@ -1980,7 +1981,8 @@ impl Reader {
         }
     }
 
-    fn set_custom_prompt(&mut self, prompt: Option<u64>) {
+    /// `draft`: the one being edited, a page's own where it has one.
+    fn set_custom_prompt(&mut self, prompt: Option<u64>, draft: Option<u64>) {
         let value = prompt.map_or_else(|| "-".to_owned(), |id| format!("{id:016x}"));
         // With a preset the prompt waits for its 保存.
         if self.book_preset.is_none() {
@@ -1991,7 +1993,7 @@ impl Reader {
         }
         let previous = self.ai_prompt_active;
         self.ai_prompt_active = prompt;
-        self.ai_prompt_draft = prompt;
+        self.ai_prompt_draft = draft;
         self.ai_prompt_status = None;
         if self.ai_binding_source.is_none() && previous != prompt && self.candidate.is_some() {
             self.last_motion_scene = None;
@@ -2055,7 +2057,7 @@ impl Reader {
                             match crate::ai_prompt::stage_import(self.log.parent().unwrap(), &prompt) {
                                 Ok(path) => {
                                     self.ai_prompt_import = Some(path);
-                                    self.ai_prompt_status = Some("共有された自由文を編集用に読み込みました。使うには「変換して適用」。");
+                                    self.ai_prompt_status = Some("共有された自由文を編集用に読み込みました。使うには「このPCの自由文: 変換して適用」。");
                                 }
                                 Err(()) => {
                                     self.platform.notify(crate::i18n::tr("設定ファイルを読み込めませんでした。"));
@@ -2082,7 +2084,7 @@ impl Reader {
                     Ok(text) if matches!(crate::ai_preset_file::export_with_prompt(crate::ai_window::owner(), self.ai_tuning, &text), Some(Err(()))) =>
                         self.platform.notify(crate::i18n::tr("設定ファイルを書き出せませんでした。")),
                     Ok(_) => {},
-                    Err(()) => self.ai_prompt_status = Some("書き出す自由文がありません。「標準文を編集」で保存してください。"),
+                    Err(()) => self.ai_prompt_status = Some("書き出す自由文がありません。「このPCの自由文: 編集」で保存してください。"),
                 }
             }
             Change::BindingMode(i) => self.ai_binding_make = i.checked_sub(1).and_then(|i| AiMake::ALL.get(i)).copied(),
@@ -2363,9 +2365,8 @@ impl Reader {
             tr("次の画面を準備しています（着色と動きの解析）。")
         };
         let page_comfy = self.page_make().comfy();
-        let own_words = self.ai_prompt_draft.is_some_and(|id| crate::ai_prompt::context(self.log.parent().unwrap(), id, page_comfy).is_some());
-        let takes_words = !page_comfy || crate::ai_loop::own_state(self.log.parent().unwrap(), self.page_make().hq())
-            .is_none_or(|own| own.takes.is_ok_and(|takes| takes.words));
+        let own_words = self.ai_prompt_draft.is_some_and(|id| crate::ai_prompt::context(self.log.parent().unwrap(), id, self.page_make()).is_some());
+        let takes_words = crate::ai_loop::takes_words(self.log.parent().unwrap(), self.page_make());
         crate::ai_window::View {
             ai_ready: model.is_ok(),
             comfy: page_comfy,
@@ -2818,7 +2819,7 @@ impl Reader {
             }
             None => (self.ai_tuning_free.expression, self.ai_prompt_active),
         };
-        let prompt = prompt.and_then(|id| crate::ai_prompt::context(&data, id, make.comfy()));
+        let prompt = prompt.and_then(|id| crate::ai_prompt::context(&data, id, make));
         let job = crate::ai_loop::prebuild(
             data,
             model,

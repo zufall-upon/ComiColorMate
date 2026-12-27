@@ -1701,6 +1701,7 @@ pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole:
                       snap: Option<crate::ai_loop::ScreenFiles>, places: Vec<[f64; 4]>) -> std::sync::mpsc::Receiver<crate::ai_loop::Drafting> {
     use crate::ai_loop::{Draft, Drafting, FRAMES};
     let faces = make.faces();
+    let expression = crate::ai_loop::strength(&data, make, expression);
     // Page-sized drafts: at most one waits for the AI loop job.
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let jobs: Vec<_> = cues
