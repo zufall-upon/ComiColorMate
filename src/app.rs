@@ -522,6 +522,33 @@ fn menu_over_page((tuning, make, prompt, saved): TuningBinding, menu: Option<AiM
     }
 }
 
+/// The text being edited for the page now read: the one applied there and not yet assigned,
+/// else its `choice`. Another page (None: not known yet) ends the wait.
+fn waiting_draft(kept: &mut Option<(String, Option<u64>)>, page: Option<&str>, choice: Option<u64>) -> Option<u64> {
+    if page.is_some() && kept.as_ref().is_some_and(|(key, _)| Some(key.as_str()) != page) {
+        *kept = None;
+    }
+    match kept {
+        Some((_, draft)) if page.is_some() => *draft,
+        _ => choice,
+    }
+}
+
+/// The words and the seed changed together: the seed reads the page again.
+#[test]
+fn a_text_applied_on_a_page_with_its_own_waits_for_the_assignment() {
+    let mut kept = Some(("page 1".to_owned(), Some(7)));
+    assert_eq!(waiting_draft(&mut kept, Some("page 1"), Some(3)), Some(7));
+    assert_eq!(waiting_draft(&mut kept, None, Some(3)), Some(3));
+    assert_eq!(waiting_draft(&mut kept, Some("page 1"), Some(3)), Some(7));
+    // Another page has its own, and the first one's is not kept for later.
+    assert_eq!(waiting_draft(&mut kept, Some("page 2"), None), None);
+    assert_eq!(waiting_draft(&mut kept, Some("page 1"), Some(3)), Some(3));
+    // The standard text waits as well.
+    let mut kept = Some(("page 1".to_owned(), None));
+    assert_eq!(waiting_draft(&mut kept, Some("page 1"), Some(3)), None);
+}
+
 #[test]
 fn the_menu_goes_before_a_pages_own_choice_and_its_saved_motion() {
     let tuning = crate::ai_window::Tuning { blend: 90, expression: 15 };
@@ -839,6 +866,9 @@ struct Reader {
     ai_prompt_active: Option<u64>,
     ai_prompt_bound: Option<u64>,
     ai_prompt_draft: Option<u64>,
+    /// The draft applied while a page with a choice of its own (this key) was open: it waits
+    /// for 「割り当て」, also when the page is read again, until another page comes.
+    ai_draft_kept: Option<(String, Option<u64>)>,
     ai_prompt_task: Option<std::sync::mpsc::Receiver<Result<u64, ()>>>,
     ai_prompt_status: Option<&'static str>,
     ai_prompt_import: Option<PathBuf>,
@@ -1512,7 +1542,8 @@ impl Reader {
         self.ai_bound_make = found.and_then(|(_, _, make, _, _)| make);
         self.ai_prompt_bound = found.and_then(|(_, _, _, prompt, _)| prompt);
         self.ai_saved_preview = found.and_then(|(scope, _, _, _, saved)| if scope == 0 { saved } else { None });
-        self.ai_prompt_draft = self.prompt_choice();
+        let choice = self.prompt_choice();
+        self.ai_prompt_draft = waiting_draft(&mut self.ai_draft_kept, page.as_deref(), choice);
         self.ai_binding_make = self.ai_bound_make;
         self.ai_bound_expression = self.ai_tuning.expression;
         crate::window::set_ai_blend(self.ai_tuning.blend);
@@ -1821,6 +1852,7 @@ impl Reader {
             if task.generation == self.generation {
                 if result.is_ok() {
                     self.ai_menu_make = None;
+                    self.ai_draft_kept = None;
                     self.restore_tuning_binding();
                     // Keep the already displayed preview alive even when its
                     // explicit generation range differs from the old default.
@@ -2001,10 +2033,12 @@ impl Reader {
         let previous = self.ai_prompt_active;
         self.ai_prompt_active = prompt;
         self.ai_prompt_draft = draft;
+        self.ai_draft_kept = self.ai_binding_source.and(self.current_tuning_key(0)).map(|key| (key, draft));
         self.ai_prompt_status = None;
         if self.ai_binding_source.is_none() && previous != prompt && self.candidate.is_some() {
             self.last_motion_scene = None;
             self.invalidate("AI prompt settings");
+            self.platform.suspend_capture(); // a still page gives no new frame
             self.next_capture = Instant::now();
         }
     }
@@ -2032,6 +2066,7 @@ impl Reader {
                 if i != 0 && self.generation == shown && self.page_make() != self.motion_profile.ai_make {
                     self.last_motion_scene = None;
                     self.invalidate("AI menu");
+                    self.platform.suspend_capture(); // a still page gives no new frame
                     self.next_capture = Instant::now();
                 }
             }
@@ -2144,6 +2179,7 @@ impl Reader {
                         };
                         match result {
                             Ok(()) => {
+                                self.ai_draft_kept = None;
                                 if let Some(pages) = self.pages_on_screen() {
                                     let value = self.settings.setting(&key).ok().flatten();
                                     self.note_page_choice(&pages, value.as_deref(), false);
@@ -2152,6 +2188,7 @@ impl Reader {
                                 if old != (self.ai_bound_expression, self.page_make(), self.effective_prompt().map(|p| p.id), self.ai_saved_preview) {
                                     self.last_motion_scene = None;
                                     self.invalidate("AI page assignment");
+                                    self.platform.suspend_capture(); // a still page gives no new frame
                                     self.next_capture = Instant::now();
                                 }
                             }
@@ -5980,6 +6017,7 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         ai_bound_expression: ai_tuning_free.expression,
         ai_bound_make: None,
         ai_menu_make: None,
+        ai_draft_kept: None,
         ai_binding_make: None,
         ai_prompt_active,
         ai_prompt_bound: None,
