@@ -1281,16 +1281,17 @@ fn finish_with(ai: &[Vec<u8>], w: usize, h: usize, d: &Draft, detail: bool, dire
     let frame = |i: usize| -> &[u8] { d.frames.get(i).or(d.frames.last()).unwrap_or(&d.clean) };
     // AniSora's frames onto the draft's pose first: of a quick sway it sees too little.
     let lows: Vec<Vec<u8>> = if direct { (0..ai.len()).map(|o| shrink(frame(direct_frame(o, ai.len(), d.frames.len())), rw, rh, w, h)).collect() } else { Vec::new() };
+    // Where faces are, in the AI's pixels.
+    let free: Vec<[f64; 4]> = d.lively.iter().map(|b| {
+        let (sx, sy) = (w as f64 / rw as f64, h as f64 / rh as f64);
+        [(b[0] - d.rect.0 as f64) * sx, (b[1] - d.rect.1 as f64) * sy, b[2] * sx, b[3] * sy]
+    }).collect();
     // (More AI frames than the draft's, as some parts kept for a page have, stay as
     // made: neighbours would be shifted onto the same draft pose and stutter.)
-    let followed = (direct && follow && ai.len() <= d.frames.len()).then(|| crate::follow::follow(ai, &lows, &shrink(&d.clean, rw, rh, w, h), w, h));
+    let followed = (direct && follow && ai.len() <= d.frames.len()).then(|| crate::follow::follow(ai, &lows, &shrink(&d.clean, rw, rh, w, h), w, h, &free));
     let ai = followed.as_deref().unwrap_or(ai);
     let soft = |img: &[u8]| soften(&img.iter().map(|&v| f32::from(v)).collect::<Vec<_>>(), w, h);
     let held = direct.then(|| {
-        let free: Vec<[f64; 4]> = d.lively.iter().map(|b| {
-            let (sx, sy) = (w as f64 / rw as f64, h as f64 / rh as f64);
-            [(b[0] - d.rect.0 as f64) * sx, (b[1] - d.rect.1 as f64) * sy, b[2] * sx, b[3] * sy]
-        }).collect();
         let pairs: Vec<_> = ai.iter().zip(&lows).map(|(a, low)| (soft(&match_tone(a, low)), soft(low))).collect();
         crate::stray::hold(&pairs, w, h, &free)
     }).flatten();

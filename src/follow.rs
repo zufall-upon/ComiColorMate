@@ -188,8 +188,9 @@ fn ease(v: &[[f32; 2]], gw: usize, gh: usize) -> Vec<[f32; 2]> {
 
 /// `ai` (looping RGB frames, w x h) moved onto the pose of `drafts` (as many, the
 /// same size) wherever the draft is away from `rest` (its still picture) or was
-/// within two frames.
-pub fn follow(ai: &[Vec<u8>], drafts: &[Vec<u8>], rest: &[u8], w: usize, h: usize) -> Vec<Vec<u8>> {
+/// within two frames. `faces` (x, y, w, h): where the AI's eyes and mouth may differ
+/// from the draft's (`around_what_differs`).
+pub fn follow(ai: &[Vec<u8>], drafts: &[Vec<u8>], rest: &[u8], w: usize, h: usize, faces: &[[f64; 4]]) -> Vec<Vec<u8>> {
     let n = ai.len();
     if n == 0 || drafts.len() != n || w < 64 || h < 64 || rest.len() != w * h * 3 || ai.iter().chain(drafts).any(|f| f.len() != w * h * 3) {
         return ai.to_vec();
@@ -215,7 +216,7 @@ pub fn follow(ai: &[Vec<u8>], drafts: &[Vec<u8>], rest: &[u8], w: usize, h: usiz
             return Vec::new();
         }
         let (draft, made) = (Gray::new(&drafts[i], w, h).levels(), Gray::new(&ai[i], w, h).levels());
-        let f = around_what_differs(&draft[0], &made[0], field(&draft, &made, 0, &on), |g| near(i, g) + 2., gw, gh);
+        let f = around_what_differs(&draft[0], &made[0], field(&draft, &made, 0, &on), |g| near(i, g) + 2., gw, gh, faces);
         let v: Vec<[f32; 2]> = f.iter().zip(&on).map(|(d, k)| [d[0] * k, d[1] * k]).collect();
         // The draft tears along the edge of what it moves; the AI's lines bend there instead.
         // Under half a pixel is the search's own noise: left alone, those lines stay as sharp.
@@ -231,12 +232,18 @@ pub fn follow(ai: &[Vec<u8>], drafts: &[Vec<u8>], rest: &[u8], w: usize, h: usiz
 /// different (the AI shut an eye or opened a mouth the draft has not), or is
 /// further than the draft moves there (`most`, pixels), the motion of what lies around
 /// it: matched all the same, lids bent and smeared, and hair landed in an eye.
-fn around_what_differs(draft: &Gray, made: &Gray, v: Vec<[f32; 2]>, most: impl Fn(usize) -> f32, gw: usize, gh: usize) -> Vec<[f32; 2]> {
+/// In `faces` only: a body is often drawn otherwise all over, and there this took half of
+/// a sleeve's motion away and made a bowing figure jump from one frame to the next.
+fn around_what_differs(draft: &Gray, made: &Gray, v: Vec<[f32; 2]>, most: impl Fn(usize) -> f32, gw: usize, gh: usize, faces: &[[f64; 4]]) -> Vec<[f32; 2]> {
     let trust: Vec<f32> = v.iter().enumerate().map(|(i, d)| {
+        let c = (((i % gw * CELL + CELL / 2) as i32).min(draft.w as i32 - 1), ((i / gw * CELL + CELL / 2) as i32).min(draft.h as i32 - 1));
+        let (x, y) = (f64::from(c.0), f64::from(c.1));
+        if !faces.iter().any(|b| x >= b[0] && x < b[0] + b[2] && y >= b[1] && y < b[1] + b[3]) {
+            return 1.;
+        }
         if d[0].hypot(d[1]) > most(i) {
             return 0.;
         }
-        let c = (((i % gw * CELL + CELL / 2) as i32).min(draft.w as i32 - 1), ((i / gw * CELL + CELL / 2) as i32).min(draft.h as i32 - 1));
         let left = cost(draft, made, c, (d[0].round() as i32, d[1].round() as i32), 4);
         ((DIFFERENT - left) / (DIFFERENT - ALIKE)).clamp(0., 1.)
     }).collect();
@@ -329,7 +336,7 @@ mod tests {
         // The AI's: darker, and it never moved.
         let dark = |f: &[u8]| -> Vec<u8> { f.iter().map(|v| (f32::from(*v) * 0.8) as u8).collect() };
         let ai = vec![dark(&rest); sway.len()];
-        let out = follow(&ai, &drafts, &rest, W, H);
+        let out = follow(&ai, &drafts, &rest, W, H, &[]);
         for i in 1..6 {
             // How far along the sway the disc's middle now is, in half pixels.
             let (_, got) = (-20..=20).map(|k| k as f32 / 2.).map(|d| (off(&out[i], &dark(&picture(80. + d, 64. - d / 2.))), d)).min_by(|a, b| a.0.total_cmp(&b.0)).unwrap();
@@ -337,6 +344,21 @@ mod tests {
         }
         // Two frames after the last movement the AI's frames are its own again.
         assert!(out[8..11].iter().all(|f| *f == ai[0]));
+    }
+
+    #[test]
+    fn a_body_drawn_unlike_the_draft_sways_with_it_all_the_same() {
+        let sway = [0., 5., 7., 3., 0., 0., 0.];
+        let rest = picture(80., 64.);
+        let drafts: Vec<_> = sway.iter().map(|d| picture(80. + d, 64.)).collect();
+        // The AI's: pale, so far from the draft's look, and it never moved.
+        let pale = |f: &[u8]| -> Vec<u8> { f.iter().map(|v| (110. + f32::from(*v) * 0.5) as u8).collect() };
+        let ai = vec![pale(&rest); sway.len()];
+        let out = follow(&ai, &drafts, &rest, W, H, &[[0., 0., 30., 30.]]);
+        for i in 1..4 {
+            let (_, got) = (-20..=20).map(|k| k as f32 / 2.).map(|d| (off(&out[i], &pale(&picture(80. + d, 64.))), d)).min_by(|a, b| a.0.total_cmp(&b.0)).unwrap();
+            assert!((got - sway[i]).abs() <= 1.5, "frame {i}: {got} for {}", sway[i]);
+        }
     }
 
     #[test]
@@ -358,25 +380,29 @@ mod tests {
         let (draft, made) = (face(0., true), face(3., false));
         let all = vec![1f32; gw * gh];
         let found = field(&face(0., true).levels(), &face(3., false).levels(), 0, &all);
-        let kept = around_what_differs(&draft, &made, found, |_| 8., gw, gh);
+        let whole = [[0., 0., W as f64, H as f64]];
+        let kept = around_what_differs(&draft, &made, found, |_| 8., gw, gh, &whole);
         for (x, y) in [(9, 7), (10, 7), (9, 8), (10, 8)] {
             let d = kept[y * gw + x];
             assert!((d[0] - 3.).abs() < 1. && d[1].abs() < 1., "{d:?}");
         }
         // Further than the draft moves anything: not believed anywhere.
-        let far = around_what_differs(&draft, &made, vec![[30., 0.]; gw * gh], |_| 8., gw, gh);
+        let far = around_what_differs(&draft, &made, vec![[30., 0.]; gw * gh], |_| 8., gw, gh, &whole);
         assert!(far.iter().all(|d| *d == [0., 0.]));
+        // Away from a face the field stays as it was found.
+        let found = vec![[30., 0.]; gw * gh];
+        assert_eq!(around_what_differs(&draft, &made, found.clone(), |_| 8., gw, gh, &[]), found);
     }
 
     #[test]
     fn a_result_already_on_the_draft_or_a_still_draft_is_left_alone() {
         let rest = picture(80., 64.);
         let drafts: Vec<_> = [0., 5., -5., 0.].iter().map(|d| picture(80. + d, 64.)).collect();
-        assert!(follow(&drafts, &drafts, &rest, W, H) == drafts);
+        assert!(follow(&drafts, &drafts, &rest, W, H, &[]) == drafts);
         // The AI moved something the draft did not: its own motion stays.
         let still = vec![rest.clone(); 4];
-        assert!(follow(&drafts, &still, &rest, W, H) == drafts);
+        assert!(follow(&drafts, &still, &rest, W, H, &[]) == drafts);
         // Counts or sizes that do not match: as they came.
-        assert!(follow(&drafts, &still[..3], &rest, W, H) == drafts);
+        assert!(follow(&drafts, &still[..3], &rest, W, H, &[]) == drafts);
     }
 }
