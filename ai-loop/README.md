@@ -57,7 +57,6 @@ It is built by `temp/wan22-dml/scripts/k6_pack.py` + `k6_pack_upload.py` (Python
 
 ## Build
 
-    . M:\@HyperV\rust\env.ps1
     cd ai-loop
     cargo build --release      # target\release\ComiColorMate-AiLoop.exe
     cargo test --release

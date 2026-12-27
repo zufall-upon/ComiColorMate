@@ -801,8 +801,8 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("このPC: VRAM 13GB以上とAI生成補完パックが必要です。\nComfyUI: 別に用意が必要です。絵をそのサーバーに送ります。", "This PC: needs 13 GB of VRAM or more and the AI pack.\nComfyUI: set it up yourself. Pictures are sent to it.", "本机：需要 13GB 以上显存和 AI 生成补全包。\nComfyUI：需自行准备，图片会发送到该服务器。"),
     ("ComfyUIをこのPCのGPUで動かしている", "ComfyUI runs on this PC's GPU", "ComfyUI 运行在本机的 GPU 上"),
     ("オンにすると、AIで作る間は着色と動き解析のモデルをGPUから外します。", "When on, the coloring and motion models leave the GPU while the AI works.", "开启后，AI 生成期间会把上色和动作分析模型移出 GPU。"),
-    ("ComfyUIにノード「{}」がありません。ComfyUIの更新か、カスタムノードの追加をしてください。", "ComfyUI has no node \"{}\". Update ComfyUI or add the custom node.", "ComfyUI 中没有节点“{}”。请更新 ComfyUI 或添加该自定义节点。"),
-    ("ComfyUIにモデル「{}」がありません。ComfyUIのmodelsフォルダーに入れてください。", "ComfyUI has no model \"{}\". Put it into ComfyUI's models folder.", "ComfyUI 中没有模型“{}”。请放入 ComfyUI 的 models 文件夹。"),
+    ("ComfyUIにノード「{}」がありません。docs\\comfyui の手引きを見て追加してください。", "ComfyUI has no node \"{}\". The guide in docs\\comfyui says how to add it.", "ComfyUI 中没有节点“{}”。请参阅 docs\\comfyui 中的说明添加。"),
+    ("ComfyUIにモデル「{}」がありません。docs\\comfyui の手引きを見て入れてください。", "ComfyUI has no model \"{}\". The guide in docs\\comfyui says where to put it.", "ComfyUI 中没有模型“{}”。请参阅 docs\\comfyui 中的说明放入。"),
 ];
 
 #[cfg(test)]

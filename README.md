@@ -6,9 +6,9 @@
 
 ![オリジナル漫画『鉢植えの新入り』をNeeViewで開いたときのアニメーション / Animation of the original manga "The New Arrival in a Pot" in NeeView / 在 NeeView 中打开原创漫画《花盆里的新来客》时的动画](docs/animation-demo.gif)
 
-**ダウンロード / Download / 下载 · v0.6.1**
+**ダウンロード / Download / 下载 · v0.7.0**
 
-- [ComiColorMate v0.6.1 Windows x64 ポータブル版（着色＋軽量アニメ / Portable: coloring + light animation / 便携版：上色＋轻量动画）](https://github.com/zufall-upon/ComiColorMate/releases/download/v0.6.1/ComiColorMate-v0.6.1-windows-x64.zip)
+- [ComiColorMate v0.7.0 Windows x64 ポータブル版（着色＋軽量アニメ / Portable: coloring + light animation / 便携版：上色＋轻量动画）](https://github.com/zufall-upon/ComiColorMate/releases/download/v0.7.0/ComiColorMate-v0.7.0-windows-x64.zip)
 - [変更点・前の版 / What's new and older versions / 更新内容与旧版本](https://github.com/zufall-upon/ComiColorMate/releases)
 - [Android版（ComittoNxX-CCMver） / Android version / Android 版](https://github.com/zufall-upon/ComittoNxX-CCMver-oss)
 
@@ -16,7 +16,7 @@ AI生成補完は Radeon（RX 6950 XT）で動作確認済み / AI animation tes
 
 ## 日本語
 
-NeeView・Chrome・Edge・Firefoxで開いた白黒漫画に、元の線と明るさを生かした淡い色をつけ、コマの人物や擬音を動かすWindows x64用のポータブルアプリです。処理はすべて手元のPCで行い、原本は書き換えません。
+NeeView・Chrome・Edge・Firefoxで開いた白黒漫画に、元の線と明るさを生かした淡い色をつけ、コマの人物や擬音を動かすWindows x64用のポータブルアプリです。処理はすべて手元のPCで行い（自分で用意したComfyUIを選んだときだけ、絵をそこへ送ります）、原本は書き換えません。
 
 AI生成補完（試験的）では、画像から動画を作るAI（Index-AniSora V3.1、Wan2.1 14Bベース）を、WindowsのDirectMLで動かします。専用VRAM 16GB以上のGPUでは、TransformerのブロックをVulkanで計算します。CUDAもROCmもPythonも使いません。RX 6950 XTで、体のパーツ1つ（352×288・29コマ・2ステップ）が、読み込みを含めて約25秒です。
 
@@ -53,13 +53,13 @@ NeeViewへの登録（ページ送り・メニュー・先読み・動画の保�
 v0.6.0以前にはこの機能がないので、アプリを終了し、新しいZIPを使用中のフォルダーに上書きします。導入済みのモデルと作り置きは、そのまま使えます。手で前の版に戻すには、アプリを終了し、`ComiColorMate-data\update\backup-v{前の版}\` の中身をフォルダーに上書きします。くわしくは[詳しい説明](docs/details-ja.md#旧版から更新する)、版ごとの変更点は [Releases](https://github.com/zufall-upon/ComiColorMate/releases) をご覧ください。
 
 ### ComfyUIで作る（実験的）
-「AI生成補完・作り置き…」の画面で「ComfyUI・」で始まる項目を選びます。ComfyUIは別に用意が必要で、絵をそのサーバーに送ります。アドレスは設定の「導入」タブで入れます。
+AI生成補完の動きを、自分で用意したComfyUI（同じPCでも、自宅の別のPCでも）で作れます。モデルはIndex-AniSora V3.2です。Radeon RX 7900 XTX（24 GB、Linux）で、体のパーツ1つが約8秒、高画質で約17秒でした。ほかのGPUとWindowsのComfyUIでは確かめていません。
 
-同梱のレシピは、AniSora V3.2（Q4）のHIGHとLOWの両モデルを使います。LOWだけで作るときは、[docs/comfyui](docs/comfyui) の `workflow_low_only.json` を `ComiColorMate-data/comfyui/workflow.json` に、`workflow_hq_low_only.json` を同じ場所の `workflow_hq.json` として置きます（口の動きは小さくなります）。画面の高さの約9%より小さいパーツは作らず、アプリの動きのままにします。
+モデル（約27.5 GB）と、同梱の小さなノードをComfyUIに入れる必要があります。**[ComfyUIの用意のしかた](docs/comfyui/README.md)** を見て入れたら、設定の「導入」タブでアドレスを確かめ、「AI生成補完・作り置き…」で「ComfyUI・」で始まる項目を選びます。読んでいるページの絵が、暗号化されない通信でそのComfyUIに送られます。
 
 ## English
 
-ComiColorMate adds soft colors to black-and-white manga in NeeView, Chrome, Edge and Firefox while keeping the original lines and shading, and animates characters and sound effects in the panels. It is a portable app for Windows x64. Everything runs on your PC, and your files are never changed.
+ComiColorMate adds soft colors to black-and-white manga in NeeView, Chrome, Edge and Firefox while keeping the original lines and shading, and animates characters and sound effects in the panels. It is a portable app for Windows x64. Everything runs on your PC (only if you choose a ComfyUI you set up yourself are pictures sent to it), and your files are never changed.
 
 The AI animation (experimental) runs an image-to-video model (Index-AniSora V3.1, based on Wan2.1 14B) on Windows with DirectML, plus Vulkan for the transformer blocks on GPUs with 16 GB of dedicated VRAM. No CUDA, no ROCm, no Python. On an RX 6950 XT, one body part (352 × 288, 29 frames, 2 steps) takes about 25 seconds including loading.
 
@@ -96,13 +96,13 @@ On the Data tab in Settings, under Updates, press "Update", then "Restart and up
 v0.6.0 and earlier do not have this: exit the app and extract the new ZIP over your existing folder. Installed models and animations made ahead are kept. To go back by hand, exit the app and copy the contents of `ComiColorMate-data\update\backup-v{previous version}\` over the folder. What changed in each version is on the [Releases](https://github.com/zufall-upon/ComiColorMate/releases) page.
 
 ### Making the motion with ComfyUI (experimental)
-Choose an item starting with "ComfyUI:" in the AI generation window. You set up ComfyUI yourself, and pictures are sent to it. Its address goes on the Setup tab in Settings.
+The AI motion can be made by a ComfyUI you set up yourself, on the same PC or another one at home, with the Index-AniSora V3.2 model. On a Radeon RX 7900 XTX (24 GB, Linux) a body part took about 8 seconds, and about 17 in high quality. Other GPUs and ComfyUI on Windows are untested.
 
-The built-in recipes use both the HIGH and LOW models of AniSora V3.2 (Q4). To use LOW alone, put `workflow_low_only.json` from [docs/comfyui](docs/comfyui) at `ComiColorMate-data/comfyui/workflow.json`, and `workflow_hq_low_only.json` at `workflow_hq.json` beside it (mouths move less). Parts smaller than about 9% of the screen's height are not made; they keep the app's motion.
+ComfyUI needs the models (about 27.5 GB) and a small node that comes with the app. Follow **[Setting up ComfyUI](docs/comfyui/README.md#english)**, test the address on the Setup tab in Settings, then choose an item starting with "ComfyUI:" in the AI generation window. Pictures of the pages you read are sent to that ComfyUI over an unencrypted connection.
 
 ## 简体中文
 
-ComiColorMate 为在 NeeView、Chrome、Edge、Firefox 中打开的黑白漫画加上保留原有线条和明暗的淡色，并让分格中的人物和拟声词动起来。这是 Windows x64 便携版应用。所有处理都在本机完成，不会修改原文件。
+ComiColorMate 为在 NeeView、Chrome、Edge、Firefox 中打开的黑白漫画加上保留原有线条和明暗的淡色，并让分格中的人物和拟声词动起来。这是 Windows x64 便携版应用。所有处理都在本机完成（仅当选择自行准备的 ComfyUI 时，图片才会发送到该处），不会修改原文件。
 
 AI 动画补全（实验性）在 Windows 上通过 DirectML 运行图生视频模型（Index-AniSora V3.1，基于 Wan2.1 14B）；专用显存 16GB 以上的 GPU 还会用 Vulkan 计算 Transformer 块。无需 CUDA、ROCm、Python。在 RX 6950 XT 上，一个身体部分（352×288、29 帧、2 步）含加载约 25 秒。
 
@@ -139,9 +139,9 @@ AI 动画补全（实验性）在 Windows 上通过 DirectML 运行图生视频�
 v0.6.0 及更早版本没有此功能：请退出程序后，将新的 ZIP 解压覆盖到正在使用的文件夹。已安装的模型和预先生成的动画会保留。手动恢复旧版本时，请退出程序，将 `ComiColorMate-data\update\backup-v{旧版本}\` 中的内容覆盖到程序文件夹。各版本的更新内容请见 [Releases](https://github.com/zufall-upon/ComiColorMate/releases)。
 
 ### 使用 ComfyUI 生成（实验性）
-在 AI 生成补全窗口中选择以“ComfyUI·”开头的项目。ComfyUI 需自行准备，图片会发送到该服务器。地址在设置的“安装”页填写。
+可以用自己准备的 ComfyUI（同一台电脑或家中的另一台电脑）来生成 AI 动作，模型为 Index-AniSora V3.2。在 Radeon RX 7900 XTX（24 GB、Linux）上，一个身体部件约 8 秒，高画质约 17 秒。其他 GPU 和 Windows 版 ComfyUI 未确认。
 
-内置配方使用 AniSora V3.2（Q4）的 HIGH 和 LOW 两个模型。只用 LOW 时，请将 [docs/comfyui](docs/comfyui) 中的 `workflow_low_only.json` 放到 `ComiColorMate-data/comfyui/workflow.json`，将 `workflow_hq_low_only.json` 放到同一位置并命名为 `workflow_hq.json`（嘴部动作会变小）。小于画面高度约 9% 的部分不会生成，保持应用自身的动作。
+需要把模型（约 27.5 GB）和随附的小节点放入 ComfyUI。请按 **[ComfyUI 的准备方法](docs/comfyui/README.md#简体中文)** 放好，在设置的"安装"标签页测试地址，然后在 AI 生成补全窗口中选择以"ComfyUI·"开头的项目。正在阅读的页面图片会通过未加密的通信发送到该 ComfyUI。
 
 ## 作例 / Examples / 示例
 

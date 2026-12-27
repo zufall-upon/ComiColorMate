@@ -77,7 +77,7 @@ if ($NeeViewSetupOnly) {
         if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $Matches[1]) { throw "Invalid fast AniSora file: $($Matches[2])" }
         $files["tools/anisora-fast/$($Matches[2])"] = (Get-Item -LiteralPath $path).FullName
     }
-    foreach ($relative in @('README.md', 'docs/details-ja.md', 'docs/animation-tuning.md', 'docs/prompt-setup.html', 'neeview-scripts/README.txt', 'Install-Motion.cmd', 'tools/install-motion.ps1', 'tools/motion-release.json', 'tools/install-sana.ps1', 'tools/sana-directml.json', 'tools/sana-NOTICE.txt', 'third-party/Rust-NOTICES.txt',
+    foreach ($relative in @('README.md', 'docs/details-ja.md', 'docs/animation-tuning.md', 'docs/prompt-setup.html', 'docs/comfyui/README.md', 'docs/comfyui/ccm_keys.py', 'docs/comfyui/workflow_low_only.json', 'docs/comfyui/workflow_hq_low_only.json', 'neeview-scripts/README.txt', 'Install-Motion.cmd', 'tools/install-motion.ps1', 'tools/motion-release.json', 'tools/install-sana.ps1', 'tools/sana-directml.json', 'tools/sana-NOTICE.txt', 'third-party/Rust-NOTICES.txt',
                           'tools/install-anisora.ps1', 'tools/anisora-release.json', 'tools/anisora-prompt-encode.py', 'third-party/AniSora-NOTICE.txt', 'third-party/ggml-MIT.txt')) {
         $files[$relative] = Join-Path $root $relative
     }

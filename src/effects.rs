@@ -339,7 +339,7 @@ mod tests {
     #[ignore]
     fn glistens_on_saved_pictures() {
         let temp = std::path::PathBuf::from(std::env::var("TEMP").unwrap()).join(r"opencode\af");
-        let model = crate::animeface::AnimeFace::load(std::path::Path::new(r"M:\_work\__ComiColorMate\temp\animeface-2009\animeface-2009.bin")).unwrap();
+        let model = crate::animeface::AnimeFace::load(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/motion-lite/animeface-2009.bin"))).unwrap();
         for n in 0..8 {
             let Ok(ppm) = std::fs::read(temp.join(format!("{n}-full.ppm"))) else { continue };
             let text = String::from_utf8_lossy(&ppm[..32]).to_string();

@@ -58,8 +58,15 @@ Copy-Item -LiteralPath (Join-Path $root 'neeview-scripts/OnBookLoaded.nvjs') -De
 Copy-Item -LiteralPath (Join-Path $root 'third-party/Rust-NOTICES.txt') -Destination (Join-Path $assets 'licenses') -Force
 Copy-Item -LiteralPath (Join-Path $root 'LICENSE') -Destination (Join-Path $assets 'licenses/ComiColorMate-MIT.txt') -Force
 
+# app.res is compiled by hand: rc.exe /nologo /fo app-assets\app.res app-assets\app.rc (from this folder).
+$version = [regex]::Match([IO.File]::ReadAllText((Join-Path $root 'Cargo.toml')), '(?m)^version = "([^"]+)"').Groups[1].Value
+
 Push-Location $root
+$flags = $env:CARGO_ENCODED_RUSTFLAGS
 try {
+    # Keep the builder's folders out of the EXE (this replaces the flags of .cargo/config.toml).
+    $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+    $env:CARGO_ENCODED_RUSTFLAGS = @('-C', 'target-feature=+crt-static', "--remap-path-prefix=$cargoHome=cargo", "--remap-path-prefix=$root=source") -join [char]0x1f
     & cargo build --locked --release --target $target --target-dir $buildDir
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" }
     $built = Join-Path $buildDir "$target/release/ComiColorMate.exe"
@@ -69,6 +76,7 @@ try {
     try {
         $testExe = Join-Path $temp 'ComiColorMate.exe'
         Copy-Item -LiteralPath $built -Destination $testExe
+        if ((Get-Item -LiteralPath $testExe).VersionInfo.FileVersion -ne $version) { throw "app-assets/app.res does not hold version $version." }
         $check = Start-Process -FilePath $testExe -ArgumentList '--prepare-only' -Wait -PassThru
         if ($check.ExitCode -ne 0) { throw "Embedded resource extraction failed ($($check.ExitCode))" }
         $embedded = Join-Path $temp 'ComiColorMate-data/runtime-0.1'
@@ -81,5 +89,8 @@ try {
     } finally {
         Remove-Item -LiteralPath $temp -Force -Recurse
     }
-} finally { Pop-Location }
+} finally {
+    $env:CARGO_ENCODED_RUSTFLAGS = $flags
+    Pop-Location
+}
 Write-Host "Built $dist\ComiColorMate.exe and ComiColorMate-Updater.exe"

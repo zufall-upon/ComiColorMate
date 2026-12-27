@@ -2745,8 +2745,8 @@ struct Server {
 fn missing_text(line: &str) -> Option<String> {
     let (kind, name) = line.strip_prefix(crate::comfy::MISSING)?.trim().split_once(' ')?;
     Some(crate::i18n::trf(match kind {
-        "node" => "ComfyUIにノード「{}」がありません。ComfyUIの更新か、カスタムノードの追加をしてください。",
-        "model" => "ComfyUIにモデル「{}」がありません。ComfyUIのmodelsフォルダーに入れてください。",
+        "node" => "ComfyUIにノード「{}」がありません。docs\\comfyui の手引きを見て追加してください。",
+        "model" => "ComfyUIにモデル「{}」がありません。docs\\comfyui の手引きを見て入れてください。",
         _ => return None,
     }, &[&name]))
 }
@@ -3621,7 +3621,7 @@ mod tests {
     #[ignore]
     fn shuts_eyes_and_opens_mouths_on_saved_pictures() {
         let temp = std::path::PathBuf::from(std::env::var("TEMP").unwrap()).join(r"opencode\af");
-        let model = crate::animeface::AnimeFace::load(std::path::Path::new(r"M:\_work\__ComiColorMate\temp\animeface-2009\animeface-2009.bin")).unwrap();
+        let model = crate::animeface::AnimeFace::load(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/motion-lite/animeface-2009.bin"))).unwrap();
         for n in 0..8 {
             let Ok(ppm) = std::fs::read(temp.join(format!("{n}-full.ppm"))) else { continue };
             let text = String::from_utf8_lossy(&ppm[..32]).to_string();
@@ -3685,7 +3685,7 @@ mod tests {
         let dir = std::path::PathBuf::from(dir);
         let out = std::path::PathBuf::from(std::env::var("TEMP").unwrap()).join(r"opencode\blinkre");
         std::fs::create_dir_all(&out).unwrap();
-        let model = crate::animeface::AnimeFace::load(std::path::Path::new(r"M:\_work\ComiColorMate\motion-lite\animeface-2009.bin")).unwrap();
+        let model = crate::animeface::AnimeFace::load(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/motion-lite/animeface-2009.bin"))).unwrap();
         for line in std::fs::read_to_string(dir.join("blink.log")).unwrap().lines() {
             let Some((name, rest)) = line.split_once(" box (") else { continue };
             let nums: Vec<usize> = rest.split(')').next().unwrap().split(", ").map(|v| v.parse().unwrap()).collect();
