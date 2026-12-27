@@ -4,6 +4,10 @@
 
 [紹介・動作デモ / Overview & demo / 介绍与演示](https://zufall-upon.github.io/ComiColorMate/)
 
+![白黒の絵に色がつき、初日の出の前でひつじを抱いた女の子が動く / A black-and-white picture turns to color, and a girl holding a lamb before the first sunrise of the year moves / 黑白画面变为彩色，在新年日出前抱着小羊的女孩动了起来](docs/year-end-sunrise.gif)
+
+着色はSana、動きは自分で用意したComfyUI（実験的）で作った例です。どちらもZIPのほかに用意が必要です。[くわしく](#year-end) / Colored with Sana, moved with a ComfyUI set up by the user (experimental); both need more than the ZIP. [Details](#year-end) / 使用 Sana 上色，由用户自备的 ComfyUI 生成动作（实验性），两者都需要在 ZIP 之外另行准备。[详情](#year-end)
+
 ![オリジナル漫画『鉢植えの新入り』をNeeViewで開いたときのアニメーション / Animation of the original manga "The New Arrival in a Pot" in NeeView / 在 NeeView 中打开原创漫画《花盆里的新来客》时的动画](docs/animation-demo.gif)
 
 **ダウンロード / Download / 下载 · v0.7.0**
@@ -165,6 +169,16 @@ AI生成補完をオンにしてNeeViewで表示した実画面から、ペー�
 ![AI生成補完・作り置きの画面。334画面で残り約1002分と表示 / The AI generation and make-ahead window showing about 1002 minutes left for 334 screens / AI 生成补全・预先生成窗口，334 个画面显示剩余约 1002 分钟](docs/ai-window.png)
 
 AI生成補完はとても時間がかかります。この例では、フォルダーの334画面を作り置きするのに、残り約1002分（約17時間、目安）と表示されています（RX 6950 XT）。フォルダー名は伏せています。 / AI generation is very slow. Here, making 334 screens of a folder ahead shows about 1002 minutes (about 17 hours, an estimate) left on an RX 6950 XT. The folder name is hidden. / AI 生成补全非常耗时。此例中为文件夹预先生成 334 个画面，显示剩余约 1002 分钟（约 17 小时，估计值，RX 6950 XT）。文件夹名已隐去。
+
+<a id="year-end"></a>
+
+### ComfyUIで動かした年末の絵 / Year-end pictures moved with ComfyUI / 用 ComfyUI 生成动作的年末插画
+
+![雪の夜、めがねの女の人がこたつで年越しそばを食べている / On a snowy night, a woman with glasses eats New Year's Eve soba at a kotatsu / 雪夜里，戴眼镜的女子坐在被炉旁吃跨年荞麦面](docs/year-end-soba.gif)
+
+![羽根つきで負けて顔に墨で丸とバツを描かれ、涙目になった女の子 / A teary girl with a circle and a cross inked on her face after losing at hanetsuki / 打羽子板输了、脸上被墨水画上圆圈和叉号而眼泪汪汪的女孩](docs/year-end-hanetsuki.gif)
+
+ページ先頭の初日の出と、この2枚は、同じ作り方です。NeeViewの実画面を録り、ページ部分を切り出しました。着色はSana（濃さ80%）、動きは「ComfyUI・体と顔（高画質）」です。元の白黒の絵は、この作例用に画像生成AI（Anima）で作りました。最初の白黒から色への切り替わりは編集で加え、動かない部分のちらつきも編集で止めています。 / The sunrise at the top of this page and these two were made the same way: recorded from a real NeeView screen and cropped to the page, colored with Sana at 80% strength, and moved with "ComfyUI: body and face (high quality)". The black-and-white pictures were generated with an image AI (Anima) for these examples. The change from black and white to color at the start was added in editing, which also removed flicker from the parts that stand still. / 页面顶部的日出与这两张图的制作方法相同：录制 NeeView 的实际画面并裁剪出页面部分，使用 Sana（浓度 80%）上色，动作由“ComfyUI·身体和脸（高画质）”生成。黑白原图为此示例由图像生成 AI（Anima）制作。开头从黑白变为彩色的切换是后期编辑添加的，静止部分的闪烁也在编辑中去除。
 
 ### 葛飾北斎『北斎漫画』 / Katsushika Hokusai, *Hokusai Manga* / 葛饰北斋《北斋漫画》
 
