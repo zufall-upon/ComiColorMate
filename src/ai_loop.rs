@@ -283,7 +283,13 @@ const COMFY_NOFACE: &str = "ai-loop-comfy-noface-3";
 const COMFY_HQ: &str = "ai-loop-comfy-hq-5";
 const COMFY_HQ_NOFACE: &str = "ai-loop-comfy-hq-noface-3";
 const COMFY_FACE: &str = "ai-loop-comfy-face-5";
-const BODY_VARIANTS: [(&str, &str); 3] = [(COMFY_BODY, COMFY_NOFACE), (COMFY_HQ, COMFY_HQ_NOFACE), (COMFY_FACE, "ai-loop-comfy-face-noface-3")];
+const COMFY_FACE_NOFACE: &str = "ai-loop-comfy-face-noface-3";
+/// The names before 5 are only read, for the parts chosen for a page (`chosen_parts`).
+const BODY_VARIANTS: [(&str, &str); 9] = [
+    (COMFY_BODY, COMFY_NOFACE), (COMFY_HQ, COMFY_HQ_NOFACE), (COMFY_FACE, COMFY_FACE_NOFACE),
+    ("ai-loop-comfy-4", COMFY_NOFACE), ("ai-loop-comfy-hq-4", COMFY_HQ_NOFACE), ("ai-loop-comfy-face-4", COMFY_FACE_NOFACE),
+    ("ai-loop-comfy-3", COMFY_NOFACE), ("ai-loop-comfy-hq-3", COMFY_HQ_NOFACE), ("ai-loop-comfy-face-3", COMFY_FACE_NOFACE),
+];
 /// The higher quality's time for one part, above the bridge's own limit
 /// (comfy::HQ_PART_LIMIT).
 const HQ_PART_TIMEOUT: Duration = Duration::from_secs(930);
@@ -2050,7 +2056,7 @@ fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util:
         };
         let faces = make.faces();
         let base_variant = model.variant(make, fast17);
-        let tuned = saved.map_or_else(|| tuned_variant(base_variant, expression, prompt.as_ref()), |id| saved_variant(base_variant, id));
+        let tuned = saved.map_or_else(|| tuned_variant(base_variant, expression, prompt.as_ref()), |id| chosen_variant(&data, base_variant, make, id));
         let variant = tuned.as_str();
         let say = |s: String| {
             let _ = tx.send(Event::Log(s));
@@ -2462,6 +2468,22 @@ pub fn tuned_variant(base: &str, expression: u8, prompt: Option<&crate::ai_promp
 /// The variant of the parts chosen for a page ("このページに保存").
 pub fn saved_variant(base: &str, id: u64) -> String {
     format!("{base}-page-{id:016x}")
+}
+
+/// What the parts chosen for a page were made as, and the name they are under (that of
+/// those with a face): parts are made and named another way since some were chosen,
+/// and a page's old number does not say where they were made. None when they are gone.
+pub fn chosen_parts(data: &Path, id: u64) -> Option<(AiMake, String)> {
+    let names = crate::ai_cache::Cache::selected_names(data, id);
+    let name = names.iter().find(|n| !n.contains("-noface-")).or(names.first())?;
+    let make = AiMake::from_parts(name.starts_with("ai-loop-comfy-"), name.contains("-face-"), name.contains("-hq-"));
+    let beside = BODY_VARIANTS.iter().find_map(|(body, noface)| name.strip_prefix(noface).map(|rest| format!("{body}{rest}")));
+    Some((make, beside.unwrap_or_else(|| name.clone())))
+}
+
+/// The variant of the parts chosen for a page made as `make`, now under `base`.
+pub fn chosen_variant(data: &Path, base: &str, make: AiMake, id: u64) -> String {
+    chosen_parts(data, id).filter(|(made, _)| *made == make).map_or_else(|| saved_variant(base, id), |(_, name)| name)
 }
 
 pub struct PreviewSave {
@@ -3272,6 +3294,59 @@ mod tests {
         let cache = crate::ai_cache::Cache::open(&dir).unwrap();
         assert!(cache.read(&missing_key, variant).is_none());
         drop(cache);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parts_chosen_for_a_page_show_after_the_way_they_are_made_changed() {
+        let dir = std::env::temp_dir().join(format!("ccm-ai-chosen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let draft = |shade: u8, x: u32, face: bool| {
+            let frame = vec![shade; 32 * 32 * 3];
+            Draft { cue: 0, area: Area { x, y: 0, w: 32, h: 32 }, rect: (0, 0, 32, 32),
+                clean: frame.clone(), frames: vec![frame; 2], eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: false, face, lively: Vec::new() }
+        };
+        let model = Model::AniSora;
+        for (id, make, old, old_noface) in [
+            (7, AiMake::ComfyBody, "ai-loop-comfy-3", "ai-loop-comfy-noface-3"),
+            (8, AiMake::ComfyHq, "ai-loop-comfy-hq-3", "ai-loop-comfy-hq-noface-3"),
+            (9, AiMake::LocalFaces, "ai-loop-anisora-face-2", "ai-loop-anisora-face-2"),
+        ] {
+            let drafts = [draft(90, 0, true), draft(30, 40, false)];
+            let cache = crate::ai_cache::Cache::open(&dir).unwrap();
+            for (d, name) in drafts.iter().zip([old, old_noface]) {
+                let frame = d.clean.clone();
+                cache.put_selected(&key(d), &saved_variant(name, id), &encode_raw(32, 32, 80, &[frame.clone(), frame]), &look(d)).unwrap();
+            }
+            drop(cache);
+            assert_eq!(chosen_parts(&dir, id), Some((make, saved_variant(old, id))));
+            // Another choice for the page does not take them.
+            assert_eq!(chosen_variant(&dir, COMFY_FACE, AiMake::ComfyFaces, id), saved_variant(COMFY_FACE, id));
+            let (tx, rx) = mpsc::channel();
+            tx.send(Drafting::Count(2, String::new(), 0)).unwrap();
+            for d in drafts {
+                tx.send(Drafting::Part(d)).unwrap();
+            }
+            drop(tx);
+            // Looked up only (`ahead`): nothing is made in place of a missing one.
+            let job = launch(dir.clone(), model, make, Some(dir.join("no-tool.exe")), 0.5, None, false, false, false, 0, None, Some(id), true, None,
+                Box::new(move |_| Ok((rx, None))));
+            let mut found = 0;
+            loop {
+                match job.events.recv_timeout(std::time::Duration::from_secs(5)).unwrap() {
+                    Event::CachedPart(_) => found += 1,
+                    Event::Finished => break,
+                    _ => {}
+                }
+            }
+            assert_eq!(found, 2, "{old}");
+        }
+        // Only parts without a face: under the name beside theirs. Gone: as made now.
+        std::fs::create_dir_all(dir.join("ai-cache").join(saved_variant(COMFY_NOFACE, 10))).unwrap();
+        assert_eq!(chosen_parts(&dir, 10), Some((AiMake::ComfyBody, saved_variant(COMFY_BODY, 10))));
+        assert_eq!(chosen_parts(&dir, 11), None);
+        assert_eq!(chosen_variant(&dir, COMFY_HQ, AiMake::ComfyHq, 11), saved_variant(COMFY_HQ, 11));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

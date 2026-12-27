@@ -303,7 +303,7 @@ impl<'a> AiRun<'a> {
         let mut choice = self.choice.clone();
         let own = choice.pages.and_then(|salt| {
             let value = Store::open(self.db).ok()?.setting(&page_choice_key(salt, &page.to_string_lossy())).ok()??;
-            crate::app::decode_tuning_binding(&value)
+            crate::app::page_tuning_binding(&self.data, &value)
         });
         let Some((tuning, make, prompt, saved)) = own else { return (choice, None) };
         choice.make = make.unwrap_or(choice.make);
@@ -340,7 +340,7 @@ impl<'a> AiRun<'a> {
         let whole = vec![page.color_picture && crate::app::one_picture(&panels, width, height); cues.len()];
         let bgra: Vec<u8> = page.drawn.rgb.chunks_exact(3).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
         let variant = choice.model.variant(choice.make, choice.fast17);
-        let chosen = choice.saved.map(|id| crate::ai_loop::saved_variant(variant, id));
+        let chosen = choice.saved.map(|id| crate::ai_loop::chosen_variant(&self.data, variant, choice.make, id));
         let keep = crate::ai_loop::Keep::new(&path, page.original, choice.redo, chosen);
         let tuned = crate::ai_loop::tuned_variant(variant, choice.expression, choice.prompt.as_ref());
         // With none made that way yet, where the others sit, as on screen.
@@ -829,8 +829,13 @@ pub struct Panel {
 
 impl Panel {
     /// The choices as last used; with no book chosen yet, the one being read, and
-    /// with no motion chosen yet, `shown`: the one that is read with.
-    pub fn load(&mut self, store: &Store, reading: &str, shown: usize) {
+    /// with no motion chosen yet, `shown`: the one that is read with. `make`: what the
+    /// reader's AI is set to, on or off.
+    pub fn load(&mut self, store: &Store, reading: &str, shown: usize, make: AiMake) {
+        self.load_with(store, reading, shown, make, crate::settings::old_place());
+    }
+
+    fn load_with(&mut self, store: &Store, reading: &str, shown: usize, make: AiMake, old_place: bool) {
         let number = |key: &str, default: usize, count: usize| {
             store.setting(key).ok().flatten().and_then(|v| v.parse().ok()).filter(|&v| v < count).unwrap_or(default)
         };
@@ -842,7 +847,7 @@ impl Panel {
             self.quality = number("export_quality", export::FIRST_QUALITY, export::QUALITIES.len());
             self.limit = number("export_limit", 0, export::LIMITS.len());
             let kept = store.setting("export_motion").ok().flatten().and_then(|v| v.parse().ok());
-            let motion = kept.and_then(|code| motion_of(code, crate::settings::old_place(), shown == motion_with(AiMake::ComfyHq)));
+            let motion = kept.and_then(|code| motion_of(code, old_place, make.hq()));
             self.motion_open = motion.is_none();
             self.motion = motion.unwrap_or(0);
         }
@@ -1200,14 +1205,28 @@ mod tests {
         let store = Store::open(&dir.join("settings.sqlite3")).unwrap();
         let mut panel = Panel::default();
         for (shown, make) in [(1, None), (2, Some(AiMake::LocalFaces)), (3, Some(AiMake::LocalBody)), (6, Some(AiMake::ComfyHq))] {
-            panel.load(&store, "", shown);
+            panel.load(&store, "", shown, AiMake::LocalBody);
             assert_eq!((panel.view(None).motion, panel.wants_ai(), panel.make()), (shown, make.is_some(), make));
         }
         for motion in 0..MOTIONS {
             panel.choose(&store, "export_motion", motion).unwrap();
             let mut again = Panel::default();
-            again.load(&store, "", 3);
+            again.load(&store, "", 3, AiMake::LocalBody);
             assert_eq!((panel.view(None).motion, again.view(None).motion), (motion, motion));
+        }
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_kept_motion_is_at_the_higher_quality_with_the_readers_ai_off_too() {
+        let dir = folder("motion-hq");
+        let store = Store::open(&dir.join("settings.sqlite3")).unwrap();
+        store.save_setting("export_motion", "3").unwrap();
+        for shown in [0, 1, 6] {
+            let mut panel = Panel::default();
+            panel.load_with(&store, "", shown, AiMake::ComfyHq, true);
+            assert_eq!(panel.make(), Some(AiMake::ComfyHq), "{shown}");
         }
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
@@ -1241,6 +1260,14 @@ mod tests {
         assert_eq!((own.make.faces(), own.expression, own.saved, blend), (false, 20, Some(42), Some(60)));
         let (other, blend) = ai.page_choice(&params.source.join("a/2.png"));
         assert_eq!((other.make.faces(), other.expression, other.saved, blend), (true, 5, None, None));
+        // Kept with a motion made another way than its old number says now (the place was
+        // changed after it was saved): what it was made as counts.
+        for (name, made) in [("ai-loop-comfy-face-3", AiMake::ComfyFaces), ("ai-loop-comfy-hq-noface-3", AiMake::ComfyHq), ("ai-loop-anisora-face-2", AiMake::LocalFaces)] {
+            let kept = dir.join("ai-cache").join(format!("{name}-page-000000000000002a"));
+            std::fs::create_dir_all(&kept).unwrap();
+            assert_eq!(ai.page_choice(&page).0.make, made, "{name}");
+            std::fs::remove_dir_all(&kept).unwrap();
+        }
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }

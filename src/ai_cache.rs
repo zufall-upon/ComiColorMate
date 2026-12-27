@@ -72,6 +72,19 @@ impl Cache {
         self.dir.join(variant).join(format!("{name}.{ext}"))
     }
 
+    /// The names the parts chosen for a page are under (ai_loop::saved_variant), by the
+    /// number that choice was given.
+    pub fn selected_names(data: &Path, id: u64) -> Vec<String> {
+        let suffix = format!("-page-{id:016x}");
+        let mut names: Vec<String> = std::fs::read_dir(data.join("ai-cache")).into_iter().flatten().flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|name| Self::selected_variant(name) && name.ends_with(&suffix))
+            .collect();
+        names.sort();
+        names
+    }
+
     /// The part saved under `key` as the tool's raw frames (CCMAL001), marked as used now;
     /// a key filed as a link (see `link`) reads its part's file.
     pub fn read(&self, key: &str, variant: &str) -> Option<Vec<u8>> {

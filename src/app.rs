@@ -454,6 +454,14 @@ fn decode_tuning_binding_with(value: &str, old_place: bool) -> Option<TuningBind
     Some((tuning, make, prompt, saved))
 }
 
+/// `decode_tuning_binding` for a page: a motion saved for it says itself what it was
+/// made as.
+pub fn page_tuning_binding(data: &Path, value: &str) -> Option<TuningBinding> {
+    let (tuning, make, prompt, saved) = decode_tuning_binding(value)?;
+    let made = saved.and_then(|id| crate::ai_loop::chosen_parts(data, id)).map(|(made, _)| made);
+    Some((tuning, made.or(make), prompt, saved))
+}
+
 fn encode_tuning_binding(tuning: &crate::ai_window::Tuning, make: Option<AiMake>, prompt: Option<u64>) -> String {
     let prompt = prompt.map_or_else(|| "-".to_owned(), |id| format!("{id:016x}"));
     format!("{};{};{prompt}", tuning.encode(), make.map_or(0, AiMake::code))
@@ -925,7 +933,7 @@ impl Reader {
     fn files_make(&self, pages: &[String]) -> Option<AiMake> {
         pages.iter().find_map(|page| {
             let key = crate::export_job::page_choice_key(self.ai_binding_salt, page);
-            decode_tuning_binding(&self.settings.setting(&key).ok().flatten()?)?.1
+            page_tuning_binding(self.log.parent()?, &self.settings.setting(&key).ok().flatten()?)?.1
         })
     }
 
@@ -1391,7 +1399,7 @@ impl Reader {
         let found = [0].into_iter().find_map(|scope| {
             let key = self.current_tuning_key(scope)?;
             let value = self.settings.setting(&key).ok().flatten()?;
-            decode_tuning_binding(&value).map(|(tuning, make, prompt, saved)| (scope, tuning, make, prompt, saved))
+            page_tuning_binding(self.log.parent()?, &value).map(|(tuning, make, prompt, saved)| (scope, tuning, make, prompt, saved))
         });
         self.ai_binding_source = found.map(|(scope, _, _, _, _)| scope);
         self.ai_tuning = found.map_or(self.ai_tuning_free, |(_, values, _, _, _)| values);
@@ -1546,7 +1554,7 @@ impl Reader {
             (true, false) => 1,
             (true, true) => crate::export_job::motion_with(self.motion_profile.ai_make),
         };
-        self.export.load(&self.settings, &self.book, shown);
+        self.export.load(&self.settings, &self.book, shown, self.motion_profile.ai_make);
         self.export.view(waiting)
     }
 
