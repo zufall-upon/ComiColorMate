@@ -10,6 +10,8 @@ const CELL: usize = 8;
 /// when they show the same thing, and when they do not.
 const ALIKE: f32 = 10.;
 const DIFFERENT: f32 = 18.;
+/// Pixels between a cell's motion and its whole face's that a turning head explains.
+const ASTRAY: f32 = 3.;
 
 /// A luma picture.
 struct Gray {
@@ -229,48 +231,40 @@ pub fn follow(ai: &[Vec<u8>], drafts: &[Vec<u8>], rest: &[u8], w: usize, h: usiz
 }
 
 /// The field `v` from `draft` to `made`, but where even the best place found looks
-/// different (the AI shut an eye or opened a mouth the draft has not), or is
-/// further than the draft moves there (`most`, pixels), the motion of what lies around
-/// it: matched all the same, lids bent and smeared, and hair landed in an eye.
+/// different (the AI shut an eye or opened a mouth the draft has not), or is further
+/// than the draft moves there (`most`, pixels) and unlike the rest of the face, the
+/// motion of the face as a whole: matched all the same, lids bent and smeared, and hair
+/// landed in an eye. (A whole face further off than that is one the AI moved late: left
+/// where it was, it stood for some frames and then jumped.)
 /// In `faces` only: a body is often drawn otherwise all over, and there this took half of
 /// a sleeve's motion away and made a bowing figure jump from one frame to the next.
 fn around_what_differs(draft: &Gray, made: &Gray, v: Vec<[f32; 2]>, most: impl Fn(usize) -> f32, gw: usize, gh: usize, faces: &[[f64; 4]]) -> Vec<[f32; 2]> {
+    let centre = |i: usize| (((i % gw * CELL + CELL / 2) as i32).min(draft.w as i32 - 1), ((i / gw * CELL + CELL / 2) as i32).min(draft.h as i32 - 1));
+    let face = |i: usize| {
+        let (x, y) = (f64::from(centre(i).0), f64::from(centre(i).1));
+        faces.iter().position(|b| x >= b[0] && x < b[0] + b[2] && y >= b[1] && y < b[1] + b[3])
+    };
+    // How each face as a whole goes: the median of its cells.
+    let whole: Vec<[f32; 2]> = (0..faces.len()).map(|k| {
+        let cells: Vec<[f32; 2]> = (0..v.len()).filter(|&i| face(i) == Some(k)).map(|i| v[i]).collect();
+        [0, 1].map(|c| {
+            let mut l: Vec<f32> = cells.iter().map(|d| d[c]).collect();
+            l.sort_by(f32::total_cmp);
+            l.get(l.len() / 2).copied().unwrap_or(0.)
+        })
+    }).collect();
     let trust: Vec<f32> = v.iter().enumerate().map(|(i, d)| {
-        let c = (((i % gw * CELL + CELL / 2) as i32).min(draft.w as i32 - 1), ((i / gw * CELL + CELL / 2) as i32).min(draft.h as i32 - 1));
-        let (x, y) = (f64::from(c.0), f64::from(c.1));
-        if !faces.iter().any(|b| x >= b[0] && x < b[0] + b[2] && y >= b[1] && y < b[1] + b[3]) {
-            return 1.;
-        }
-        if d[0].hypot(d[1]) > most(i) {
+        let Some(k) = face(i) else { return 1. };
+        if d[0].hypot(d[1]) > most(i) && (d[0] - whole[k][0]).hypot(d[1] - whole[k][1]) > ASTRAY {
             return 0.;
         }
+        let c = centre(i);
         let left = cost(draft, made, c, (d[0].round() as i32, d[1].round() as i32), 4);
         ((DIFFERENT - left) / (DIFFERENT - ALIKE)).clamp(0., 1.)
     }).collect();
-    v.iter().enumerate().map(|(i, d)| {
-        if trust[i] == 1. {
-            return *d;
-        }
-        let (x, y) = (i % gw, i / gw);
-        let mut round = [0.; 2];
-        // As wide as it takes: an eye is up to some 10 cells.
-        for r in 1..=8 {
-            let (mut sum, mut all) = ([0f32; 2], 0f32);
-            for yy in y.saturating_sub(r)..(y + r + 1).min(gh) {
-                for xx in x.saturating_sub(r)..(x + r + 1).min(gw) {
-                    let (t, n) = (trust[yy * gw + xx], v[yy * gw + xx]);
-                    if t > 0.5 {
-                        sum = [sum[0] + t * n[0], sum[1] + t * n[1]];
-                        all += t;
-                    }
-                }
-            }
-            if all >= 4. {
-                round = [sum[0] / all, sum[1] / all];
-                break;
-            }
-        }
-        [0, 1].map(|k| trust[i] * d[k] + (1. - trust[i]) * round[k])
+    v.iter().enumerate().map(|(i, d)| match face(i) {
+        Some(k) if trust[i] < 1. => [0, 1].map(|c| trust[i] * d[c] + (1. - trust[i]) * whole[k][c]),
+        _ => *d,
     }).collect()
 }
 
@@ -371,7 +365,8 @@ mod tests {
                 let v = if (x - 80.).hypot(y - 64.) < 14. {
                     if eye { 20. + 60. * ((x * 0.9).sin() * (y * 0.7).cos()).abs() } else { 225. }
                 } else {
-                    150. + 50. * (x * 0.31 + (y * 0.17).sin() * 2.).sin() * (y * 0.23).cos()
+                    // (Never the same twice: a pattern that repeats fits in more places than one.)
+                    150. + 30. * (x * 0.31 + (y * 0.17).sin() * 2.).sin() * (y * 0.23).cos() + 40. * (x * x * 0.0021 + y * 0.11).sin()
                 };
                 [v as u8; 3]
             }).collect();
@@ -386,9 +381,12 @@ mod tests {
             let d = kept[y * gw + x];
             assert!((d[0] - 3.).abs() < 1. && d[1].abs() < 1., "{d:?}");
         }
-        // Further than the draft moves anything: not believed anywhere.
-        let far = around_what_differs(&draft, &made, vec![[30., 0.]; gw * gh], |_| 8., gw, gh, &whole);
-        assert!(far.iter().all(|d| *d == [0., 0.]));
+        // A face the AI moved late is further off than the draft moves: it still goes as one,
+        // and only a cell that goes elsewhere is brought back to it.
+        let mut late = vec![[30., 0.]; gw * gh];
+        late[2 * gw + 3] = [-20., 12.];
+        let kept = around_what_differs(&draft, &made, late, |_| 8., gw, gh, &whole);
+        assert!(kept.iter().all(|d| *d == [30., 0.]), "{kept:?}");
         // Away from a face the field stays as it was found.
         let found = vec![[30., 0.]; gw * gh];
         assert_eq!(around_what_differs(&draft, &made, found.clone(), |_| 8., gw, gh, &[]), found);
