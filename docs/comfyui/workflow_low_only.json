@@ -43,11 +43,11 @@
     "class_type": "CCMKeys",
     "inputs": {
       "positive": [
-        "30",
+        "7",
         0
       ],
       "negative": [
-        "31",
+        "7",
         0
       ],
       "images": [
@@ -142,36 +142,6 @@
       "title": "CCM output"
     }
   },
-  "30": {
-    "class_type": "ComfySwitchNode",
-    "inputs": {
-      "switch": false,
-      "on_false": [
-        "7",
-        0
-      ],
-      "on_true": [
-        "8",
-        0
-      ]
-    },
-    "_meta": {
-      "title": "CCM use body"
-    }
-  },
-  "31": {
-    "class_type": "ConditioningCombine",
-    "inputs": {
-      "conditioning_1": [
-        "7",
-        0
-      ],
-      "conditioning_2": [
-        "8",
-        0
-      ]
-    }
-  },
   "40": {
     "class_type": "LoraLoaderModelOnly",
     "inputs": {
@@ -186,7 +156,7 @@
   "100": {
     "class_type": "LoadImage",
     "inputs": {
-      "image": "ccm-hq-example-0.png"
+      "image": "ccm-key0.png"
     },
     "_meta": {
       "title": "CCM key 0"
@@ -195,7 +165,7 @@
   "101": {
     "class_type": "LoadImage",
     "inputs": {
-      "image": "ccm-hq-example-1.png"
+      "image": "ccm-key1.png"
     },
     "_meta": {
       "title": "CCM key 1"
@@ -204,7 +174,7 @@
   "102": {
     "class_type": "LoadImage",
     "inputs": {
-      "image": "ccm-hq-example-2.png"
+      "image": "ccm-key2.png"
     },
     "_meta": {
       "title": "CCM key 2"
@@ -213,7 +183,7 @@
   "103": {
     "class_type": "LoadImage",
     "inputs": {
-      "image": "ccm-hq-example-3.png"
+      "image": "ccm-key3.png"
     },
     "_meta": {
       "title": "CCM key 3"
@@ -222,7 +192,7 @@
   "104": {
     "class_type": "LoadImage",
     "inputs": {
-      "image": "ccm-hq-example-4.png"
+      "image": "ccm-key4.png"
     },
     "_meta": {
       "title": "CCM key 4"

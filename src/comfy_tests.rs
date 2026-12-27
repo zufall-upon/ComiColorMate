@@ -307,10 +307,8 @@ fn a_part_without_a_face_is_wired_to_words_without_one() {
         for word in ["blink", "mouth", "lips", "eye"] {
             assert!(!PROMPT_NO_FACE.to_lowercase().contains(word), "{word}");
         }
-        // What the frames are made with: the built-in ones straight from the prompt's
-        // node, the kept ones through their unused "CCM use body" switch.
-        let used = if built_in == LOW_ONLY[0] { ("30", "on_false") } else { ("9", "positive") };
-        assert_eq!(input(used.0, used.1).list().unwrap()[0].text(), Some(match (face, expression) { (false, _) => "8", (true, 0) => "7", (true, 1..=49) => BLINKS, _ => LIVELY }));
+        // What the frames are made with.
+        assert_eq!(input("9", "positive").list().unwrap()[0].text(), Some(match (face, expression) { (false, _) => "8", (true, 0) => "7", (true, 1..=49) => BLINKS, _ => LIVELY }));
     }
 }
 

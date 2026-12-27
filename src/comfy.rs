@@ -50,8 +50,8 @@ pub const FREE: &str = "--free";
 /// "MISSING model NAME".
 pub const MISSING: &str = "MISSING ";
 pub const DEFAULT_ADDRESS: &str = "127.0.0.1:8188";
-const WORKFLOW: &str = include_str!("comfy_workflow.json");
-const WORKFLOW_HQ: &str = include_str!("comfy_workflow_hq.json");
+const WORKFLOW: &str = include_str!("../docs/comfyui/workflow.json");
+const WORKFLOW_HQ: &str = include_str!("../docs/comfyui/workflow_hq.json");
 /// The pixels the usual workflow asks (352x288), at which `size_for`'s sizes are.
 const BASE_PIXELS: usize = 352 * 288;
 const PROMPT: &str = include_str!("../ai-loop/prompts/anisora-general-motion.txt");

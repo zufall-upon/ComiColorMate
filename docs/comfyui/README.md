@@ -42,6 +42,16 @@ ComfyUIを終了してから入れます。`ComfyUI` は、ComfyUIをインス�
 
 4. ComfyUIを起動します。特別な起動オプションは要りません。
 
+**ComfyUIだけで試す**
+
+ComiColorMateにつなぐ前に、サンプルの下絵で動くか確かめられます。
+
+1. [`sample`](sample) フォルダーの5枚（`ccm-key0.png`〜`ccm-key4.png`）を、`ComfyUI/input/` にコピーします。
+2. ComfyUIの画面を開き直して、[`workflow.json`](workflow.json) を画面に落とし、実行します。LOWのモデルだけを入れたときは、[`workflow_low_only.json`](workflow_low_only.json) を使います。
+3. タイトルが `CCM output` のノードに、そばをすする絵が29枚出れば準備完了です。動画ではなく、1コマずつの画像で出ます。
+
+[`workflow_hq.json`](workflow_hq.json) と [`workflow_hq_low_only.json`](workflow_hq_low_only.json) は「体と顔（高画質）」用で、同じ下絵で試せます。`workflow.json` と `workflow_hq.json` は、アプリに入っている標準と同じものです。
+
 別のPCのComfyUIを使うときは、ComfyUIを `--listen` 付きで起動すると、ほかのPCからつなげます。ComfyUIにはパスワードがないので、インターネットに公開しないでください。SSHのポート転送を使えば、`--listen` なしでもつなげます。
 
 ### 3. ComiColorMateにつなぐ
@@ -94,6 +104,7 @@ ComiColorMateは、ノードのタイトルで絵や文の入れ場所を見分�
 
 - **「つながりません」**: ComfyUIが起動しているか、アドレスとポートが合っているかを見ます。別のPCなら、`--listen` とファイアウォールも確かめます。
 - **「ノード「CCMKeys」がありません」「ノード「UnetLoaderGGUF」がありません」**: 2.の1と2を入れて、ComfyUIを起動し直します。
+- **それ以外の「ノードがありません」**: ComfyUIが古いかもしれません。確かめたのは v0.50.0 です。ComfyUIとComfyUI-GGUFを更新してください。v0.7.0に同梱の「軽い方」が使う `ComfySwitchNode`（If/Else Switch）は、ComfyUIに付いている標準ノードで、別に入れる物ではありません。今の「軽い方」は、このノードを使いません。
 - **「モデル「…」がありません」**: 名前と置き場所を2.の表と比べます。サブフォルダーに入れると見つかりません。
 - **途中で止まる、ComfyUIが落ちる**: メモリ不足のことがあります。軽い方を試してください。
 
@@ -136,6 +147,16 @@ Close ComfyUI first. `ComfyUI` is the folder it is installed in (with `models` a
 | [`wan_2.1_vae.safetensors`](https://huggingface.co/Comfy-Org/Wan_2.2_ComfyUI_Repackaged/blob/main/split_files/vae/wan_2.1_vae.safetensors) | 0.25 | `vae` | both |
 
 4. Start ComfyUI. No special options are needed.
+
+**Try it in ComfyUI alone**
+
+Before connecting ComiColorMate, you can see that everything works with the sample drafts.
+
+1. Copy the five pictures in the [`sample`](sample) folder (`ccm-key0.png` to `ccm-key4.png`) to `ComfyUI/input/`.
+2. Reload the ComfyUI page, drop [`workflow.json`](workflow.json) on it and run it. With only the LOW model, use [`workflow_low_only.json`](workflow_low_only.json).
+3. You are ready when the node titled `CCM output` shows 29 pictures of a woman eating soba. They are single frames, not a video.
+
+[`workflow_hq.json`](workflow_hq.json) and [`workflow_hq_low_only.json`](workflow_hq_low_only.json) are for "body and face (high quality)" and take the same drafts. `workflow.json` and `workflow_hq.json` are the standard ones built into the app.
 
 To use a ComfyUI on another PC, start it with `--listen` so other PCs can connect. ComfyUI has no password, so never open it to the internet. SSH port forwarding works without `--listen`.
 
@@ -189,6 +210,7 @@ While the app's prompt is empty, the text in your workflow is used. While the se
 
 - **"Cannot connect"**: see that ComfyUI is running and the address and port are right. For another PC, check `--listen` and the firewall too.
 - **"ComfyUI has no node "CCMKeys"" or "UnetLoaderGGUF"**: do steps 1 and 2 of section 2, then restart ComfyUI.
+- **"ComfyUI has no node …" with any other name**: your ComfyUI may be too old; v0.50.0 is the version tested. Update ComfyUI and ComfyUI-GGUF. `ComfySwitchNode` (If/Else Switch), used by the light workflows that came with v0.7.0, is one of ComfyUI's own nodes, not a custom node to look for. The light workflows here no longer use it.
 - **"ComfyUI has no model …"**: compare the name and folder with the table in section 2. Models in subfolders are not found.
 - **It stops half way, or ComfyUI exits**: memory may have run out. Try the light one.
 
@@ -231,6 +253,16 @@ While the app's prompt is empty, the text in your workflow is used. While the se
 | [`wan_2.1_vae.safetensors`](https://huggingface.co/Comfy-Org/Wan_2.2_ComfyUI_Repackaged/blob/main/split_files/vae/wan_2.1_vae.safetensors) | 0.25 | `vae` | 两者 |
 
 4. 启动 ComfyUI。无需特殊启动选项。
+
+**只用 ComfyUI 试运行**
+
+连接 ComiColorMate 之前，可以先用示例草图确认能否运行。
+
+1. 将 [`sample`](sample) 文件夹中的 5 张图片（`ccm-key0.png`～`ccm-key4.png`）复制到 `ComfyUI/input/`。
+2. 重新打开 ComfyUI 页面，将 [`workflow.json`](workflow.json) 拖入页面并运行。只放入了 LOW 模型时，请使用 [`workflow_low_only.json`](workflow_low_only.json)。
+3. 标题为 `CCM output` 的节点中出现 29 张吃荞麦面的图片，即表示准备完成。输出的是逐帧图片，不是视频。
+
+[`workflow_hq.json`](workflow_hq.json) 和 [`workflow_hq_low_only.json`](workflow_hq_low_only.json) 用于"身体和脸（高画质）"，可使用同样的草图。`workflow.json` 和 `workflow_hq.json` 与应用内置的标准工作流相同。
 
 使用另一台电脑上的 ComfyUI 时，用 `--listen` 启动后，其他电脑即可连接。ComfyUI 没有密码，请勿向互联网公开。使用 SSH 端口转发时无需 `--listen`。
 
@@ -284,6 +316,7 @@ ComiColorMate 通过节点标题识别图片和提示词的位置，请勿更改
 
 - **"无法连接"**：确认 ComfyUI 已启动，地址和端口正确。使用另一台电脑时，也请检查 `--listen` 和防火墙。
 - **"没有节点"CCMKeys""或"UnetLoaderGGUF"**：完成第 2 节的步骤 1 和 2，然后重新启动 ComfyUI。
+- **提示没有其他节点**：ComfyUI 的版本可能过旧，已确认的版本为 v0.50.0。请更新 ComfyUI 和 ComfyUI-GGUF。v0.7.0 附带的轻量版所用的 `ComfySwitchNode`（If/Else Switch）是 ComfyUI 自带的标准节点，无需另外安装。现在的轻量版已不再使用该节点。
 - **"没有模型"…""**：对照第 2 节的表检查名称和位置。放在子文件夹中会找不到。
 - **中途停止或 ComfyUI 退出**：可能是内存或显存不足，请尝试轻量版。
 
