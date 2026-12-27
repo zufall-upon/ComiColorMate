@@ -7,6 +7,7 @@ use crate::export::{self, AiParts, Analyze, Colorize, Counts, Fault, Output, Pag
 use crate::i18n::{tr, trf};
 use crate::jobs::{ExportError, ExportReply, ExportRequest, ExportWork, Exporter};
 use crate::qwen::{Analyzer, BookPage, SoloError};
+use crate::settings::AiMake;
 use crate::{engine::Model, engine::MODEL_ID, layout, palette::Palette, panel_motion::Cue, panel_motion::Tuning, scene, store::Store, window::Frame};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,7 +28,7 @@ pub fn page_choice_key(salt: u64, page: &str) -> String {
 }
 
 /// How many choices there are for the motion (`View::motion`).
-const MOTIONS: usize = 4;
+const MOTIONS: usize = 2 + AiMake::ALL.len();
 
 /// Changes with every change of a page's choices.
 pub const PAGE_CHOICES: &str = "ai_page_choices";
@@ -37,9 +38,7 @@ pub const PAGE_CHOICES: &str = "ai_page_choices";
 pub struct AiChoice {
     pub model: crate::ai_loop::Model,
     pub exe: PathBuf,
-    pub faces: bool,
-    /// Body and faces at the higher quality, where ComfyUI is the place (ai_loop::use_hq).
-    pub hq: bool,
+    pub make: AiMake,
     pub gentle: bool,
     pub fast17: bool,
     pub expression: u8,
@@ -306,11 +305,8 @@ impl<'a> AiRun<'a> {
             let value = Store::open(self.db).ok()?.setting(&page_choice_key(salt, &page.to_string_lossy())).ok()??;
             crate::app::decode_tuning_binding(&value)
         });
-        let Some((tuning, mode, prompt, saved)) = own else { return (choice, None) };
-        if mode != 0 {
-            choice.faces = mode == 1;
-            choice.hq = mode == 3;
-        }
+        let Some((tuning, make, prompt, saved)) = own else { return (choice, None) };
+        choice.make = make.unwrap_or(choice.make);
         choice.expression = tuning.expression;
         choice.prompt = prompt.and_then(|id| crate::ai_prompt::context(&self.data, id));
         choice.saved = saved;
@@ -334,20 +330,23 @@ impl<'a> AiRun<'a> {
         let path = self.book.join(page.name);
         let (mut choice, blend) = self.page_choice(&path);
         // ComfyUI takes no text of the user's (Reader::effective_prompt).
-        if crate::ai_loop::comfy().is_some() {
+        if choice.make.comfy() {
             choice.prompt = None;
+        } else if self.choice.make.comfy() && (crate::ai_loop::Model::available(&self.data, &mut None, choice.make).is_err() || crate::ai_loop::local_exe(&self.data).is_none()) {
+            // Chosen for this page, but this PC cannot: never sent elsewhere instead.
+            crate::record(self.log, &format!("書き出し AI: {} は「このPC」で作るページですが、このPCでは作れないので軽い動きにします", page.name));
+            return Ok(AiParts { planned: panels.len(), ..AiParts::default() });
         }
         let whole = vec![page.color_picture && crate::app::one_picture(&panels, width, height); cues.len()];
         let bgra: Vec<u8> = page.drawn.rgb.chunks_exact(3).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
-        let hq = crate::ai_loop::use_hq(choice.hq, choice.faces);
-        let variant = choice.model.chosen_variant(choice.faces, choice.fast17, hq);
+        let variant = choice.model.variant(choice.make, choice.fast17);
         let chosen = choice.saved.map(|id| crate::ai_loop::saved_variant(variant, id));
         let keep = crate::ai_loop::Keep::new(&path, page.original, choice.redo, chosen);
         let tuned = crate::ai_loop::tuned_variant(variant, choice.expression, choice.prompt.as_ref());
         // With none made that way yet, where the others sit, as on screen.
         let places = [tuned.as_str(), variant].iter().map(|v| keep.rects(&self.data, v)).find(|p| !p.is_empty()).unwrap_or_default();
-        let drafts = crate::window::ai_drafts_from(&bgra, width, height, cues, &whole, choice.faces, hq, self.data.clone(), None, places);
-        let job = crate::ai_loop::export(self.data.clone(), choice.model, choice.exe.clone(), choice.model.gpu_duty(choice.gentle), drafts, choice.fast17, choice.expression, choice.prompt.clone(), keep);
+        let drafts = crate::window::ai_drafts_from(&bgra, width, height, cues, &whole, choice.make, self.data.clone(), None, places);
+        let job = crate::ai_loop::export(self.data.clone(), choice.model, choice.make, choice.exe.clone(), choice.model.gpu_duty(choice.gentle), drafts, choice.fast17, choice.expression, choice.prompt.clone(), keep);
         self.gpu.busy.store(true, Ordering::Release);
         let collected = self.collect(&job, stop, gate);
         // Dropping the job stops its tool.
@@ -693,12 +692,16 @@ fn recipe(params: &Params) -> Result<String, String> {
             motion += " few";
         }
         // Left out for the other parts too, so their unfinished exports go on.
-        if crate::ai_loop::use_hq(ai.hq, ai.faces) {
+        if ai.make.hq() {
             motion += " hq";
+        }
+        // As for the place set before it was part of the choice.
+        if ai.make.comfy() != crate::settings::old_place() {
+            motion += if ai.make.comfy() { " comfy" } else { " pc" };
         }
         motion.push_str(&format!(
             " ai-{}-f{}-e{}-p{prompt:016x}-b{}-x{}-w{}{}-c{}",
-            ai.model.id(), u8::from(ai.faces), ai.expression, t.ai_blend, u8::from(t.ai_fast), u8::from(ai.fast17), if ai.redo { "-anew" } else { "" },
+            ai.model.id(), u8::from(ai.make.faces()), ai.expression, t.ai_blend, u8::from(t.ai_fast), u8::from(ai.fast17), if ai.redo { "-anew" } else { "" },
             store.setting(PAGE_CHOICES)?.unwrap_or_default()
         ));
     }
@@ -762,7 +765,7 @@ pub struct View {
     pub output: usize,
     pub quality: usize,
     pub limit: usize,
-    /// 0 none, 1 the light motion, with AI parts too: 2 the faces, 3 body and faces.
+    /// 0 none, 1 the light motion, from 2 on with AI parts too (`AiMake::ALL`).
     pub motion: usize,
     pub running: bool,
     /// Per mille.
@@ -776,6 +779,22 @@ impl View {
     /// Looked up when a picker opens only: a drive that is gone can take long.
     pub fn folder(&self) -> String {
         self.folders.iter().find(|f| Path::new(f).is_dir()).cloned().unwrap_or_default()
+    }
+}
+
+/// The motion (`View::motion`) with AI parts of this kind.
+pub fn motion_with(make: AiMake) -> usize {
+    2 + make.index()
+}
+
+/// The motion kept in the settings as `code`. 2 and 3 are from before the place was
+/// part of the choice: the faces, and body and faces, at the higher quality while that
+/// was read with (`hq`).
+fn motion_of(code: usize, old_place: bool, hq: bool) -> Option<usize> {
+    match code {
+        0 | 1 => Some(code),
+        2 | 3 => Some(motion_with(AiMake::from_parts(old_place, code == 2, hq))),
+        _ => AiMake::from_code(code).map(motion_with),
     }
 }
 
@@ -822,9 +841,10 @@ impl Panel {
             self.output = number("export_output", 0, 2);
             self.quality = number("export_quality", export::FIRST_QUALITY, export::QUALITIES.len());
             self.limit = number("export_limit", 0, export::LIMITS.len());
-            // MOTIONS: not chosen yet.
-            self.motion = number("export_motion", MOTIONS, MOTIONS);
-            self.motion_open = self.motion == MOTIONS;
+            let kept = store.setting("export_motion").ok().flatten().and_then(|v| v.parse().ok());
+            let motion = kept.and_then(|code| motion_of(code, crate::settings::old_place(), shown == motion_with(AiMake::ComfyHq)));
+            self.motion_open = motion.is_none();
+            self.motion = motion.unwrap_or(0);
         }
         if self.motion_open && self.task.is_none() {
             self.motion = shown.min(MOTIONS - 1);
@@ -872,7 +892,11 @@ impl Panel {
             _ => (&mut self.limit, export::LIMITS.len()),
         };
         *field = value.min(count - 1);
-        store.save_setting(key, &field.to_string())
+        let kept = match self.make().filter(|_| key == "export_motion") {
+            Some(make) => make.code(),
+            None => value.min(count - 1),
+        };
+        store.save_setting(key, &kept.to_string())
     }
 
     pub fn running(&self) -> bool {
@@ -881,12 +905,12 @@ impl Panel {
 
     /// The next export bakes AI parts in: the app says which, or why it cannot.
     pub fn wants_ai(&self) -> bool {
-        self.motion >= 2
+        self.make().is_some()
     }
 
-    /// Those are made for the faces only.
-    pub fn faces(&self) -> bool {
-        self.motion == 2
+    /// What they are and where they are made.
+    pub fn make(&self) -> Option<AiMake> {
+        AiMake::ALL.get(self.motion.checked_sub(2)?).copied()
     }
 
     /// The AI tool of the running export waits for the GPU.
@@ -922,7 +946,7 @@ impl Panel {
         if !self.wants_ai() {
             params.ai = None;
         }
-        self.part_seconds = params.ai.as_ref().map(|ai| ai.model.part_seconds(ai.faces, ai.gentle, ai.fast17));
+        self.part_seconds = params.ai.as_ref().map(|ai| ai.model.part_seconds(ai.make.faces(), ai.gentle, ai.fast17));
         self.page_ai = None;
         self.reused = None;
         self.active = Duration::ZERO;
@@ -1134,14 +1158,14 @@ mod tests {
         let cue = rigged::cue();
         // The part the reader made before, for the face square of this page.
         let bgra: Vec<u8> = drawn.rgb.chunks_exact(3).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
-        let drafts = crate::window::ai_drafts_from(&bgra, 120, 180, std::slice::from_ref(&cue), &[false], true, false, dir.clone(), None, Vec::new());
+        let drafts = crate::window::ai_drafts_from(&bgra, 120, 180, std::slice::from_ref(&cue), &[false], AiMake::LocalFaces, dir.clone(), None, Vec::new());
         let drafts: Vec<_> = drafts.iter().filter_map(|d| match d {
             crate::ai_loop::Drafting::Part(d) => Some(d),
             crate::ai_loop::Drafting::Count(..) => None,
         }).collect();
         assert_eq!(drafts.len(), 1);
-        crate::ai_loop::save_part(&dir, &drafts[0], true, [30, 220, 30]);
-        let choice = AiChoice { model: crate::ai_loop::Model::AniSora, exe: dir.join("no-tool.exe"), faces: true, hq: false, gentle: false, fast17: false, expression: 0, prompt: None, redo: false, saved: None, pages: None };
+        crate::ai_loop::save_part(&dir, &drafts[0], AiMake::LocalFaces, [30, 220, 30]);
+        let choice = AiChoice { model: crate::ai_loop::Model::AniSora, exe: dir.join("no-tool.exe"), make: AiMake::LocalFaces, gentle: false, fast17: false, expression: 0, prompt: None, redo: false, saved: None, pages: None };
         let gpu = AiGpu::default();
         let told = std::cell::RefCell::new(Vec::new());
         let report = |done, planned| told.borrow_mut().push((done, planned));
@@ -1175,24 +1199,37 @@ mod tests {
         let dir = folder("motion-choice");
         let store = Store::open(&dir.join("settings.sqlite3")).unwrap();
         let mut panel = Panel::default();
-        for (shown, ai, faces) in [(1, false, false), (2, true, true), (3, true, false)] {
+        for (shown, make) in [(1, None), (2, Some(AiMake::LocalFaces)), (3, Some(AiMake::LocalBody)), (6, Some(AiMake::ComfyHq))] {
             panel.load(&store, "", shown);
-            assert_eq!((panel.view(None).motion, panel.wants_ai(), panel.faces()), (shown, ai, faces));
+            assert_eq!((panel.view(None).motion, panel.wants_ai(), panel.make()), (shown, make.is_some(), make));
         }
-        panel.choose(&store, "export_motion", 2).unwrap();
-        for mut panel in [panel, Panel::default()] {
-            panel.load(&store, "", 3);
-            assert_eq!(panel.view(None).motion, 2);
+        for motion in 0..MOTIONS {
+            panel.choose(&store, "export_motion", motion).unwrap();
+            let mut again = Panel::default();
+            again.load(&store, "", 3);
+            assert_eq!((panel.view(None).motion, again.view(None).motion), (motion, motion));
         }
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
+    fn a_motion_kept_before_the_one_choice_means_what_it_did() {
+        let with = |make| Some(motion_with(make));
+        for hq in [false, true] {
+            assert_eq!([0, 1].map(|code| motion_of(code, hq, hq)), [Some(0), Some(1)]);
+            assert_eq!([2, 3].map(|code| motion_of(code, false, hq)), [with(AiMake::LocalFaces), with(AiMake::LocalBody)]);
+        }
+        assert_eq!([2, 3].map(|code| motion_of(code, true, false)), [with(AiMake::ComfyFaces), with(AiMake::ComfyBody)]);
+        assert_eq!([2, 3].map(|code| motion_of(code, true, true)), [with(AiMake::ComfyFaces), with(AiMake::ComfyHq)]);
+        assert_eq!(motion_of(9, true, true), None);
+    }
+
+    #[test]
     fn a_page_goes_out_with_the_motion_chosen_for_it() {
         let dir = folder("page-choice");
         let params = params(&dir);
-        let choice = AiChoice { model: crate::ai_loop::Model::AniSora, exe: dir.join("no-tool.exe"), faces: true, hq: false, gentle: false, fast17: false, expression: 5, prompt: None, redo: false, saved: None, pages: Some(9) };
+        let choice = AiChoice { model: crate::ai_loop::Model::AniSora, exe: dir.join("no-tool.exe"), make: AiMake::LocalFaces, gentle: false, fast17: false, expression: 5, prompt: None, redo: false, saved: None, pages: Some(9) };
         let (gpu, report) = (AiGpu::default(), |_, _| {});
         let store = Store::open(&params.db).unwrap();
         let page = params.source.join("a/1.png");
@@ -1201,9 +1238,9 @@ mod tests {
         store.save_setting(&page_choice_key(9, &named), "60,20;2;-;000000000000002a").unwrap();
         let ai = AiRun::new(&params, &choice, &gpu, &report);
         let (own, blend) = ai.page_choice(&page);
-        assert_eq!((own.faces, own.expression, own.saved, blend), (false, 20, Some(42), Some(60)));
+        assert_eq!((own.make.faces(), own.expression, own.saved, blend), (false, 20, Some(42), Some(60)));
         let (other, blend) = ai.page_choice(&params.source.join("a/2.png"));
-        assert_eq!((other.faces, other.expression, other.saved, blend), (true, 5, None, None));
+        assert_eq!((other.make.faces(), other.expression, other.saved, blend), (true, 5, None, None));
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -1215,13 +1252,15 @@ mod tests {
         params.motion = true;
         params.analysis = "lite-000".into();
         let light = recipe(&params).unwrap();
-        params.ai = Some(AiChoice { model: crate::ai_loop::Model::AniSora, exe: dir.join("tool.exe"), faces: true, hq: false, gentle: false, fast17: false, expression: 0, prompt: None, redo: false, saved: None, pages: None });
+        params.ai = Some(AiChoice { model: crate::ai_loop::Model::AniSora, exe: dir.join("tool.exe"), make: AiMake::LocalFaces, gentle: false, fast17: false, expression: 0, prompt: None, redo: false, saved: None, pages: None });
         let with_ai = recipe(&params).unwrap();
         assert_ne!(with_ai, light);
         // The GPU load changes how long a part takes, not the part.
         params.ai.as_mut().unwrap().gentle = true;
         assert_eq!(recipe(&params).unwrap(), with_ai);
-        let changes: [fn(&mut Params); 3] = [|p| p.ai.as_mut().unwrap().faces = false, |p| p.ai.as_mut().unwrap().expression = 40, |p| p.tuning.ai_blend = 50];
+        // A stopped export goes on while its parts come from the place set before.
+        assert!(with_ai.contains(" ai-anisora-f1") && !with_ai.contains(" pc"));
+        let changes: [fn(&mut Params); 5] = [|p| p.ai.as_mut().unwrap().make = AiMake::LocalBody, |p| p.ai.as_mut().unwrap().make = AiMake::ComfyBody, |p| p.ai.as_mut().unwrap().make = AiMake::ComfyHq, |p| p.ai.as_mut().unwrap().expression = 40, |p| p.tuning.ai_blend = 50];
         for change in changes {
             let before = recipe(&params).unwrap();
             change(&mut params);

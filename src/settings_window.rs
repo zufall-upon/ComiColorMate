@@ -223,8 +223,7 @@ pub struct View {
     pub height: Option<i32>,
     /// Index in i18n::SETTINGS.
     pub language: usize,
-    /// The AI parts are made in ComfyUI at this address, not on this PC.
-    pub comfy: bool,
+    /// Where ComfyUI is, for the AI parts chosen to be made there.
     pub comfy_address: String,
     pub comfy_shares_gpu: bool,
     /// What the connection check said.
@@ -300,8 +299,6 @@ pub enum Change {
     Tab(usize),
     /// Index in i18n::SETTINGS.
     Language(usize),
-    /// true: the AI parts are made in ComfyUI.
-    ComfyPlace(bool),
     /// The address as typed (the field was left).
     ComfyAddress(String),
     ComfySharesGpu(bool),
@@ -410,7 +407,7 @@ const CLIENT_W: i32 = 400;
 /// The tabs' content is laid out for this width; the scroll bar sits beside it.
 const WINDOW_W: i32 = CLIENT_W + 16;
 /// The client height of a new window (window units); it can be made taller or shorter.
-const CLIENT_H: i32 = 480;
+const CLIENT_H: i32 = 528;
 /// The least client height (window units): the AI pages fit (they do not scroll).
 const MIN_CLIENT_H: i32 = CLIENT_H;
 /// The area under the tab headers where the content scrolls.
@@ -464,7 +461,6 @@ const ID_DET_RESET: usize = 230;
 const ID_DET_LABEL: usize = 250; // ..255
 const ID_LANG: usize = 420;
 const ID_THEME: usize = 421;
-const ID_COMFY_PLACE: usize = 422;
 const ID_COMFY_ADDRESS: usize = 423;
 const ID_COMFY_SHARES_GPU: usize = 426;
 const ID_COMFY_CHECK: usize = 424;
@@ -1079,26 +1075,25 @@ fn build(hwnd: Handle) {
         create(hwnd, "STATIC", "", 0, x0, 540, full, 18, detail, t);
     }
     note(hwnd, tr("ダウンロードはこの画面を閉じても続きます。"), x0, 504, full, t);
-    heading(hwnd, tr("AI生成補完を作る場所"), 566, t);
-    label(hwnd, tr("作る場所"), x0, 595, 90, t);
-    combo(hwnd, x0 + 92, 592, full - 92, ID_COMFY_PLACE, t);
-    label(hwnd, tr("アドレス"), x0, 627, 90, t);
+    heading(hwnd, tr("ComfyUI（別に用意した場合）"), 566, t);
+    // What is sent where, before anything is typed.
+    create(hwnd, "STATIC", tr("AI生成補完で「ComfyUI」の項目を選ぶと、読むページや作り置きする本の絵を、このアドレスに送って作ります。"), 0, x0, 594, full, 34, ID_LABEL, t);
+    label(hwnd, tr("アドレス"), x0, 635, 90, t);
     // WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL
-    let address = create(hwnd, "EDIT", "", 0x00800000 | 0x00010000 | 0x80, x0 + 92, 624, full - 92, 24, ID_COMFY_ADDRESS, t);
+    let address = create(hwnd, "EDIT", "", 0x00800000 | 0x00010000 | 0x80, x0 + 92, 632, full - 92, 24, ID_COMFY_ADDRESS, t);
     // Where an empty field connects, shown grey in it (also while it has the focus).
     let hint = wide(tr("127.0.0.1:8188（このPC）"));
     unsafe { SendMessageW(address, 0x1501, 1, hint.as_ptr() as isize) }; // EM_SETCUEBANNER
-    create(hwnd, "STATIC", tr("別のPCを使うときは、192.168.1.20:8188 のように入力します。"), 0, x0 + 92, 652, full - 92, 34, ID_LABEL, t);
-    check(hwnd, tr("ComfyUIをこのPCのGPUで動かしている"), x0 + 92, 688, full - 92, ID_COMFY_SHARES_GPU, t);
-    create(hwnd, "STATIC", tr("オンにすると、AIで作る間は着色と動き解析のモデルをGPUから外します。"), 0, x0 + 92, 712, full - 92, 34, ID_LABEL, t);
-    button(hwnd, tr("つながるか確かめる"), x0 + 92, 750, 170, ID_COMFY_CHECK, t);
-    create(hwnd, "STATIC", "", 0, x0, 782, full, 34, ID_COMFY_STATE, t);
-    create(hwnd, "STATIC", tr("ComfyUIを選ぶと、読んでいるページや作り置きする本の絵を、このアドレスに送ります。"), 0, x0, 818, full, 34, ID_LABEL, t);
+    create(hwnd, "STATIC", tr("別のPCを使うときは、192.168.1.20:8188 のように入力します。"), 0, x0 + 92, 660, full - 92, 34, ID_LABEL, t);
+    button(hwnd, tr("つながるか確かめる"), x0 + 92, 698, 170, ID_COMFY_CHECK, t);
+    create(hwnd, "STATIC", "", 0, x0, 730, full, 34, ID_COMFY_STATE, t);
+    check(hwnd, tr("ComfyUIをこのPCのGPUで動かしている"), x0, 768, full, ID_COMFY_SHARES_GPU, t);
+    create(hwnd, "STATIC", tr("オンにすると、AIで作る間は着色と動き解析のモデルをGPUから外します。"), 0, x0 + 18, 792, full - 18, 34, ID_LABEL, t);
     // Also in the tray menu, under a name every language can read.
-    heading(hwnd, "表示言語 / Language / 显示语言", 860, t);
-    combo(hwnd, x0, 886, 200, ID_LANG, t);
-    heading(hwnd, tr("設定画面の色"), 920, t);
-    combo(hwnd, x0, 946, 200, ID_THEME, t);
+    heading(hwnd, "表示言語 / Language / 显示语言", 836, t);
+    combo(hwnd, x0, 862, 200, ID_LANG, t);
+    heading(hwnd, tr("設定画面の色"), 896, t);
+    combo(hwnd, x0, 922, 200, ID_THEME, t);
 
     // データ
     let t = TAB_DATA;
@@ -1678,17 +1673,12 @@ pub fn refresh(view: &View) {
         fill_combo(ID_THEME, &[tr("自動（Windowsに合わせる）"), tr("ライト"), tr("ダーク")].map(str::to_owned), view.theme);
     }
 
-    // AI生成補完を作る場所
-    if first || old.as_ref().is_some_and(|o| o.comfy != view.comfy) {
-        fill_combo(ID_COMFY_PLACE, &[tr("このPC"), "ComfyUI"].map(str::to_owned), usize::from(view.comfy));
-    }
+    // ComfyUI
     // Only when the saved address changes: not while it is typed.
     if first || old.as_ref().is_some_and(|o| o.comfy_address != view.comfy_address) {
         set_text(ID_COMFY_ADDRESS, &view.comfy_address);
     }
     set_check(ID_COMFY_SHARES_GPU, view.comfy_shares_gpu);
-    // Greyed out while the parts are made on this PC: it has no use there.
-    enable(ID_COMFY_SHARES_GPU, view.comfy);
     set_text(ID_COMFY_STATE, &view.comfy_status);
 
     // この作品の色の基準
@@ -1848,11 +1838,6 @@ fn command(id: usize, code: u32) {
             let i = unsafe { SendMessageW(ctl(ID_LANG), 0x0147, 0, 0) }; // CB_GETCURSEL
             if i >= 0 && i as usize != view.language {
                 push(Change::Language(i as usize));
-            }
-        }
-        ID_COMFY_PLACE if selected => {
-            if let Some(i) = combo_selection(ID_COMFY_PLACE).filter(|i| (*i == 1) != view.comfy) {
-                push(Change::ComfyPlace(i == 1));
             }
         }
         // EN_KILLFOCUS
@@ -2159,7 +2144,7 @@ mod tests {
     fn control_ids_do_not_share_a_number() {
         // (first id, how many in a row). Two controls on one id lose their settings:
         // hip_bob_aggressive and the language list were left empty in v0.5.0.
-        let ids = [(ID_SCROLL, 1), (ID_TARGET, 2), (ID_AI_WINDOW, 1), (ID_SUMMARY, 1), (ID_TAB, 1), (ID_BOOK, 1), (ID_PRESET, 1), (ID_COLOR_ON, 1), (ID_MOTION_ON, 1), (ID_PRESET_STATE, 1), (ID_PRESET_SAVE, 6), (ID_LIST, 1), (ID_DELETE_BOOK, 1), (ID_PICK, 1), (ID_PICK_UNDO, 1), (ID_PICK_STATE, 1), (ID_GIF, 1), (ID_MP4, 1), (ID_MP4_LENGTH, 1), (ID_WEBP, 1), (ID_GIF_OPEN, 1), (ID_GIF_STATE, 1), (ID_ENGINE, 1), (ID_FREQ, 1), (ID_SIZE, 1), (ID_SPEED, 1), (ID_SPEED_VALUE, 1), (ID_EXPR, 1), (ID_SFX, 1), (ID_FPS60, 1), (ID_MODE, 3), (ID_MODE_SIZE, 3), (ID_DET, 5), (ID_DET_VALUE, 5), (ID_DET_RESET, 1), (ID_DET_LABEL, 5), (ID_LANG, 2), (ID_COMFY_PLACE, 4), (ID_MODEL, 1), (ID_STRENGTH, 1), (ID_DEVICE, 1), (ID_WEB, 1), (ID_GENERIC, 1), (ID_SANA, 5), (ID_LITE_STATE, 1), (ID_GPU_STATE, 1), (ID_GPU_BTN, 1), (ID_SANA_STATE, 1), (ID_SANA_BTN, 1), (ID_NEEVIEW, 1), (ID_GPU_BAR, 1), (ID_GPU_DETAIL, 1), (ID_SANA_BAR, 1), (ID_SANA_DETAIL, 1), (ID_AI_STATE, 1), (ID_AI_BTN, 1), (ID_AI_BAR, 1), (ID_AI_DETAIL, 1), (ID_FAST_STATE, 2), (ID_CACHE_STATE, 1), (ID_CLEAR_BOOK, 1), (ID_CLEAR_ALL, 1), (ID_CLEAR_ALL_YES, 1), (ID_CLEAR_ALL_NO, 1), (ID_CACHE_NOTE, 1), (ID_CACHE_RESULT, 1), (ID_OPEN_LOG, 1), (ID_LOG_NOTE, 1), (ID_PREFETCH, 1), (ID_PREFETCH_NOTE, 1), (ID_PREFETCH_WARN, 1), (ID_NEEVIEW_NOTE, 1), (ID_MORE, 2), (ID_SANA_HEAD, 1), (ID_UPDATE_VERSION, 1), (ID_UPDATE_CHECK, 1), (ID_UPDATE_AUTO, 1), (ID_UPDATE_NOTE, 1), (ID_UPDATE_STATE, 1), (ID_UPDATE_GO, 1), (ID_UPDATE_SKIP, 1), (ID_UPDATE_PAGE, 1), (ID_UPDATE_BAR, 1), (ID_UPDATE_DETAIL, 1), (ID_UPDATE_RESTORE, 1), (ID_UPDATE_NV_WARN, 1), (ID_UPDATE_NEEVIEW, 1)];
+        let ids = [(ID_SCROLL, 1), (ID_TARGET, 2), (ID_AI_WINDOW, 1), (ID_SUMMARY, 1), (ID_TAB, 1), (ID_BOOK, 1), (ID_PRESET, 1), (ID_COLOR_ON, 1), (ID_MOTION_ON, 1), (ID_PRESET_STATE, 1), (ID_PRESET_SAVE, 6), (ID_LIST, 1), (ID_DELETE_BOOK, 1), (ID_PICK, 1), (ID_PICK_UNDO, 1), (ID_PICK_STATE, 1), (ID_GIF, 1), (ID_MP4, 1), (ID_MP4_LENGTH, 1), (ID_WEBP, 1), (ID_GIF_OPEN, 1), (ID_GIF_STATE, 1), (ID_ENGINE, 1), (ID_FREQ, 1), (ID_SIZE, 1), (ID_SPEED, 1), (ID_SPEED_VALUE, 1), (ID_EXPR, 1), (ID_SFX, 1), (ID_FPS60, 1), (ID_MODE, 3), (ID_MODE_SIZE, 3), (ID_DET, 5), (ID_DET_VALUE, 5), (ID_DET_RESET, 1), (ID_DET_LABEL, 5), (ID_LANG, 2), (ID_COMFY_ADDRESS, 4), (ID_MODEL, 1), (ID_STRENGTH, 1), (ID_DEVICE, 1), (ID_WEB, 1), (ID_GENERIC, 1), (ID_SANA, 5), (ID_LITE_STATE, 1), (ID_GPU_STATE, 1), (ID_GPU_BTN, 1), (ID_SANA_STATE, 1), (ID_SANA_BTN, 1), (ID_NEEVIEW, 1), (ID_GPU_BAR, 1), (ID_GPU_DETAIL, 1), (ID_SANA_BAR, 1), (ID_SANA_DETAIL, 1), (ID_AI_STATE, 1), (ID_AI_BTN, 1), (ID_AI_BAR, 1), (ID_AI_DETAIL, 1), (ID_FAST_STATE, 2), (ID_CACHE_STATE, 1), (ID_CLEAR_BOOK, 1), (ID_CLEAR_ALL, 1), (ID_CLEAR_ALL_YES, 1), (ID_CLEAR_ALL_NO, 1), (ID_CACHE_NOTE, 1), (ID_CACHE_RESULT, 1), (ID_OPEN_LOG, 1), (ID_LOG_NOTE, 1), (ID_PREFETCH, 1), (ID_PREFETCH_NOTE, 1), (ID_PREFETCH_WARN, 1), (ID_NEEVIEW_NOTE, 1), (ID_MORE, 2), (ID_SANA_HEAD, 1), (ID_UPDATE_VERSION, 1), (ID_UPDATE_CHECK, 1), (ID_UPDATE_AUTO, 1), (ID_UPDATE_NOTE, 1), (ID_UPDATE_STATE, 1), (ID_UPDATE_GO, 1), (ID_UPDATE_SKIP, 1), (ID_UPDATE_PAGE, 1), (ID_UPDATE_BAR, 1), (ID_UPDATE_DETAIL, 1), (ID_UPDATE_RESTORE, 1), (ID_UPDATE_NV_WARN, 1), (ID_UPDATE_NEEVIEW, 1)];
         let mut used = std::collections::HashSet::new();
         for (first, count) in ids {
             for id in first..first + count {
@@ -2212,7 +2197,6 @@ mod tests {
             position: Some((40, 40)),
             height: None,
             language: 0,
-            comfy: false,
             comfy_address: crate::comfy::DEFAULT_ADDRESS.into(),
             comfy_shares_gpu: false,
             comfy_status: String::new(),
@@ -2332,7 +2316,7 @@ mod tests {
             refresh(&View { height, ..sample() });
             show_tab(TAB_AHEAD);
             crate::ai_window::show_export(true);
-            let book = crate::export_job::View { source: "D:\\comics\\a book.zip".into(), motion: 2, quality: 2, ..Default::default() };
+            let book = crate::export_job::View { source: "D:\\comics\\a book.zip".into(), motion: 6, quality: 2, ..Default::default() };
             for (name, export) in [
                 ("idle", book.clone()),
                 ("running", crate::export_job::View { running: true, progress: 84, status: format!("{}{}\n{}", trf("書き出し中: {}/{}ページ", &[&28, &335]), trf("・このページのAI {}/{}", &[&0, &2]), trf("残り約{}分（目安）", &[&151])), ..book.clone() }),

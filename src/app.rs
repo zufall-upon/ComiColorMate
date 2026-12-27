@@ -4,6 +4,7 @@ use crate::{
     layout::Area,
     profile::{Modes, Profiles},
     scene,
+    settings::AiMake,
     window::{Frame, Platform, View},
 };
 use std::path::{Path, PathBuf};
@@ -214,6 +215,7 @@ fn load_global_profile(
     }
     let mut profile = MotionProfile::default();
     profile.lite = !platform.has_motion_pack();
+    profile.ai_make = AiMake::from_parts(crate::settings::old_place(), false, false);
     if let Some(repeat) = settings.setting("motion_repeat")? {
         profile.frequency = if repeat == "0" { 0 } else { platform.motion_pace().min(4) + 1 };
     }
@@ -418,22 +420,26 @@ struct ReplayScreen {
     bytes: usize,
 }
 
-/// Why "体と顔・高画質（ComfyUI）" was not taken.
-const HQ_NEEDS_COMFY: &str = "高画質は、作る場所がComfyUIのときに選べます（「導入」タブ）。";
+/// What was chosen for a page: the values, what the AI makes and where (None: as
+/// for every page), the prompt, and the motion saved for it.
+pub type TuningBinding = (crate::ai_window::Tuning, Option<AiMake>, Option<u64>, Option<u64>);
 
-/// A page's own range (a tuning binding's mode) over the profile's.
-pub fn bind_range(profile: &mut crate::settings::MotionProfile, mode: usize) {
-    if mode != 0 {
-        profile.ai_faces = mode == 1;
-        profile.ai_hq = mode == 3;
-    }
+pub fn decode_tuning_binding(value: &str) -> Option<TuningBinding> {
+    decode_tuning_binding_with(value, crate::settings::old_place())
 }
 
-pub fn decode_tuning_binding(value: &str) -> Option<(crate::ai_window::Tuning, usize, Option<u64>, Option<u64>)> {
+/// `old_place`: where the parts of a page given a range before the place was part of
+/// the choice were made.
+fn decode_tuning_binding_with(value: &str, old_place: bool) -> Option<TuningBinding> {
     let mut values = value.split(';');
     let tuning = crate::ai_window::Tuning::decode(values.next()?)?;
-    // 0 the global range, 1 faces, 2 body and faces, 3 the same at the higher quality.
-    let mode = values.next().unwrap_or("0").parse::<usize>().ok().filter(|&i| i < 4)?;
+    // 0 as for every page; from before: 1 faces, 2 body and faces, 3 the same at
+    // the higher quality; then AiMake's.
+    let make = match values.next().unwrap_or("0").parse::<usize>().ok()? {
+        0 => None,
+        old @ 1..=3 => Some(AiMake::from_parts(old_place, old == 1, old == 3)),
+        code => Some(AiMake::from_code(code)?),
+    };
     let prompt = match values.next() {
         None | Some("-") => None,
         Some(text) if text.len() == 16 => Some(u64::from_str_radix(text, 16).ok()?),
@@ -445,16 +451,35 @@ pub fn decode_tuning_binding(value: &str) -> Option<(crate::ai_window::Tuning, u
         _ => return None,
     };
     if values.next().is_some() { return None; }
-    Some((tuning, mode, prompt, saved))
+    Some((tuning, make, prompt, saved))
+}
+
+fn encode_tuning_binding(tuning: &crate::ai_window::Tuning, make: Option<AiMake>, prompt: Option<u64>) -> String {
+    let prompt = prompt.map_or_else(|| "-".to_owned(), |id| format!("{id:016x}"));
+    format!("{};{};{prompt}", tuning.encode(), make.map_or(0, AiMake::code))
 }
 
 #[test]
 fn tuning_binding_modes_round_trip_with_legacy_default() {
-    assert_eq!(decode_tuning_binding("100,0").unwrap().1, 0);
-    assert_eq!(decode_tuning_binding("90,15;1").unwrap().1, 1);
-    assert_eq!(decode_tuning_binding("90,15;2").unwrap().1, 2);
-    assert_eq!(decode_tuning_binding("90,15;3").unwrap().1, 3);
-    assert!(decode_tuning_binding("90,15;4").is_none());
+    // Before the place was part of the choice: made where the setting said.
+    for (value, here, comfy) in [
+        ("100,0", None, None),
+        ("90,15;0", None, None),
+        ("90,15;1", Some(AiMake::LocalFaces), Some(AiMake::ComfyFaces)),
+        ("90,15;2", Some(AiMake::LocalBody), Some(AiMake::ComfyBody)),
+        ("90,15;3", Some(AiMake::LocalBody), Some(AiMake::ComfyHq)),
+    ] {
+        assert_eq!(decode_tuning_binding_with(value, false).unwrap().1, here, "{value}");
+        assert_eq!(decode_tuning_binding_with(value, true).unwrap().1, comfy, "{value}");
+    }
+    let tuning = crate::ai_window::Tuning { blend: 90, expression: 15 };
+    for make in [None].into_iter().chain(AiMake::ALL.map(Some)) {
+        let value = encode_tuning_binding(&tuning, make, Some(10));
+        for old_place in [false, true] {
+            assert_eq!(decode_tuning_binding_with(&value, old_place), Some((tuning, make, Some(10), None)));
+        }
+    }
+    assert!(decode_tuning_binding("90,15;9").is_none());
     assert_eq!(decode_tuning_binding("90,15;2;000000000000000a").unwrap().2, Some(10));
     assert!(decode_tuning_binding("90,15;2;private.cbz").is_none());
     assert_eq!(decode_tuning_binding("90,15;2;-;000000000000002a").unwrap().3, Some(42));
@@ -525,8 +550,7 @@ struct AiAhead {
     /// (expression, prompt, saved preview) the parts were looked up with.
     tuning: (u8, Option<u64>, Option<u64>),
     whole: Vec<bool>,
-    faces: bool,
-    hq: bool,
+    make: AiMake,
     job: Option<crate::ai_loop::Job>,
     planned: Option<usize>,
     parts: Vec<AiPart>,
@@ -564,10 +588,8 @@ struct AiLoopRun {
     replayed: bool,
     /// Drafts only (no AI): the setting it was started with.
     draft_only: bool,
-    /// Faces only (the AI makes the face crops): the setting it was started with.
-    faces: bool,
-    /// The higher quality (ai_loop::use_hq): likewise.
-    hq: bool,
+    /// What it makes and where: the choice it was started with.
+    make: AiMake,
     /// The GPU being lent to the AniSora tool: the lease and the coloring and
     /// motion workers' answers that their models are off the GPU.
     lending: Option<(crate::gpu::Lease, std::sync::mpsc::Receiver<()>, std::sync::mpsc::Receiver<()>)>,
@@ -576,7 +598,7 @@ struct AiLoopRun {
 impl AiLoopRun {
     /// A page the AI loop does not run on (or has not started on yet).
     fn idle(generation: u64, cues: usize) -> Self {
-        Self { generation, cues, job: None, planned: None, done: 0, finished: false, fresh: false, preview_save: None, preview_choice: None, replacements: Vec::new(), replay_base: None, replay_parts: Vec::new(), replayed: false, draft_only: false, faces: false, hq: false, lending: None }
+        Self { generation, cues, job: None, planned: None, done: 0, finished: false, fresh: false, preview_save: None, preview_choice: None, replacements: Vec::new(), replay_base: None, replay_parts: Vec::new(), replayed: false, draft_only: false, make: AiMake::LocalBody, lending: None }
     }
 }
 
@@ -590,6 +612,9 @@ struct BatchPrefs {
 
 /// The folder prebuild (P3): books, the book's screens, where it is.
 struct BatchRun {
+    /// As chosen in the window: a book opened meanwhile with a preset of its own does
+    /// not send the folder's pages elsewhere.
+    make: AiMake,
     root: std::path::PathBuf,
     books: Vec<crate::prebuild_batch::Book>,
     book: usize,
@@ -721,8 +746,8 @@ struct Reader {
     ai_binding_salt: u64,
     ai_binding_source: Option<usize>,
     ai_bound_expression: u8,
-    ai_bound_mode: usize,
-    ai_binding_mode: usize,
+    ai_bound_make: Option<AiMake>,
+    ai_binding_make: Option<AiMake>,
     ai_prompt_active: Option<u64>,
     ai_prompt_bound: Option<u64>,
     ai_prompt_draft: Option<u64>,
@@ -827,7 +852,6 @@ struct Reader {
     prefetch_pages: usize,
     /// NeeView's page script is older than this version and sends fewer pages.
     script_outdated: bool,
-    comfy_place: bool,
     /// The user's word that ComfyUI runs on this PC's GPU.
     comfy_shares_gpu: bool,
     comfy_address: String,
@@ -888,19 +912,26 @@ impl Reader {
     /// each finished part plays over the live motion as it arrives.
     fn page_motion_profile(&self) -> crate::settings::MotionProfile {
         let mut profile = self.motion_profile;
-        bind_range(&mut profile, self.ai_bound_mode);
+        profile.ai_make = self.page_make();
         profile
     }
 
-    /// Whether the page's body parts are made at the higher quality.
-    fn page_hq(&self) -> bool {
-        let p = self.page_motion_profile();
-        crate::ai_loop::use_hq(p.ai_hq, p.ai_faces)
+    /// What the AI makes for the page and where: its own choice, else the profile's.
+    fn page_make(&self) -> AiMake {
+        self.ai_bound_make.unwrap_or(self.motion_profile.ai_make)
+    }
+
+    /// The choice kept for one of these page files, wherever they are on screen.
+    fn files_make(&self, pages: &[String]) -> Option<AiMake> {
+        pages.iter().find_map(|page| {
+            let key = crate::export_job::page_choice_key(self.ai_binding_salt, page);
+            decode_tuning_binding(&self.settings.setting(&key).ok().flatten()?)?.1
+        })
     }
 
     fn effective_prompt(&self) -> Option<crate::ai_prompt::Context> {
         // The user's text is encoded for this PC's model: ComfyUI takes none.
-        if crate::ai_loop::comfy().is_some() {
+        if self.page_make().comfy() {
             return None;
         }
         let id = if self.ai_binding_source.is_some() { self.ai_prompt_bound } else { self.ai_prompt_active }?;
@@ -969,7 +1000,7 @@ impl Reader {
         let duration = cues.iter().map(|c| c.end()).max().unwrap_or_default();
         self.platform.draw_motion(&cues, Duration::ZERO, 1.);
         self.ai_loop = Some(AiLoopRun { planned: Some(planned), done: planned, finished: true, replayed: true,
-            faces: self.page_motion_profile().ai_faces, hq: self.page_hq(), ..AiLoopRun::idle(self.generation, cues.len()) });
+            make: self.page_make(), ..AiLoopRun::idle(self.generation, cues.len()) });
         self.playback = Some(Playback { cues, duration, start, has_played: false, pending: Vec::new() });
         self.ai_hold = None;
         crate::record(&self.log, &format!("AI instant replay gen={} parts={} elapsed={}ms",
@@ -978,15 +1009,14 @@ impl Reader {
 
     fn poll_ai_loop(&mut self) {
         let cues = self.playback.as_ref().map(|p| p.cues.len());
-        let faces = self.page_motion_profile().ai_faces;
-        let hq = self.page_hq();
+        let make = self.page_make();
         if self.ai_loop.as_ref().is_some_and(|run| {
             run.generation != self.generation
                 || cues != Some(run.cues)
                 || !self.motion_profile.ai_loop
                 || self.motion_profile.ai_draft_only
                 || (run.job.is_some() && run.draft_only != self.motion_profile.ai_draft_only)
-                || (run.job.is_some() && !run.fresh && (run.faces != faces || run.hq != hq))
+                || (run.job.is_some() && !run.fresh && run.make != make)
         }) {
             self.ai_loop = None;
         }
@@ -1099,7 +1129,9 @@ impl Reader {
         // Color pictures first (CG); the parts themselves would also suit manga panels.
         // Color pictures and manga pages alike (black and white stays so, see ai_loop::finish).
         let data = self.log.parent().unwrap().to_path_buf();
-        let model = match crate::ai_loop::Model::available(&data, &mut self.ai_card)
+        let fresh = self.ai_rerun == Some(self.generation);
+        let make = self.ai_binding_make.filter(|_| fresh).unwrap_or(self.page_make());
+        let model = match crate::ai_loop::Model::available(&data, &mut self.ai_card, make)
             .and_then(|m| play.cues.iter().any(|c| c.effect.scene.is_some()).then_some(m).ok_or("動きパーツなし"))
         {
             Ok(m) => m,
@@ -1118,7 +1150,7 @@ impl Reader {
         let places = self.page_places.as_ref().filter(|(g, _)| *g == self.generation).map_or(&[][..], |(_, p)| p);
         let whole = whole_cues(&play.cues, places, c.illustration || c.scene.is_color && !browser, c.area.w, c.area.h);
         let draft_only = self.motion_profile.ai_draft_only;
-        let fresh = self.ai_rerun.take() == Some(self.generation);
+        self.ai_rerun = None;
         // A choice made before the files were kept with it.
         if let (Some(0), Some(p), Some(v)) = (self.ai_binding_source, &self.pages, &self.view) {
             if reader_pages(p, v, &self.book) {
@@ -1128,18 +1160,12 @@ impl Reader {
                 }
             }
         }
-        let mut chosen = self.page_motion_profile();
-        if fresh {
-            bind_range(&mut chosen, self.ai_binding_mode);
-        }
-        let faces = chosen.ai_faces;
-        let hq = crate::ai_loop::use_hq(chosen.ai_hq, faces);
-        if !fresh && !draft_only && self.use_ai_ahead(&whole, faces) {
+        if !fresh && !draft_only && self.use_ai_ahead(&whole, make) {
             return;
         }
         let Some(play) = &self.playback else { return };
-        crate::record(&self.log, &format!("AIループ: 開始 gen={} cues={} ページ表示から{:.1}秒{}{}{}", self.generation, play.cues.len(), self.page_changed.elapsed().as_secs_f32(), if whole.contains(&true) { " 1枚絵まるごと" } else { "" }, if draft_only { " 下絵のみ" } else { "" }, if faces { " 顔のみ" } else { "" }));
-        let exe = if draft_only { None } else { crate::ai_loop::exe(&data) };
+        crate::record(&self.log, &format!("AIループ: 開始 gen={} cues={} ページ表示から{:.1}秒{}{}{}", self.generation, play.cues.len(), self.page_changed.elapsed().as_secs_f32(), if whole.contains(&true) { " 1枚絵まるごと" } else { "" }, if draft_only { " 下絵のみ" } else { "" }, format_args!(" {}", make.label())));
+        let exe = if draft_only { None } else { crate::ai_loop::exe(&data, make) };
         if !draft_only && exe.is_none() {
             crate::record(&self.log, "AIループ: ComiColorMate-AiLoop.exe がありません（ComiColorMate-data\\ai-pack）。下絵のみで動かします");
         }
@@ -1165,9 +1191,9 @@ impl Reader {
         if fresh || exe.is_none() {
             self.ai_hold = None;
         }
-        let job = Some(crate::ai_loop::start(data.clone(), model, exe, self.platform.ai_drafts(&cues, &whole, faces, hq, data, screen.clone()), model.gpu_duty(self.motion_profile.ai_gentle), screen, fast17, fresh, expression, prompt.clone(), if fresh { None } else { self.ai_saved_preview }));
+        let job = Some(crate::ai_loop::start(data.clone(), model, make, exe, self.platform.ai_drafts(&cues, &whole, make, data, screen.clone()), model.gpu_duty(self.motion_profile.ai_gentle), screen, fast17, fresh, expression, prompt.clone(), if fresh { None } else { self.ai_saved_preview }));
         let preview_choice = fresh.then_some((expression, prompt.map(|p| p.id)));
-        self.ai_loop = Some(AiLoopRun { job, draft_only, faces, hq, fresh, preview_choice, replay_base, ..AiLoopRun::idle(self.generation, play.cues.len()) });
+        self.ai_loop = Some(AiLoopRun { job, draft_only, make, fresh, preview_choice, replay_base, ..AiLoopRun::idle(self.generation, play.cues.len()) });
     }
 
     /// Finishes the next screen's saved AI parts off screen once the page's own AI is done
@@ -1205,9 +1231,10 @@ impl Reader {
         if !immediate || !self.motion_profile.ai_loop || self.motion_profile.ai_draft_only {
             return;
         }
-        let Ok(model) = self.ai_model() else { return };
+        let make = self.page_make();
+        let Ok(model) = self.ai_model(make) else { return };
         let data = self.log.parent().unwrap().to_path_buf();
-        let Some(exe) = crate::ai_loop::exe(&data) else { return };
+        let Some(exe) = crate::ai_loop::exe(&data, make) else { return };
         let panels: Vec<_> = screen.cues.iter().filter(|c| c.effect.scene.is_some()).map(|c| c.panel).collect();
         if panels.is_empty() {
             return;
@@ -1227,8 +1254,6 @@ impl Reader {
             None
         };
         let whole = whole_cues(&screen.cues, &screen.places, screen.illustration, screen.width, screen.height);
-        let faces = self.page_motion_profile().ai_faces;
-        let hq = self.page_hq();
         let prompt = self.effective_prompt();
         let tuning = (self.ai_bound_expression, prompt.as_ref().map(|p| p.id), self.ai_saved_preview);
         let fast17 = self.motion_profile.ai_fast17 && model.supports_fast17(&data);
@@ -1236,16 +1261,15 @@ impl Reader {
             screen: crate::ai_loop::ScreenFiles { fast17, files: screen.pages.clone(), width: screen.width, height: screen.height, view: (screen.width, 0), background: screen.background, check: None, capture: None },
             cues: screen.cues.clone(),
             whole: whole.clone(),
-            faces,
-            hq,
+            make,
             colored,
         }, tuning.0, prompt);
-        self.ai_ahead = Some(AiAhead { pages: screen.pages, cues: screen.cues, tuning, whole, faces, hq, job: Some(job), planned: None, parts: Vec::new(), finished: false });
+        self.ai_ahead = Some(AiAhead { pages: screen.pages, cues: screen.cues, tuning, whole, make, job: Some(job), planned: None, parts: Vec::new(), finished: false });
     }
 
     /// The page shown is the screen finished ahead, with the same cues (moved alike, as
     /// NeeView may place the page a little apart): its parts start now, no drafting.
-    fn use_ai_ahead(&mut self, whole: &[bool], faces: bool) -> bool {
+    fn use_ai_ahead(&mut self, whole: &[bool], make: AiMake) -> bool {
         let (Some(ahead), Some(pages), Some(play)) = (self.ai_ahead.as_ref(), self.pages.as_ref(), self.playback.as_ref()) else { return false };
         if pages.view != ahead.pages {
             return false;
@@ -1272,7 +1296,7 @@ impl Reader {
             "準備中"
         } else if ahead.parts.is_empty() || ahead.planned != Some(ahead.parts.len()) {
             "保存のないパーツあり"
-        } else if ahead.tuning != tuning || ahead.faces != faces || ahead.hq != self.page_hq() || ahead.whole != whole {
+        } else if ahead.tuning != tuning || ahead.make != make || ahead.whole != whole {
             "設定が違う"
         } else if !same_cues {
             "動きが違う"
@@ -1305,7 +1329,7 @@ impl Reader {
         crate::record(&self.log, &format!("AI先読みから表示 gen={} parts={}/{planned} ずれ({dx},{dy}) elapsed={}ms",
             self.generation, planned, self.page_changed.elapsed().as_millis()));
         self.ai_hold = None;
-        self.ai_loop = Some(AiLoopRun { planned: Some(planned), done: shown.len(), finished: true, replay_base: Some(base), replay_parts: shown, faces, hq: self.page_hq(),
+        self.ai_loop = Some(AiLoopRun { planned: Some(planned), done: shown.len(), finished: true, replay_base: Some(base), replay_parts: shown, make,
             ..AiLoopRun::idle(self.generation, play.cues.len()) });
         true
     }
@@ -1367,15 +1391,15 @@ impl Reader {
         let found = [0].into_iter().find_map(|scope| {
             let key = self.current_tuning_key(scope)?;
             let value = self.settings.setting(&key).ok().flatten()?;
-            decode_tuning_binding(&value).map(|(tuning, mode, prompt, saved)| (scope, tuning, mode, prompt, saved))
+            decode_tuning_binding(&value).map(|(tuning, make, prompt, saved)| (scope, tuning, make, prompt, saved))
         });
         self.ai_binding_source = found.map(|(scope, _, _, _, _)| scope);
         self.ai_tuning = found.map_or(self.ai_tuning_free, |(_, values, _, _, _)| values);
-        self.ai_bound_mode = found.map_or(0, |(_, _, mode, _, _)| mode);
+        self.ai_bound_make = found.and_then(|(_, _, make, _, _)| make);
         self.ai_prompt_bound = found.and_then(|(_, _, _, prompt, _)| prompt);
         self.ai_saved_preview = found.and_then(|(scope, _, _, _, saved)| if scope == 0 { saved } else { None });
         self.ai_prompt_draft = self.effective_prompt().map(|p| p.id);
-        self.ai_binding_mode = self.ai_bound_mode;
+        self.ai_binding_make = self.ai_bound_make;
         self.ai_bound_expression = self.ai_tuning.expression;
         crate::window::set_ai_blend(self.ai_tuning.blend);
     }
@@ -1520,7 +1544,7 @@ impl Reader {
         let shown = match (self.platform.motion_enabled(), self.motion_profile.ai_loop && !self.motion_profile.ai_draft_only) {
             (false, _) => 0,
             (true, false) => 1,
-            (true, true) => if self.motion_profile.ai_faces { 2 } else { 3 },
+            (true, true) => crate::export_job::motion_with(self.motion_profile.ai_make),
         };
         self.export.load(&self.settings, &self.book, shown);
         self.export.view(waiting)
@@ -1536,22 +1560,21 @@ impl Reader {
         let mut tuning = crate::panel_motion::Tuning::current();
         let data = self.log.parent().unwrap().to_path_buf();
         let mut ai = None;
-        if self.export.wants_ai() {
-            let model = match self.ai_model() {
+        if let Some(make) = self.export.make() {
+            let model = match self.ai_model(make) {
                 Ok(model) => model,
                 Err(why) => {
                     self.export.refuse(why);
                     return;
                 }
             };
-            let Some(exe) = crate::ai_loop::exe(&data) else { return };
+            let Some(exe) = crate::ai_loop::exe(&data, make) else { return };
             // Each page's own choices, else these.
             tuning.ai_blend = self.ai_tuning_free.blend;
             ai = Some(crate::export_job::AiChoice {
                 model,
                 exe,
-                faces: self.export.faces(),
-                hq: self.motion_profile.ai_hq,
+                make,
                 gentle: self.motion_profile.ai_gentle,
                 fast17: self.motion_profile.ai_fast17 && model.supports_fast17(&data),
                 expression: self.ai_tuning_free.expression,
@@ -1642,12 +1665,11 @@ impl Reader {
         let Some(run) = self.ai_loop.as_mut().filter(|r| r.finished && r.fresh && r.done > 0) else { return };
         let Some((expression, prompt)) = run.preview_choice else { return };
         let Some(preview) = run.preview_save.take() else { return };
-        let mode = if run.faces { 1 } else if run.hq { 3 } else { 2 };
+        let make = run.make;
         let data = self.log.parent().unwrap().to_path_buf();
         let t = crate::ai_window::Tuning { blend: self.ai_tuning.blend, expression };
-        let prompt = prompt.map_or_else(|| "-".to_owned(), |id| format!("{id:016x}"));
         let id = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() as u64;
-        let binding = format!("{};{mode};{prompt};{id:016x}", t.encode());
+        let binding = format!("{};{id:016x}", encode_tuning_binding(&t, Some(make), prompt));
         let (tx, done) = std::sync::mpsc::channel();
         std::thread::spawn(move || { let _ = tx.send(preview.persist(&data, id)); });
         self.ai_save_status = Some("このページに保存中…");
@@ -1754,16 +1776,14 @@ impl Reader {
         let mut profile = self.motion_profile.clone();
         match change {
             Change::Mode(i) => {
-                // The higher quality is ComfyUI's: on this PC the choice stays as it was.
-                if i == 3 && crate::ai_loop::comfy().is_none() {
-                    self.ai_save_status = Some(HQ_NEEDS_COMFY);
-                    return;
-                }
                 self.ai_save_status = None;
                 if i == 0 { self.ai_rerun = None; }
                 profile.ai_loop = i != 0;
-                profile.ai_faces = i == 2;
-                profile.ai_hq = i == 3;
+                // Off keeps what was chosen, for the make-ahead's and the next time.
+                if let Some(make) = i.checked_sub(1).and_then(|i| AiMake::ALL.get(i)) {
+                    profile.ai_make = *make;
+                    self.set_batch_make(*make);
+                }
                 profile.ai_draft_only = false;
                 self.handle_profile_change(crate::settings_window::Change::Profile(profile));
             }
@@ -1826,7 +1846,7 @@ impl Reader {
                     Err(()) => self.ai_prompt_status = Some("書き出す自由文がありません。「標準文を編集」で保存してください。"),
                 }
             }
-            Change::BindingMode(mode) => self.ai_binding_mode = mode.min(3),
+            Change::BindingMode(i) => self.ai_binding_make = i.checked_sub(1).and_then(|i| AiMake::ALL.get(i)).copied(),
             Change::EditPrompt => {
                 if self.log.parent().is_none_or(|p| crate::ai_prompt::edit(p, self.ai_prompt_import.as_deref()).is_err()) {
                     self.ai_prompt_status = Some("プロンプトを開けませんでした。");
@@ -1850,10 +1870,9 @@ impl Reader {
             Change::SaveBinding(generation) | Change::ClearBinding(generation) => {
                 if generation == self.generation && self.view.is_some() {
                     if let Some(key) = self.current_tuning_key(0) {
-                        let old = (self.ai_bound_expression, self.page_motion_profile().ai_faces, self.page_hq(), self.effective_prompt().map(|p| p.id), self.ai_saved_preview);
+                        let old = (self.ai_bound_expression, self.page_make(), self.effective_prompt().map(|p| p.id), self.ai_saved_preview);
                         let result = if matches!(change, Change::SaveBinding(_)) {
-                            let prompt = self.ai_prompt_draft.map_or_else(|| "-".to_owned(), |id| format!("{id:016x}"));
-                            self.settings.save_setting(&key, &format!("{};{};{prompt}", self.ai_tuning.encode(), self.ai_binding_mode))
+                            self.settings.save_setting(&key, &encode_tuning_binding(&self.ai_tuning, self.ai_binding_make, self.ai_prompt_draft))
                         } else {
                             self.settings.delete_setting(&key)
                         };
@@ -1864,7 +1883,7 @@ impl Reader {
                                     self.note_page_choice(&pages, value.as_deref(), false);
                                 }
                                 self.restore_tuning_binding();
-                                if old != (self.ai_bound_expression, self.page_motion_profile().ai_faces, self.page_hq(), self.effective_prompt().map(|p| p.id), self.ai_saved_preview) {
+                                if old != (self.ai_bound_expression, self.page_make(), self.effective_prompt().map(|p| p.id), self.ai_saved_preview) {
                                     self.last_motion_scene = None;
                                     self.invalidate("AI page assignment");
                                     self.next_capture = Instant::now();
@@ -1893,7 +1912,7 @@ impl Reader {
             }
             Change::Start => {
                 let folder = self.batch_folder();
-                if self.batch.is_some() || self.batch_pick.is_some() || folder.is_empty() || self.ai_model().is_err() {
+                if self.batch.is_some() || self.batch_pick.is_some() || folder.is_empty() || self.ai_model(self.motion_profile.ai_make).is_err() {
                     return;
                 }
                 // The suggested folder is remembered once it is used.
@@ -1913,7 +1932,7 @@ impl Reader {
             }
             Change::Rerun(generation) => {
                 // Do not let a click queued by the old window state rerun a new page.
-                if self.rerun_generation() == Some(generation) && self.ai_model().is_ok() {
+                if self.rerun_generation() == Some(generation) && self.ai_model(self.ai_binding_make.unwrap_or(self.page_make())).is_ok() {
                     self.ai_loop = None;
                     self.ai_rerun = Some(generation);
                     self.ai_save_status = None;
@@ -1980,12 +1999,12 @@ impl Reader {
         self.batch_prefs = Some(prefs);
     }
 
-    /// Active model or the reason it is unavailable, shown in the AI window.
-    fn ai_model(&mut self) -> Result<crate::ai_loop::Model, &'static str> {
+    /// The model that makes `make`, or the reason it cannot be made, shown in the AI window.
+    fn ai_model(&mut self, make: AiMake) -> Result<crate::ai_loop::Model, &'static str> {
         use crate::i18n::tr;
         let data = self.log.parent().unwrap();
-        let model = crate::ai_loop::Model::available(data, &mut self.ai_card)?;
-        if crate::ai_loop::exe(data).is_none() {
+        let model = crate::ai_loop::Model::available(data, &mut self.ai_card, make)?;
+        if crate::ai_loop::exe(data, make).is_none() {
             return Err(tr("AI生成補完のプログラム（ComiColorMate-AiLoop.exe）が見つかりません。"));
         }
         Ok(model)
@@ -2008,12 +2027,10 @@ impl Reader {
         let prefs = self.prefs();
         let export = self.export_view();
         let folder = self.batch_folder();
-        let model = self.ai_model();
+        let model = self.ai_model(self.motion_profile.ai_make);
+        let page_model = self.ai_model(self.page_make());
         let p = &self.motion_profile;
-        let comfy = crate::ai_loop::comfy().is_some();
-        // On this PC a kept higher quality shows as what is made: body and faces.
-        let mode = if !p.ai_loop || p.ai_draft_only { 0 } else if p.ai_faces { 2 } else if p.ai_hq && comfy { 3 } else { 1 };
-        let hq_here = p.ai_hq && !p.ai_faces && !comfy;
+        let mode = if !p.ai_loop || p.ai_draft_only { 0 } else { 1 + p.ai_make.index() };
         let (mut progress, mut status) = (0, self.batch_message.clone());
         if let Some(b) = &self.batch {
             let screens = b.plan.as_ref().map_or(0, |p| p.screens.len());
@@ -2024,7 +2041,7 @@ impl Reader {
             progress = (b.done * 1000 / (b.done + left).max(1)) as u16;
             // Estimate three parts until the first actual screen time is available.
             let per = if b.made > 0 { b.busy.as_secs_f32() / b.made as f32 }
-                else { model.map_or(180., |m| 3. * m.part_seconds(p.ai_faces, p.ai_gentle, false) + 11.) };
+                else { model.map_or(180., |m| 3. * m.part_seconds(b.make.faces(), p.ai_gentle, false) + 11.) };
             let minutes = (left as f32 * per / 60.).ceil() as u32;
             status = if b.plan.is_some() {
                 trf("本 {}/{} ・ 画面 {}/{} ・ 残り約{}分（目安）", &[&(b.book + 1), &b.books.len(), &(b.screen + 1).min(screens), &screens, &minutes])
@@ -2051,16 +2068,14 @@ impl Reader {
         } else {
             None
         };
-        let off = match model {
+        // Off before what is missing: nothing is needed until one is chosen.
+        let off = |model: Result<_, &'static str>| match model {
+            _ if mode == 0 => Some(tr("AI生成補完はオフです。上のメニューから選ぶと、表示中のページの動きをAIが作ります。")),
             Err(why) => Some(why),
-            Ok(_) if mode == 0 => Some(tr("AI生成補完はオフです。上でオンにすると、表示中のページの動きをAIが作ります。")),
             Ok(_) => None,
         };
-        let page_guide = page_note.or(off).unwrap_or_else(|| tr(if hq_here {
-            "高画質はComfyUIで作るときだけです。今はこのPCで「体と顔」を作ります。"
-        } else {
-            "オンです。開いたページの動きをAIが裏で作り、できたら差し替えます。結果は保存され、次からすぐ出ます。"
-        }));
+        let page_guide = page_note.or(off(page_model)).unwrap_or_else(|| tr("オンです。開いたページの動きをAIが裏で作り、できたら差し替えます。結果は保存され、次からすぐ出ます。"));
+        let off = off(model);
         // What ComfyUI lacks for this page's parts comes before the rest.
         let page_guide = self.ai_loop.as_ref().filter(|r| r.generation == self.generation)
             .and_then(|r| r.job.as_ref()).and_then(|j| j.problem())
@@ -2100,7 +2115,7 @@ impl Reader {
             few: p.ai_few,
             fast: p.ai_fast,
             tuning: self.ai_tuning,
-            binding_mode: self.ai_binding_mode,
+            binding_mode: self.ai_binding_make.map_or(0, |make| 1 + make.index()),
             binding_generation: (self.view.is_some() && self.current_tuning_key(0).is_some())
                 .then_some(self.generation),
             binding_label: tr(match self.ai_binding_source {
@@ -2127,9 +2142,7 @@ impl Reader {
             status,
             guide: guide.to_owned(),
             page_guide,
-            comfy,
-            hq: p.ai_hq,
-            no_pack: crate::ai_loop::comfy().is_none() && crate::ai_loop::Model::installed(self.log.parent().unwrap()).is_none(),
+            no_pack: !p.ai_make.comfy() && crate::ai_loop::Model::installed(self.log.parent().unwrap()).is_none(),
             export,
         }
     }
@@ -2151,7 +2164,7 @@ impl Reader {
                         self.batch_message = crate::i18n::tr("本が見つかりませんでした（jpg・png・webp・avifの入ったフォルダか、zip・cbz）。").to_owned();
                     } else {
                         self.batch_message.clear();
-                        self.batch = Some(BatchRun { root, books, book: 0, plan: None, screen: 0, stage: BatchStage::Next, started: Instant::now(), made: 0, done: 0, told: false, paused: false, error: None, busy: Duration::ZERO, screen_started: None });
+                        self.batch = Some(BatchRun { make: self.motion_profile.ai_make, root, books, book: 0, plan: None, screen: 0, stage: BatchStage::Next, started: Instant::now(), made: 0, done: 0, told: false, paused: false, error: None, busy: Duration::ZERO, screen_started: None });
                     }
                 }
             }
@@ -2339,6 +2352,16 @@ impl Reader {
             !entry.batch && is_immediate_ahead(&pages.next, self.motion_span, &entry.pages))
     }
 
+    /// The folder's make-ahead goes on with what is chosen in the window now.
+    fn set_batch_make(&mut self, make: AiMake) {
+        let Some(b) = self.batch.as_mut() else { return };
+        let moved = b.make.comfy() != make.comfy();
+        b.make = make;
+        if moved && self.prebuild.as_ref().is_some_and(|r| r.screen.batch) {
+            self.put_back_prebuild(true);
+        }
+    }
+
     /// Stops the running make-ahead; its screen is made again when it may run (its
     /// finished parts are saved). `keep`: false drops a screen of the read-ahead.
     fn put_back_prebuild(&mut self, keep: bool) {
@@ -2446,21 +2469,6 @@ impl Reader {
         {
             return;
         }
-        let model = match self.ai_model() {
-            Ok(model) => model,
-            Err(why) => {
-                self.prebuild_queue.clear();
-                // The folder prebuild would wait on its screen for ever: it ends, saying why.
-                if let Some(b) = self.batch.take() {
-                    crate::record(&self.log, &format!("AI一括: 停止（{why}） 画面{}個作成", b.made));
-                    self.batch_message = why.to_owned();
-                    self.batch_ready = None;
-                }
-                return;
-            }
-        };
-        let data = self.log.parent().unwrap().to_path_buf();
-        let Some(exe) = crate::ai_loop::exe(&data) else { return };
         let Some(screen) = (if let Some(slot) = first_screen {
             self.prebuild_queue.remove(slot)
         } else if reader_ok {
@@ -2469,6 +2477,35 @@ impl Reader {
             self.batch_ready.take()
         }) else { return };
         let names: Vec<_> = screen.pages.iter().map(|p| p.rsplit(['\\', '/']).next().unwrap_or_default().to_owned()).collect();
+        // A page's own choice holds here too: it says where its picture may go.
+        let own = self.files_make(&screen.pages);
+        let make = own.unwrap_or(match &self.batch {
+            Some(b) if screen.batch => b.make,
+            _ => self.motion_profile.ai_make,
+        });
+        let model = match self.ai_model(make) {
+            Ok(model) => model,
+            Err(why) if own.is_some() => {
+                crate::record(&self.log, &format!("AI作り置き: 飛ばす {names:?}（{why}）"));
+                if screen.batch {
+                    self.batch_screen_done();
+                }
+                return;
+            }
+            Err(why) => {
+                self.prebuild_queue.clear();
+                // The folder prebuild would wait on its screen for ever: it ends, saying why.
+                // The read-ahead's may be for another place: the folder goes on.
+                if let Some(b) = self.batch.take_if(|_| screen.batch) {
+                    crate::record(&self.log, &format!("AI一括: 停止（{why}） 画面{}個作成", b.made));
+                    self.batch_message = why.to_owned();
+                    self.batch_ready = None;
+                }
+                return;
+            }
+        };
+        let data = self.log.parent().unwrap().to_path_buf();
+        let Some(exe) = crate::ai_loop::exe(&data, make) else { return };
         // Colored on screen: the pages colored ahead; uncolored: drawn gray like the capture.
         let color_ok = self.color_enabled && self.platform.model() != crate::engine::Model::Sana;
         let colored = if color_ok && screen.batch {
@@ -2495,12 +2532,10 @@ impl Reader {
             return;
         }
         let whole = whole_cues(&screen.cues, &screen.places, screen.illustration, screen.width, screen.height);
-        let faces = self.motion_profile.ai_faces;
-        let hq = crate::ai_loop::use_hq(self.motion_profile.ai_hq, faces);
         if first_screen.is_some() {
             crate::record(&self.log, &format!("AI先読み: 次の1画面を優先 {names:?}（遠方の着色{}・解析{}を保留）", self.prefetch_queue.len(), self.motion_queue.len()));
         }
-        crate::record(&self.log, &format!("AI作り置き: 開始 {names:?}{}{} 残り{}画面", if whole.contains(&true) { " 1枚絵まるごと" } else { "" }, if faces { " 顔のみ" } else if hq { " 高画質" } else { "" }, self.prebuild_queue.len()));
+        crate::record(&self.log, &format!("AI作り置き: 開始 {names:?}{} {} 残り{}画面", if whole.contains(&true) { " 1枚絵まるごと" } else { "" }, make.label(), self.prebuild_queue.len()));
         let fast17 = self.motion_profile.ai_fast17 && model.supports_fast17(&data);
         let job = crate::ai_loop::prebuild(
             data,
@@ -2511,8 +2546,7 @@ impl Reader {
                 screen: crate::ai_loop::ScreenFiles { fast17, files: screen.pages.clone(), width: screen.width, height: screen.height, view: (screen.width, 0), background: screen.background, check: None, capture: None },
                 cues: screen.cues.clone(),
                 whole,
-                faces,
-                hq,
+                make,
                 colored,
             },
         );
@@ -2628,14 +2662,14 @@ impl Reader {
             return;
         }
         let Some(binding) = self.current_tuning_key(1) else { return };
-        let Some((tuning, mode, prompt, _)) = self.settings.setting(&binding).ok().flatten().as_deref().and_then(decode_tuning_binding) else { return };
+        let Some((tuning, make, prompt, _)) = self.settings.setting(&binding).ok().flatten().as_deref().and_then(decode_tuning_binding) else { return };
         let Some(reading) = self.profiles.key().map(str::to_owned) else { return };
         let Some(key) = crate::settings::book_preset_key(&reading) else { return };
         if !matches!(self.settings.setting(&key), Ok(None)) {
             return; // A preset or the global settings were chosen for it.
         }
         let mut profile = self.motion_profile;
-        bind_range(&mut profile, mode);
+        profile.ai_make = make.unwrap_or(profile.ai_make);
         let preset = crate::settings::Preset { name: crate::settings::book_label(&reading), profile, blend: tuning.blend,
             expression: tuning.expression, prompt, model: None, strength: None };
         let Some(id) = self.save_preset(None, &preset) else { return };
@@ -2742,10 +2776,13 @@ impl Reader {
             self.ai_ahead = None;
             self.ai_ahead_wait = None;
         }
+        if previous.ai_make.comfy() != profile.ai_make.comfy() {
+            self.place_changed();
+        }
         if analysis || was_on != self.platform.motion_enabled() || previous.speed != profile.speed
             || previous.ai_fast17 != profile.ai_fast17 || previous.ai_few != profile.ai_few
             || previous.ai_loop != profile.ai_loop || previous.ai_draft_only != profile.ai_draft_only
-            || previous.ai_faces != profile.ai_faces || previous.ai_hq != profile.ai_hq
+            || previous.ai_make != profile.ai_make
             || previous.mode_sizes != profile.mode_sizes || previous.size != profile.size
         {
             self.last_motion_scene = None;
@@ -2773,15 +2810,6 @@ impl Reader {
         let book = self.profiles.key().and_then(crate::settings::book_preset_key);
         match change {
             Change::Language(i) => self.set_language(i),
-            Change::ComfyPlace(on) => {
-                self.comfy_place = on;
-                if let Err(e) = self.settings.save_setting("ai_place", if on { "comfy" } else { "local" }) {
-                    self.error(e, Instant::now());
-                }
-                self.comfy_status.clear();
-                self.comfy_check = None;
-                self.place_changed();
-            }
             Change::ComfySharesGpu(on) => {
                 self.comfy_shares_gpu = on;
                 crate::ai_loop::set_comfy_shares_gpu(on);
@@ -3066,7 +3094,6 @@ impl Reader {
             can_clear_book: self.cache_clear.is_none() && self.cache_target.is_some(),
             cache_busy: self.cache_clear.is_some(),
             language: self.language,
-            comfy: self.comfy_place,
             comfy_shares_gpu: self.comfy_shares_gpu,
             comfy_address: self.comfy_address.clone(),
             comfy_status: self.comfy_status(),
@@ -3548,23 +3575,34 @@ impl Reader {
     /// Where the AI parts are made changed: the running work is dropped, saved
     /// parts of the other place stay as they are.
     fn place_changed(&mut self) {
-        let address = self.comfy_place.then(|| crate::comfy::connect_address(&self.comfy_address));
-        if crate::ai_loop::comfy() == address {
-            return;
-        }
-        crate::record(&self.log, &format!("AI生成の場所: {}", address.as_deref().map_or("このPC".to_owned(), |a| format!("ComfyUI {a}"))));
-        crate::ai_loop::set_comfy(address);
         crate::ai_loop::clear_warm_worker();
         self.ai_ahead = None;
         self.ai_ahead_wait = None;
-        // No more pictures go to the place left.
+        // No more pictures go to the place left. The folder's make-ahead has a place
+        // of its own (set_batch_make).
         self.ai_loop = None;
+        if self.prebuild.as_ref().is_some_and(|r| !r.screen.batch) {
+            self.put_back_prebuild(true);
+        }
+    }
+
+    /// ComfyUI is at another address now: what it was making is asked for there.
+    fn address_changed(&mut self) {
+        let address = crate::comfy::connect_address(&self.comfy_address);
+        if crate::ai_loop::comfy() == address {
+            return;
+        }
+        crate::record(&self.log, &format!("ComfyUIのアドレス: {address}"));
+        crate::ai_loop::set_comfy(address);
         self.put_back_prebuild(true);
-        if self.candidate.is_some() {
-            self.last_motion_scene = None;
-            self.invalidate("AI place");
-            self.platform.suspend_capture(); // a still page gives no new frame
-            self.next_capture = Instant::now();
+        if self.page_make().comfy() {
+            self.place_changed();
+            if self.candidate.is_some() {
+                self.last_motion_scene = None;
+                self.invalidate("AI place");
+                self.platform.suspend_capture(); // a still page gives no new frame
+                self.next_capture = Instant::now();
+            }
         }
     }
 
@@ -3583,7 +3621,7 @@ impl Reader {
             self.comfy_address = address;
             self.comfy_status.clear();
             self.comfy_check = None;
-            self.place_changed();
+            self.address_changed();
         }
         true
     }
@@ -3631,8 +3669,8 @@ impl Reader {
         self.ai_save_status = None;
         self.ai_binding_source = None;
         self.ai_bound_expression = self.ai_tuning_free.expression;
-        self.ai_bound_mode = 0;
-        self.ai_binding_mode = 0;
+        self.ai_bound_make = None;
+        self.ai_binding_make = None;
         self.ai_prompt_bound = None;
         self.ai_prompt_draft = self.ai_prompt_active;
         self.page_changed = Instant::now();
@@ -5528,6 +5566,9 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
     );
     let worker = Worker::start(runtime, data.join("ComiColorMate.sqlite3"), log.clone())?;
     let qwen = crate::qwen::Worker::new(data)?;
+    // Where the AI parts were made while that was a setting of its own: before
+    // anything kept from then is read.
+    crate::settings::set_old_place(settings.setting("ai_place").ok().flatten().as_deref() == Some("comfy"));
     let motion_profile = load_global_profile(&settings, data, &platform)?;
     let ai_binding_salt = match settings.setting("ai_tuning_salt_v1")?.and_then(|s| s.parse::<u64>().ok()) {
         Some(n) => n,
@@ -5556,15 +5597,13 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         .and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|n| PREFETCH_PAGES.contains(n))
         .unwrap_or(4);
-    // Where the AI parts are made: this PC unless ComfyUI was chosen.
-    let comfy_place = settings.setting("ai_place").ok().flatten().as_deref() == Some("comfy");
     let comfy_shares_gpu = settings.setting("ai_comfy_this_gpu").ok().flatten().as_deref() == Some("1");
     crate::ai_loop::set_comfy_shares_gpu(comfy_shares_gpu);
     // "" until one is typed: the field shows its hint.
     let comfy_address = settings.setting("ai_comfy_address").ok().flatten()
         .and_then(|a| crate::comfy::kept_address(&a))
         .unwrap_or_default();
-    crate::ai_loop::set_comfy(comfy_place.then(|| crate::comfy::connect_address(&comfy_address)));
+    crate::ai_loop::set_comfy(crate::comfy::connect_address(&comfy_address));
     let no_update_check = std::env::args().any(|a| a == "--no-update-check");
     let mut updates = crate::app_update::Updates::new(data, &log, &settings, no_update_check);
     if recovery == crate::app_update::Recovery::GaveUp {
@@ -5616,7 +5655,6 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         ai_wait_logged: 0,
         prefetch_pages,
         script_outdated: false,
-        comfy_place,
         comfy_shares_gpu,
         comfy_address,
         comfy_check: None,
@@ -5641,8 +5679,8 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         ai_binding_salt,
         ai_binding_source: None,
         ai_bound_expression: ai_tuning_free.expression,
-        ai_bound_mode: 0,
-        ai_binding_mode: 0,
+        ai_bound_make: None,
+        ai_binding_make: None,
         ai_prompt_active,
         ai_prompt_bound: None,
         ai_prompt_draft: ai_prompt_active,
@@ -5886,7 +5924,7 @@ mod scheduling_tests {
         assert!(cache.get(on_enabled, &other_size, || panic!("wrong size must not hash a frame")).is_none());
         let other_book = ReplayKey { book: "other".into(), ..key() };
         assert!(cache.get(on_enabled, &other_book, || panic!("wrong book must not hash a frame")).is_none());
-        let other_mode = ReplayKey { profile: MotionProfile { ai_faces: !on.ai_faces, ..on }, ..key() };
+        let other_mode = ReplayKey { profile: MotionProfile { ai_make: AiMake::LocalFaces, ..on }, ..key() };
         assert!(cache.get(on_enabled, &other_mode, || panic!("wrong mode must not hash a frame")).is_none());
         for i in 0..8 {
             cache.remember(ReplayScreen { key: ReplayKey { exact: format!("page {i}"), ..key() },

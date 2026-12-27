@@ -1690,18 +1690,17 @@ impl PageMotion {
 /// off screen on a thread, `FRAMES` frames `FRAME_MS` apart, each cue
 /// looping from its start. Every part found is drafted, or the largest (Tuning::ai_few);
 /// `whole`, for each cue (a CG moving as one panel): its whole picture as one part;
-/// `faces`: a square around each face instead (the bodies keep the app's motion),
+/// `make`: for the faces only, a square around each instead (the bodies keep the app's motion),
 /// overlapping squares as one. Saved parts never change the requested mode.
 /// Drawn from `bgra` (`width` x `height`): the screen, or one drawn off screen from page files.
 ///
 /// `snap`: the screen's page files; parts made for those pages before (off screen) give
 /// the drafts their rects (ai_loop::snap_rect) in the requested mode only. `places`: the
-/// same for the page of a book export, already looked up. `hq`: the parts are
-/// made at the higher quality (ai_loop::use_hq), their drafts without streaks at
-/// the edges.
-pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole: &[bool], faces: bool, hq: bool, data: std::path::PathBuf,
+/// same for the page of a book export, already looked up.
+pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole: &[bool], make: crate::settings::AiMake, data: std::path::PathBuf,
                       snap: Option<crate::ai_loop::ScreenFiles>, places: Vec<[f64; 4]>) -> std::sync::mpsc::Receiver<crate::ai_loop::Drafting> {
     use crate::ai_loop::{Draft, Drafting, FRAMES};
+    let faces = make.faces();
     // Page-sized drafts: at most one waits for the AI loop job.
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let jobs: Vec<_> = cues
@@ -1740,7 +1739,7 @@ pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole:
                         // ComfyUI's drafts keep their moves inside the panel (ease_inside): a
                         // move past the edge dragged a frame line into a black band. This PC's
                         // drafts stay as they were, so its saved parts are still found.
-                        patch.pinned = crate::ai_loop::comfy().is_some();
+                        patch.pinned = make.comfy();
                         let (pw, ph) = (patch.area.w as usize, patch.area.h as usize);
                         let (eyes, mouths) = match finder {
                             Some(model) => {
@@ -1814,7 +1813,7 @@ pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole:
         ranked.sort_by_key(|&(_, r)| std::cmp::Reverse(r.2 * r.3));
         ranked_faces.sort_by_key(|&(_, r)| std::cmp::Reverse(r.2 * r.3));
         // Rects of the parts made for these pages before, taken by the drafts near them.
-        let (saved, saved_faces) = snap.as_ref().map(|sf| crate::ai_loop::saved_rects(sf, &data, hq)).unwrap_or_default();
+        let (saved, saved_faces) = snap.as_ref().map(|sf| crate::ai_loop::saved_rects(sf, &data, make)).unwrap_or_default();
         let snapped = |list: &mut Vec<(usize, (usize, usize, usize, usize))>, saved: &[[f64; 4]], face: bool| -> usize {
             let mut n = 0;
             let mut placed = Vec::new();
@@ -1854,7 +1853,7 @@ pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole:
         } else {
             String::new()
         };
-        if tx.send(Drafting::Count(ranked.len(), faces, note, hit, hq)).is_err() {
+        if tx.send(Drafting::Count(ranked.len(), note, hit)).is_err() {
             return;
         }
         // The drafted cues side by side; their parts go out in the cues' order.
@@ -2054,11 +2053,11 @@ impl Platform {
     /// off screen on a thread, `FRAMES` frames `FRAME_MS` apart, each cue
     /// looping from its start. Every part found is drafted, or the largest (Tuning::ai_few);
     /// `whole`, for each cue (a CG moving as one panel): its whole picture as one part;
-    /// `faces`: a square around each face instead (the bodies keep the app's motion),
+    /// `make`: for the faces only, a square around each instead (the bodies keep the app's motion),
     /// overlapping squares as one. Saved parts never change the requested mode.
-    pub fn ai_drafts(&self, cues: &[Cue], whole: &[bool], faces: bool, hq: bool, data: std::path::PathBuf, snap: Option<crate::ai_loop::ScreenFiles>) -> std::sync::mpsc::Receiver<crate::ai_loop::Drafting> {
+    pub fn ai_drafts(&self, cues: &[Cue], whole: &[bool], make: crate::settings::AiMake, data: std::path::PathBuf, snap: Option<crate::ai_loop::ScreenFiles>) -> std::sync::mpsc::Receiver<crate::ai_loop::Drafting> {
         let width = u32::try_from(self.surface.info.width).unwrap_or(0);
-        ai_drafts_from(&self.surface.bgra, width, self.surface.info.height.unsigned_abs(), cues, whole, faces, hq, data, snap, Vec::new())
+        ai_drafts_from(&self.surface.bgra, width, self.surface.info.height.unsigned_abs(), cues, whole, make, data, snap, Vec::new())
     }
 
     pub fn add_ai_part(&mut self, part: crate::ai_loop::Part, instant: bool) -> bool {
@@ -2322,13 +2321,14 @@ mod tests {
         let (w,h)=(192,128);
         let bgra=[74,137,184,255].repeat(w*h);
         let area=Area { x:0,y:0,w:w as u32,h:h as u32 };
+        use crate::settings::AiMake;
         let run=|faces, boxes: &str| {
+            let make=AiMake::from_parts(false,faces,false);
             let spec=format!("P calm 0 0 192 128 1 1 ff ff 96 64 100 0{boxes}");
             let motion=Scene::parse(&spec, area.w,area.h).unwrap();
             let cue=Cue::grounded(area,area,"calm").unwrap().with_scene(Some(std::sync::Arc::new(motion)));
-            let rx=ai_drafts_from(&bgra,area.w,area.h,&[cue],&[true],faces,false,std::path::PathBuf::new(),None,Vec::new());
-            let Drafting::Count(n,chosen,note,_,_)=rx.recv().unwrap() else { panic!("missing count") };
-            assert_eq!(chosen,faces);
+            let rx=ai_drafts_from(&bgra,area.w,area.h,&[cue],&[true],make,std::path::PathBuf::new(),None,Vec::new());
+            let Drafting::Count(n,note,_)=rx.recv().unwrap() else { panic!("missing count") };
             let rects=rx.iter().map(|m| match m {
                 Drafting::Part(d) => { assert_eq!(d.whole,!faces);d.rect },
                 _ => panic!("unexpected message"),
@@ -2361,7 +2361,7 @@ mod tests {
         };
         let cues = [cue(0, " | F 24 24 24 24"), cue(192, "")];
         let run = |faces| {
-            let rx = ai_drafts_from(&bgra, w as u32, h as u32, &cues, &[true, true], faces, false, std::path::PathBuf::new(), None, Vec::new());
+            let rx = ai_drafts_from(&bgra, w as u32, h as u32, &cues, &[true, true], crate::settings::AiMake::from_parts(false, faces, false), std::path::PathBuf::new(), None, Vec::new());
             assert!(matches!(rx.recv().unwrap(), Drafting::Count(..)));
             rx.iter().map(|m| match m { Drafting::Part(d) => (d.cue, d.face), _ => panic!("unexpected message") }).collect::<Vec<_>>()
         };
@@ -2394,14 +2394,14 @@ mod tests {
             let scene = Scene::parse("P calm 0 0 192 128 1 1 ff ff 96 64 100 0 | F 60 40 24 24", 192, 128).unwrap();
             Cue::grounded(area, area, "calm").unwrap().with_scene(Some(std::sync::Arc::new(scene)))
         }).collect();
-        let rx = ai_drafts_from(&bgra, w, h, &cues, &[false; 6], true, false, std::path::PathBuf::new(), None, Vec::new());
-        assert!(matches!(rx.recv().unwrap(), Drafting::Count(6, true, _, _, _)));
+        let rx = ai_drafts_from(&bgra, w, h, &cues, &[false; 6], crate::settings::AiMake::LocalFaces, std::path::PathBuf::new(), None, Vec::new());
+        assert!(matches!(rx.recv().unwrap(), Drafting::Count(6, ..)));
         let made: Vec<_> = rx.iter().map(|m| match m { Drafting::Part(d) => d.cue, _ => panic!("unexpected message") }).collect();
         assert_eq!(made, [0, 1, 2, 3, 4, 5]);
         // Or the four largest only.
         let _few = crate::panel_motion::Tuning { ai_few: true, ..crate::panel_motion::Tuning::current() }.apply();
-        let rx = ai_drafts_from(&bgra, w, h, &cues, &[false; 6], true, false, std::path::PathBuf::new(), None, Vec::new());
-        assert!(matches!(rx.recv().unwrap(), Drafting::Count(4, true, _, _, _)));
+        let rx = ai_drafts_from(&bgra, w, h, &cues, &[false; 6], crate::settings::AiMake::LocalFaces, std::path::PathBuf::new(), None, Vec::new());
+        assert!(matches!(rx.recv().unwrap(), Drafting::Count(4, ..)));
         assert_eq!(rx.iter().count(), 4);
     }
 

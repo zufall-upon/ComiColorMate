@@ -9,20 +9,20 @@ use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 use crate::layout::Area;
+use crate::settings::AiMake;
 
 #[path = "../ai-loop/src/model.rs"]
 mod model;
 pub use model::Model;
 
-/// The ComfyUI address when the AI parts are made there (crate::comfy), None
-/// for this PC's tool.
-static COMFY: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
+/// Where ComfyUI is (crate::comfy), for the parts chosen to be made there.
+static COMFY: std::sync::RwLock<String> = std::sync::RwLock::new(String::new());
 
-pub fn set_comfy(address: Option<String>) {
+pub fn set_comfy(address: String) {
     *COMFY.write().unwrap_or_else(|e| e.into_inner()) = address;
 }
 
-pub fn comfy() -> Option<String> {
+pub fn comfy() -> String {
     COMFY.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
@@ -41,16 +41,16 @@ impl Model {
     }
 
     /// Allow about 1 GB for the desktop. The worker also checks actual free VRAM.
-    pub fn available(data: &Path, card_gb: &mut Option<f64>) -> Result<Self, &'static str> {
+    pub fn available(data: &Path, card_gb: &mut Option<f64>, make: AiMake) -> Result<Self, &'static str> {
         use crate::i18n::tr;
         // ComfyUI holds its own models on its own GPU: no pack or VRAM needed here.
-        if comfy().is_some() {
+        if make.comfy() {
             return Ok(Self::AniSora);
         }
-        let model = Self::installed(data).ok_or_else(|| tr("AI生成補完のパックが入っていません。"))?;
+        let model = Self::installed(data).ok_or_else(|| tr("「このPC」で作るには、AI生成補完パックが必要です。"))?;
         if *card_gb.get_or_insert_with(crate::gpu::largest_vram_gb) < model.free_gb() + 1. {
             return Err(tr(match model {
-                Self::AniSora => "このPCのGPUは専用VRAMが足りません（AI生成補完には約13GB以上が必要です）。",
+                Self::AniSora => "このPCのGPUは専用VRAMが足りません（「このPC」で作るには13GB以上が必要です）。",
                 Self::Wan13B => "このPCのGPUは専用VRAMが足りません（Wan 1.3Bには約8GB以上が必要です）。",
             }));
         }
@@ -63,20 +63,16 @@ impl Model {
             .iter().all(|file| pack.join(file).is_file())
     }
 
-    pub fn variant(self, faces: bool, fast17: bool) -> &'static str {
-        self.variant_at(comfy().is_some(), faces, fast17)
-    }
-
-    /// `variant` with the user's choice of the higher quality (`use_hq`).
-    pub fn chosen_variant(self, faces: bool, fast17: bool, hq: bool) -> &'static str {
-        if use_hq(hq, faces) { COMFY_HQ } else { self.variant(faces, fast17) }
-    }
-
-    /// Parts made in ComfyUI are kept apart from this PC's.
-    fn variant_at(self, comfy: bool, faces: bool, fast17: bool) -> &'static str {
-        if comfy {
-            return if faces { COMFY_FACE } else { COMFY_BODY };
-        }
+    /// The name parts are saved under: those made in ComfyUI, and at its higher
+    /// quality, are kept apart from this PC's.
+    pub fn variant(self, make: AiMake, fast17: bool) -> &'static str {
+        let faces = match make {
+            AiMake::ComfyFaces => return COMFY_FACE,
+            AiMake::ComfyBody => return COMFY_BODY,
+            AiMake::ComfyHq => return COMFY_HQ,
+            AiMake::LocalFaces => true,
+            AiMake::LocalBody => false,
+        };
         if self == Self::Wan13B && fast17 {
             return if faces { "ai-loop-wan13b-face-17f-1" } else { "ai-loop-wan13b-17f-1" };
         }
@@ -291,13 +287,6 @@ const BODY_VARIANTS: [(&str, &str); 3] = [(COMFY_BODY, COMFY_NOFACE), (COMFY_HQ,
 /// The higher quality's time for one part, above the bridge's own limit
 /// (comfy::HQ_PART_LIMIT).
 const HQ_PART_TIMEOUT: Duration = Duration::from_secs(930);
-
-/// Whether parts are made at the higher quality: chosen ("体と顔・高画質（ComfyUI）"),
-/// for body parts, with ComfyUI as the place. On this PC the choice is kept and
-/// the parts are the usual body parts.
-pub fn use_hq(chosen: bool, faces: bool) -> bool {
-    chosen && !faces && comfy().is_some()
-}
 
 /// Where the parts filed on a page under a variant sit, those without a face
 /// (`part_variant`) included.
@@ -893,10 +882,9 @@ pub enum Event {
 /// What the drafting thread hands over: the part count, then one part at a
 /// time (drafts are page-sized, so at most one waits).
 pub enum Drafting {
-    /// Parts to come, whether they are face crops (the tool's --face), a note for the log,
-    /// how many snapped to parts saved on the screen's pages, whether they were drawn
-    /// for the higher quality (`use_hq`).
-    Count(usize, bool, String, usize, bool),
+    /// Parts to come, a note for the log, how many snapped to parts saved on the
+    /// screen's pages.
+    Count(usize, String, usize),
     Part(Draft),
 }
 
@@ -967,15 +955,15 @@ impl Drop for Job {
 
 /// The tool: next to the app (portable ZIP), in the AI loop pack, or next to a
 /// development build.
-pub fn exe(data: &Path) -> Option<PathBuf> {
+pub fn exe(data: &Path, make: AiMake) -> Option<PathBuf> {
     // ComfyUI: the app itself is the tool (crate::comfy).
-    if comfy().is_some() {
+    if make.comfy() {
         return std::env::current_exe().ok();
     }
     local_exe(data)
 }
 
-fn local_exe(data: &Path) -> Option<PathBuf> {
+pub fn local_exe(data: &Path) -> Option<PathBuf> {
     let beside = data.parent()?.join("ComiColorMate-AiLoop.exe");
     if beside.is_file() {
         return Some(beside);
@@ -990,11 +978,11 @@ fn local_exe(data: &Path) -> Option<PathBuf> {
 
 /// Stands in for a part made before: one of this colour, in the reader's cache.
 #[cfg(test)]
-pub fn save_part(data: &Path, d: &Draft, faces: bool, colour: [u8; 3]) {
+pub fn save_part(data: &Path, d: &Draft, make: AiMake, colour: [u8; 3]) {
     let (w, h) = (d.rect.2, d.rect.3);
     let frame = colour.repeat(w * h);
     let cache = crate::ai_cache::Cache::open(data).unwrap();
-    cache.put(&key(d), Model::AniSora.variant(faces, false), &encode_raw(w, h, FRAME_MS, &[frame.clone(), frame]), &look(d)).unwrap();
+    cache.put(&key(d), Model::AniSora.variant(make, false), &encode_raw(w, h, FRAME_MS, &[frame.clone(), frame]), &look(d)).unwrap();
 }
 
 /// The store key of a draft's AI part, "ai-loop/WxH-hash": the size lets a
@@ -1481,9 +1469,9 @@ pub struct ScreenFiles {
     /// (width, 0) for a screen drawn whole.
     pub view: (u32, u32),
     pub background: [u8; 3],
-    /// Step 2 check: the page's cues and modes (whole, faces), to draw the
+    /// Step 2 check: the page's cues and which are whole pictures, to draw the
     /// drafts again from the screen drawn off screen and compare them.
-    pub check: Option<(Vec<crate::panel_motion::Cue>, Vec<bool>, bool)>,
+    pub check: Option<(Vec<crate::panel_motion::Cue>, Vec<bool>)>,
     /// The screen's capture before coloring (what the motion analysis read): the
     /// pages drawn gray from their files are compared with it, not with the colored
     /// drafts (colored, the luma differs about 20 and nothing matched).
@@ -1492,10 +1480,10 @@ pub struct ScreenFiles {
 
 /// Step 2 check of the prebuild: drafts drawn from the screen drawn off screen
 /// against the drafts of the screen shown (count, rects, luma at the best shift).
-fn check_drafts(p: &Placed, cues: &[crate::panel_motion::Cue], whole: &[bool], faces: bool, data: &Path, shown: &[Draft]) -> String {
+fn check_drafts(p: &Placed, cues: &[crate::panel_motion::Cue], whole: &[bool], make: AiMake, data: &Path, shown: &[Draft]) -> String {
     let d = &p.drawn;
     let bgra: Vec<u8> = d.rgb.chunks_exact(3).flat_map(|c| [c[2], c[1], c[0], 255]).collect();
-    let rx = crate::window::ai_drafts_from(&bgra, d.width, d.height, cues, whole, faces, false, data.to_path_buf(), None, Vec::new());
+    let rx = crate::window::ai_drafts_from(&bgra, d.width, d.height, cues, whole, make, data.to_path_buf(), None, Vec::new());
     let Ok(Drafting::Count(n, ..)) = rx.recv() else { return "下絵なし".into() };
     let hidden: Vec<Draft> = rx.iter().take(n).filter_map(|m| match m {
         Drafting::Part(d) => Some(d),
@@ -1605,9 +1593,7 @@ pub struct Prebuild {
     pub cues: Vec<crate::panel_motion::Cue>,
     /// For each cue (window::ai_drafts_from).
     pub whole: Vec<bool>,
-    pub faces: bool,
-    /// The higher quality (`use_hq`).
-    pub hq: bool,
+    pub make: AiMake,
     pub colored: Option<Vec<Option<Arc<crate::prefetch::Prepared>>>>,
 }
 
@@ -1639,7 +1625,7 @@ fn prebuild_drafts(p: Prebuild, data: PathBuf) -> Result<(mpsc::Receiver<Draftin
     let rects = crate::prefetch::page_rects(sf.width, sf.height, &refs);
     let pages = frames.iter().zip(&sf.files).zip(rects).map(|((f, path), r)| (page_id(path, f.width, f.height), r.0, r.1, r.2 / f64::from(f.width), r.2)).collect();
     let bgra: Vec<u8> = drawn.rgb.chunks_exact(3).flat_map(|c| [c[2], c[1], c[0], 255]).collect();
-    let rx = crate::window::ai_drafts_from(&bgra, drawn.width, drawn.height, &p.cues, &p.whole, p.faces, p.hq, data, None, Vec::new());
+    let rx = crate::window::ai_drafts_from(&bgra, drawn.width, drawn.height, &p.cues, &p.whole, p.make, data, None, Vec::new());
     Ok((rx, Placed { drawn, pages, fit: (0, 0, 0.), shown: None }))
 }
 
@@ -1776,7 +1762,7 @@ const SNAP_OVERLAP: f64 = 0.5;
 /// screen pixels): (normal parts, face parts). The drafts take these rects
 /// (snap_rect): drawn off screen, the same face comes out a few pixels apart or the
 /// faces-only mode falls back to the other one (NOTES 2026-12-19).
-pub fn saved_rects(sf: &ScreenFiles, data: &Path, hq: bool) -> (Vec<[f64; 4]>, Vec<[f64; 4]>) {
+pub fn saved_rects(sf: &ScreenFiles, data: &Path, make: AiMake) -> (Vec<[f64; 4]>, Vec<[f64; 4]>) {
     let none = (Vec::new(), Vec::new());
     let Some(capture) = sf.capture.as_ref() else { return none };
     if sf.files.is_empty() || sf.files.len() > 2 {
@@ -1797,8 +1783,14 @@ pub fn saved_rects(sf: &ScreenFiles, data: &Path, hq: bool) -> (Vec<[f64; 4]>, V
         }
         out
     };
-    let Some(model) = Model::installed(data).or_else(|| comfy().map(|_| Model::AniSora)) else { return none };
-    (on(model.chosen_variant(false, sf.fast17, hq)), on(model.variant(true, sf.fast17)))
+    let Some(model) = Model::installed(data).or_else(|| make.comfy().then_some(Model::AniSora)) else { return none };
+    // The same place's, of both kinds.
+    let (body, faces) = match make {
+        AiMake::LocalFaces | AiMake::LocalBody => (AiMake::LocalBody, AiMake::LocalFaces),
+        AiMake::ComfyFaces | AiMake::ComfyBody => (AiMake::ComfyBody, AiMake::ComfyFaces),
+        AiMake::ComfyHq => (AiMake::ComfyHq, AiMake::ComfyFaces),
+    };
+    (on(model.variant(body, sf.fast17)), on(model.variant(faces, sf.fast17)))
 }
 
 /// The saved part's rect (screen pixels) a draft's rect `r` (in its area at
@@ -1899,15 +1891,15 @@ pub fn fit_raw(raw: &[u8], from: [f64; 4], to: [f64; 4]) -> Option<Vec<u8>> {
 /// `util`: model-specific GPU duty, with 1.0 denoting unpaced Wan inference.
 /// `screen`: the page files on screen, to file and find parts by page.
 /// Without a reliable page match the draft's own key still identifies the part.
-pub fn start(data: PathBuf, model: Model, exe: Option<PathBuf>, drafts: mpsc::Receiver<Drafting>, util: f32, screen: Option<ScreenFiles>, fast17: bool, fresh: bool, expression: u8, prompt: Option<crate::ai_prompt::Context>, saved: Option<u64>) -> Job {
-    launch(data, model, exe, util, screen, false, fast17, fresh, expression.min(100), prompt, saved, false, None, Box::new(move |_| Ok((drafts, None))))
+pub fn start(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, drafts: mpsc::Receiver<Drafting>, util: f32, screen: Option<ScreenFiles>, fast17: bool, fresh: bool, expression: u8, prompt: Option<crate::ai_prompt::Context>, saved: Option<u64>) -> Job {
+    launch(data, model, make, exe, util, screen, false, fast17, fresh, expression.min(100), prompt, saved, false, None, Box::new(move |_| Ok((drafts, None))))
 }
 
 /// Makes the AI parts of a screen not shown yet and saves them (filed by page):
 /// nothing goes on screen; the log and Finished come back.
 pub fn prebuild(data: PathBuf, model: Model, exe: PathBuf, util: f32, job: Prebuild) -> Job {
     let screen = ScreenFiles { check: None, capture: None, ..job.screen.clone() };
-    launch(data, model, Some(exe), util, Some(screen), true, job.screen.fast17, false, 0, None, None, false, None, Box::new(move |data| prebuild_drafts(job, data).map(|(rx, p)| (rx, Some(p)))))
+    launch(data, model, job.make, Some(exe), util, Some(screen), true, job.screen.fast17, false, 0, None, None, false, None, Box::new(move |data| prebuild_drafts(job, data).map(|(rx, p)| (rx, Some(p)))))
 }
 
 /// The next screen's saved AI parts, finished off screen from its page files, so the
@@ -1916,7 +1908,7 @@ pub fn prebuild(data: PathBuf, model: Model, exe: PathBuf, util: f32, job: Prebu
 pub fn ahead(data: PathBuf, model: Model, exe: PathBuf, job: Prebuild, expression: u8, prompt: Option<crate::ai_prompt::Context>) -> Job {
     let screen = ScreenFiles { check: None, capture: None, ..job.screen.clone() };
     let fast17 = job.screen.fast17;
-    launch(data, model, Some(exe), 0.5, Some(screen), false, fast17, false, expression.min(100), prompt, None, true, None, Box::new(move |data| prebuild_drafts(job, data).map(|(rx, p)| (rx, Some(p)))))
+    launch(data, model, job.make, Some(exe), 0.5, Some(screen), false, fast17, false, expression.min(100), prompt, None, true, None, Box::new(move |data| prebuild_drafts(job, data).map(|(rx, p)| (rx, Some(p)))))
 }
 
 /// A page of a book export: where its parts are looked up and filed. They share the
@@ -2005,8 +1997,8 @@ impl Keep {
 /// The AI parts of a page of a book export, drawn at the page's own size: saved
 /// ones (`Keep`), else made and saved for the reader too. Parts come as
 /// `Event::Part` / `CachedPart`, then `Finished`.
-pub fn export(data: PathBuf, model: Model, exe: PathBuf, util: f32, drafts: mpsc::Receiver<Drafting>, fast17: bool, expression: u8, prompt: Option<crate::ai_prompt::Context>, keep: Keep) -> Job {
-    launch(data, model, Some(exe), util, None, false, fast17, false, expression.min(100), prompt, None, false, Some(keep), Box::new(move |_| Ok((drafts, None))))
+pub fn export(data: PathBuf, model: Model, make: AiMake, exe: PathBuf, util: f32, drafts: mpsc::Receiver<Drafting>, fast17: bool, expression: u8, prompt: Option<crate::ai_prompt::Context>, keep: Keep) -> Job {
+    launch(data, model, make, Some(exe), util, None, false, fast17, false, expression.min(100), prompt, None, false, Some(keep), Box::new(move |_| Ok((drafts, None))))
 }
 
 type Drafts = Box<dyn FnOnce(PathBuf) -> Result<(mpsc::Receiver<Drafting>, Option<Placed>), String> + Send>;
@@ -2014,7 +2006,7 @@ type Drafts = Box<dyn FnOnce(PathBuf) -> Result<(mpsc::Receiver<Drafting>, Optio
 /// `hidden`: a prebuild (no previews or parts sent). `ahead`: only saved parts,
 /// finished and sent, nothing filed or generated (see `ahead`). `keep`: a book
 /// export's page (see `export`).
-fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: Option<ScreenFiles>, hidden: bool, fast17: bool, fresh: bool, expression: u8, prompt: Option<crate::ai_prompt::Context>, saved: Option<u64>, ahead: bool, keep: Option<Keep>, drafts: Drafts) -> Job {
+fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util: f32, screen: Option<ScreenFiles>, hidden: bool, fast17: bool, fresh: bool, expression: u8, prompt: Option<crate::ai_prompt::Context>, saved: Option<u64>, ahead: bool, keep: Option<Keep>, drafts: Drafts) -> Job {
     let cancel = Arc::new(AtomicBool::new(false));
     let gpu_free = Arc::new(AtomicBool::new(false));
     let (tx, events) = mpsc::channel();
@@ -2026,9 +2018,9 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
     let failed = gpu_error.clone();
     let progress = Arc::new(AtomicU32::new(0));
     let meter = progress.clone();
-    // Read once: the place stays the same for the whole run. A running book
-    // export may hand over the tool it found before the place was changed.
-    let remote = comfy().map(|address| Remote { address, workflow: Remote::own_workflow(&data, false), hq: false, shares_gpu: COMFY_SHARES_GPU.load(Ordering::Relaxed) });
+    // Read once: the address stays the same for the whole run. A book export
+    // hands over the tool of its own choice, also for a page with another place.
+    let remote = make.comfy().then(|| Remote { address: comfy(), workflow: Remote::own_workflow(&data, make.hq()), hq: make.hq(), shares_gpu: COMFY_SHARES_GPU.load(Ordering::Relaxed) });
     // The bridge sends the standard words: its parts are not a text's.
     let prompt = prompt.filter(|_| remote.is_none());
     let is_remote = remote.is_some();
@@ -2052,16 +2044,12 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
                 return;
             }
         };
-        let Ok(Drafting::Count(total, faces, note, saved_on_page, hq)) = drafts.recv() else {
+        let Ok(Drafting::Count(total, note, saved_on_page)) = drafts.recv() else {
             let _ = tx.send(Event::Finished);
             return;
         };
-        let hq = hq && !faces && remote.is_some();
-        let remote = match remote {
-            Some(r) if hq => Some(Remote { workflow: Remote::own_workflow(&data, true), hq: true, ..r }),
-            r => r,
-        };
-        let base_variant = if hq { COMFY_HQ } else { model.variant_at(remote.is_some(), faces, fast17) };
+        let faces = make.faces();
+        let base_variant = model.variant(make, fast17);
         let tuned = saved.map_or_else(|| tuned_variant(base_variant, expression, prompt.as_ref()), |id| saved_variant(base_variant, id));
         let variant = tuned.as_str();
         let say = |s: String| {
@@ -2196,9 +2184,9 @@ fn launch(data: PathBuf, model: Model, exe: Option<PathBuf>, util: f32, screen: 
                 Ok(p) => {
                     say(format!("AIループ: ページ位置 {}ページ ずれ({},{}) 差{:.1} 画面{}x{} ページ{:?}", p.pages.len(), p.fit.0, p.fit.1, p.fit.2, sf.width, sf.height,
                         p.pages.iter().map(|q| format!("{:.1},{:.1} 幅{:.1}", q.1, q.2, q.4)).collect::<Vec<_>>()));
-                    if let Some((cues, whole, faces)) = &sf.check {
+                    if let Some((cues, whole)) = &sf.check {
                         let t = std::time::Instant::now();
-                        let report = check_drafts(&p, cues, whole, *faces, &data, &waiting);
+                        let report = check_drafts(&p, cues, whole, make, &data, &waiting);
                         say(format!("AIループ: ②確認 {report} {:.2}秒", t.elapsed().as_secs_f32()));
                     }
                     Some(p)
@@ -3057,12 +3045,12 @@ mod tests {
             assert_eq!(part_variant(variant, false), without);
             assert_eq!(part_variant(without, false), without);
         }
-        assert_eq!(Model::AniSora.variant_at(true, false, false), COMFY_BODY);
+        assert_eq!(Model::AniSora.variant(AiMake::ComfyBody, false), COMFY_BODY);
         // ComfyUI's face crops without open eyes too; this PC's stay as they are.
-        assert_eq!(part_variant(Model::AniSora.variant_at(true, true, false), false), "ai-loop-comfy-face-noface-3");
-        let faces = Model::AniSora.variant_at(false, true, false);
+        assert_eq!(part_variant(Model::AniSora.variant(AiMake::ComfyFaces, false), false), "ai-loop-comfy-face-noface-3");
+        let faces = Model::AniSora.variant(AiMake::LocalFaces, false);
         assert_eq!(part_variant(faces, false), faces);
-        let local = Model::AniSora.variant_at(false, false, false);
+        let local = Model::AniSora.variant(AiMake::LocalBody, false);
         assert_eq!(part_variant(local, false), local);
     }
 
@@ -3074,12 +3062,12 @@ mod tests {
     }
 
     #[test]
-    fn parts_made_in_comfyui_are_kept_apart() {
-        for faces in [false, true] {
-            let comfy = Model::AniSora.variant_at(true, faces, false);
-            assert!(comfy != Model::AniSora.variant_at(false, faces, false) && comfy != Model::Wan13B.variant_at(false, faces, false));
-        }
-        assert_ne!(Model::AniSora.variant_at(true, true, false), Model::AniSora.variant_at(true, false, false));
+    fn each_choice_keeps_the_name_its_parts_were_saved_under() {
+        // Another name makes everything saved so far anew. (ComfyUI's went from 3 to
+        // 4 with its blinks and mouths, not with the one list of choices.)
+        assert_eq!(AiMake::ALL.map(|make| Model::AniSora.variant(make, false)), [
+            "ai-loop-anisora-face-2", "ai-loop-anisora-2", "ai-loop-comfy-face-4", "ai-loop-comfy-4", "ai-loop-comfy-hq-4",
+        ]);
     }
 
     #[test]
@@ -3116,13 +3104,13 @@ mod tests {
             clean: frame.clone(), frames: vec![frame.clone(); 2], eyes: 0, mouths: 0,
             eye_rects: Vec::new(), whole: false, face: true, lively: Vec::new() };
         let cache = crate::ai_cache::Cache::open(&dir).unwrap();
-        cache.put(&key(&d), model.variant(false, false), &encode_raw(32, 32, 80, &[frame.clone(), frame]), &look(&d)).unwrap();
+        cache.put(&key(&d), model.variant(AiMake::LocalBody, false), &encode_raw(32, 32, 80, &[frame.clone(), frame]), &look(&d)).unwrap();
         drop(cache);
         let (tx, rx) = mpsc::channel();
-        tx.send(Drafting::Count(1, false, String::new(), 0, false)).unwrap();
+        tx.send(Drafting::Count(1, String::new(), 0)).unwrap();
         tx.send(Drafting::Part(d)).unwrap();
         drop(tx);
-        let job = start(dir.clone(), model, Some(dir.join("worker-does-not-exist.exe")), rx, 0.75, None, false, false, 0, None, None);
+        let job = start(dir.clone(), model, AiMake::LocalBody, Some(dir.join("worker-does-not-exist.exe")), rx, 0.75, None, false, false, 0, None, None);
         let mut cache_parts = 0;
         loop {
             match job.events.recv_timeout(std::time::Duration::from_secs(5)).unwrap() {
@@ -3147,7 +3135,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data);
         std::fs::create_dir_all(&data).unwrap();
         let model = Model::AniSora;
-        let variant = model.variant(false, false);
+        let variant = model.variant(AiMake::LocalBody, false);
         let solid = |colour: [u8; 3]| colour.repeat(64 * 64);
         // A page larger than the reader loads it: its rects there are halves.
         let original = crate::window::Frame { width: 400, height: 3200, rgb: vec![200; 400 * 3200 * 3] };
@@ -3174,10 +3162,10 @@ mod tests {
         let before = files(&data);
         let run_with = |drafts: Vec<Draft>, redo: bool| {
             let (tx, rx) = mpsc::channel();
-            tx.send(Drafting::Count(drafts.len(), false, String::new(), 0, false)).unwrap();
+            tx.send(Drafting::Count(drafts.len(), String::new(), 0)).unwrap();
             drafts.into_iter().for_each(|d| tx.send(Drafting::Part(d)).unwrap());
             drop(tx);
-            export(data.clone(), model, data.join("worker-does-not-exist.exe"), 0.5, rx, false, 0, None, Keep::new(&page, &original, redo, None))
+            export(data.clone(), model, AiMake::LocalBody, data.join("worker-does-not-exist.exe"), 0.5, rx, false, 0, None, Keep::new(&page, &original, redo, None))
         };
         let run = |drafts| run_with(drafts, false);
         // The parts found arrive, and whether the tool then waits for the GPU.
@@ -3250,7 +3238,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let model = Model::AniSora;
-        let variant = model.variant(false, false);
+        let variant = model.variant(AiMake::LocalBody, false);
         let draft = |shade: u8, x: u32| {
             let frame = vec![shade; 32 * 32 * 3];
             Draft { cue: 0, area: Area { x, y: 0, w: 32, h: 32 }, rect: (0, 0, 32, 32),
@@ -3263,11 +3251,11 @@ mod tests {
         drop(cache);
         let missing_key = key(&missing);
         let (tx, rx) = mpsc::channel();
-        tx.send(Drafting::Count(2, false, String::new(), 0, false)).unwrap();
+        tx.send(Drafting::Count(2, String::new(), 0)).unwrap();
         tx.send(Drafting::Part(saved)).unwrap();
         tx.send(Drafting::Part(missing)).unwrap();
         drop(tx);
-        let job = launch(dir.clone(), model, Some(dir.join("worker-does-not-exist.exe")), 0.5, None, false, false, false, 0, None, None, true, None,
+        let job = launch(dir.clone(), model, AiMake::LocalBody, Some(dir.join("worker-does-not-exist.exe")), 0.5, None, false, false, false, 0, None, None, true, None,
             Box::new(move |_| Ok((rx, None))));
         let mut cache_parts = 0;
         loop {
@@ -3294,8 +3282,8 @@ mod tests {
         assert!(worker_progress("PROGRESS 26 26").unwrap() < 1.);
         assert_eq!(worker_progress("PROGRESS 27 26"), None);
         assert_eq!(worker_progress("PROGRESS 0 0"), None);
-        for face in [true, false] {
-            assert_ne!(Model::Wan13B.variant(face, true), Model::Wan13B.variant(face, false));
+        for make in [AiMake::LocalFaces, AiMake::LocalBody] {
+            assert_ne!(Model::Wan13B.variant(make, true), Model::Wan13B.variant(make, false));
         }
     }
 

@@ -46,6 +46,85 @@ impl Mode {
     }
 }
 
+/// What the AI makes and where: one choice, offered under the same names and in
+/// the same order everywhere (after "off", "still" or the like).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AiMake {
+    LocalFaces,
+    LocalBody,
+    ComfyFaces,
+    ComfyBody,
+    ComfyHq,
+}
+
+impl AiMake {
+    pub const ALL: [Self; 5] = [Self::LocalFaces, Self::LocalBody, Self::ComfyFaces, Self::ComfyBody, Self::ComfyHq];
+
+    /// Translation key (crate::i18n).
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LocalFaces => "このPC・顔のみ",
+            Self::LocalBody => "このPC・体と顔",
+            Self::ComfyFaces => "ComfyUI・顔のみ",
+            Self::ComfyBody => "ComfyUI・体と顔",
+            Self::ComfyHq => "ComfyUI・体と顔（高画質）",
+        }
+    }
+
+    /// Its place in `ALL`, and so in every list.
+    pub fn index(self) -> usize {
+        self as usize
+    }
+
+    /// Only the faces; the bodies keep the app's motion.
+    pub fn faces(self) -> bool {
+        matches!(self, Self::LocalFaces | Self::ComfyFaces)
+    }
+
+    /// Made in ComfyUI, not on this PC.
+    pub fn comfy(self) -> bool {
+        matches!(self, Self::ComfyFaces | Self::ComfyBody | Self::ComfyHq)
+    }
+
+    pub fn hq(self) -> bool {
+        self == Self::ComfyHq
+    }
+
+    /// The choice that does what these three did while they were set apart: the
+    /// higher quality was ComfyUI's only, and for body and faces.
+    pub fn from_parts(comfy: bool, faces: bool, hq: bool) -> Self {
+        match (comfy, faces) {
+            (false, true) => Self::LocalFaces,
+            (false, false) => Self::LocalBody,
+            (true, true) => Self::ComfyFaces,
+            (true, false) if hq => Self::ComfyHq,
+            (true, false) => Self::ComfyBody,
+        }
+    }
+
+    /// As kept in the settings: from 4 on, after the numbers used while the place
+    /// was a setting of its own.
+    pub fn code(self) -> usize {
+        4 + self.index()
+    }
+
+    pub fn from_code(code: usize) -> Option<Self> {
+        Self::ALL.get(code.checked_sub(4)?).copied()
+    }
+}
+
+/// The place set while it was a setting of its own ("ai_place", true: ComfyUI).
+/// It is no longer written, so choices kept without a place go on meaning the same.
+static OLD_PLACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_old_place(comfy: bool) {
+    OLD_PLACE.store(comfy, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn old_place() -> bool {
+    OLD_PLACE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Repeat choices: "once" then the five repeat paces.
 /// Translation keys (crate::i18n).
 pub const FREQUENCIES: [&str; 6] = ["1回だけ", "freq|控えめ", "freq|ふつう", "freq|多め", "freq|たくさん", "freq|常に"];
@@ -76,11 +155,8 @@ pub struct MotionProfile {
     pub ai_loop: bool,
     /// With `ai_loop`: the drafts only (blink and mouth at once, no AI).
     pub ai_draft_only: bool,
-    /// With `ai_loop`: the AI makes the faces only (the bodies keep the app's motion).
-    pub ai_faces: bool,
-    /// With `ai_loop` and not `ai_faces`: body and face at the higher quality,
-    /// where the parts are made in ComfyUI (kept, unused, while they are made here).
-    pub ai_hq: bool,
+    /// With `ai_loop`: what the AI makes and where (kept while it is off).
+    pub ai_make: AiMake,
     /// With `ai_loop`: pace both models at 50 % GPU duty.
     pub ai_gentle: bool,
     /// With `ai_loop`: the AI parts play twice in each loop period (twice as fast,
@@ -114,8 +190,7 @@ impl Default for MotionProfile {
             head_up: pct(o.head_up),
             auto_score: pct(o.auto_score),
             ai_loop: false,
-            ai_faces: false,
-            ai_hq: false,
+            ai_make: AiMake::LocalBody,
             ai_gentle: false,
             ai_fast: false,
             ai_fast17: true,
@@ -174,7 +249,7 @@ impl MotionProfile {
     pub fn encode(&self) -> String {
         let m = |i: usize| self.modes[i].code();
         format!(
-            "v2;e={};f={};s={};sp={};x={};sfx={};h={}{};sh={}{};hp={}{};fs={};fb={};bs={};hu={};as={};ai={};fp={};ad={};af={};ag={};a2={};w17={};n4={};hq={}",
+            "v2;e={};f={};s={};sp={};x={};sfx={};h={}{};sh={}{};hp={}{};fs={};fb={};bs={};hu={};as={};ai={};fp={};ad={};af={};ag={};a2={};w17={};n4={};hq={};pl={}",
             if self.auto_engine { "auto" } else if self.lite { "lite" } else { "gpu" },
             self.frequency,
             self.size,
@@ -195,17 +270,23 @@ impl MotionProfile {
             u8::from(self.ai_loop),
             if self.fps60 { 60 } else { 30 },
             u8::from(self.ai_draft_only),
-            u8::from(self.ai_faces),
+            u8::from(self.ai_make.faces()),
             u8::from(self.ai_gentle),
             u8::from(self.ai_fast),
             u8::from(self.ai_fast17),
             u8::from(self.ai_few),
-            u8::from(self.ai_hq)
+            u8::from(self.ai_make.hq()),
+            if self.ai_make.comfy() { "comfy" } else { "pc" }
         )
     }
 
     /// Unknown or missing fields keep their defaults.
     pub fn decode(text: &str) -> Option<Self> {
+        Self::decode_with(text, old_place())
+    }
+
+    /// `old_place`: where a profile kept without a place had its parts made.
+    fn decode_with(text: &str, old_place: bool) -> Option<Self> {
         let mut parts = text.split(';');
         // v1 (before the detection defaults were lowered): its old defaults
         // (face 35, in body 35, body 50) become the new ones.
@@ -215,6 +296,7 @@ impl MotionProfile {
             _ => return None,
         };
         let mut p = Self::default();
+        let (mut comfy, mut faces, mut hq) = (old_place, false, false);
         for part in parts {
             let Some((k, v)) = part.split_once('=') else { continue };
             let num = |max: u32| v.parse::<u32>().ok().filter(|n| *n <= max);
@@ -246,8 +328,9 @@ impl MotionProfile {
                 "ai" => p.ai_loop = v == "1",
                 "fp" => p.fps60 = v != "30",
                 "ad" => p.ai_draft_only = v == "1",
-                "af" => p.ai_faces = v == "1",
-                "hq" => p.ai_hq = v == "1",
+                "af" => faces = v == "1",
+                "hq" => hq = v == "1",
+                "pl" => comfy = v == "comfy",
                 "ag" => p.ai_gentle = v == "1",
                 "w17" => p.ai_fast17 = v == "1",
                 "n4" => p.ai_few = v == "1",
@@ -255,6 +338,7 @@ impl MotionProfile {
                 _ => {}
             }
         }
+        p.ai_make = AiMake::from_parts(comfy, faces, hq);
         if old {
             let d = Self::default();
             for (v, was, now) in [(&mut p.face_score, 35, d.face_score), (&mut p.face_in_body, 35, d.face_in_body), (&mut p.body_score, 50, d.body_score)] {
@@ -363,7 +447,7 @@ mod tests {
         p.modes = [Mode::Auto, Mode::On, Mode::Off];
         p.mode_sizes = [0, 2, 1];
         p.head_up = 45;
-        p.ai_hq = true;
+        p.ai_make = AiMake::ComfyHq;
         assert_eq!(MotionProfile::decode(&p.encode()), Some(p));
         assert_eq!(MotionProfile::decode("v2;sp=70"), Some(MotionProfile { speed: 70, ..MotionProfile::default() }));
         assert_eq!(MotionProfile::decode("v3;sp=70"), None);
@@ -374,6 +458,31 @@ mod tests {
         assert!(auto.auto_engine && auto.engine_lite(false) && !auto.engine_lite(true));
         let lite = MotionProfile::decode("v1;e=lite").unwrap();
         assert!(!lite.auto_engine && lite.engine_lite(true));
+    }
+
+    #[test]
+    fn a_profile_kept_before_the_one_choice_means_what_it_did() {
+        for (text, here, comfy) in [
+            ("v2;ai=1;af=0;hq=0", AiMake::LocalBody, AiMake::ComfyBody),
+            ("v2;ai=1;af=1;hq=0", AiMake::LocalFaces, AiMake::ComfyFaces),
+            // Kept while this PC made the parts: it made the usual ones.
+            ("v2;ai=1;af=0;hq=1", AiMake::LocalBody, AiMake::ComfyHq),
+            ("v2;ai=1;af=1;hq=1", AiMake::LocalFaces, AiMake::ComfyFaces),
+            ("v2", AiMake::LocalBody, AiMake::ComfyBody),
+        ] {
+            assert_eq!(MotionProfile::decode_with(text, false).unwrap().ai_make, here, "{text}");
+            assert_eq!(MotionProfile::decode_with(text, true).unwrap().ai_make, comfy, "{text}");
+        }
+        // Once saved with its place, the old setting has no say.
+        for make in AiMake::ALL {
+            let text = MotionProfile { ai_make: make, ..MotionProfile::default() }.encode();
+            for old_place in [false, true] {
+                assert_eq!(MotionProfile::decode_with(&text, old_place).unwrap().ai_make, make);
+            }
+            assert_eq!(AiMake::from_code(make.code()), Some(make));
+            assert_eq!(AiMake::from_parts(make.comfy(), make.faces(), make.hq()), make);
+        }
+        assert!((0..4).chain(9..12).all(|code| AiMake::from_code(code).is_none()));
     }
 
     #[test]

@@ -5,6 +5,7 @@
 //! `View` the app hands it and queues `Change`s that the app takes on its next poll.
 use crate::i18n::tr;
 use crate::look::{self, Role, Tone};
+use crate::settings::AiMake;
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -133,17 +134,13 @@ fn saved_tuning_is_round_trippable_and_rejects_invalid_values() {
 /// What the window shows; the app rebuilds it on every refresh.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct View {
-    /// The AniSora pack is in place.
+    /// What is chosen can be made: the pack is in place, or it is ComfyUI's.
     pub ai_ready: bool,
     /// Generation of the ready screen on which this one-shot action is allowed.
     pub rerun_generation: Option<u64>,
     pub save_page_generation: Option<u64>,
-    /// 0 off, 1 whole figures, 2 faces only, 3 whole figures at the higher quality.
+    /// 0 off, then `AiMake::ALL`.
     pub mode: usize,
-    /// The parts are made in ComfyUI: no VRAM notes, the higher quality can be chosen.
-    pub comfy: bool,
-    /// The higher quality is chosen (kept while this PC makes the parts).
-    pub hq: bool,
     /// GPU 50 % instead of 75 %.
     pub gentle: bool,
     /// Only the largest parts of a screen are made.
@@ -151,6 +148,7 @@ pub struct View {
     /// The AI parts play at double speed.
     pub fast: bool,
     pub tuning: Tuning,
+    /// 0 as `mode`, then `AiMake::ALL`.
     pub binding_mode: usize,
     pub binding_generation: Option<u64>,
     pub binding_label: String,
@@ -269,6 +267,7 @@ const ID_PROMPT_STATUS: usize = 48;
 const ID_SAVE_PAGE: usize = 49;
 const ID_SETUP: usize = 51;
 const ID_PAGE_GUIDE: usize = 52;
+const ID_MAKE_NOTE: usize = 53;
 const ID_LABEL: usize = 90;
 const ID_HALVES: usize = 60;
 const ID_EXPORT_SOURCE: usize = 62;
@@ -288,8 +287,14 @@ const ID_PARTS: usize = 79;
 const ID_RUN_NAME: usize = 76;
 const ID_RUN_CHOICES: usize = 77;
 const ID_RUN_STATUS: usize = 78;
-/// What an export can be, in the order of `export_job::View`'s numbers.
-const MOTIONS: [&str; 4] = ["なし（静止画だけ）", "軽い動き（AIなし・早い）", "AIの動き・顔のみ（1ページ数分）", "AIの動き・体と顔（もっと長い）"];
+/// What an export can be without the AI, before `AiMake::ALL` (the order of
+/// `export_job::View`'s numbers).
+const MOTIONS: [&str; 2] = ["なし（静止画だけ）", "軽い動き（AIなし・早い）"];
+/// The keys not written where they are translated (crate::i18n's tests).
+#[cfg(test)]
+pub const LISTED: [&str; 5] = [MOTIONS[0], MOTIONS[1], MAKE_NOTE, "オフ", "上の選択と同じ"];
+/// What the AI's choices need, readable before one is taken.
+const MAKE_NOTE: &str = "このPC: VRAM 13GB以上とAI生成補完パックが必要です。\nComfyUI: 別に用意が必要です。絵をそのサーバーに送ります。";
 const QUALITIES: [&str; 3] = ["高画質", "標準", "小さめ"];
 const LIMITS: [&str; 4] = ["なし", "2MB", "1MB", "512KB"];
 const OUTPUTS: [&str; 2] = ["1冊にまとめる（zip）", "ページごとの画像（フォルダー）"];
@@ -474,7 +479,7 @@ fn role(id: usize) -> Role {
 }
 fn tone(id: usize) -> Tone {
     match id {
-        ID_GUIDE | ID_PAGE_GUIDE | ID_BIND_LABEL | ID_PROMPT_STATUS | ID_RUN_CHOICES => Tone::Note,
+        ID_GUIDE | ID_PAGE_GUIDE | ID_MAKE_NOTE | ID_BIND_LABEL | ID_PROMPT_STATUS | ID_RUN_CHOICES => Tone::Note,
         _ => look::part(id).unwrap_or(Tone::Text),
     }
 }
@@ -516,46 +521,47 @@ fn build(hwnd: Handle) {
     let tip = |id: usize, text: &str| crate::settings_window::tooltip(hwnd, ctl(id), text);
     building(Some(PAGE_AI));
     label(hwnd, tr("AI生成補完"), x0, 4, 96);
-    combo(hwnd, x0 + 98, 4, full - 98, ID_MODE, &mode_names(false).map(tr));
-    tip(ID_MODE, tr("「顔のみ」は顔だけをAIで作り、体はアプリの動きのままにします。体と顔より早くできます。「高画質」はComfyUIで作るとき用で、時間はかかりますが、ぶれにくくきれいに動きます"));
-    label(hwnd, tr("AIで動かす所"), x0, 32, 96);
-    combo(hwnd, x0 + 98, 32, full - 98, ID_PARTS, &[tr("全部（時間がかかる）"), tr("大きい4か所だけ（早い）")]);
+    combo(hwnd, x0 + 98, 4, full - 98, ID_MODE, &make_names(&["オフ"]));
+    tip(ID_MODE, tr("「顔のみ」は顔だけをAIで作り、体はアプリの動きのままなので、早くできます。「高画質」は時間がかかりますが、線がくっきりします"));
+    create(hwnd, "STATIC", tr(MAKE_NOTE), 0, 0, x0, 31, full, 34, ID_MAKE_NOTE);
+    label(hwnd, tr("AIで動かす所"), x0, 69, 96);
+    combo(hwnd, x0 + 98, 69, full - 98, ID_PARTS, &[tr("全部（時間がかかる）"), tr("大きい4か所だけ（早い）")]);
     tip(ID_PARTS, tr("1画面に動く人物や顔がたくさんあるときの決め方です。AIで作らない所は、軽い動きのままです。作り置きと本の書き出しにも使います。中止した書き出しは、これを変えると最初から作り直します"));
     // Paces generation on both tabs (reading and make ahead).
-    check(hwnd, tr("GPU控えめ（50%）"), x0, 60, 190, ID_GENTLE);
+    check(hwnd, tr("GPU控えめ（50%）"), x0, 97, 190, ID_GENTLE);
     tip(ID_GENTLE, tr("GPUを休ませながら作ります。発熱・音・画面の重さは減り、時間は長くなります"));
     // Only while there is no pack (refresh).
-    button(hwnd, tr("パックを入れる…"), x0 + full - 150, 59, 150, ID_SETUP);
+    button(hwnd, tr("パックを入れる…"), x0 + full - 150, 96, 150, ID_SETUP);
 
     building(Some(0));
-    heading(hwnd, tr("動きの見え方"), 90);
-    check(hwnd, tr("2倍速で再生（アクション向け）"), x0, 114, full - 92, ID_FAST);
-    button(hwnd, tr("初期値"), x0 + full - 86, 113, 86, ID_TUNING_RESET);
+    heading(hwnd, tr("動きの見え方"), 127);
+    check(hwnd, tr("2倍速で再生（アクション向け）"), x0, 151, full - 92, ID_FAST);
+    button(hwnd, tr("初期値"), x0 + full - 86, 150, 86, ID_TUNING_RESET);
     tip(ID_TUNING_RESET, tr("重ね具合を100%、まばたき・口の動きを0%に戻します"));
-    label(hwnd, tr("AIアニメの重ね具合"), x0, 142, 150);
-    trackbar(hwnd, x0 + 152, 139, full - 152 - 48, ID_BLEND);
+    label(hwnd, tr("AIアニメの重ね具合"), x0, 179, 150);
+    trackbar(hwnd, x0 + 152, 176, full - 152 - 48, ID_BLEND);
     tip(ID_BLEND, tr("100%でAIの動きだけ、下げるほど元の動きが混ざります。すぐ反映されます"));
-    create(hwnd, "STATIC", "", 0, 0, x0 + full - 42, 142, 42, 20, ID_BLEND_PC);
-    label(hwnd, tr("まばたき・口の動き"), x0, 168, 150);
-    trackbar(hwnd, x0 + 152, 165, full - 152 - 48, ID_EXPRESSION);
+    create(hwnd, "STATIC", "", 0, 0, x0 + full - 42, 179, 42, 20, ID_BLEND_PC);
+    label(hwnd, tr("まばたき・口の動き"), x0, 205, 150);
+    trackbar(hwnd, x0 + 152, 202, full - 152 - 48, ID_EXPRESSION);
     tip(ID_EXPRESSION, tr("上げるほど、まばたきや口の動きを意識して作ります。次に作る動きから効きます"));
-    create(hwnd, "STATIC", "", 0, 0, x0 + full - 42, 168, 42, 20, ID_EXPRESSION_PC);
+    create(hwnd, "STATIC", "", 0, 0, x0 + full - 42, 205, 42, 20, ID_EXPRESSION_PC);
     // A whole book uses a preset (the settings window's この作品 tab).
-    heading(hwnd, tr("このページだけ変える"), 196);
-    create(hwnd, "STATIC", tr("AIで作る範囲"), 0, 0, x0, 223, 100, 20, ID_BIND_SCOPE);
-    combo(hwnd, x0 + 102, 220, 116, ID_BIND_MODE, &[tr("既定の範囲"), tr("顔のみ"), tr("顔と体"), tr("体と顔・高画質")]);
-    button(hwnd, tr("割り当て"), x0 + full - 128, 219, 62, ID_BIND_SAVE);
-    tip(ID_BIND_SAVE, tr("この範囲と上の2つの値を、このページ専用の設定にします。ほかのページは変わりません"));
-    button(hwnd, tr("解除"), x0 + full - 62, 219, 62, ID_BIND_CLEAR);
+    heading(hwnd, tr("このページだけ変える"), 233);
+    create(hwnd, "STATIC", tr("AI生成補完"), 0, 0, x0, 260, 96, 20, ID_BIND_SCOPE);
+    combo(hwnd, x0 + 98, 257, full - 98, ID_BIND_MODE, &make_names(&["上の選択と同じ"]));
+    create(hwnd, "STATIC", "", 0, 0, x0, 289, full - 136, 18, ID_BIND_LABEL);
+    button(hwnd, tr("割り当て"), x0 + full - 128, 285, 62, ID_BIND_SAVE);
+    tip(ID_BIND_SAVE, tr("この選択と上の2つの値を、このページ専用の設定にします。ほかのページは変わりません"));
+    button(hwnd, tr("解除"), x0 + full - 62, 285, 62, ID_BIND_CLEAR);
     tip(ID_BIND_CLEAR, tr("このページ専用の設定をやめます"));
-    create(hwnd, "STATIC", "", 0, 0, x0, 248, full, 18, ID_BIND_LABEL);
-    button(hwnd, tr("試しに再生成"), x0, 269, (full - 8) / 2, ID_RERUN);
+    button(hwnd, tr("試しに再生成"), x0, 316, (full - 8) / 2, ID_RERUN);
     tip(ID_RERUN, tr("いまの設定で、このページの動きを作り直して見せます。保存するまで前の結果は残ります"));
-    button(hwnd, tr("このページに保存"), x0 + (full + 8) / 2, 269, (full - 8) / 2, ID_SAVE_PAGE);
+    button(hwnd, tr("このページに保存"), x0 + (full + 8) / 2, 316, (full - 8) / 2, ID_SAVE_PAGE);
     tip(ID_SAVE_PAGE, tr("試した動きを、このページの保存済みの動きと入れ替えます"));
-    button(hwnd, tr("ファイル・自由文…"), x0, 300, (full - 8) / 2, ID_PROMPT_ADVANCED);
-    create(hwnd, "STATIC", "", 0, 0, x0 + (full + 8) / 2, 298, (full - 8) / 2, 34, ID_PROMPT_STATUS);
-    create(hwnd, "STATIC", "", 0, 0, x0, 336, full, 48, ID_PAGE_GUIDE);
+    button(hwnd, tr("ファイル・自由文…"), x0, 347, (full - 8) / 2, ID_PROMPT_ADVANCED);
+    create(hwnd, "STATIC", "", 0, 0, x0 + (full + 8) / 2, 345, (full - 8) / 2, 34, ID_PROMPT_STATUS);
+    create(hwnd, "STATIC", "", 0, 0, x0, 383, full, 48, ID_PAGE_GUIDE);
 
     building(Some(PAGE_HALVES));
     let tabs = create(hwnd, "SysTabControl32", "", 0x00010000 | 0x400, 0, x0 - 2, 2, full + 4, HALVES_H - 2, ID_HALVES); // TCS_FIXEDWIDTH
@@ -571,18 +577,18 @@ fn build(hwnd: Handle) {
     look::tabs(tabs, look::Tabs::Halves, bold);
 
     building(Some(PAGE_AHEAD));
-    heading(hwnd, tr("作り置き（フォルダの本を先に作っておく）"), 120);
+    heading(hwnd, tr("作り置き（フォルダの本を先に作っておく）"), 157);
     // ES_AUTOHSCROLL | ES_READONLY, WS_EX_CLIENTEDGE
-    create(hwnd, "EDIT", "", 0x80 | 0x800, 0x200, x0, 148, full - 72, 22, ID_FOLDER);
-    button(hwnd, tr("選ぶ…"), x0 + full - 66, 146, 66, ID_PICK);
-    label(hwnd, tr("サブフォルダ"), x0, 178, 84);
-    combo(hwnd, x0 + 86, 178, 84, ID_DEPTH, &[tr("なし"), tr("1階層"), tr("すべて")]);
-    check(hwnd, tr("読書中も作る"), x0 + 186, 178, full - 186, ID_WHILE);
+    create(hwnd, "EDIT", "", 0x80 | 0x800, 0x200, x0, 185, full - 72, 22, ID_FOLDER);
+    button(hwnd, tr("選ぶ…"), x0 + full - 66, 183, 66, ID_PICK);
+    label(hwnd, tr("サブフォルダ"), x0, 215, 84);
+    combo(hwnd, x0 + 86, 215, 84, ID_DEPTH, &[tr("なし"), tr("1階層"), tr("すべて")]);
+    check(hwnd, tr("読書中も作る"), x0 + 186, 215, full - 186, ID_WHILE);
     tip(ID_WHILE, tr("オフのときは、NeeViewが最小化されているか、5分操作がないときだけ作ります"));
     let bw = (full - 16) / 3;
-    button(hwnd, tr("開始"), x0, 210, bw, ID_START);
-    button(hwnd, tr("一時停止"), x0 + bw + 8, 210, bw, ID_PAUSE);
-    button(hwnd, tr("停止"), x0 + 2 * (bw + 8), 210, bw, ID_STOP);
+    button(hwnd, tr("開始"), x0, 247, bw, ID_START);
+    button(hwnd, tr("一時停止"), x0 + bw + 8, 247, bw, ID_PAUSE);
+    button(hwnd, tr("停止"), x0 + 2 * (bw + 8), 247, bw, ID_STOP);
     let progress_bar = |y: i32, h: i32, id: usize| {
         let bar = create(hwnd, "msctls_progress32", "", 1, 0, x0, y, full, h, id); // PBS_SMOOTH
         unsafe {
@@ -590,9 +596,9 @@ fn build(hwnd: Handle) {
         }
         look::progress(bar);
     };
-    progress_bar(246, 10, ID_BAR);
-    create(hwnd, "STATIC", "", 0, 0, x0, 262, full, 36, ID_STATUS);
-    create(hwnd, "STATIC", "", 0, 0, x0, 302, full, 82, ID_GUIDE);
+    progress_bar(283, 10, ID_BAR);
+    create(hwnd, "STATIC", "", 0, 0, x0, 299, full, 36, ID_STATUS);
+    create(hwnd, "STATIC", "", 0, 0, x0, 339, full, 82, ID_GUIDE);
 
     building(Some(PAGE_EXPORT));
     let half = (full - 8) / 2;
@@ -604,23 +610,24 @@ fn build(hwnd: Handle) {
     heading(hwnd, tr("2. 仕上がりを選ぶ"), 133);
     // What each choice gives is in its name; the hover text has the details.
     label(hwnd, tr("動き"), x0, 157, 104);
-    combo(hwnd, x0 + 108, 157, full - 108, ID_EXPORT_MOTION, &MOTIONS.map(tr));
-    tip(ID_EXPORT_MOTION, tr("軽い動き: 読書中と同じ解析で、動くページをくり返し動くWebPにします。動きの無いページは静止画です。AIの動き: 読書中に作ったAIの動きを入れ、無いページは新しく作ります。顔のみは、体を軽い動きのままにします。ページごとに範囲や動きを選んであるときは、そのページだけそちらを使います。AI生成で高画質を選んでいると、体と顔は高画質で作ります"));
-    label(hwnd, tr("画質"), x0, 183, 104);
-    combo(hwnd, x0 + 108, 183, 84, ID_EXPORT_QUALITY, &QUALITIES.map(tr));
+    combo(hwnd, x0 + 108, 157, full - 108, ID_EXPORT_MOTION, &make_names(&MOTIONS));
+    tip(ID_EXPORT_MOTION, tr("軽い動き: 読書中と同じ動きです。動くページは、くり返し動くWebPになります。このPC・ComfyUI: 読書中に作ったAIの動きを入れ、無いページは新しく作ります。1ページに数分かかることがあります。専用の設定があるページは、そちらを使います"));
+    create(hwnd, "STATIC", tr(MAKE_NOTE), 0, 0, x0, 184, full, 34, ID_MAKE_NOTE);
+    label(hwnd, tr("画質"), x0, 221, 104);
+    combo(hwnd, x0 + 108, 221, 84, ID_EXPORT_QUALITY, &QUALITIES.map(tr));
     tip(ID_EXPORT_QUALITY, tr("解像度はどれも元のページと同じです。高画質と標準の動きは毎秒約30コマ、小さめは約12コマで、いちばん軽くなります"));
-    label(hwnd, tr("上限/ページ"), x0 + 204, 183, 72);
-    combo(hwnd, x0 + 278, 183, full - 278, ID_EXPORT_LIMIT, &[tr(LIMITS[0]), LIMITS[1], LIMITS[2], LIMITS[3]]);
+    label(hwnd, tr("上限/ページ"), x0 + 204, 221, 72);
+    combo(hwnd, x0 + 278, 221, full - 278, ID_EXPORT_LIMIT, &[tr(LIMITS[0]), LIMITS[1], LIMITS[2], LIMITS[3]]);
     tip(ID_EXPORT_LIMIT, tr("超えるページは画質を下げます。解像度は下げません。動くページは先にコマ数を減らし、それでも超えるときは静止画にします"));
-    label(hwnd, tr("保存の形"), x0, 209, 104);
-    combo(hwnd, x0 + 108, 209, full - 108, ID_EXPORT_OUTPUT, &OUTPUTS.map(tr));
+    label(hwnd, tr("保存の形"), x0, 247, 104);
+    combo(hwnd, x0 + 108, 247, full - 108, ID_EXPORT_OUTPUT, &OUTPUTS.map(tr));
     tip(ID_EXPORT_OUTPUT, tr("元の本と同じ場所に「名前 (color)」で作ります。同じ名前があるときは番号を付けます"));
-    check(hwnd, tr("キャッシュを利用しない（AIの動きを作り直す）"), x0, 234, full, ID_EXPORT_REDO);
+    check(hwnd, tr("キャッシュを利用しない（AIの動きを作り直す）"), x0, 272, full, ID_EXPORT_REDO);
     tip(ID_EXPORT_REDO, tr("普段はオフのままで、保存済みのAIの動きを使って早く作ります。動きが気に入らないときだけオンにすると、別の動きを作って置き換えます。読書中の表示も新しい動きになります"));
-    heading(hwnd, tr("3. 書き出す"), 260);
-    button(hwnd, tr("書き出す"), x0, 288, 2 * bw + 8, ID_EXPORT_START);
-    button(hwnd, tr("保存先を開く"), x0 + 2 * (bw + 8), 288, bw, ID_EXPORT_OPEN);
-    create(hwnd, "STATIC", "", 0, 0, x0, 322, full, 60, ID_EXPORT_STATUS);
+    heading(hwnd, tr("3. 書き出す"), 298);
+    button(hwnd, tr("書き出す"), x0, 326, 2 * bw + 8, ID_EXPORT_START);
+    button(hwnd, tr("保存先を開く"), x0 + 2 * (bw + 8), 326, bw, ID_EXPORT_OPEN);
+    create(hwnd, "STATIC", "", 0, 0, x0, 360, full, 60, ID_EXPORT_STATUS);
 
     building(Some(PAGE_RUNNING));
     heading(hwnd, tr("書き出し中"), 40);
@@ -730,32 +737,10 @@ fn set_check(id: usize, on: bool) {
 fn get_check(id: usize) -> bool {
     unsafe { SendMessageW(ctl(id), 0x00F0, 0, 0) == 1 }
 }
-/// The modes' names, in the order of `View::mode`. This PC's need its GPU; the
-/// higher quality is ComfyUI's.
-fn mode_names(comfy: bool) -> [&'static str; 4] {
-    if comfy {
-        ["オフ", "体と顔", "顔のみ", "体と顔・高画質（ComfyUI）"]
-    } else {
-        ["オフ", "体と顔（VRAM13GB要）", "顔のみ（VRAM13GB要）", "体と顔・高画質（ComfyUIのみ）"]
-    }
-}
-/// What an export can be, as chosen: body and faces are made at the higher
-/// quality while that is the AI mode.
-fn motion_names(view: &View) -> [&'static str; 4] {
-    let mut names = MOTIONS;
-    if view.comfy && view.hq {
-        names[3] = "AIの動き・体と顔・高画質（ComfyUI）";
-    }
-    names
-}
-/// New names in a list; the choice is set again by the caller.
-fn refill(id: usize, items: &[&str]) {
-    let h = ctl(id);
-    unsafe { SendMessageW(h, 0x014B, 0, 0) }; // CB_RESETCONTENT
-    for item in items {
-        let t = wide(item);
-        unsafe { SendMessageW(h, 0x0143, 0, t.as_ptr() as isize) }; // CB_ADDSTRING
-    }
+/// A list with the AI's choices after `first`: the same names in the same order
+/// for the reader, a page and an export.
+fn make_names(first: &[&'static str]) -> Vec<&'static str> {
+    first.iter().copied().chain(AiMake::ALL.map(AiMake::label)).map(tr).collect()
 }
 fn set_combo(id: usize, i: usize) {
     unsafe {
@@ -783,11 +768,7 @@ pub fn refresh(view: &View) {
     UI.with(|ui| ui.borrow_mut().updating = true);
     let changed = |f: &dyn Fn(&View) -> bool| old.as_ref().is_none_or(|o| f(o) != f(view));
     let first = old.is_none();
-    let renamed = old.as_ref().is_none_or(|o| o.comfy != view.comfy);
-    if renamed {
-        refill(ID_MODE, &mode_names(view.comfy).map(tr));
-    }
-    if renamed || old.as_ref().is_some_and(|o| o.mode != view.mode) {
+    if first || old.as_ref().is_some_and(|o| o.mode != view.mode) {
         set_combo(ID_MODE, view.mode);
     }
     if first || old.as_ref().is_some_and(|o| o.tuning != view.tuning) {
@@ -845,9 +826,7 @@ pub fn refresh(view: &View) {
         unsafe { ShowWindow(ctl(ID_SETUP), if view.no_pack && here { 5 } else { 0 }); }
     }
     let on = view.ai_ready && view.mode != 0;
-    enable(ID_MODE, view.ai_ready);
     enable(ID_GENTLE, on);
-    enable(ID_PARTS, view.ai_ready); // the export uses it with the reader's AI off too
     enable(ID_FAST, on);
     enable(ID_RERUN, on && view.rerun_generation.is_some());
     enable(ID_SAVE_PAGE, on && view.save_page_generation.is_some());
@@ -861,11 +840,6 @@ pub fn refresh(view: &View) {
     enable(ID_BIND_CLEAR, on && view.binding_generation.is_some());
     let export = &view.export;
     let shown = old.as_ref().map(|o| &o.export);
-    let motions = motion_names(view);
-    let motions_renamed = old.as_ref().is_none_or(|o| motion_names(o) != motions);
-    if motions_renamed {
-        refill(ID_EXPORT_MOTION, &motions.map(tr));
-    }
     if shown.is_none_or(|o| o.source != export.source) {
         set_text(ID_EXPORT_SOURCE, &export.source);
         set_text(ID_RUN_NAME, export.source.rsplit(['\\', '/']).next().unwrap_or_default());
@@ -874,7 +848,7 @@ pub fn refresh(view: &View) {
         (ID_EXPORT_OUTPUT, export.output, shown.map(|o| o.output)),
         (ID_EXPORT_QUALITY, export.quality, shown.map(|o| o.quality)),
         (ID_EXPORT_LIMIT, export.limit, shown.map(|o| o.limit)),
-        (ID_EXPORT_MOTION, export.motion, shown.map(|o| o.motion).filter(|_| !motions_renamed)),
+        (ID_EXPORT_MOTION, export.motion, shown.map(|o| o.motion)),
     ] {
         if before != Some(value) {
             set_combo(id, value);
@@ -882,9 +856,9 @@ pub fn refresh(view: &View) {
         enable(id, !export.running);
     }
     let choices = |e: &crate::export_job::View| (e.motion, e.quality, e.limit, e.output);
-    if motions_renamed || shown.is_none_or(|o| choices(o) != choices(export)) {
+    if shown.is_none_or(|o| choices(o) != choices(export)) {
         let name = |names: &[&'static str], i: usize| names.get(i).map_or("", |n| tr(n));
-        let mut parts = vec![name(&motions, export.motion).to_owned(), name(&QUALITIES, export.quality).to_owned()];
+        let mut parts = vec![make_names(&MOTIONS).get(export.motion).copied().unwrap_or_default().to_owned(), name(&QUALITIES, export.quality).to_owned()];
         if let Some(limit) = LIMITS.get(export.limit).filter(|_| export.limit > 0) {
             parts.push(format!("{} {limit}", tr("上限/ページ")));
         }
@@ -988,12 +962,7 @@ fn command(id: usize, code: u32) {
     match id {
         ID_PROMPT_ADVANCED if clicked => prompt_menu(),
         ID_MODE if selected => {
-            let i = combo_selection(ID_MODE).unwrap_or(0).min(3);
-            // Not taken on this PC (the app says why): back to what is chosen.
-            if let Some(mode) = UI.with(|ui| ui.borrow().view.as_ref().filter(|v| i == 3 && !v.comfy).map(|v| v.mode)) {
-                set_combo(ID_MODE, mode);
-            }
-            push(Change::Mode(i));
+            push(Change::Mode(combo_selection(ID_MODE).unwrap_or(0)));
         }
         ID_PARTS if selected => push(Change::Few(combo_selection(ID_PARTS) == Some(1))),
         ID_GENTLE if clicked => push(Change::Gentle(get_check(ID_GENTLE))),
@@ -1010,7 +979,7 @@ fn command(id: usize, code: u32) {
                 push(Change::SavePagePreview(g));
             }
         }
-        ID_BIND_MODE if selected => push(Change::BindingMode(combo_selection(ID_BIND_MODE).unwrap_or(0).min(3))),
+        ID_BIND_MODE if selected => push(Change::BindingMode(combo_selection(ID_BIND_MODE).unwrap_or(0))),
         ID_BIND_SAVE | ID_BIND_CLEAR if clicked => {
             if let Some(g) = UI.with(|ui| ui.borrow().view.as_ref().and_then(|v| v.binding_generation)) {
                 push(if id == ID_BIND_SAVE { Change::SaveBinding(g) } else { Change::ClearBinding(g) });

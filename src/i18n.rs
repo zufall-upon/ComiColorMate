@@ -208,8 +208,6 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("解除", "Clear", "清除"),
     ("ページの設定を適用中", "Using page tuning", "当前使用页面设置"),
     ("本の設定を適用中", "Using book tuning", "当前使用书籍设置"),
-    ("既定の範囲", "Default scope", "默认范围"),
-    ("顔と体", "Face and body", "脸部和身体"),
     ("割り当てなし", "No assignment", "未应用"),
     ("試しに再生成", "Regenerate preview", "预览重新生成"),
     ("このページに保存", "Save to this page", "保存到此页"),
@@ -256,12 +254,6 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("この画面を再生成中です。ページをめくると中止します。", "Regenerating this screen. Turning the page cancels it.", "正在重新生成此画面。翻页将取消。"),
     ("この画面の再生成が完了しました。保存データは変更していません。", "This screen was regenerated. Saved results were not changed.", "此画面重新生成完成。已保存结果未更改。"),
     ("この画面の再生成は一部または全部が完了しませんでした。", "This screen was not fully regenerated.", "此画面未能全部重新生成。"),
-    ("体と顔", "Body and face", "身体和脸"),
-    ("顔のみ", "Faces only", "仅脸部"),
-    ("体と顔（Wan 1.3B）", "Body and face (Wan 1.3B)", "身体和脸（Wan 1.3B）"),
-    ("顔のみ（Wan 1.3B）", "Faces only (Wan 1.3B)", "仅脸部（Wan 1.3B）"),
-    ("体と顔（VRAM13GB要）", "Body and face (needs 13 GB VRAM)", "身体和脸（需13GB显存）"),
-    ("顔のみ（VRAM13GB要）", "Faces only (needs 13 GB VRAM)", "仅脸部（需13GB显存）"),
     ("Wan 高速生成（17フレーム＋補間）", "Fast Wan generation (17 frames + interpolation)", "Wan 高速生成（17帧加插帧）"),
     ("GPU控えめがオフのため、次の生成は休止なしで動きます。", "Gentle mode is off. The next generation will run without pauses.", "GPU 节制已关闭，下次生成将不加停顿。"),
     ("GPU控えめ（50%）", "Gentle on the GPU (50%)", "GPU节制（50%）"),
@@ -282,8 +274,8 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("停止", "Stop", "停止"),
     ("作り置きする本のあるフォルダを選んでください", "Choose the folder with the books to make ahead", "请选择要预先生成的书所在的文件夹"),
     ("フォルダの本を探しています…", "Looking for books in the folder…", "正在查找文件夹中的书…"),
-    ("AI生成補完のパックが入っていません。", "The AI generation pack is not installed.", "未安装AI生成补全包。"),
-    ("AI生成補完はオフです。上でオンにすると、表示中のページの動きをAIが作ります。", "AI generation is off. Turn it on above and the AI makes the motion of the page on screen.", "AI生成补全已关闭。在上方开启后，AI会为显示中的页面生成动作。"),
+    ("「このPC」で作るには、AI生成補完パックが必要です。", "\"This PC\" needs the AI generation pack.", "使用“本机”生成需要 AI 生成补全包。"),
+    ("AI生成補完はオフです。上のメニューから選ぶと、表示中のページの動きをAIが作ります。", "AI generation is off. Choose from the menu above and the AI makes the motion of the page on screen.", "AI生成补全已关闭。从上方菜单中选择后，AI会生成当前页面的动作。"),
     ("「選ぶ…」で本のあるフォルダを選んで、「開始」を押してください。", "Choose the folder with your books in \"Choose…\", then press \"Start\".", "请用“选择…”选择书所在的文件夹，然后按“开始”。"),
     ("「開始」を押すと、フォルダの本を1画面ずつ作り置きします。作り置きした画面は、開くとすぐ動きます。", "\"Start\" makes the folder's books ahead, one screen at a time. Screens made ahead move as soon as you open them.", "按“开始”后，会逐屏预先生成文件夹中的书。预先生成的画面打开后立即动起来。"),
     ("GPUでエラーが出たので一時停止しました。PCの様子を確かめてから「再開」を押してください。", "Paused after a GPU error. Check the PC, then press \"Resume\".", "GPU出现错误，已暂停。请确认电脑状态后按“继续”。"),
@@ -304,7 +296,7 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("まだわかりません（見開きで作ります）", "not known yet (spreads are made)", "尚不清楚（按跨页生成）"),
     ("NeeViewの表示: {}", "NeeView shows: {}", "NeeView的显示：{}"),
     ("AI生成補完のプログラム（ComiColorMate-AiLoop.exe）が見つかりません。", "The AI generation program (ComiColorMate-AiLoop.exe) is missing.", "找不到AI生成补全程序（ComiColorMate-AiLoop.exe）。"),
-    ("このPCのGPUは専用VRAMが足りません（AI生成補完には約13GB以上が必要です）。", "This PC's GPU has too little dedicated VRAM (AI generation needs about 13 GB or more).", "此电脑的GPU专用显存不足（AI生成补全需要约13GB以上）。"),
+    ("このPCのGPUは専用VRAMが足りません（「このPC」で作るには13GB以上が必要です）。", "This PC's GPU has too little dedicated VRAM (\"This PC\" needs 13 GB or more).", "此电脑的 GPU 专用显存不足（使用“本机”生成需要 13GB 以上）。"),
     ("このPCのGPUは専用VRAMが足りません（Wan 1.3Bには約8GB以上が必要です）。", "Wan 1.3B needs about 8 GB or more of dedicated VRAM on the GPU.", "此电脑的GPU专用显存不足（Wan 1.3B需要约8GB以上）。"),
     ("AI生成補完の設定と、フォルダの本の作り置きを別の小さな画面で開きます", "Opens the AI generation settings and the make-ahead of a folder's books in a small window", "在单独的小窗口中打开AI生成补全设置和文件夹中书的预先生成"),
     ("終了", "Exit", "退出"),
@@ -500,11 +492,6 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("表情", "Expressions", "表情"),
     ("擬音", "Sound effects", "拟声词"),
     ("AIループ（実験的）", "AI loop (experimental)", "AI 循环（实验性）"),
-    ("AI生成補完 オフ", "AI generative fill-in off", "AI 生成补全关闭"),
-    ("AI生成補完（VRAM13GB要）", "AI generative fill-in (needs 13 GB VRAM)", "AI 生成补全（需 13GB 显存）"),
-    ("AI生成補完（顔のみ・VRAM13GB要）", "AI generative fill-in (faces only, needs 13 GB VRAM)", "AI 生成补全（仅面部，需 13GB 显存）"),
-    ("AI生成補完（GPU控えめ50%・VRAM13GB要）", "AI generative fill-in (quieter GPU 50%, needs 13 GB VRAM)", "AI 生成补全（GPU 节制 50%，需 13GB 显存）"),
-    ("AI生成補完（顔のみ・GPU控えめ50%・VRAM13GB要）", "AI generative fill-in (faces only, quieter GPU 50%, needs 13 GB VRAM)", "AI 生成补全（仅面部，GPU 节制 50%，需 13GB 显存）"),
     ("表示中のページの動きパーツをAI（AniSora）が裏で生成して補完します。1パーツに約80秒かかり、できたものは保存されて次からすぐ表示されます。専用VRAMが13GB以上のGPUが必要です。「顔のみ」は顔だけをAIで作り、体はアプリの動きのままにします", "AI (AniSora) generates and fills in the moving parts of the page on screen in the background. A part takes about 80 seconds; finished parts are saved and show at once next time. Needs a GPU with 13 GB or more of dedicated VRAM. \"Faces only\" makes just the faces with the AI and leaves the bodies to the app's motion.", "AI（AniSora）在后台生成并补全当前页面的动作部件。每个部件约需 80 秒，完成后会保存，下次立即显示。需要专用显存 13GB 以上的 GPU。“仅面部”只用 AI 生成面部，身体保持应用自身的动作。"),
     ("下絵ループ（AIなし）", "Draft loop (no AI)", "草图循环（无 AI）"),
     ("下絵ループはすぐに動き、まばたきと口も付きます。AIループは動きがなめらかになりますが、1パーツに十数秒かかります", "The draft loop starts at once, with blinks and mouths. The AI loop moves more smoothly but takes over ten seconds per part.", "草图循环立即开始，带眨眼和嘴部动作。AI 循环动作更流畅，但每个部分需要十几秒。"),
@@ -556,14 +543,13 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("困ったとき", "If something is wrong", "遇到问题时"),
     ("動きの見え方", "How the motion looks", "动作的呈现"),
     ("このページだけ変える", "This page only", "仅更改此页"),
-    ("AIで作る範囲", "Made by the AI", "AI生成范围"),
     ("パックを入れる…", "Get the pack…", "安装补全包…"),
-    ("「顔のみ」は顔だけをAIで作り、体はアプリの動きのままにします。体と顔より早くできます。「高画質」はComfyUIで作るとき用で、時間はかかりますが、ぶれにくくきれいに動きます", "\"Faces only\" makes just the faces with the AI and leaves the bodies to the app's motion. Quicker than body and face. \"High quality\" is for making with ComfyUI: it takes longer, and the motion is steadier and cleaner", "“仅脸部”只用AI生成脸部，身体保持应用的动作。比身体和脸更快完成。“高画质”用于通过 ComfyUI 生成：耗时更长，但动作更稳定、更清晰"),
+    ("「顔のみ」は顔だけをAIで作り、体はアプリの動きのままなので、早くできます。「高画質」は時間がかかりますが、線がくっきりします", "\"Faces only\" is quicker: the AI makes just the faces, and the bodies keep the app's motion. \"High quality\" takes longer, with crisper lines", "“仅脸部”更快：只用AI生成脸部，身体保持应用的动作。“高画质”耗时更长，但线条更清晰"),
     ("GPUを休ませながら作ります。発熱・音・画面の重さは減り、時間は長くなります", "Lets the GPU rest between steps: less heat, noise and screen lag, but slower", "让GPU边休息边生成。发热、噪音和画面卡顿减少，但耗时更长"),
     ("重ね具合を100%、まばたき・口の動きを0%に戻します", "Sets the overlay back to 100% and the blink & mouth cue to 0%", "将叠加恢复为100%，眨眼与口部动作恢复为0%"),
     ("100%でAIの動きだけ、下げるほど元の動きが混ざります。すぐ反映されます", "100% shows only the AI's motion; lower mixes in the usual motion. Takes effect at once", "100%时只显示AI动作，越低混入越多原动作。立即生效"),
     ("上げるほど、まばたきや口の動きを意識して作ります。次に作る動きから効きます", "Higher asks more for blinks and mouth motion. Applies to what is made next", "越高越注重眨眼和口部动作。从下次生成起生效"),
-    ("この範囲と上の2つの値を、このページ専用の設定にします。ほかのページは変わりません", "Keeps this choice and the two values above for this page only. Other pages do not change", "将此范围和上面两个值设为此页专用。其他页不变"),
+    ("この選択と上の2つの値を、このページ専用の設定にします。ほかのページは変わりません", "Keeps this choice and the two values above for this page only. Other pages stay as they are", "将此选择和上方两个数值设为本页专用。其他页面不变"),
     ("このページ専用の設定をやめます", "Stops using settings of its own for this page", "不再使用此页专用设置"),
     ("いまの設定で、このページの動きを作り直して見せます。保存するまで前の結果は残ります", "Makes this page's motion again with the current settings. The earlier result stays until you save", "用当前设置重新生成此页动作并预览。保存前会保留之前的结果"),
     ("試した動きを、このページの保存済みの動きと入れ替えます", "Replaces this page's saved motion with the one just tried", "用试生成的动作替换此页已保存的动作"),
@@ -587,14 +573,12 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("表示言語", "Language", "显示语言"),
     ("設定画面の色", "Colors of this window", "设置窗口的颜色"),
     // AI生成補完を作る場所（ComfyUI）
-    ("AI生成補完を作る場所", "Where the AI motion is made", "AI生成补全在哪里制作"),
-    ("作る場所", "Made on", "制作位置"),
-    ("このPC", "This PC", "本机"),
     ("アドレス", "Address", "地址"),
     ("つながるか確かめる", "Test the connection", "测试连接"),
     ("127.0.0.1:8188（このPC）", "127.0.0.1:8188 (this PC)", "127.0.0.1:8188（本机）"),
     ("別のPCを使うときは、192.168.1.20:8188 のように入力します。", "For another PC, type its address, like 192.168.1.20:8188.", "使用另一台电脑时，请像 192.168.1.20:8188 这样输入地址。"),
-    ("ComfyUIを選ぶと、読んでいるページや作り置きする本の絵を、このアドレスに送ります。", "With ComfyUI, pictures of the pages you read and of books made ahead are sent to this address.", "选择 ComfyUI 后，正在阅读的页面和预先制作的书的图片会发送到此地址。"),
+    ("ComfyUI（別に用意した場合）", "ComfyUI (if you have set it up)", "ComfyUI（如已自行准备）"),
+    ("AI生成補完で「ComfyUI」の項目を選ぶと、読むページや作り置きする本の絵を、このアドレスに送って作ります。", "With a \"ComfyUI\" choice in AI generation, pictures of the pages you read and of books made ahead are sent to this address.", "在 AI 生成补全中选择“ComfyUI”的项目时，正在阅读的页面和预先制作的书的图片会发送到此地址。"),
     ("アドレスの形が違います（例: 127.0.0.1:8188）", "Not an address (example: 127.0.0.1:8188)", "地址格式不对（例: 127.0.0.1:8188）"),
     ("つながりました: {}", "Connected: {}", "已连接: {}"),
     ("つながりません: {}", "Cannot connect: {}", "无法连接: {}"),
@@ -768,9 +752,7 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("2. 仕上がりを選ぶ", "2. Choose how it comes out", "2. 选择效果"),
     ("なし（静止画だけ）", "None (still pictures)", "无（仅静止图片）"),
     ("軽い動き（AIなし・早い）", "Light motion (no AI, fast)", "轻微动画（无 AI，较快）"),
-    ("AIの動き・顔のみ（1ページ数分）", "AI motion: faces (minutes a page)", "AI 动画：仅脸部（每页数分钟）"),
-    ("AIの動き・体と顔（もっと長い）", "AI motion: body, faces (longer)", "AI 动画：身体和脸部（更久）"),
-    ("軽い動き: 読書中と同じ解析で、動くページをくり返し動くWebPにします。動きの無いページは静止画です。AIの動き: 読書中に作ったAIの動きを入れ、無いページは新しく作ります。顔のみは、体を軽い動きのままにします。ページごとに範囲や動きを選んであるときは、そのページだけそちらを使います。AI生成で高画質を選んでいると、体と顔は高画質で作ります", "Light motion: pages the reader's analysis finds moving become looping animated WebP; the others are still pictures. AI motion: uses the AI motion made while reading, and makes it for pages that have none. Faces: the body keeps the light motion. A page with a range or motion chosen for it uses that. With high quality chosen under AI generation, body and face are made at high quality", "轻微动画：用与阅读时相同的分析，将会动的页面保存为循环播放的动画 WebP，其余为静止图片。AI 动画：使用阅读时生成的 AI 动画，没有的页面会新生成。仅脸部：身体保持轻微动画。若某页单独选择了范围或动画，则该页使用所选内容。AI生成中选择了高画质时，身体和脸部以高画质生成"),
+    ("軽い動き: 読書中と同じ動きです。動くページは、くり返し動くWebPになります。このPC・ComfyUI: 読書中に作ったAIの動きを入れ、無いページは新しく作ります。1ページに数分かかることがあります。専用の設定があるページは、そちらを使います", "Light motion: as while reading; moving pages become looping WebP pictures. This PC / ComfyUI: AI motion made while reading goes in, and is made for pages without it, which can take minutes a page. Pages with settings of their own use those", "轻量动作：与阅读时相同，会动的页面成为循环播放的 WebP。本机／ComfyUI：使用阅读时生成的 AI 动作，没有的页面则新生成，每页可能需要数分钟。有专用设置的页面使用其设置"),
     ("解像度はどれも元のページと同じです。高画質と標準の動きは毎秒約30コマ、小さめは約12コマで、いちばん軽くなります", "The resolution is that of the original page in each case. Motion has about 30 frames a second with High and Standard, and about 12 with Smaller files, which gives the lightest book", "分辨率均与原页面相同。“高”和“标准”的动画约为每秒 30 帧，“文件较小”约为 12 帧，最节省空间"),
     ("上限/ページ", "Limit / page", "每页上限"),
     ("保存の形", "Save as", "保存形式"),
@@ -808,14 +790,15 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("・上限で静止画{}", ", {} saved still to fit the limit", "、因上限保存为静止{}"),
     ("・解析できず静止画{}", ", {} saved still without analysis", "、无法分析保存为静止{}"),
     // ComfyUI の高画質モード
-    ("体と顔・高画質（ComfyUI）", "Body and face, high quality (ComfyUI)", "身体和脸·高画质（ComfyUI）"),
+    ("このPC・顔のみ", "This PC: faces only", "本机·仅脸部"),
+    ("このPC・体と顔", "This PC: body and face", "本机·身体和脸"),
+    ("ComfyUI・顔のみ", "ComfyUI: faces only", "ComfyUI·仅脸部"),
+    ("ComfyUI・体と顔", "ComfyUI: body and face", "ComfyUI·身体和脸"),
+    ("ComfyUI・体と顔（高画質）", "ComfyUI: body and face (high quality)", "ComfyUI·身体和脸（高画质）"),
+    ("上の選択と同じ", "Same as chosen above", "与上方的选择相同"),
+    ("このPC: VRAM 13GB以上とAI生成補完パックが必要です。\nComfyUI: 別に用意が必要です。絵をそのサーバーに送ります。", "This PC: needs 13 GB of VRAM or more and the AI pack.\nComfyUI: set it up yourself. Pictures are sent to it.", "本机：需要 13GB 以上显存和 AI 生成补全包。\nComfyUI：需自行准备，图片会发送到该服务器。"),
     ("ComfyUIをこのPCのGPUで動かしている", "ComfyUI runs on this PC's GPU", "ComfyUI 运行在本机的 GPU 上"),
     ("オンにすると、AIで作る間は着色と動き解析のモデルをGPUから外します。", "When on, the coloring and motion models leave the GPU while the AI works.", "开启后，AI 生成期间会把上色和动作分析模型移出 GPU。"),
-    ("体と顔・高画質（ComfyUIのみ）", "Body and face, high quality (ComfyUI only)", "身体和脸·高画质（仅ComfyUI）"),
-    ("体と顔・高画質", "Both, high quality", "脸和身体·高画质"),
-    ("AIの動き・体と顔・高画質（ComfyUI）", "AI: body, face (HQ, ComfyUI)", "AI：身体和脸·高画质（ComfyUI）"),
-    ("高画質は、作る場所がComfyUIのときに選べます（「導入」タブ）。", "High quality can be chosen when the parts are made with ComfyUI (Setup tab).", "高画质仅在制作位置为 ComfyUI 时可选（“安装”页）。"),
-    ("高画質はComfyUIで作るときだけです。今はこのPCで「体と顔」を作ります。", "High quality is only for ComfyUI. This PC now makes \"body and face\".", "高画质仅用于 ComfyUI。现在由本机生成“身体和脸”。"),
     ("ComfyUIにノード「{}」がありません。ComfyUIの更新か、カスタムノードの追加をしてください。", "ComfyUI has no node \"{}\". Update ComfyUI or add the custom node.", "ComfyUI 中没有节点“{}”。请更新 ComfyUI 或添加该自定义节点。"),
     ("ComfyUIにモデル「{}」がありません。ComfyUIのmodelsフォルダーに入れてください。", "ComfyUI has no model \"{}\". Put it into ComfyUI's models folder.", "ComfyUI 中没有模型“{}”。请放入 ComfyUI 的 models 文件夹。"),
 ];
@@ -875,6 +858,19 @@ mod tests {
             }
         }
         assert!(missing.is_empty(), "missing translations:\n{}", missing.join("\n"));
+    }
+
+    /// The names in lists are not written inside tr("…"): here by hand.
+    #[test]
+    fn the_ai_choices_have_their_translations() {
+        for make in crate::settings::AiMake::ALL {
+            let (_, en, zh) = TABLE.iter().find(|(ja, ..)| *ja == make.label()).unwrap();
+            // Where and what, in every language.
+            assert_eq!(make.comfy(), [make.label(), en, zh].iter().all(|t| t.starts_with("ComfyUI")));
+        }
+        for text in crate::ai_window::LISTED {
+            assert!(table().contains_key(text), "{text}");
+        }
     }
 
     #[test]
