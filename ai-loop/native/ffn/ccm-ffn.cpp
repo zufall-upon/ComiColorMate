@@ -576,10 +576,12 @@ struct Hybrid:Any {
 static void* open_stack(const wchar_t* pack,int L,bool cached,const uint16_t* text,bool picture){
  try {
   if((L!=1568&&L!=2888&&L!=3168&&L!=1904&&L!=448&&L!=960)||(cached&&L!=960))fail("unsupported grid");
-  const char* e=std::getenv("CCM_BLOCKS"); // 0: the FFN alone in ggml, the rest in DirectML, as before
+  // 0: the FFN alone in ggml, the rest in DirectML, as before; 1: whole blocks or nothing (a 12 GB
+  // card has no room for the other way).
+  const char* e=std::getenv("CCM_BLOCKS");const bool only=e&&!std::strcmp(e,"1");
   if(!e||std::strcmp(e,"0")){
    try{return static_cast<Any*>(new Whole(pack,L,text,picture));}
-   catch(const std::exception& e){going();fprintf(stderr,"Blocks: %s; DirectML does all but the FFN\n",e.what());}
+   catch(const std::exception& e){if(only)throw;going();fprintf(stderr,"Blocks: %s; DirectML does all but the FFN\n",e.what());}
   }
   return static_cast<Any*>(new Hybrid(pack,L,cached,text,picture));
  }catch(const std::exception& e){fprintf(stderr,"FFN open: %s\n",e.what());return nullptr;}

@@ -415,9 +415,10 @@ fn vram_budget(gp: &gpu::Gpu, model: Model) -> Result<(f64, f64), String> {
     Ok((total, others))
 }
 
-// A 12 GB card (Model::small_card) runs the fast path only, with whole blocks in ggml and nothing
-// loaded ahead: 9.66 GB at most in 17 runs on an RX 6950 XT. The desktop and the app leave about
-// that much, so there is no margin, and Windows moves the last few hundred MB of the others out.
+// A 12 GB card (Model::small_card) runs the fast path only, with whole blocks in ggml: 9.66 GB at
+// most in the app's logs from an RX 6950 XT when nothing loads ahead (a body never does there; a
+// face does from PRELOAD_FACE_GB on, and took 10.3). The desktop and the app leave about that much,
+// so there is no margin: Windows is left to move the last few hundred MB of the others out.
 const SMALL_FREE_GB: f64 = 9.4;
 const SMALL_LIMIT_GB: f64 = 9.8;
 
@@ -443,8 +444,8 @@ fn a_12_gb_card_gets_the_fast_paths_room_and_larger_ones_keep_theirs() {
         assert_eq!(needed_gb(ani, total), SMALL_FREE_GB);
         assert_eq!(card_limit(ani, total, total - SMALL_FREE_GB), SMALL_LIMIT_GB);
         assert!((card_limit(ani, total, 2.0) - (total - 2.0)).abs() < 1e-9);
-        // Nothing is loaded ahead or kept beside the decoder there.
-        assert!(card_limit(ani, total, 1.5) < PRELOAD_FACE_GB);
+        // A body's stack never loads beside its encoder there.
+        assert!(card_limit(ani, total, 0.0) < PRELOAD_GB);
     }
     for total in [11.81, 13.0, 15.5, 17.16] {
         assert_eq!(needed_gb(ani, total), 12.0);
@@ -756,6 +757,11 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
     // between batches and CLIP runs on the CPU.
     // The v0.5.1 update (overlay) only swaps the tables and the face graph: the same path.
     let small = gp.vram().is_some_and(|(total, _)| model.small_card(total));
+    if small {
+        // Before ccm-ffn.dll is loaded, which reads it: whole blocks or an error, never the
+        // half DirectML way it would open by itself.
+        std::env::set_var("CCM_BLOCKS", "1");
+    }
     let mut quick = a.serve && model == Model::AniSora && !a.fast17
         && a.stop_file.is_some() && reuse.is_none() && m.frames == 29 && m.calls_per_step == 40
         && (small || fast_card(&gp)) && !NO_VULKAN_FFN.load(std::sync::atomic::Ordering::Relaxed);
@@ -1218,7 +1224,7 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
                             let ffn = if fast_stack && !NO_VULKAN_FFN.load(std::sync::atomic::Ordering::Relaxed)
                                 && (ahead.is_some() || small || duty.vram_limit >= 11.5) {
                                 match ahead.unwrap_or_else(|| open_hybrid(l, duty.vram_limit, &p.ctx, true)) {
-                                    // The older format, its blocks half in DirectML, takes 12.3 GB.
+                                    // An older DLL opened its half DirectML way (12.3 GB).
                                     Ok(opened) if small && !opened.whole() => {
                                         opened.free();
                                         NO_VULKAN_FFN.store(true, std::sync::atomic::Ordering::Relaxed);

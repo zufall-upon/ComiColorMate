@@ -1653,7 +1653,7 @@ pub fn refresh(view: &View) {
         use crate::fast_pack::Status;
         let (text, btn, on) = match &view.fast {
             Status::NoPack => (tr("AI生成の高速版（試験的）: AI生成補完パックを入れると使えます。").to_owned(), "高速版にする", false),
-            Status::Off => (tr("AI生成の高速版（試験的）: VRAM 16GB以上のGPUで速くなり、12GBのGPUでは必須です。手元のパックから約3.2GBのファイルを作ります。").to_owned(), "高速版にする", true),
+            Status::Off => (tr("AI生成の高速版（試験的）: VRAM 16GB以上で速くなり、12GBでは必須です（12GBの実物は未確認）。約3.2GBのファイルを作ります。").to_owned(), "高速版にする", true),
             Status::Making(p) => (trf("AI生成の高速版を作っています… {}%", &[&(p / 10)]), "高速版にする", false),
             Status::On => (tr("AI生成の高速版を使っています（VRAMが16GB以上か12GBのGPUのとき）。").to_owned(), "元に戻す", true),
             Status::Failed(e) => (trf("AI生成の高速版を作れませんでした: {}", &[e]), "高速版にする", true),

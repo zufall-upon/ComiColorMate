@@ -26,7 +26,8 @@ buffers. "Blocks open: ..." on stderr and "ggml_blocks": "true" in the worker's
 log say so. If that cannot open (no Vulkan device of the card's name or two of
 them, a wrong answer in the check, no memory, weights that stay outside VRAM)
 it says why and goes on as described in the next section. CCM_BLOCKS=0 always
-does that, to compare.
+does that, to compare; CCM_BLOCKS=1 never does and fails instead. The worker sets
+1 on a 12 GB card, where the other way (12.3 GB) has no room.
 
 It needs nothing new: the weights come from the pack's stack_w_bs32_lx.bin and
 are repacked into Q4_0 while they load. They do not depend on the number of
