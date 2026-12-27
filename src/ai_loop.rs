@@ -276,8 +276,8 @@ fn faceless(variant: &str) -> Option<String> {
 
 /// ComfyUI's body parts with a face, and those without one; the higher
 /// quality's apart from both. Those with a face moved on to 4 when their blinks and
-/// mouths came back (5 keys, every made frame shown); one without a face made
-/// before looks no different and is kept.
+/// mouths came back (5 keys, every made frame shown); those without one are made
+/// as before, and the saved ones kept.
 const COMFY_BODY: &str = "ai-loop-comfy-4";
 const COMFY_NOFACE: &str = "ai-loop-comfy-noface-3";
 const COMFY_HQ: &str = "ai-loop-comfy-hq-4";

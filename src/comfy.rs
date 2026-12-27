@@ -10,10 +10,13 @@
 //! "CCM size", "CCM seed", "CCM prompt" (words for a part with a face),
 //! "CCM prompt no face" (optional) and "CCM output" (the frames of the whole
 //! loop, the closing frame included; any number). There are two built-in ones
-//! for a 16 GB card: AniSora V3.2's LOW model (Q4) with the LightX2V LoRA, 5
-//! keys, 65 frames, all of them shown (9 keys left the model no room to blink or
-//! speak, and frames made by RIFE between the keys dropped what it did), needing
-//! the custom nodes ComfyUI-GGUF and CCMKeys there:
+//! for a 16 GB card: AniSora V3.2's LOW model (Q4) with the LightX2V LoRA, needing
+//! the custom nodes ComfyUI-GGUF and CCMKeys there. A part with a face has 5 keys
+//! and 65 frames, all of them shown: 9 keys left the model no room to blink or
+//! speak, and RIFE's frames between the keys dropped what it did. One without a
+//! face (*_no_face.json) keeps 9 keys with RIFE v4.26 between them (57 frames; a
+//! ComfyUI with FrameInterpolate and that model): its screentones stay steadier.
+//! The two:
 //! - the usual one: 2 steps at 352x288;
 //!   `ComiColorMate-data/comfyui/workflow.json` replaces it
 //!   (docs/comfyui/workflow_24gb.json: both models, 5 keys, 29 frames, faster);
@@ -45,6 +48,8 @@ pub const MISSING: &str = "MISSING ";
 pub const DEFAULT_ADDRESS: &str = "127.0.0.1:8188";
 const WORKFLOW: &str = include_str!("comfy_workflow.json");
 const WORKFLOW_HQ: &str = include_str!("comfy_workflow_hq.json");
+const WORKFLOW_NO_FACE: &str = include_str!("comfy_workflow_no_face.json");
+const WORKFLOW_HQ_NO_FACE: &str = include_str!("comfy_workflow_hq_no_face.json");
 /// The pixels the usual workflow asks (352x288), at which `size_for`'s sizes are.
 const BASE_PIXELS: usize = 352 * 288;
 const PROMPT: &str = include_str!("../ai-loop/prompts/anisora-general-motion.txt");
@@ -218,11 +223,16 @@ fn run(options: &Result<Options, String>, mut lines: impl Iterator<Item = String
 }
 
 fn batch(o: &Options, jobs: &[String], closed: &AtomicBool, out: &mut impl Write) -> Result<(), String> {
-    let text = match &o.workflow {
-        Some(path) => std::fs::read_to_string(path).map_err(|e| format!("ワークフローを読めません: {e}"))?,
-        None => if o.hq { WORKFLOW_HQ } else { WORKFLOW }.to_owned(),
+    let parsed = |text: &str| Json::parse(text.trim_start_matches('\u{feff}')).ok_or("ワークフローが JSON ではありません");
+    // For a part with a face, and for one without: the user's own is for both.
+    let (with_face, no_face) = match &o.workflow {
+        Some(path) => {
+            let own = parsed(&std::fs::read_to_string(path).map_err(|e| format!("ワークフローを読めません: {e}"))?)?;
+            (own.clone(), own)
+        }
+        None if o.hq => (parsed(WORKFLOW_HQ)?, parsed(WORKFLOW_HQ_NO_FACE)?),
+        None => (parsed(WORKFLOW)?, parsed(WORKFLOW_NO_FACE)?),
     };
-    let workflow = Json::parse(text.trim_start_matches('\u{feff}')).ok_or("ワークフローが JSON ではありません")?;
     let stopped = || closed.load(Ordering::Relaxed) || o.stop_file.as_ref().is_some_and(|f| f.exists());
     // Every part is queued before the first result is waited for: ComfyUI makes
     // the next one while the last one's frames come over the network.
@@ -234,7 +244,10 @@ fn batch(o: &Options, jobs: &[String], closed: &AtomicBool, out: &mut impl Write
         }
         let fields: Vec<&str> = job.trim_end().split('\t').collect();
         let result = match fields[..] {
-            [gif, png, base, ref more @ ..] => submit(o, &workflow, i, Path::new(gif), Path::new(png), Path::new(base), !more.contains(&NO_FACE)),
+            [gif, png, base, ref more @ ..] => {
+                let face = !more.contains(&NO_FACE);
+                submit(o, if face { &with_face } else { &no_face }, i, Path::new(gif), Path::new(png), Path::new(base), face)
+            }
             _ => Err(Fail::Part("bad job line".to_owned())),
         };
         match result {

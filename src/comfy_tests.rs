@@ -172,7 +172,7 @@ fn an_empty_address_field_means_this_pc() {
 
 #[test]
 fn the_built_in_and_the_kept_workflows_take_every_value_and_point_only_at_their_own_nodes() {
-    for (built_in, count, pixels) in [(WORKFLOW, 5, 352 * 288), (WORKFLOW_HQ, 5, 432 * 352), (REPLACEMENT, 5, 352 * 288)] {
+    for (built_in, count, pixels) in [(WORKFLOW, 5, 352 * 288), (WORKFLOW_HQ, 5, 432 * 352), (WORKFLOW_NO_FACE, 9, 352 * 288), (WORKFLOW_HQ_NO_FACE, 9, 432 * 352), (REPLACEMENT, 5, 352 * 288)] {
         let mut workflow = Json::parse(built_in).unwrap();
         assert_eq!(key_count(&workflow), Ok(count));
         assert_eq!(asked_pixels(&workflow), Some(pixels));
@@ -204,7 +204,7 @@ fn the_built_in_and_the_kept_workflows_take_every_value_and_point_only_at_their_
 /// and 35 came out dark and coarse, and a screentone pulsed twice a loop.
 #[test]
 fn the_built_in_workflows_put_every_key_last_in_its_group_of_frames() {
-    for built_in in [WORKFLOW, WORKFLOW_HQ] {
+    for (built_in, count) in [(WORKFLOW, 5), (WORKFLOW_HQ, 5), (WORKFLOW_NO_FACE, 9), (WORKFLOW_HQ_NO_FACE, 9)] {
         let workflow = Json::parse(built_in).unwrap();
         let input = |id: usize, name: &str| workflow.get(&id.to_string()).unwrap().get("inputs").unwrap().get(name).unwrap().clone();
         let number = |id: usize, name: &str| match input(id, name) {
@@ -212,12 +212,23 @@ fn the_built_in_workflows_put_every_key_last_in_its_group_of_frames() {
             other => panic!("{id}.{name}: {other:?}"),
         };
         let keys: Vec<usize> = input(9, "positions").text().unwrap().split(',').map(|p| p.parse().unwrap()).collect();
-        assert_eq!(keys.len(), 5);
+        assert_eq!(keys.len(), count);
         assert!(keys.windows(2).all(|k| k[0] < k[1]) && keys.iter().all(|k| k % 4 == 0), "{keys:?}");
-        assert_eq!((keys[0], keys[4]), (0, number(9, "length") - 1));
-        // Every made frame is shown: with only those at the keys kept, a blink or
-        // a word between two keys was lost.
-        assert_eq!(input(17, "images").list().unwrap()[0].text(), Some("14"));
+        assert_eq!((keys[0], keys[count - 1]), (0, number(9, "length") - 1));
+        let shown = input(17, "images").list().unwrap()[0].text().unwrap().to_owned();
+        if count == 5 {
+            // With a face every made frame is shown: with only those at the keys kept,
+            // a blink or a word between two keys was lost.
+            assert_eq!(shown, "14");
+            continue;
+        }
+        // Without one the pictures at the keys are taken, RIFE makes those between;
+        // the loop's first is the last key's (the same drawing), as sharp as the rest.
+        assert_eq!(shown, "64");
+        for k in 1..8 {
+            assert_eq!(number(300 + k, "batch_index"), keys[k]);
+        }
+        assert_eq!(number(60, "batch_index"), keys[8]);
     }
 }
 
@@ -283,7 +294,7 @@ fn a_workflow_without_a_named_node_is_refused() {
 /// encodings); only the wiring says which one is used.
 #[test]
 fn a_part_without_a_face_is_wired_to_words_without_one() {
-    for (built_in, face) in [(WORKFLOW, true), (WORKFLOW, false), (WORKFLOW_HQ, true), (WORKFLOW_HQ, false), (REPLACEMENT, true), (REPLACEMENT, false)] {
+    for (built_in, face) in [(WORKFLOW, true), (WORKFLOW_NO_FACE, false), (WORKFLOW_HQ, true), (WORKFLOW_HQ_NO_FACE, false), (REPLACEMENT, true), (REPLACEMENT, false)] {
         let mut workflow = Json::parse(built_in).unwrap();
         fill_prompts(&mut workflow, 50, face);
         let input = |id: &str, name: &str| workflow.get(id).unwrap().get("inputs").unwrap().get(name).unwrap().clone();
@@ -325,6 +336,8 @@ fn the_field_after_a_job_lines_four_says_the_part_has_no_face() {
         link.text().unwrap().to_owned()
     }).collect();
     assert_eq!(wired, ["7", "8"]);
+    // Five pictures for the one with a face, nine for the other.
+    assert_eq!(seen.iter().filter(|r| r.0 == "POST /upload/image").count(), 14);
 }
 
 #[test]
