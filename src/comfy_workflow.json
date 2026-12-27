@@ -91,7 +91,7 @@
         "11",
         0
       ],
-      "add_noise": "enable",
+      "add_noise": "disable",
       "noise_seed": 42,
       "steps": 2,
       "cfg": 1,
@@ -106,10 +106,10 @@
         1
       ],
       "latent_image": [
-        "9",
-        2
+        "112",
+        0
       ],
-      "start_at_step": 0,
+      "start_at_step": 1,
       "end_at_step": 2,
       "return_with_leftover_noise": "disable"
     },
@@ -226,6 +226,66 @@
     },
     "_meta": {
       "title": "CCM key 4"
+    }
+  },
+  "110": {
+    "class_type": "UnetLoaderGGUF",
+    "inputs": {
+      "unet_name": "Index-Anisora-V3.2-High-Q4_0.gguf"
+    }
+  },
+  "111": {
+    "class_type": "ModelSamplingSD3",
+    "inputs": {
+      "model": [
+        "140",
+        0
+      ],
+      "shift": 4
+    }
+  },
+  "112": {
+    "class_type": "KSamplerAdvanced",
+    "inputs": {
+      "model": [
+        "111",
+        0
+      ],
+      "add_noise": "enable",
+      "noise_seed": 42,
+      "steps": 2,
+      "cfg": 1,
+      "sampler_name": "euler",
+      "scheduler": "simple",
+      "positive": [
+        "9",
+        0
+      ],
+      "negative": [
+        "9",
+        1
+      ],
+      "latent_image": [
+        "9",
+        2
+      ],
+      "start_at_step": 0,
+      "end_at_step": 1,
+      "return_with_leftover_noise": "enable"
+    },
+    "_meta": {
+      "title": "CCM seed"
+    }
+  },
+  "140": {
+    "class_type": "LoraLoaderModelOnly",
+    "inputs": {
+      "model": [
+        "110",
+        0
+      ],
+      "lora_name": "wan2.2_i2v_lightx2v_4steps_lora_v1_high_noise.safetensors",
+      "strength_model": 1
     }
   },
   "201": {

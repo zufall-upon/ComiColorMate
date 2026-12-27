@@ -275,14 +275,14 @@ fn faceless(variant: &str) -> Option<String> {
 }
 
 /// ComfyUI's body parts with a face, and those without one; the higher
-/// quality's apart from both. Those with a face moved on to 4 when their blinks and
-/// mouths came back (5 keys, every made frame shown); those without one are made
+/// quality's apart from both. Those with a face moved on to 5 when their blinks and
+/// mouths came back (5 keys, every made frame shown, the HIGH model first); those without one are made
 /// as before, and the saved ones kept.
-const COMFY_BODY: &str = "ai-loop-comfy-4";
+const COMFY_BODY: &str = "ai-loop-comfy-5";
 const COMFY_NOFACE: &str = "ai-loop-comfy-noface-3";
-const COMFY_HQ: &str = "ai-loop-comfy-hq-4";
+const COMFY_HQ: &str = "ai-loop-comfy-hq-5";
 const COMFY_HQ_NOFACE: &str = "ai-loop-comfy-hq-noface-3";
-const COMFY_FACE: &str = "ai-loop-comfy-face-4";
+const COMFY_FACE: &str = "ai-loop-comfy-face-5";
 const BODY_VARIANTS: [(&str, &str); 3] = [(COMFY_BODY, COMFY_NOFACE), (COMFY_HQ, COMFY_HQ_NOFACE), (COMFY_FACE, "ai-loop-comfy-face-noface-3")];
 /// The higher quality's time for one part, above the bridge's own limit
 /// (comfy::HQ_PART_LIMIT).
@@ -3034,12 +3034,12 @@ mod tests {
     #[test]
     fn comfyui_parts_without_a_face_are_filed_apart() {
         for (variant, without) in [
-            ("ai-loop-comfy-4", "ai-loop-comfy-noface-3"),
-            ("ai-loop-comfy-4-expr40", "ai-loop-comfy-noface-3-expr40"),
-            ("ai-loop-comfy-4-page-0000000000000007", "ai-loop-comfy-noface-3-page-0000000000000007"),
+            ("ai-loop-comfy-5", "ai-loop-comfy-noface-3"),
+            ("ai-loop-comfy-5-expr40", "ai-loop-comfy-noface-3-expr40"),
+            ("ai-loop-comfy-5-page-0000000000000007", "ai-loop-comfy-noface-3-page-0000000000000007"),
             // The higher quality's, apart from the usual ones.
-            ("ai-loop-comfy-hq-4", "ai-loop-comfy-hq-noface-3"),
-            ("ai-loop-comfy-hq-4-page-0000000000000007", "ai-loop-comfy-hq-noface-3-page-0000000000000007"),
+            ("ai-loop-comfy-hq-5", "ai-loop-comfy-hq-noface-3"),
+            ("ai-loop-comfy-hq-5-page-0000000000000007", "ai-loop-comfy-hq-noface-3-page-0000000000000007"),
         ] {
             assert_eq!(part_variant(variant, true), variant);
             assert_eq!(part_variant(variant, false), without);
@@ -3064,9 +3064,9 @@ mod tests {
     #[test]
     fn each_choice_keeps_the_name_its_parts_were_saved_under() {
         // Another name makes everything saved so far anew. (ComfyUI's went from 3 to
-        // 4 with its blinks and mouths, not with the one list of choices.)
+        // 5 with its blinks and mouths, not with the one list of choices.)
         assert_eq!(AiMake::ALL.map(|make| Model::AniSora.variant(make, false)), [
-            "ai-loop-anisora-face-2", "ai-loop-anisora-2", "ai-loop-comfy-face-4", "ai-loop-comfy-4", "ai-loop-comfy-hq-4",
+            "ai-loop-anisora-face-2", "ai-loop-anisora-2", "ai-loop-comfy-face-5", "ai-loop-comfy-5", "ai-loop-comfy-hq-5",
         ]);
     }
 

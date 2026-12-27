@@ -55,7 +55,7 @@ v0.6.0以前にはこの機能がないので、アプリを終了し、新し�
 ### ComfyUIで作る（実験的）
 「AI生成補完・作り置き…」の画面で「ComfyUI・」で始まる項目を選びます。ComfyUIは別に用意が必要で、絵をそのサーバーに送ります。アドレスは設定の「導入」タブで入れます。
 
-同梱のレシピは16GBのGPU向けです。24GBのGPUで速い版を使いたいときは、[docs/comfyui/workflow_24gb.json](docs/comfyui/workflow_24gb.json) を `ComiColorMate-data/comfyui/workflow.json` として置くと差し替わります（AniSoraのHIGHとLOWの両モデルを使います）。
+同梱のレシピは、AniSora V3.2（Q4）のHIGHとLOWの両モデルを使います。LOWだけで作るときは、[docs/comfyui](docs/comfyui) の `workflow_low_only.json` を `ComiColorMate-data/comfyui/workflow.json` に、`workflow_hq_low_only.json` を同じ場所の `workflow_hq.json` として置きます（口の動きは小さくなります）。24GBのGPUで速い版を使いたいときは、[docs/comfyui/workflow_24gb.json](docs/comfyui/workflow_24gb.json) を `ComiColorMate-data/comfyui/workflow.json` として置くと差し替わります。
 
 ## English
 
@@ -98,7 +98,7 @@ v0.6.0 and earlier do not have this: exit the app and extract the new ZIP over y
 ### Making the motion with ComfyUI (experimental)
 Choose an item starting with "ComfyUI:" in the AI generation window. You set up ComfyUI yourself, and pictures are sent to it. Its address goes on the Setup tab in Settings.
 
-The built-in recipes are for a 16 GB GPU. For a quicker usual quality on a 24 GB GPU, put [docs/comfyui/workflow_24gb.json](docs/comfyui/workflow_24gb.json) at `ComiColorMate-data/comfyui/workflow.json` (it uses both the HIGH and LOW AniSora models).
+The built-in recipes use both the HIGH and LOW models of AniSora V3.2 (Q4). To use LOW alone, put `workflow_low_only.json` from [docs/comfyui](docs/comfyui) at `ComiColorMate-data/comfyui/workflow.json`, and `workflow_hq_low_only.json` at `workflow_hq.json` beside it (mouths move less). For a quicker usual quality on a 24 GB GPU, put [docs/comfyui/workflow_24gb.json](docs/comfyui/workflow_24gb.json) at `ComiColorMate-data/comfyui/workflow.json`.
 
 ## 简体中文
 
@@ -141,7 +141,7 @@ v0.6.0 及更早版本没有此功能：请退出程序后，将新的 ZIP 解�
 ### 使用 ComfyUI 生成（实验性）
 在 AI 生成补全窗口中选择以“ComfyUI·”开头的项目。ComfyUI 需自行准备，图片会发送到该服务器。地址在设置的“安装”页填写。
 
-内置配方面向 16GB 显卡。若要在 24GB 显卡上更快地生成普通画质，请将 [docs/comfyui/workflow_24gb.json](docs/comfyui/workflow_24gb.json) 放到 `ComiColorMate-data/comfyui/workflow.json`（使用 AniSora 的 HIGH 和 LOW 两个模型）。
+内置配方使用 AniSora V3.2（Q4）的 HIGH 和 LOW 两个模型。只用 LOW 时，请将 [docs/comfyui](docs/comfyui) 中的 `workflow_low_only.json` 放到 `ComiColorMate-data/comfyui/workflow.json`，将 `workflow_hq_low_only.json` 放到同一位置并命名为 `workflow_hq.json`（嘴部动作会变小）。若要在 24GB 显卡上更快地生成普通画质，请将 [docs/comfyui/workflow_24gb.json](docs/comfyui/workflow_24gb.json) 放到 `ComiColorMate-data/comfyui/workflow.json`。
 
 ## 作例 / Examples / 示例
 

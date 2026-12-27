@@ -10,18 +10,21 @@
 //! "CCM size", "CCM seed", "CCM prompt" (words for a part with a face),
 //! "CCM prompt no face" (optional) and "CCM output" (the frames of the whole
 //! loop, the closing frame included; any number). There are two built-in ones
-//! for a 16 GB card: AniSora V3.2's LOW model (Q4) with the LightX2V LoRA, needing
-//! the custom nodes ComfyUI-GGUF and CCMKeys there. A part with a face has 5 keys
-//! and 65 frames, all of them shown: 9 keys left the model no room to blink or
-//! speak, and RIFE's frames between the keys dropped what it did. One without a
-//! face (*_no_face.json) keeps 9 keys with RIFE v4.26 between them (57 frames; a
-//! ComfyUI with FrameInterpolate and that model): its screentones stay steadier.
-//! The two:
+//! of AniSora V3.2 (Q4) with the LightX2V LoRAs, needing the custom nodes
+//! ComfyUI-GGUF and CCMKeys there. A part with a face takes its first step with the
+//! HIGH model, which opens and shuts eyes and mouths wider than LOW alone, and has
+//! 5 keys and 65 frames, all of them shown: 9 keys left the model no room to blink
+//! or speak, and RIFE's frames between the keys dropped what it did. One without a
+//! face (*_no_face.json) is LOW alone, 9 keys with RIFE v4.26 between them (57
+//! frames; a ComfyUI with FrameInterpolate and that model): its screentones stay
+//! steadier. It names the HIGH model's nodes too, unused: ComfyUI drops the models
+//! of nodes that the last request did not have. The two:
 //! - the usual one: 2 steps at 352x288;
 //!   `ComiColorMate-data/comfyui/workflow.json` replaces it
-//!   (docs/comfyui/workflow_24gb.json: both models, 5 keys, 29 frames, faster);
+//!   (docs/comfyui/workflow_24gb.json: 29 frames, faster; workflow_low_only.json:
+//!   without the HIGH model);
 //! - the higher quality's (`--hq`): 4 steps at 432x352;
-//!   `workflow_hq.json` there replaces it.
+//!   `workflow_hq.json` there replaces it (workflow_hq_low_only.json).
 
 use std::io::{BufRead, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};

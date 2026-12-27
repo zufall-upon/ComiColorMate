@@ -150,6 +150,8 @@ fn bridge(args: &[&str], lines: Vec<String>) -> String {
 
 /// The 24 GB recipe (both models, 5 keys, 29 frames) kept as a replacement file.
 const REPLACEMENT: &str = include_str!("../docs/comfyui/workflow_24gb.json");
+/// Those without the HIGH model, kept as replacements too.
+const LOW_ONLY: [&str; 2] = [include_str!("../docs/comfyui/workflow_low_only.json"), include_str!("../docs/comfyui/workflow_hq_low_only.json")];
 
 #[test]
 fn addresses() {
@@ -172,7 +174,7 @@ fn an_empty_address_field_means_this_pc() {
 
 #[test]
 fn the_built_in_and_the_kept_workflows_take_every_value_and_point_only_at_their_own_nodes() {
-    for (built_in, count, pixels) in [(WORKFLOW, 5, 352 * 288), (WORKFLOW_HQ, 5, 432 * 352), (WORKFLOW_NO_FACE, 9, 352 * 288), (WORKFLOW_HQ_NO_FACE, 9, 432 * 352), (REPLACEMENT, 5, 352 * 288)] {
+    for (built_in, count, pixels) in [(WORKFLOW, 5, 352 * 288), (WORKFLOW_HQ, 5, 432 * 352), (WORKFLOW_NO_FACE, 9, 352 * 288), (WORKFLOW_HQ_NO_FACE, 9, 432 * 352), (REPLACEMENT, 5, 352 * 288), (LOW_ONLY[0], 5, 352 * 288), (LOW_ONLY[1], 5, 432 * 352)] {
         let mut workflow = Json::parse(built_in).unwrap();
         assert_eq!(key_count(&workflow), Ok(count));
         assert_eq!(asked_pixels(&workflow), Some(pixels));
@@ -204,7 +206,7 @@ fn the_built_in_and_the_kept_workflows_take_every_value_and_point_only_at_their_
 /// and 35 came out dark and coarse, and a screentone pulsed twice a loop.
 #[test]
 fn the_built_in_workflows_put_every_key_last_in_its_group_of_frames() {
-    for (built_in, count) in [(WORKFLOW, 5), (WORKFLOW_HQ, 5), (WORKFLOW_NO_FACE, 9), (WORKFLOW_HQ_NO_FACE, 9)] {
+    for (built_in, count) in [(WORKFLOW, 5), (WORKFLOW_HQ, 5), (WORKFLOW_NO_FACE, 9), (WORKFLOW_HQ_NO_FACE, 9), (LOW_ONLY[0], 5), (LOW_ONLY[1], 5)] {
         let workflow = Json::parse(built_in).unwrap();
         let input = |id: usize, name: &str| workflow.get(&id.to_string()).unwrap().get("inputs").unwrap().get(name).unwrap().clone();
         let number = |id: usize, name: &str| match input(id, name) {
@@ -229,6 +231,19 @@ fn the_built_in_workflows_put_every_key_last_in_its_group_of_frames() {
             assert_eq!(number(300 + k, "batch_index"), keys[k]);
         }
         assert_eq!(number(60, "batch_index"), keys[8]);
+    }
+}
+
+/// A model whose nodes the last request lacked is read from the disk again: a page
+/// with parts of both kinds would load the HIGH model for every other part.
+#[test]
+fn the_built_in_workflows_name_the_same_models() {
+    for (face, no_face) in [(WORKFLOW, WORKFLOW_NO_FACE), (WORKFLOW_HQ, WORKFLOW_HQ_NO_FACE)] {
+        let (face, no_face) = (Json::parse(face).unwrap(), Json::parse(no_face).unwrap());
+        for id in ["5", "6", "10", "40", "11", "110", "140", "111"] {
+            assert!(face.get(id).is_some(), "{id}");
+            assert_eq!(face.get(id), no_face.get(id), "{id}");
+        }
     }
 }
 
