@@ -148,9 +148,7 @@ fn bridge(args: &[&str], lines: Vec<String>) -> String {
     String::from_utf8(out).unwrap()
 }
 
-/// The 24 GB recipe (both models, 5 keys, 29 frames) kept as a replacement file.
-const REPLACEMENT: &str = include_str!("../docs/comfyui/workflow_24gb.json");
-/// Those without the HIGH model, kept as replacements too.
+/// Those without the HIGH model, kept as replacement files.
 const LOW_ONLY: [&str; 2] = [include_str!("../docs/comfyui/workflow_low_only.json"), include_str!("../docs/comfyui/workflow_hq_low_only.json")];
 
 #[test]
@@ -174,7 +172,7 @@ fn an_empty_address_field_means_this_pc() {
 
 #[test]
 fn the_built_in_and_the_kept_workflows_take_every_value_and_point_only_at_their_own_nodes() {
-    for (built_in, count, pixels) in [(WORKFLOW, 5, 352 * 288), (WORKFLOW_HQ, 5, 432 * 352), (WORKFLOW_NO_FACE, 9, 352 * 288), (WORKFLOW_HQ_NO_FACE, 9, 432 * 352), (REPLACEMENT, 5, 352 * 288), (LOW_ONLY[0], 5, 352 * 288), (LOW_ONLY[1], 5, 432 * 352)] {
+    for (built_in, count, pixels) in [(WORKFLOW, 5, 352 * 288), (WORKFLOW_HQ, 5, 432 * 352), (LOW_ONLY[0], 5, 352 * 288), (LOW_ONLY[1], 5, 432 * 352)] {
         let mut workflow = Json::parse(built_in).unwrap();
         assert_eq!(key_count(&workflow), Ok(count));
         assert_eq!(asked_pixels(&workflow), Some(pixels));
@@ -201,48 +199,31 @@ fn the_built_in_and_the_kept_workflows_take_every_value_and_point_only_at_their_
     }
 }
 
-/// The video model packs four frames at a time (after the first). A key inside such
-/// a group is mixed with the empty frames after it: the pictures taken at frames 7
-/// and 35 came out dark and coarse, and a screentone pulsed twice a loop.
+/// The model moves about as far from one frame to the next however many are asked:
+/// with 57 or 65 over the same loop, people moved as if played twice as fast.
 #[test]
-fn the_built_in_workflows_put_every_key_last_in_its_group_of_frames() {
-    for (built_in, count) in [(WORKFLOW, 5), (WORKFLOW_HQ, 5), (WORKFLOW_NO_FACE, 9), (WORKFLOW_HQ_NO_FACE, 9), (LOW_ONLY[0], 5), (LOW_ONLY[1], 5)] {
-        let workflow = Json::parse(built_in).unwrap();
-        let input = |id: usize, name: &str| workflow.get(&id.to_string()).unwrap().get("inputs").unwrap().get(name).unwrap().clone();
-        let number = |id: usize, name: &str| match input(id, name) {
-            Json::Number(n) => n.parse::<usize>().unwrap(),
-            other => panic!("{id}.{name}: {other:?}"),
-        };
-        let keys: Vec<usize> = input(9, "positions").text().unwrap().split(',').map(|p| p.parse().unwrap()).collect();
-        assert_eq!(keys.len(), count);
-        assert!(keys.windows(2).all(|k| k[0] < k[1]) && keys.iter().all(|k| k % 4 == 0), "{keys:?}");
-        assert_eq!((keys[0], keys[count - 1]), (0, number(9, "length") - 1));
-        let shown = input(17, "images").list().unwrap()[0].text().unwrap().to_owned();
-        if count == 5 {
-            // With a face every made frame is shown: with only those at the keys kept,
-            // a blink or a word between two keys was lost.
-            assert_eq!(shown, "14");
-            continue;
-        }
-        // Without one the pictures at the keys are taken, RIFE makes those between;
-        // the loop's first is the last key's (the same drawing), as sharp as the rest.
-        assert_eq!(shown, "64");
-        for k in 1..8 {
-            assert_eq!(number(300 + k, "batch_index"), keys[k]);
-        }
-        assert_eq!(number(60, "batch_index"), keys[8]);
+fn every_workflow_plays_at_the_same_calm_speed() {
+    for workflow in [WORKFLOW, WORKFLOW_HQ, LOW_ONLY[0], LOW_ONLY[1]] {
+        let workflow = Json::parse(workflow).unwrap();
+        let node = |id: &str| workflow.get(id).unwrap().get("inputs").unwrap();
+        assert_eq!(node("9").get("length"), Some(&Json::Number("29".into())));
+        // The frames shown are the ones made: none put in between.
+        assert_eq!(node("17").get("images").unwrap().list().unwrap()[0].text(), Some("14"));
+        assert_eq!(workflow.get("14").unwrap().get("class_type").and_then(Json::text), Some("VAEDecode"));
     }
 }
 
-/// A model whose nodes the last request lacked is read from the disk again: a page
-/// with parts of both kinds would load the HIGH model for every other part.
+/// The higher quality differs in the size and the steps only: models, words,
+/// keys and frames are the usual one's.
 #[test]
-fn the_built_in_workflows_name_the_same_models() {
-    for (face, no_face) in [(WORKFLOW, WORKFLOW_NO_FACE), (WORKFLOW_HQ, WORKFLOW_HQ_NO_FACE)] {
-        let (face, no_face) = (Json::parse(face).unwrap(), Json::parse(no_face).unwrap());
-        for id in ["5", "6", "10", "40", "11", "110", "140", "111"] {
-            assert!(face.get(id).is_some(), "{id}");
-            assert_eq!(face.get(id), no_face.get(id), "{id}");
+fn the_higher_quality_is_the_usual_recipe_larger_and_in_more_steps() {
+    let (Some(Json::Map(usual)), Some(hq)) = (Json::parse(WORKFLOW), Json::parse(WORKFLOW_HQ)) else { panic!() };
+    for (id, node) in &usual {
+        let Some(Json::Map(inputs)) = node.get("inputs") else { panic!("{id}") };
+        for (name, value) in inputs {
+            if !["width", "height", "steps", "start_at_step", "end_at_step"].contains(&name.as_str()) {
+                assert_eq!(hq.get(id).unwrap().get("inputs").unwrap().get(name), Some(value), "{id}.{name}");
+            }
         }
     }
 }
@@ -268,7 +249,7 @@ fn the_higher_quality_sends_its_pictures_at_its_size() {
     let sent = Json::parse(std::str::from_utf8(&prompt.1).unwrap()).unwrap();
     let input = |id: &str, name: &str| sent.get("prompt").unwrap().get(id).unwrap().get("inputs").unwrap().get(name).unwrap().clone();
     assert_eq!(input("9", "width"), Json::Number("384".into()));
-    assert_eq!(input("9", "length"), Json::Number("65".into()));
+    assert_eq!(input("9", "length"), Json::Number("29".into()));
 }
 
 #[test]
@@ -287,13 +268,16 @@ fn what_the_server_lacks_is_named() {
 fn the_size_asked_keeps_the_tools_shape() {
     for (w, h) in [(896, 640), (640, 896), (500, 500)] {
         let shape = crate::ai_loop::shape_for(w, h);
-        let size = size_for(w, h);
+        let size = size_for(w, h, false);
         assert_eq!(size.0.cmp(&size.1), shape.0.cmp(&shape.1));
         assert!(size.0 % 16 == 0 && size.1 % 16 == 0);
         let ratio = |s: (usize, usize)| s.0 as f64 / s.1 as f64;
         assert!((ratio(size) / ratio(shape) - 1.).abs() < 0.05, "{size:?} {shape:?}");
-        // Face crops too are asked about as many pixels as the workflow's 352x288.
         assert!((320 * 304..=384 * 272).contains(&(size.0 * size.1)), "{size:?}");
+        // Face crops: the same shape, about two thirds of the pixels.
+        let face = size_for(w, h, true);
+        assert_eq!(face.0.cmp(&face.1), shape.0.cmp(&shape.1));
+        assert!((256 * 256..=304 * 224).contains(&(face.0 * face.1)), "{face:?}");
     }
     assert!(Options::parse(&["127.0.0.1".into(), FREE.into(), "--seed".into(), "3".into()]).is_ok_and(|o| o.free && o.seed == 3));
 }
@@ -309,7 +293,7 @@ fn a_workflow_without_a_named_node_is_refused() {
 /// encodings); only the wiring says which one is used.
 #[test]
 fn a_part_without_a_face_is_wired_to_words_without_one() {
-    for (built_in, face) in [(WORKFLOW, true), (WORKFLOW_NO_FACE, false), (WORKFLOW_HQ, true), (WORKFLOW_HQ_NO_FACE, false), (REPLACEMENT, true), (REPLACEMENT, false)] {
+    for (built_in, face) in [(WORKFLOW, true), (WORKFLOW, false), (WORKFLOW_HQ, true), (WORKFLOW_HQ, false), (LOW_ONLY[0], true), (LOW_ONLY[0], false)] {
         let mut workflow = Json::parse(built_in).unwrap();
         fill_prompts(&mut workflow, 50, face);
         let input = |id: &str, name: &str| workflow.get(id).unwrap().get("inputs").unwrap().get(name).unwrap().clone();
@@ -319,9 +303,9 @@ fn a_part_without_a_face_is_wired_to_words_without_one() {
         for word in ["blink", "mouth", "lips", "eye"] {
             assert!(!PROMPT_NO_FACE.to_lowercase().contains(word), "{word}");
         }
-        // What the frames are made with: the built-in ones go through the unused
-        // "CCM use body" switch, the kept one straight from the prompt's node.
-        let used = if built_in == REPLACEMENT { ("9", "positive") } else { ("30", "on_false") };
+        // What the frames are made with: the built-in ones straight from the prompt's
+        // node, the kept ones through their unused "CCM use body" switch.
+        let used = if built_in == LOW_ONLY[0] { ("30", "on_false") } else { ("9", "positive") };
         assert_eq!(input(used.0, used.1).list().unwrap()[0].text(), Some(if face { "7" } else { "8" }));
     }
 }
@@ -347,12 +331,12 @@ fn the_field_after_a_job_lines_four_says_the_part_has_no_face() {
     let seen = fake.seen.lock().unwrap();
     let wired: Vec<String> = seen.iter().filter(|r| r.0 == "POST /prompt").map(|r| {
         let sent = Json::parse(std::str::from_utf8(&r.1).unwrap()).unwrap();
-        let link = sent.get("prompt").unwrap().get("30").unwrap().get("inputs").unwrap().get("on_false").unwrap().list().unwrap()[0].clone();
+        let link = sent.get("prompt").unwrap().get("9").unwrap().get("inputs").unwrap().get("positive").unwrap().list().unwrap()[0].clone();
         link.text().unwrap().to_owned()
     }).collect();
     assert_eq!(wired, ["7", "8"]);
-    // Five pictures for the one with a face, nine for the other.
-    assert_eq!(seen.iter().filter(|r| r.0 == "POST /upload/image").count(), 14);
+    // The same five pictures for either.
+    assert_eq!(seen.iter().filter(|r| r.0 == "POST /upload/image").count(), 10);
 }
 
 #[test]
@@ -408,7 +392,7 @@ fn a_draft_written_by_the_apps_own_encoder_is_read() {
     }).collect();
     let clip = crate::gif_record::Clip { width: 64, height: 64, frames };
     std::fs::write(parts.0.join("part0.gif"), crate::gif_record::encode(&clip).unwrap()).unwrap();
-    let (keys, size, loop_s) = key_pictures(&parts.0.join("part0.gif"), &parts.0.join("part0.png"), 5, None).unwrap();
+    let (keys, size, loop_s) = key_pictures(&parts.0.join("part0.gif"), &parts.0.join("part0.png"), false, 5, None).unwrap();
     assert_eq!((keys.len(), size), (5, (320, 320)));
     assert!((loop_s - 0.64).abs() < 0.02, "{loop_s}");
     // A quarter round: the square has moved on from the left edge, the rest is still.

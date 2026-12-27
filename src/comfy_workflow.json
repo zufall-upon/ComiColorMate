@@ -33,7 +33,7 @@
         "6",
         0
       ],
-      "text": "Smooth precise movement following the keyframes. Preserve the original outlines, shapes, fabric folds and colors. Fixed camera."
+      "text": "Subtle smooth movement following the keyframes. Preserve the original drawing, fine ink lines and colors. Fixed camera."
     },
     "_meta": {
       "title": "CCM prompt no face"
@@ -43,11 +43,11 @@
     "class_type": "CCMKeys",
     "inputs": {
       "positive": [
-        "30",
+        "7",
         0
       ],
       "negative": [
-        "31",
+        "7",
         0
       ],
       "images": [
@@ -60,8 +60,8 @@
       ],
       "width": 352,
       "height": 288,
-      "length": 65,
-      "positions": "0,16,32,48,64",
+      "length": 29,
+      "positions": "",
       "batch_size": 1
     },
     "_meta": {
@@ -71,7 +71,7 @@
   "10": {
     "class_type": "UnetLoaderGGUF",
     "inputs": {
-      "unet_name": "Index-Anisora-V3.2-Low-Q4_0.gguf"
+      "unet_name": "Index-Anisora-V3.2-High-Q4_0.gguf"
     }
   },
   "11": {
@@ -89,166 +89,6 @@
     "inputs": {
       "model": [
         "11",
-        0
-      ],
-      "add_noise": "disable",
-      "noise_seed": 42,
-      "steps": 2,
-      "cfg": 1,
-      "sampler_name": "euler",
-      "scheduler": "simple",
-      "positive": [
-        "9",
-        0
-      ],
-      "negative": [
-        "9",
-        1
-      ],
-      "latent_image": [
-        "112",
-        0
-      ],
-      "start_at_step": 1,
-      "end_at_step": 2,
-      "return_with_leftover_noise": "disable"
-    },
-    "_meta": {
-      "title": "CCM seed"
-    }
-  },
-  "14": {
-    "class_type": "VAEDecode",
-    "inputs": {
-      "samples": [
-        "12",
-        0
-      ],
-      "vae": [
-        "5",
-        0
-      ]
-    }
-  },
-  "17": {
-    "class_type": "PreviewImage",
-    "inputs": {
-      "images": [
-        "14",
-        0
-      ]
-    },
-    "_meta": {
-      "title": "CCM output"
-    }
-  },
-  "30": {
-    "class_type": "ComfySwitchNode",
-    "inputs": {
-      "switch": false,
-      "on_false": [
-        "7",
-        0
-      ],
-      "on_true": [
-        "8",
-        0
-      ]
-    },
-    "_meta": {
-      "title": "CCM use body"
-    }
-  },
-  "31": {
-    "class_type": "ConditioningCombine",
-    "inputs": {
-      "conditioning_1": [
-        "7",
-        0
-      ],
-      "conditioning_2": [
-        "8",
-        0
-      ]
-    }
-  },
-  "40": {
-    "class_type": "LoraLoaderModelOnly",
-    "inputs": {
-      "model": [
-        "10",
-        0
-      ],
-      "lora_name": "wan2.2_i2v_lightx2v_4steps_lora_v1_low_noise.safetensors",
-      "strength_model": 1
-    }
-  },
-  "100": {
-    "class_type": "LoadImage",
-    "inputs": {
-      "image": "ccm-hq-example-0.png"
-    },
-    "_meta": {
-      "title": "CCM key 0"
-    }
-  },
-  "101": {
-    "class_type": "LoadImage",
-    "inputs": {
-      "image": "ccm-hq-example-1.png"
-    },
-    "_meta": {
-      "title": "CCM key 1"
-    }
-  },
-  "102": {
-    "class_type": "LoadImage",
-    "inputs": {
-      "image": "ccm-hq-example-2.png"
-    },
-    "_meta": {
-      "title": "CCM key 2"
-    }
-  },
-  "103": {
-    "class_type": "LoadImage",
-    "inputs": {
-      "image": "ccm-hq-example-3.png"
-    },
-    "_meta": {
-      "title": "CCM key 3"
-    }
-  },
-  "104": {
-    "class_type": "LoadImage",
-    "inputs": {
-      "image": "ccm-hq-example-4.png"
-    },
-    "_meta": {
-      "title": "CCM key 4"
-    }
-  },
-  "110": {
-    "class_type": "UnetLoaderGGUF",
-    "inputs": {
-      "unet_name": "Index-Anisora-V3.2-High-Q4_0.gguf"
-    }
-  },
-  "111": {
-    "class_type": "ModelSamplingSD3",
-    "inputs": {
-      "model": [
-        "140",
-        0
-      ],
-      "shift": 4
-    }
-  },
-  "112": {
-    "class_type": "KSamplerAdvanced",
-    "inputs": {
-      "model": [
-        "111",
         0
       ],
       "add_noise": "enable",
@@ -277,15 +117,142 @@
       "title": "CCM seed"
     }
   },
-  "140": {
+  "14": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": [
+        "22",
+        0
+      ],
+      "vae": [
+        "5",
+        0
+      ]
+    }
+  },
+  "17": {
+    "class_type": "PreviewImage",
+    "inputs": {
+      "images": [
+        "14",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "CCM output"
+    }
+  },
+  "20": {
+    "class_type": "UnetLoaderGGUF",
+    "inputs": {
+      "unet_name": "Index-Anisora-V3.2-Low-Q4_0.gguf"
+    }
+  },
+  "21": {
+    "class_type": "ModelSamplingSD3",
+    "inputs": {
+      "model": [
+        "50",
+        0
+      ],
+      "shift": 4
+    }
+  },
+  "22": {
+    "class_type": "KSamplerAdvanced",
+    "inputs": {
+      "model": [
+        "21",
+        0
+      ],
+      "add_noise": "disable",
+      "noise_seed": 42,
+      "steps": 2,
+      "cfg": 1,
+      "sampler_name": "euler",
+      "scheduler": "simple",
+      "positive": [
+        "9",
+        0
+      ],
+      "negative": [
+        "9",
+        1
+      ],
+      "latent_image": [
+        "12",
+        0
+      ],
+      "start_at_step": 1,
+      "end_at_step": 2,
+      "return_with_leftover_noise": "disable"
+    }
+  },
+  "40": {
     "class_type": "LoraLoaderModelOnly",
     "inputs": {
       "model": [
-        "110",
+        "10",
         0
       ],
       "lora_name": "wan2.2_i2v_lightx2v_4steps_lora_v1_high_noise.safetensors",
       "strength_model": 1
+    }
+  },
+  "50": {
+    "class_type": "LoraLoaderModelOnly",
+    "inputs": {
+      "model": [
+        "20",
+        0
+      ],
+      "lora_name": "wan2.2_i2v_lightx2v_4steps_lora_v1_low_noise.safetensors",
+      "strength_model": 1
+    }
+  },
+  "100": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "ccm-key0.png"
+    },
+    "_meta": {
+      "title": "CCM key 0"
+    }
+  },
+  "101": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "ccm-key1.png"
+    },
+    "_meta": {
+      "title": "CCM key 1"
+    }
+  },
+  "102": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "ccm-key2.png"
+    },
+    "_meta": {
+      "title": "CCM key 2"
+    }
+  },
+  "103": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "ccm-key3.png"
+    },
+    "_meta": {
+      "title": "CCM key 3"
+    }
+  },
+  "104": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "ccm-key4.png"
+    },
+    "_meta": {
+      "title": "CCM key 4"
     }
   },
   "201": {

@@ -217,6 +217,8 @@ pub struct Scene {
     pub faces: Vec<Area>,
     /// Per face: (tears, sweat) the tagger saw on it, whatever its expression.
     pub drops: Vec<(bool, bool)>,
+    /// Per face: how sure the detector is of it, 0-100; 0 is a guess from the body.
+    pub scores: Vec<u8>,
     /// How long a pixel of the picture it was read in is here, in thousandths (0: the
     /// same). How far things move is given in those pixels.
     pub unit: u32,
@@ -227,7 +229,8 @@ impl Scene {
     /// `P kind x y w h cols rows head-hex body-hex pivot-x pivot-y scale delay-ms`
     /// A mouth-held prop rig appends `mouth-x mouth-y tip-x tip-y radius` to the puppet.
     /// `S kind x y w h cols rows bits-hex delay-ms`
-    /// `F x y w h [tears|sweat|tears+sweat]`: a face box; one that does not fit is left out.
+    /// `F x y w h [sN] [tears|sweat|tears+sweat]`: a face box and how sure it is (0-100;
+    /// without it, sure); one that does not fit is left out.
     pub fn parse(spec: &str, width: u32, height: u32) -> Option<Self> {
         let mut scene = Self::default();
         let rect = |x: &str, y: &str, w: &str, h: &str| -> Option<Area> {
@@ -313,12 +316,13 @@ impl Scene {
                         delay: Duration::from_millis(delay.parse::<u64>().ok()?.min(60_000)),
                     });
                 }
-                ["F", x, y, w, h, drops @ ..] => {
+                ["F", x, y, w, h, more @ ..] => {
                     if let Some(face) = rect(x, y, w, h) {
                         scene.faces.push(face);
                         // An unknown word (a newer writer) shows nothing.
-                        let word = drops.first().copied().unwrap_or("");
-                        scene.drops.push((word.split('+').any(|w| w == "tears"), word.split('+').any(|w| w == "sweat")));
+                        let told = |what: &str| more.iter().any(|word| word.split('+').any(|w| w == what));
+                        scene.drops.push((told("tears"), told("sweat")));
+                        scene.scores.push(more.iter().find_map(|w| w.strip_prefix('s')?.parse().ok()).unwrap_or(100));
                     }
                 }
                 _ => return None,
@@ -368,6 +372,7 @@ impl Scene {
             decals: decals.collect(),
             faces: self.faces.iter().map(|f| rect(*f)).collect(),
             drops: self.drops.clone(),
+            scores: self.scores.clone(),
             unit: ((f64::from(self.unit()) * (kx * ky).sqrt() * 1000.).round() as u32).max(1),
         }
     }

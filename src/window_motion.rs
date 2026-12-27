@@ -1750,39 +1750,48 @@ pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole:
                             }
                             None => (Vec::new(), Vec::new()),
                         };
-                        Some((i, cue, patch, scene, eyes, mouths))
+                        // For ComfyUI only what is a face for sure: asked for a blink and
+                        // a mouth where a head was only guessed, it drew them on backs and
+                        // hands. (This PC's drafts stay as they were, see above.)
+                        let boxes = scene.faces.iter().map(|f| (f.x as usize, f.y as usize, f.w as usize, f.h as usize));
+                        let (known, mouths) = if make.comfy() {
+                            let known = crate::ai_loop::sure_faces(boxes.zip(scene.scores.iter().copied()), &eyes);
+                            let mouths = crate::ai_loop::mouths_in(&known, mouths);
+                            (known, mouths)
+                        } else {
+                            (boxes.collect::<Vec<_>>(), mouths)
+                        };
+                        Some((i, cue, patch, known, eyes, mouths))
                     })
                 })
                 .collect();
             work.into_iter().map(|h| h.join().ok().flatten()).collect()
         });
-        // Every face on the screen, by the motion analysis' boxes and the eyes and
-        // mouths the finder found: ComfyUI is asked for a blink and mouth movement
+        // Every face on the screen, by its box and the eyes and mouths the finder found: ComfyUI is asked for a blink and mouth movement
         // for a part holding any of them. Not only where open eyes were found: the
         // finder misses most drawn faces, and those then hardly blinked or spoke.
-        let seen: Vec<[f64; 4]> = rigs.iter().flatten().flat_map(|(_, _, patch, scene, eyes, mouths)| {
+        let seen: Vec<[f64; 4]> = rigs.iter().flatten().flat_map(|(_, _, patch, known, eyes, mouths)| {
             let (ax, ay) = (f64::from(patch.area.x), f64::from(patch.area.y));
-            let faces = scene.faces.iter().map(|f| (f.x as usize, f.y as usize, f.w as usize, f.h as usize));
-            crate::ai_loop::face_word_boxes(faces, eyes, mouths).map(move |(x, y, w, h)| [ax + x as f64, ay + y as f64, w as f64, h as f64])
+            crate::ai_loop::face_word_boxes(known.iter().copied(), eyes, mouths).map(move |(x, y, w, h)| [ax + x as f64, ay + y as f64, w as f64, h as f64])
         }).collect();
-        let lively: Vec<[f64; 4]> = rigs.iter().flatten().flat_map(|(_, _, patch, scene, eyes, mouths)| {
+        let lively: Vec<[f64; 4]> = rigs.iter().flatten().flat_map(|(_, _, patch, known, eyes, mouths)| {
             let (ax, ay) = (f64::from(patch.area.x), f64::from(patch.area.y));
             let on_screen = move |x: usize, y: usize, w: usize, h: usize| [ax + x as f64, ay + y as f64, w as f64, h as f64];
             crate::stray::lively(
-                scene.faces.iter().map(|f| on_screen(f.x as usize, f.y as usize, f.w as usize, f.h as usize)),
+                known.iter().map(|f| on_screen(f.0, f.1, f.2, f.3)),
                 eyes.iter().map(|e| on_screen(e.x, e.y, e.w, e.h)),
                 mouths.iter().map(|m| on_screen(m.x, m.y, m.w, m.h)),
             )
         }).collect();
         // Faces only: (draft cue, the face on the screen, its square in the cue).
         let mut face_squares: Vec<(usize, [f64; 4], (usize, usize, usize, usize))> = Vec::new();
-        for (i, cue, patch, scene, eyes, mouths) in rigs.into_iter().flatten() {
+        for (i, cue, patch, known, eyes, mouths) in rigs.into_iter().flatten() {
             let (pw, ph) = (patch.area.w as usize, patch.area.h as usize);
             if faces {
-                // Faces only: a square around each face found by the motion analysis.
-                for f in &scene.faces {
-                    if let Some(r) = crate::ai_loop::face_rect((f.x as usize, f.y as usize, f.w as usize, f.h as usize), pw, ph) {
-                        let on_screen = [f64::from(patch.area.x) + f.x as f64, f64::from(patch.area.y) + f.y as f64, f.w as f64, f.h as f64];
+                // Faces only: a square around each.
+                for f in known {
+                    if let Some(r) = crate::ai_loop::face_rect(f, pw, ph) {
+                        let on_screen = [f64::from(patch.area.x) + f.0 as f64, f64::from(patch.area.y) + f.1 as f64, f.2 as f64, f.3 as f64];
                         face_squares.push((rigged.len(), on_screen, r));
                     }
                 }
@@ -1810,6 +1819,13 @@ pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole:
                 ranked_faces.push((j, r));
             }
         }
+        let before = ranked.len() + ranked_faces.len();
+        if make.comfy() {
+            for list in [&mut ranked, &mut ranked_faces] {
+                list.retain(|&(j, r)| whole(rigged[j].0) || !crate::ai_loop::tiny((r.2, r.3), width, height));
+            }
+        }
+        let tiny = before - ranked.len() - ranked_faces.len();
         ranked.sort_by_key(|&(_, r)| std::cmp::Reverse(r.2 * r.3));
         ranked_faces.sort_by_key(|&(_, r)| std::cmp::Reverse(r.2 * r.3));
         // Rects of the parts made for these pages before, taken by the drafts near them.
@@ -1853,6 +1869,11 @@ pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole:
         } else {
             String::new()
         };
+        let note = match (tiny, note.is_empty()) {
+            (0, _) => note,
+            (_, true) => format!("ごく小さいパーツ{tiny}個はアプリの動きのまま"),
+            _ => format!("{note} ごく小さいパーツ{tiny}個はアプリの動きのまま"),
+        };
         if tx.send(Drafting::Count(ranked.len(), note, hit)).is_err() {
             return;
         }
@@ -1884,7 +1905,9 @@ pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole:
             for k in 0..FRAMES {
                 // A blink or an open mouth: the warp reads from a page with the
                 // eyes shut or the mouth opened, so they follow the head.
-                let (shut, opened) = (crate::ai_loop::blink_amount(k), crate::ai_loop::mouth_amount(k));
+                // ComfyUI's eyes blink in their own time: the draft's lids left lines on them.
+                let shut = if make.comfy() { 0. } else { crate::ai_loop::blink_amount(k) };
+                let opened = crate::ai_loop::mouth_amount(k);
                 let (blink, talk) = (shut > 0. && !eyes.is_empty(), opened > 0. && !mouths.is_empty());
                 let open = (blink || talk).then(|| {
                     let mut page = if blink { crate::ai_loop::close_eyes(&patch.clean, pw, eyes, shut) } else { patch.clean.clone() };
@@ -2381,6 +2404,30 @@ mod tests {
         // Toward the first row too, and nothing changes away from the edges.
         assert_eq!(ease_inside(12., 0., max), 0.);
         assert_eq!(ease_inside(12., 100., max), 12.);
+    }
+
+    #[test]
+    fn comfyui_makes_no_tiny_parts_and_tells_guessed_heads_from_faces() {
+        use crate::ai_loop::Drafting;
+        use crate::settings::AiMake;
+        // A sure face, a weak one, a head guessed from its body, and a tiny panel.
+        let (w, h) = (900u32, 900u32);
+        let bgra = [74, 137, 184, 255].repeat((w * h) as usize);
+        let area = |i: u32| if i < 3 { Area { x: 0, y: i * 280, w: 400, h: 264 } } else { Area { x: 500, y: 0, w: 72, h: 72 } };
+        let cues: Vec<Cue> = ["s82", "s47", "s0 tears", "s82"].iter().enumerate().map(|(i, sure)| {
+            let a = area(i as u32);
+            let scene = Scene::parse(&format!("P calm 0 0 {} {} 1 1 ff ff 30 30 100 0 | F 20 20 40 40 {sure}", a.w, a.h), a.w, a.h).unwrap();
+            assert_eq!(scene.drops, [(sure.contains("tears"), false)]);
+            Cue::grounded(a, a, "calm").unwrap().with_scene(Some(std::sync::Arc::new(scene)))
+        }).collect();
+        let run = |make: AiMake| {
+            let rx = ai_drafts_from(&bgra, w, h, &cues, &[false; 4], make, std::path::PathBuf::new(), None, Vec::new());
+            rx.iter().filter_map(|m| match m { Drafting::Part(d) => Some((d.cue, d.face)), _ => None }).collect::<Vec<_>>()
+        };
+        assert_eq!(run(AiMake::ComfyBody), [(0, true), (1, false), (2, false)]);
+        assert_eq!(run(AiMake::ComfyHq), [(0, true), (1, false), (2, false)]);
+        // This PC's stay as they were.
+        assert_eq!(run(AiMake::LocalBody).iter().map(|p| p.0).collect::<Vec<_>>(), [0, 1, 2, 3]);
     }
 
     #[test]

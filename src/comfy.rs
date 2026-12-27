@@ -10,20 +10,15 @@
 //! "CCM size", "CCM seed", "CCM prompt" (words for a part with a face),
 //! "CCM prompt no face" (optional) and "CCM output" (the frames of the whole
 //! loop, the closing frame included; any number). There are two built-in ones
-//! of AniSora V3.2 (Q4) with the LightX2V LoRAs, needing the custom nodes
-//! ComfyUI-GGUF and CCMKeys there. A part with a face takes its first step with the
-//! HIGH model, which opens and shuts eyes and mouths wider than LOW alone, and has
-//! 5 keys and 65 frames, all of them shown: 9 keys left the model no room to blink
-//! or speak, and RIFE's frames between the keys dropped what it did. One without a
-//! face (*_no_face.json) is LOW alone, 9 keys with RIFE v4.26 between them (57
-//! frames; a ComfyUI with FrameInterpolate and that model): its screentones stay
-//! steadier. It names the HIGH model's nodes too, unused: ComfyUI drops the models
-//! of nodes that the last request did not have. The two:
-//! - the usual one: 2 steps at 352x288;
+//! of AniSora V3.2 (HIGH and LOW, Q4) with the LightX2V LoRAs, needing the custom
+//! nodes ComfyUI-GGUF and CCMKeys there. Both make 29 frames from 5 keys, for every
+//! part: the model moves about as far from one frame to the next however many
+//! there are, so 57 or 65 of them over the same loop played it twice as fast, and
+//! 9 keys held a body to the straight lines between them. The two:
+//! - the usual one: 1 + 1 steps at 352x288;
 //!   `ComiColorMate-data/comfyui/workflow.json` replaces it
-//!   (docs/comfyui/workflow_24gb.json: 29 frames, faster; workflow_low_only.json:
-//!   without the HIGH model);
-//! - the higher quality's (`--hq`): 4 steps at 432x352;
+//!   (docs/comfyui/workflow_low_only.json: without the HIGH model);
+//! - the higher quality's (`--hq`): 2 + 2 steps at 432x352;
 //!   `workflow_hq.json` there replaces it (workflow_hq_low_only.json).
 
 use std::io::{BufRead, Read, Write};
@@ -40,6 +35,8 @@ mod draft_gif;
 pub const FLAG: &str = "--comfy-bridge";
 /// The field after a job line's four for a part that shows no face.
 pub const NO_FACE: &str = "noface";
+/// The bridge's option for face crops, made smaller.
+pub const FACE: &str = "--face";
 /// The bridge's option for the higher quality.
 pub const HQ: &str = "--hq";
 /// The bridge's option for a ComfyUI on this PC's GPU: after each batch the
@@ -51,8 +48,6 @@ pub const MISSING: &str = "MISSING ";
 pub const DEFAULT_ADDRESS: &str = "127.0.0.1:8188";
 const WORKFLOW: &str = include_str!("comfy_workflow.json");
 const WORKFLOW_HQ: &str = include_str!("comfy_workflow_hq.json");
-const WORKFLOW_NO_FACE: &str = include_str!("comfy_workflow_no_face.json");
-const WORKFLOW_HQ_NO_FACE: &str = include_str!("comfy_workflow_hq_no_face.json");
 /// The pixels the usual workflow asks (352x288), at which `size_for`'s sizes are.
 const BASE_PIXELS: usize = 352 * 288;
 const PROMPT: &str = include_str!("../ai-loop/prompts/anisora-general-motion.txt");
@@ -61,7 +56,7 @@ const PROMPT: &str = include_str!("../ai-loop/prompts/anisora-general-motion.txt
 const PROMPT_NO_FACE: &str = "Continue the moment shown in this anime panel. Follow the direction and timing of the supplied motion, but redraw the in-between motion naturally. Preserve the composition, character design, line art and muted colors. This is a close view of a body and clothes with no face in it: skin and cloth keep their drawn shapes and markings. Something already moving should carry through naturally; quiet areas should stay still. Fixed camera, no cuts, no new objects or text. aesthetic score: 5.5. motion score: 3.0. There is no text in the video.";
 /// One part, waiting in ComfyUI's queue included (under the app's own limit).
 const PART_LIMIT: Duration = Duration::from_secs(390);
-/// The higher quality's: about 27 s a part warm, but the first also loads the
+/// The higher quality's: about 16 s a part warm, but the first also loads the
 /// models and reads both texts.
 const HQ_PART_LIMIT: Duration = Duration::from_secs(900);
 /// With `FREE`: how long a job taken back may go on before the bridge answers (it
@@ -132,6 +127,8 @@ struct Options {
     workflow: Option<PathBuf>,
     expression: u8,
     seed: u64,
+    /// The parts are face crops.
+    face: bool,
     /// The higher quality: its workflow, sizes and time limit.
     hq: bool,
     /// `FREE`: unload the models after each batch.
@@ -143,10 +140,14 @@ impl Options {
     fn parse(args: &[String]) -> Result<Self, String> {
         let mut args = args.iter();
         let address = args.next().and_then(|a| parse_address(a)).ok_or("bad ComfyUI address")?;
-        let mut o = Self { address, stop_file: None, workflow: None, expression: 0, seed: 0, hq: false, free: false };
+        let mut o = Self { address, stop_file: None, workflow: None, expression: 0, seed: 0, face: false, hq: false, free: false };
         while let Some(arg) = args.next() {
             if arg == FREE {
                 o.free = true;
+                continue;
+            }
+            if arg == FACE {
+                o.face = true;
                 continue;
             }
             if arg == HQ {
@@ -226,16 +227,16 @@ fn run(options: &Result<Options, String>, mut lines: impl Iterator<Item = String
 }
 
 fn batch(o: &Options, jobs: &[String], closed: &AtomicBool, out: &mut impl Write) -> Result<(), String> {
-    let parsed = |text: &str| Json::parse(text.trim_start_matches('\u{feff}')).ok_or("ワークフローが JSON ではありません");
-    // For a part with a face, and for one without: the user's own is for both.
-    let (with_face, no_face) = match &o.workflow {
+    let own;
+    let text = match &o.workflow {
         Some(path) => {
-            let own = parsed(&std::fs::read_to_string(path).map_err(|e| format!("ワークフローを読めません: {e}"))?)?;
-            (own.clone(), own)
+            own = std::fs::read_to_string(path).map_err(|e| format!("ワークフローを読めません: {e}"))?;
+            own.as_str()
         }
-        None if o.hq => (parsed(WORKFLOW_HQ)?, parsed(WORKFLOW_HQ_NO_FACE)?),
-        None => (parsed(WORKFLOW)?, parsed(WORKFLOW_NO_FACE)?),
+        None if o.hq => WORKFLOW_HQ,
+        None => WORKFLOW,
     };
+    let workflow = Json::parse(text.trim_start_matches('\u{feff}')).ok_or("ワークフローが JSON ではありません")?;
     let stopped = || closed.load(Ordering::Relaxed) || o.stop_file.as_ref().is_some_and(|f| f.exists());
     // Every part is queued before the first result is waited for: ComfyUI makes
     // the next one while the last one's frames come over the network.
@@ -249,7 +250,7 @@ fn batch(o: &Options, jobs: &[String], closed: &AtomicBool, out: &mut impl Write
         let result = match fields[..] {
             [gif, png, base, ref more @ ..] => {
                 let face = !more.contains(&NO_FACE);
-                submit(o, if face { &with_face } else { &no_face }, i, Path::new(gif), Path::new(png), Path::new(base), face)
+                submit(o, &workflow, i, Path::new(gif), Path::new(png), Path::new(base), face)
             }
             _ => Err(Fail::Part("bad job line".to_owned())),
         };
@@ -310,11 +311,10 @@ struct Sent {
 
 /// The size asked of ComfyUI for a w x h part: the shape this PC's tool would
 /// use (1.4, 1 or 1/1.4) at the pixel count the built-in workflow's speed was
-/// measured at (about 352x288). Face crops too: much under that (192x160) the
-/// one-model recipe broke outlines and flickered.
-fn size_for(w: usize, h: usize) -> (usize, usize) {
+/// measured at (about 352x288); face crops smaller.
+fn size_for(w: usize, h: usize, face: bool) -> (usize, usize) {
     let shape = crate::ai_loop::shape_for(w, h);
-    let (long, short, side) = (384, 272, 320);
+    let (long, short, side) = if face { (304, 224, 256) } else { (384, 272, 320) };
     match shape.0.cmp(&shape.1) {
         std::cmp::Ordering::Greater => (long, short),
         std::cmp::Ordering::Less => (short, long),
@@ -332,11 +332,11 @@ fn scaled(size: (usize, usize), pixels: usize) -> (usize, usize) {
 /// The `count` pictures the video is made from (evenly spaced over the loop, the
 /// original first and last), their size, and the loop's length in seconds.
 /// `pixels`: the size the workflow asks, when it is to be followed.
-fn key_pictures(gif: &Path, png: &Path, count: usize, pixels: Option<usize>) -> Result<(Vec<Vec<u8>>, (usize, usize), f64), String> {
+fn key_pictures(gif: &Path, png: &Path, face: bool, count: usize, pixels: Option<usize>) -> Result<(Vec<Vec<u8>>, (usize, usize), f64), String> {
     use image::imageops::FilterType;
     let anim = draft_gif::read(&std::fs::read(gif).map_err(|e| e.to_string())?)?;
     let clean = image::open(png).map_err(|e| e.to_string())?.to_rgb8();
-    let size = size_for(clean.width() as usize, clean.height() as usize);
+    let size = size_for(clean.width() as usize, clean.height() as usize, face);
     let size = pixels.map_or(size, |pixels| scaled(size, pixels));
     let (w, h) = (size.0 as u32, size.1 as u32);
     let loop_s: f64 = anim.delays.iter().sum();
@@ -498,7 +498,7 @@ fn lacking(reply: &str) -> Option<(&'static str, String)> {
 fn submit(o: &Options, workflow: &Json, index: usize, gif: &Path, png: &Path, base: &Path, face: bool) -> Result<Sent, Fail> {
     let count = key_count(workflow).map_err(Fail::Server)?;
     let pixels = asked_pixels(workflow).filter(|_| o.hq);
-    let (keys, size, loop_s) = key_pictures(gif, png, count, pixels).map_err(Fail::Part)?;
+    let (keys, size, loop_s) = key_pictures(gif, png, o.face, count, pixels).map_err(Fail::Part)?;
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
     let mut names = Vec::with_capacity(keys.len());
     for (k, picture) in keys.iter().enumerate() {

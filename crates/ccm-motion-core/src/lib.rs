@@ -668,6 +668,7 @@ pub fn analyze_motion(frame: &Frame, detector: &mut dyn PeopleDetector, models: 
                 r.kind = kind;
                 r.prop = prop;
                 r.drops = drops[i];
+                r.face_score = if c.seen { score_of(&faces, c.face) } else { 0. };
                 motions.push(Motion { kind, target: if c.seen { "face" } else { "body" }, area: r.area, prop, source: action.source.clone() });
                 rigs.push(r);
             }

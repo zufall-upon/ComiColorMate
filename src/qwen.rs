@@ -902,21 +902,23 @@ struct Plan {
 /// v53: each page of a spread is analysed on its own.
 /// v56: a page taller than wide is read beside itself (rtdetr::doubled), and unsure
 /// people once more in its halves.
+/// v57: an "F" part says how sure the detector is of the face ("s82"; "s0" for one only
+/// guessed from its body): ComfyUI drew mouths where only a guess was.
 /// v52: an "F" part may end in "tears" / "sweat" / "tears+sweat" (tagger, any expression).
 fn motion_variant(head: bool, shaft: bool, hip: bool) -> &'static str {
     if hip {
         return match (head, shaft) {
-            (false, false) => "motion-v56-hip",
-            (true, false) => "motion-v56-head-hip",
-            (false, true) => "motion-v56-shaft-hip",
-            (true, true) => "motion-v56-head-shaft-hip",
+            (false, false) => "motion-v57-hip",
+            (true, false) => "motion-v57-head-hip",
+            (false, true) => "motion-v57-shaft-hip",
+            (true, true) => "motion-v57-head-shaft-hip",
         };
     }
     match (head, shaft) {
-        (false, false) => "motion-v56",
-        (true, false) => "motion-v56-head",
-        (false, true) => "motion-v56-shaft",
-        (true, true) => "motion-v56-head-shaft",
+        (false, false) => "motion-v57",
+        (true, false) => "motion-v57-head",
+        (false, true) => "motion-v57-shaft",
+        (true, true) => "motion-v57-head-shaft",
     }
 }
 
@@ -2716,14 +2718,14 @@ mod tests {
         let variants: Vec<_> = (0..8).map(|bits| (bits & 4 != 0, bits & 2 != 0, bits & 1 != 0)).collect();
         let tags: std::collections::HashSet<_> = variants.iter().map(|&(h, s, p)| motion_variant(h, s, p)).collect();
         assert_eq!(tags.len(), 8);
-        assert_eq!(motion_variant(false, false, false), "motion-v56");
-        assert_eq!(motion_variant(true, false, false), "motion-v56-head");
-        assert_eq!(motion_variant(false, false, true), "motion-v56-hip");
-        assert_eq!(motion_variant(true, false, true), "motion-v56-head-hip");
-        assert_eq!(motion_variant(false, true, false), "motion-v56-shaft");
-        assert_eq!(motion_variant(true, true, false), "motion-v56-head-shaft");
-        assert_eq!(motion_variant(false, true, true), "motion-v56-shaft-hip");
-        assert_eq!(motion_variant(true, true, true), "motion-v56-head-shaft-hip");
+        assert_eq!(motion_variant(false, false, false), "motion-v57");
+        assert_eq!(motion_variant(true, false, false), "motion-v57-head");
+        assert_eq!(motion_variant(false, false, true), "motion-v57-hip");
+        assert_eq!(motion_variant(true, false, true), "motion-v57-head-hip");
+        assert_eq!(motion_variant(false, true, false), "motion-v57-shaft");
+        assert_eq!(motion_variant(true, true, false), "motion-v57-head-shaft");
+        assert_eq!(motion_variant(false, true, true), "motion-v57-shaft-hip");
+        assert_eq!(motion_variant(true, true, true), "motion-v57-head-shaft-hip");
         for &(head, shaft, hip) in &variants {
             let kind = if hip { "hop" } else { "bob" };
             let plan = format!("PANELS 0 0 100 80\nF 0 CUE {kind} 2 3 10 10\nL 0 NONE\nA 0 NONE\n");

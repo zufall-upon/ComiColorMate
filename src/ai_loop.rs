@@ -240,9 +240,45 @@ pub struct Draft {
     pub lively: Vec<[f64; 4]>,
 }
 
-/// What `shows_face` looks at: every face the motion analysis or the finder
-/// knows of, by its box, an eye or a mouth. Any one will do: with open eyes asked
-/// for, most drawn faces got no blink or mouth movement (the finder misses them).
+/// How sure the detector must be of a face (0-100) for ComfyUI to be told of it.
+/// Whole faces score 57 to 82; an eye alone, part of a cheek or the back of a
+/// head 47 and less, and every body without one has a guessed box of 0.
+const SURE_FACE: u8 = 50;
+
+/// The boxes (with their scores) that are faces: those the detector is sure of, and
+/// those the finder saw a pair of eyes in. A mouth alone it finds on bellies too.
+pub fn sure_faces(boxes: impl Iterator<Item = ((usize, usize, usize, usize), u8)>, eyes: &[Eye]) -> Vec<(usize, usize, usize, usize)> {
+    boxes.filter(|(b, score)| *score >= SURE_FACE || eyes.iter().any(|e| in_box(*b, (e.x, e.y, e.w, e.h)))).map(|(b, _)| b).collect()
+}
+
+/// The mouths found in one of these faces.
+pub fn mouths_in(faces: &[(usize, usize, usize, usize)], mouths: Vec<Mouth>) -> Vec<Mouth> {
+    mouths.into_iter().filter(|m| faces.iter().any(|b| in_box(*b, (m.x, m.y, m.w, m.h)))).collect()
+}
+
+/// Whether the middle of `part` lies in the face box, grown a tenth as in `belongs`.
+fn in_box(b: (usize, usize, usize, usize), part: (usize, usize, usize, usize)) -> bool {
+    let within = |p: usize, n: usize, at: usize, len: usize| {
+        let (middle, at, len) = (p as f32 + n as f32 / 2., at as f32, len as f32);
+        middle >= at - 0.1 * len && middle <= at + 1.1 * len
+    };
+    within(part.0, part.2, b.0, b.2) && within(part.1, part.3, b.1, b.3)
+}
+
+/// How small a part ComfyUI is not asked for, as a share of the picture's height
+/// (the side of a square as large): on a page of 19 parts the 8 under it took as
+/// long as the others, and hardly showed what was made. They keep the app's motion.
+const TINY: f64 = 0.09;
+
+/// `width`, `height`: the picture's. A strip much taller than wide counts as a page.
+pub fn tiny(part: (usize, usize), width: u32, height: u32) -> bool {
+    let page = f64::from(height).min(f64::from(width) * 1.5);
+    ((part.0 * part.1) as f64).sqrt() < TINY * page
+}
+
+/// What `shows_face` looks at: every face there is (`sure_faces`) by its box, an
+/// eye or a mouth. Any one will do: with open eyes asked for, most drawn faces got
+/// no blink or mouth movement (the finder misses them).
 pub fn face_word_boxes<'a>(faces: impl Iterator<Item = (usize, usize, usize, usize)> + 'a, eyes: &'a [Eye], mouths: &'a [Mouth]) -> impl Iterator<Item = (usize, usize, usize, usize)> + 'a {
     faces.chain(eyes.iter().map(|e| (e.x, e.y, e.w, e.h))).chain(mouths.iter().map(|m| (m.x, m.y, m.w, m.h)))
 }
@@ -275,20 +311,22 @@ fn faceless(variant: &str) -> Option<String> {
 }
 
 /// ComfyUI's body parts with a face, and those without one; the higher
-/// quality's apart from both. Those with a face moved on to 5 when their blinks and
-/// mouths came back (5 keys, every made frame shown, the HIGH model first); those without one are made
-/// as before, and the saved ones kept.
-const COMFY_BODY: &str = "ai-loop-comfy-5";
-const COMFY_NOFACE: &str = "ai-loop-comfy-noface-3";
-const COMFY_HQ: &str = "ai-loop-comfy-hq-5";
-const COMFY_HQ_NOFACE: &str = "ai-loop-comfy-hq-noface-3";
-const COMFY_FACE: &str = "ai-loop-comfy-face-5";
-const COMFY_FACE_NOFACE: &str = "ai-loop-comfy-face-noface-3";
-/// The names before 5 are only read, for the parts chosen for a page (`chosen_parts`).
-const BODY_VARIANTS: [(&str, &str); 9] = [
+/// quality's apart from both. The usual ones are made as those first saved under
+/// 1 (29 frames; 2 to 5 had more, which played them too fast), so those are used
+/// again. The higher quality's earlier ones all had more.
+const COMFY_BODY: &str = "ai-loop-comfy-1";
+const COMFY_NOFACE: &str = "ai-loop-comfy-noface-1";
+const COMFY_HQ: &str = "ai-loop-comfy-hq-6";
+const COMFY_HQ_NOFACE: &str = "ai-loop-comfy-hq-noface-6";
+const COMFY_FACE: &str = "ai-loop-comfy-face-1";
+const COMFY_FACE_NOFACE: &str = "ai-loop-comfy-face-noface-1";
+/// The names after the first three are only read, for the parts chosen for a page
+/// (`chosen_parts`).
+const BODY_VARIANTS: [(&str, &str); 12] = [
     (COMFY_BODY, COMFY_NOFACE), (COMFY_HQ, COMFY_HQ_NOFACE), (COMFY_FACE, COMFY_FACE_NOFACE),
-    ("ai-loop-comfy-4", COMFY_NOFACE), ("ai-loop-comfy-hq-4", COMFY_HQ_NOFACE), ("ai-loop-comfy-face-4", COMFY_FACE_NOFACE),
-    ("ai-loop-comfy-3", COMFY_NOFACE), ("ai-loop-comfy-hq-3", COMFY_HQ_NOFACE), ("ai-loop-comfy-face-3", COMFY_FACE_NOFACE),
+    ("ai-loop-comfy-5", "ai-loop-comfy-noface-3"), ("ai-loop-comfy-hq-5", "ai-loop-comfy-hq-noface-3"), ("ai-loop-comfy-face-5", "ai-loop-comfy-face-noface-3"),
+    ("ai-loop-comfy-4", "ai-loop-comfy-noface-3"), ("ai-loop-comfy-hq-4", "ai-loop-comfy-hq-noface-3"), ("ai-loop-comfy-face-4", "ai-loop-comfy-face-noface-3"),
+    ("ai-loop-comfy-3", "ai-loop-comfy-noface-3"), ("ai-loop-comfy-hq-3", "ai-loop-comfy-hq-noface-3"), ("ai-loop-comfy-face-3", "ai-loop-comfy-face-noface-3"),
 ];
 /// The higher quality's time for one part, above the bridge's own limit
 /// (comfy::HQ_PART_LIMIT).
@@ -1189,19 +1227,6 @@ fn direct_frame(o: usize, n: usize, drafts: usize) -> usize {
     ((o * drafts + n / 2) / n).min(drafts - 1)
 }
 
-/// How much of the draft shows at (x, y) of a part while its eyes blink: all of
-/// it over an eye and a little around (the AI's head may sit a few pixels off),
-/// fading out by about half an eye's size further.
-fn eye_weight(d: &Draft, x: usize, y: usize) -> f32 {
-    // Eye boxes are the patch's; (x, y) is the part's.
-    let (px, py) = ((x + d.rect.0) as f32 + 0.5, (y + d.rect.1) as f32 + 0.5);
-    d.eye_rects.iter().fold(0f32, |most, &(ex, ey, ew, eh)| {
-        let outside = |p: f32, at: usize, len: usize| ((at as f32 - p).max(p - (at + len) as f32) / len.max(1) as f32).max(0.);
-        let far = outside(px, ex, ew).max(outside(py, ey, eh));
-        most.max(((0.5 - far) / 0.35).clamp(0., 1.))
-    })
-}
-
 /// `direct`: the AI's frame o is the draft frame at its time (AniSora), else the
 /// Kandinsky tool's clip timing with its cross-faded seam.
 pub fn finish(ai: &[Vec<u8>], w: usize, h: usize, d: &Draft, direct: bool) -> Vec<Vec<u8>> {
@@ -1256,34 +1281,17 @@ fn finish_with(ai: &[Vec<u8>], w: usize, h: usize, d: &Draft, detail: bool, dire
     let frame = |i: usize| -> &[u8] { d.frames.get(i).or(d.frames.last()).unwrap_or(&d.clean) };
     // AniSora's frames onto the draft's pose first: of a quick sway it sees too little.
     let lows: Vec<Vec<u8>> = if direct { (0..ai.len()).map(|o| shrink(frame(direct_frame(o, ai.len(), d.frames.len())), rw, rh, w, h)).collect() } else { Vec::new() };
-    // With more AI frames than draft frames (the higher quality's), neighbours would
-    // be shifted onto the same draft pose and stutter: they stay as made, and
-    // the draft is moved onto theirs before its lines are put back (left where
-    // they were, a couple of pixels off at a sway's ends, they showed double).
+    // (More AI frames than the draft's, as some parts kept for a page have, stay as
+    // made: neighbours would be shifted onto the same draft pose and stutter.)
     let followed = (direct && follow && ai.len() <= d.frames.len()).then(|| crate::follow::follow(ai, &lows, &shrink(&d.clean, rw, rh, w, h), w, h));
     let ai = followed.as_deref().unwrap_or(ai);
-    let mut poses = if direct && follow && ai.len() > d.frames.len() { crate::follow::poses(ai, &lows, w, h) } else { Vec::new() };
-    let (sx, sy) = (w as f32 / rw as f32, h as f32 / rh as f32);
-    let eyes: Vec<[f32; 4]> = d.eye_rects.iter()
-        .map(|e| [(e.0 as f32 - d.rect.0 as f32) * sx, (e.1 as f32 - d.rect.1 as f32) * sy, e.2 as f32 * sx, e.3 as f32 * sy])
-        .filter(|e| e[0] + e[2] > 0. && e[1] + e[3] > 0. && e[0] < w as f32 && e[1] < h as f32)
-        .collect();
-    for (o, pose) in poses.iter_mut().enumerate() {
-        if blink_amount(direct_frame(o, ai.len(), d.frames.len())) > 0. {
-            crate::follow::steady(pose, w, h, &eyes);
-        }
-    }
     let soft = |img: &[u8]| soften(&img.iter().map(|&v| f32::from(v)).collect::<Vec<_>>(), w, h);
     let held = direct.then(|| {
         let free: Vec<[f64; 4]> = d.lively.iter().map(|b| {
             let (sx, sy) = (w as f64 / rw as f64, h as f64 / rh as f64);
             [(b[0] - d.rect.0 as f64) * sx, (b[1] - d.rect.1 as f64) * sy, b[2] * sx, b[3] * sy]
         }).collect();
-        let plain = |img: &[u8]| -> Vec<f32> {
-            if !gray { return soft(img) }
-            soft(&img.chunks_exact(3).flat_map(|p| [(0.299 * f32::from(p[0]) + 0.587 * f32::from(p[1]) + 0.114 * f32::from(p[2])).round() as u8; 3]).collect::<Vec<_>>())
-        };
-        let pairs: Vec<_> = ai.iter().zip(&lows).map(|(a, low)| (plain(&match_tone(a, low)), plain(low))).collect();
+        let pairs: Vec<_> = ai.iter().zip(&lows).map(|(a, low)| (soft(&match_tone(a, low)), soft(low))).collect();
         crate::stray::hold(&pairs, w, h, &free)
     }).flatten();
     ai.iter()
@@ -1295,14 +1303,10 @@ fn finish_with(ai: &[Vec<u8>], w: usize, h: usize, d: &Draft, detail: bool, dire
             } else {
                 draft_sources(o, ai.len())
             };
-            let posed = poses.get(o).filter(|p| !p.is_empty()).map(|p| crate::follow::onto(frame(ia), rw, rh, p, w, h));
-            let (da, db) = match &posed {
-                Some(posed) => (&posed[..], &posed[..]),
-                None => (frame(ia), frame(ib)),
-            };
+            let (da, db) = (frame(ia), frame(ib));
             // Direct timing uses a single source frame. Avoid downsampling the
             // same page-sized buffer twice and blending it with itself.
-            let mut low = lows.get(o).filter(|_| posed.is_none()).cloned().unwrap_or_else(|| shrink(da, rw, rh, w, h));
+            let mut low = lows.get(o).cloned().unwrap_or_else(|| shrink(da, rw, rh, w, h));
             if mix != 0. && ia != ib {
                 for (p, q) in low.iter_mut().zip(shrink(db, rw, rh, w, h)) {
                     *p = (f32::from(*p) + mix * (f32::from(q) - f32::from(*p))).round() as u8;
@@ -1339,9 +1343,6 @@ fn finish_with(ai: &[Vec<u8>], w: usize, h: usize, d: &Draft, detail: bool, dire
                     }
                 }
             }
-            // Whether the AI blinks is up to chance: where the finder knows the
-            // eyes, the draft's own blink is laid over them, once a loop for sure.
-            let blink = direct && ai.len() > d.frames.len() && blink_amount(ia) > 0.;
             let mut out = vec![255u8; rw * rh * 4];
             std::thread::scope(|s| {
                 for (band, chunk) in out.chunks_mut(rows_per * rw * 4).enumerate() {
@@ -1371,10 +1372,10 @@ fn finish_with(ai: &[Vec<u8>], w: usize, h: usize, d: &Draft, detail: bool, dire
                                     let fine = hi - lerp(low, c, 3);
                                     *vc = lerp(a, c, 3) + k * fine;
                                 }
-                                let lid = if blink { eye_weight(d, x, y) } else { 0. }.max(held.map_or(0., |held| share(held)));
-                                if lid > 0. {
+                                let back = held.map_or(0., |held| share(held));
+                                if back > 0. {
                                     for (c, vc) in v.iter_mut().enumerate() {
-                                        *vc += lid * (f32::from(da[(y * rw + x) * 3 + c]) - *vc);
+                                        *vc += back * (f32::from(da[(y * rw + x) * 3 + c]) - *vc);
                                     }
                                 }
                                 if gray {
@@ -2321,6 +2322,8 @@ fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util:
                 }
             }
         }
+        // The largest first: they show the most.
+        todo.sort_by_key(|(_, d, _)| std::cmp::Reverse(d.rect.2 * d.rect.3));
         // The tool stays up for the batch, holding the turn; it goes when the
         // app's own GPU work wants the GPU (the rest again from the checkpoints).
         // Dropped in order: the tool, the turn, then the GPU back to the app.
@@ -2765,6 +2768,7 @@ impl Server {
             // A user's own text is an encoding for this PC's model: ComfyUI gets
             // the standard words.
             command.arg(crate::comfy::FLAG).arg(&remote.address).arg("--stop-file").arg(stop_file);
+            if faces { command.arg(crate::comfy::FACE); }
             if remote.hq { command.arg(crate::comfy::HQ); }
             if remote.shares_gpu { command.arg(crate::comfy::FREE); }
             if let Some(workflow) = &remote.workflow { command.arg("--workflow").arg(workflow); }
@@ -3027,7 +3031,7 @@ mod tests {
     }
 
     #[test]
-    fn the_higher_qualitys_frames_take_the_drafts_blink() {
+    fn the_drafts_shut_eye_is_not_laid_over_the_ais() {
         // A part whose draft turns black over the eye while it blinks; the AI's stays grey.
         let (w, h) = (16, 16);
         let grey = vec![128u8; w * h * 3];
@@ -3041,27 +3045,46 @@ mod tests {
             f
         }).collect();
         let d = Draft { cue: 0, area: Area { x: 0, y: 0, w: w as u32, h: h as u32 }, rect: (0, 0, w, h), clean: grey.clone(), frames: drafts, eyes: 1, mouths: 0, eye_rects: vec![(2, 2, 4, 4)], whole: false, face: true, lively: Vec::new() };
-        let at = |out: &[u8], x: usize, y: usize| out[(y * w + x) * 4];
-        let out = finish(&vec![grey.clone(); 56], w, h, &d, true);
-        let shut = (0..56).find(|&o| direct_frame(o, 56, FRAMES) == 19).unwrap();
-        assert!(at(&out[shut], 3, 3) < 8, "the eye is shut");
-        assert!(at(&out[shut], 14, 14) > 100, "away from the eye");
-        assert!(at(&out[0], 3, 3) > 100);
-        // The usual quality's frames keep what the AI made.
-        let usual = finish(&vec![grey.clone(); 28], w, h, &d, true);
-        let shut = (0..28).find(|&o| blink_amount(direct_frame(o, 28, FRAMES)) == 1.).unwrap();
-        assert!(at(&usual[shut], 3, 3) > 60);
+        // 28 as made now; 64 as in parts kept for a page.
+        for n in [28, 64] {
+            let out = finish(&vec![grey.clone(); n], w, h, &d, true);
+            let shut = (0..n).find(|&o| blink_amount(direct_frame(o, n, FRAMES)) == 1.).unwrap();
+            assert!(out[shut][(3 * w + 3) * 4] > 60, "{n}");
+        }
+    }
+
+    #[test]
+    fn a_guessed_head_is_a_face_only_with_eyes_in_it() {
+        let eye = |x: f32, y: f32| Eye::turned(x, y, 8., 5., 0., 320, 240, [0; 4], [0; 4]);
+        let mouth = |x, y| Mouth { x, y, w: 12, h: 6 };
+        let (sure, weak, guess) = (((10, 10, 60, 60), 82), ((100, 10, 60, 60), 43), ((200, 10, 60, 60), 0));
+        let boxes = [sure, weak, guess];
+        assert_eq!(sure_faces(boxes.into_iter(), &[]), [sure.0]);
+        assert_eq!(sure_faces(boxes.into_iter(), &[eye(215., 35.), eye(245., 35.)]), [sure.0, guess.0]);
+        // A mouth on a belly (no eyes over it) opens no more.
+        let left = mouths_in(&[sure.0], vec![mouth(34, 55), mouth(124, 55), mouth(224, 55)]);
+        assert_eq!(left.iter().map(|m| m.x).collect::<Vec<_>>(), [34]);
+    }
+
+    #[test]
+    fn only_parts_that_hardly_show_are_left_to_the_app() {
+        // A screen of 2707 x 1714: the 8 smallest parts of a page measured, and the next.
+        for (part, small) in [((96, 134), true), ((120, 167), true), ((144, 144), true), ((224, 159), false), ((192, 268), false)] {
+            assert_eq!(tiny(part, 2707, 1714), small, "{part:?}");
+        }
+        // A strip is not judged by its height.
+        assert!(!tiny((120, 120), 400, 3200));
     }
 
     #[test]
     fn comfyui_parts_without_a_face_are_filed_apart() {
         for (variant, without) in [
-            ("ai-loop-comfy-5", "ai-loop-comfy-noface-3"),
-            ("ai-loop-comfy-5-expr40", "ai-loop-comfy-noface-3-expr40"),
-            ("ai-loop-comfy-5-page-0000000000000007", "ai-loop-comfy-noface-3-page-0000000000000007"),
+            ("ai-loop-comfy-1", "ai-loop-comfy-noface-1"),
+            ("ai-loop-comfy-1-expr40", "ai-loop-comfy-noface-1-expr40"),
+            ("ai-loop-comfy-1-page-0000000000000007", "ai-loop-comfy-noface-1-page-0000000000000007"),
             // The higher quality's, apart from the usual ones.
-            ("ai-loop-comfy-hq-5", "ai-loop-comfy-hq-noface-3"),
-            ("ai-loop-comfy-hq-5-page-0000000000000007", "ai-loop-comfy-hq-noface-3-page-0000000000000007"),
+            ("ai-loop-comfy-hq-6", "ai-loop-comfy-hq-noface-6"),
+            ("ai-loop-comfy-hq-6-page-0000000000000007", "ai-loop-comfy-hq-noface-6-page-0000000000000007"),
         ] {
             assert_eq!(part_variant(variant, true), variant);
             assert_eq!(part_variant(variant, false), without);
@@ -3069,7 +3092,7 @@ mod tests {
         }
         assert_eq!(Model::AniSora.variant(AiMake::ComfyBody, false), COMFY_BODY);
         // ComfyUI's face crops without open eyes too; this PC's stay as they are.
-        assert_eq!(part_variant(Model::AniSora.variant(AiMake::ComfyFaces, false), false), "ai-loop-comfy-face-noface-3");
+        assert_eq!(part_variant(Model::AniSora.variant(AiMake::ComfyFaces, false), false), "ai-loop-comfy-face-noface-1");
         let faces = Model::AniSora.variant(AiMake::LocalFaces, false);
         assert_eq!(part_variant(faces, false), faces);
         let local = Model::AniSora.variant(AiMake::LocalBody, false);
@@ -3085,10 +3108,10 @@ mod tests {
 
     #[test]
     fn each_choice_keeps_the_name_its_parts_were_saved_under() {
-        // Another name makes everything saved so far anew. (ComfyUI's went from 3 to
-        // 5 with its blinks and mouths, not with the one list of choices.)
+        // Another name makes everything saved so far anew. (ComfyUI's usual ones
+        // went back to 1 with the recipe those were made by.)
         assert_eq!(AiMake::ALL.map(|make| Model::AniSora.variant(make, false)), [
-            "ai-loop-anisora-face-2", "ai-loop-anisora-2", "ai-loop-comfy-face-5", "ai-loop-comfy-5", "ai-loop-comfy-hq-5",
+            "ai-loop-anisora-face-2", "ai-loop-anisora-2", "ai-loop-comfy-face-1", "ai-loop-comfy-1", "ai-loop-comfy-hq-6",
         ]);
     }
 

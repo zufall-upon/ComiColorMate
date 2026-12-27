@@ -6,6 +6,10 @@
 //! never two mixed, so no line doubles. Where the draft rests nothing changes.
 
 const CELL: usize = 8;
+/// What is left between a draft's cell and its place in the AI's frame (`cost`, 0-255)
+/// when they show the same thing, and when they do not.
+const ALIKE: f32 = 10.;
+const DIFFERENT: f32 = 18.;
 
 /// A luma picture.
 struct Gray {
@@ -153,9 +157,9 @@ fn field(a: &[Gray; 3], b: &[Gray; 3], fine: usize, on: &[f32]) -> Vec<[f32; 2]>
     v
 }
 
-fn at(v: &[[f32; 2]], gw: usize, gh: usize, x: f32, y: f32) -> [f32; 2] {
-    let gx = ((x + 0.5) / CELL as f32 - 0.5).clamp(0., (gw - 1) as f32);
-    let gy = ((y + 0.5) / CELL as f32 - 0.5).clamp(0., (gh - 1) as f32);
+fn at(v: &[[f32; 2]], gw: usize, gh: usize, x: usize, y: usize) -> [f32; 2] {
+    let gx = ((x as f32 + 0.5) / CELL as f32 - 0.5).clamp(0., (gw - 1) as f32);
+    let gy = ((y as f32 + 0.5) / CELL as f32 - 0.5).clamp(0., (gh - 1) as f32);
     let (x0, y0) = (gx as usize, gy as usize);
     let (x1, y1) = ((x0 + 1).min(gw - 1), (y0 + 1).min(gh - 1));
     let (tx, ty) = (gx - x0 as f32, gy - y0 as f32);
@@ -210,133 +214,80 @@ pub fn follow(ai: &[Vec<u8>], drafts: &[Vec<u8>], rest: &[u8], w: usize, h: usiz
         if on.iter().all(|&k| k == 0.) {
             return Vec::new();
         }
-        let f = field(&Gray::new(&drafts[i], w, h).levels(), &Gray::new(&ai[i], w, h).levels(), 0, &on);
+        let (draft, made) = (Gray::new(&drafts[i], w, h).levels(), Gray::new(&ai[i], w, h).levels());
+        let f = around_what_differs(&draft[0], &made[0], field(&draft, &made, 0, &on), |g| near(i, g) + 2., gw, gh);
         let v: Vec<[f32; 2]> = f.iter().zip(&on).map(|(d, k)| [d[0] * k, d[1] * k]).collect();
-        settle(v, w, h)
+        // The draft tears along the edge of what it moves; the AI's lines bend there instead.
+        // Under half a pixel is the search's own noise: left alone, those lines stay as sharp.
+        ease(&v, gw, gh).into_iter().map(|d| {
+            let k = ((d[0].hypot(d[1]) - 0.25) / 0.5).clamp(0., 1.);
+            [d[0] * k, d[1] * k]
+        }).collect()
     });
     ai.iter().zip(&shift).map(|(f, v)| if v.is_empty() { f.clone() } else { warp(f, v, w, h) }).collect()
 }
 
-/// The other way round, for a result with more frames than the draft: where
-/// each cell of every AI frame is found in its draft frame (`drafts`, as many,
-/// the same size). Empty where there is nothing to move.
-pub fn poses(ai: &[Vec<u8>], drafts: &[Vec<u8>], w: usize, h: usize) -> Vec<Vec<[f32; 2]>> {
-    let n = ai.len();
-    let mut out = vec![Vec::new(); n];
-    if n == 0 || drafts.len() != n || w < 64 || h < 64 || ai.iter().chain(drafts).any(|f| f.len() != w * h * 3) {
-        return out;
-    }
-    let all = vec![1f32; w.div_ceil(CELL) * h.div_ceil(CELL)];
-    let threads = std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(1, 8));
-    std::thread::scope(|s| {
-        for (t, chunk) in out.chunks_mut(n.div_ceil(threads)).enumerate() {
-            let all = &all;
-            s.spawn(move || {
-                for (i, o) in chunk.iter_mut().enumerate() {
-                    let i = t * n.div_ceil(threads) + i;
-                    let v = settle(field(&Gray::new(&ai[i], w, h).levels(), &Gray::new(&drafts[i], w, h).levels(), 0, all), w, h);
-                    if v.iter().any(|d| d[0] != 0. || d[1] != 0.) {
-                        *o = v;
+/// The field `v` from `draft` to `made`, but where even the best place found looks
+/// different (the AI shut an eye or opened a mouth the draft has not), or is
+/// further than the draft moves there (`most`, pixels), the motion of what lies around
+/// it: matched all the same, lids bent and smeared, and hair landed in an eye.
+fn around_what_differs(draft: &Gray, made: &Gray, v: Vec<[f32; 2]>, most: impl Fn(usize) -> f32, gw: usize, gh: usize) -> Vec<[f32; 2]> {
+    let trust: Vec<f32> = v.iter().enumerate().map(|(i, d)| {
+        if d[0].hypot(d[1]) > most(i) {
+            return 0.;
+        }
+        let c = (((i % gw * CELL + CELL / 2) as i32).min(draft.w as i32 - 1), ((i / gw * CELL + CELL / 2) as i32).min(draft.h as i32 - 1));
+        let left = cost(draft, made, c, (d[0].round() as i32, d[1].round() as i32), 4);
+        ((DIFFERENT - left) / (DIFFERENT - ALIKE)).clamp(0., 1.)
+    }).collect();
+    v.iter().enumerate().map(|(i, d)| {
+        if trust[i] == 1. {
+            return *d;
+        }
+        let (x, y) = (i % gw, i / gw);
+        let mut round = [0.; 2];
+        // As wide as it takes: an eye is up to some 10 cells.
+        for r in 1..=8 {
+            let (mut sum, mut all) = ([0f32; 2], 0f32);
+            for yy in y.saturating_sub(r)..(y + r + 1).min(gh) {
+                for xx in x.saturating_sub(r)..(x + r + 1).min(gw) {
+                    let (t, n) = (trust[yy * gw + xx], v[yy * gw + xx]);
+                    if t > 0.5 {
+                        sum = [sum[0] + t * n[0], sum[1] + t * n[1]];
+                        all += t;
                     }
                 }
-            });
+            }
+            if all >= 4. {
+                round = [sum[0] / all, sum[1] / all];
+                break;
+            }
         }
-    });
-    out
-}
-
-/// A pose over shut eyes: found between a lid of the draft and an eye the AI has
-/// open, it is wrong there and bent the lid. Around each of `boxes` (x, y, w, h on
-/// the w x h copy) the cells take the middle of those just outside.
-pub fn steady(pose: &mut [[f32; 2]], w: usize, h: usize, boxes: &[[f32; 4]]) {
-    let (gw, gh) = (w.div_ceil(CELL), h.div_ceil(CELL));
-    if pose.len() != gw * gh {
-        return;
-    }
-    for b in boxes {
-        let (mx, my) = (b[2] * 0.4, b[3] * 0.4);
-        let cell = |v: f32, n: usize| ((v / CELL as f32).floor().max(0.) as usize).min(n - 1);
-        let (x0, x1, y0, y1) = (cell(b[0] - mx, gw), cell(b[0] + b[2] + mx, gw), cell(b[1] - my, gh), cell(b[1] + b[3] + my, gh));
-        let ring: Vec<[f32; 2]> = (y0.saturating_sub(1)..(y1 + 2).min(gh))
-            .flat_map(|y| (x0.saturating_sub(1)..(x1 + 2).min(gw)).map(move |x| (x, y)))
-            .filter(|&(x, y)| x < x0 || x > x1 || y < y0 || y > y1)
-            .map(|(x, y)| pose[y * gw + x])
-            .collect();
-        if ring.is_empty() {
-            continue;
-        }
-        let middle = [0, 1].map(|c| {
-            let mut v: Vec<f32> = ring.iter().map(|d| d[c]).collect();
-            v.sort_by(f32::total_cmp);
-            v[v.len() / 2]
-        });
-        for y in y0..=y1 {
-            pose[y * gw + x0..=y * gw + x1].fill(middle);
-        }
-    }
-}
-
-/// `hi` (RGB, hw x hh) read where `pose`, found on its w x h copy, says: the
-/// draft's lines moved onto the AI's.
-pub fn onto(hi: &[u8], hw: usize, hh: usize, pose: &[[f32; 2]], w: usize, h: usize) -> Vec<u8> {
-    let (gw, gh) = (w.div_ceil(CELL), h.div_ceil(CELL));
-    let (sx, sy) = (w as f32 / hw as f32, h as f32 / hh as f32);
-    let mut out = vec![0u8; hw * hh * 3];
-    if hi.len() != out.len() || pose.len() != gw * gh {
-        return hi.to_vec();
-    }
-    let threads = std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(1, 8));
-    let rows = hh.div_ceil(threads).max(1);
-    std::thread::scope(|s| {
-        for (band, chunk) in out.chunks_mut(rows * hw * 3).enumerate() {
-            s.spawn(move || {
-                for (i, px) in chunk.chunks_exact_mut(3).enumerate() {
-                    let (x, y) = (i % hw, band * rows + i / hw);
-                    let d = at(pose, gw, gh, (x as f32 + 0.5) * sx - 0.5, (y as f32 + 0.5) * sy - 0.5);
-                    sample(hi, hw, hh, x as f32 + d[0] / sx, y as f32 + d[1] / sy, px);
-                }
-            });
-        }
-    });
-    out
-}
-
-/// The field eased. The draft tears along the edge of what it moves; the AI's
-/// lines bend there instead. Under half a pixel is the search's own noise: left
-/// alone, those lines stay as sharp.
-fn settle(v: Vec<[f32; 2]>, w: usize, h: usize) -> Vec<[f32; 2]> {
-    ease(&v, w.div_ceil(CELL), h.div_ceil(CELL))
-        .into_iter()
-        .map(|d| {
-            let k = ((d[0].hypot(d[1]) - 0.25) / 0.5).clamp(0., 1.);
-            [d[0] * k, d[1] * k]
-        })
-        .collect()
-}
-
-/// `f` at (px, py), Catmull-Rom (so lines stay sharp).
-fn sample(f: &[u8], w: usize, h: usize, px: f32, py: f32, out: &mut [u8]) {
-    let taps = |p: f32, n: usize| -> [(usize, f32); 4] {
-        let (i, t) = (p.floor(), p - p.floor());
-        let k = [((2. - t) * t - 1.) * t / 2., ((3. * t - 5.) * t * t + 2.) / 2., ((4. - 3. * t) * t + 1.) * t / 2., (t - 1.) * t * t / 2.];
-        std::array::from_fn(|j| ((i as i32 + j as i32 - 1).clamp(0, n as i32 - 1) as usize, k[j]))
-    };
-    let (tx, ty) = (taps(px, w), taps(py, h));
-    for (c, o) in out.iter_mut().enumerate() {
-        let s: f32 = ty.iter().map(|&(yy, ky)| ky * tx.iter().map(|&(xx, kx)| kx * f32::from(f[(yy * w + xx) * 3 + c])).sum::<f32>()).sum();
-        *o = s.round().clamp(0., 255.) as u8;
-    }
+        [0, 1].map(|k| trust[i] * d[k] + (1. - trust[i]) * round[k])
+    }).collect()
 }
 
 /// `f` read at each pixel's place plus its motion (Catmull-Rom, so lines stay sharp).
 fn warp(f: &[u8], v: &[[f32; 2]], w: usize, h: usize) -> Vec<u8> {
     let (gw, gh) = (w.div_ceil(CELL), h.div_ceil(CELL));
-    let mut out = f.to_vec();
-    for (i, px) in out.chunks_exact_mut(3).enumerate() {
-        let (x, y) = (i % w, i / w);
-        let d = at(v, gw, gh, x as f32, y as f32);
-        if d[0].abs() + d[1].abs() >= 0.05 {
-            sample(f, w, h, x as f32 + d[0], y as f32 + d[1], px);
+    let mut out = Vec::with_capacity(f.len());
+    let taps = |p: f32, n: usize| -> [(usize, f32); 4] {
+        let (i, t) = (p.floor(), p - p.floor());
+        let k = [((2. - t) * t - 1.) * t / 2., ((3. * t - 5.) * t * t + 2.) / 2., ((4. - 3. * t) * t + 1.) * t / 2., (t - 1.) * t * t / 2.];
+        std::array::from_fn(|j| ((i as i32 + j as i32 - 1).clamp(0, n as i32 - 1) as usize, k[j]))
+    };
+    for y in 0..h {
+        for x in 0..w {
+            let d = at(v, gw, gh, x, y);
+            if d[0].abs() + d[1].abs() < 0.05 {
+                out.extend_from_slice(&f[(y * w + x) * 3..(y * w + x) * 3 + 3]);
+                continue;
+            }
+            let (tx, ty) = (taps(x as f32 + d[0], w), taps(y as f32 + d[1], h));
+            for c in 0..3 {
+                let s: f32 = ty.iter().map(|&(yy, ky)| ky * tx.iter().map(|&(xx, kx)| kx * f32::from(f[(yy * w + xx) * 3 + c])).sum::<f32>()).sum();
+                out.push(s.round().clamp(0., 255.) as u8);
+            }
         }
     }
     out
@@ -389,13 +340,32 @@ mod tests {
     }
 
     #[test]
-    fn a_drafts_lines_move_onto_a_result_that_stopped_short() {
-        let drafts = vec![picture(87., 64.), picture(80., 64.)];
-        let ai = vec![picture(84., 64.), picture(80., 64.)];
-        let poses = poses(&ai, &drafts, W, H);
-        assert!(off(&onto(&drafts[0], W, H, &poses[0], W, H), &ai[0]) < off(&drafts[0], &ai[0]) / 3.);
-        // A draft already on the result's pose stays as it is.
-        assert!(poses[1].is_empty());
+    fn an_eye_the_ai_shut_moves_with_the_face_around_it() {
+        // Shapes all over; the draft shows a dark disc in the middle that the AI's has not.
+        let (gw, gh) = (W.div_ceil(CELL), H.div_ceil(CELL));
+        let face = |dx: f32, eye: bool| {
+            let px: Vec<u8> = (0..W * H).flat_map(|i| {
+                let (x, y) = ((i % W) as f32 - dx, (i / W) as f32);
+                let v = if (x - 80.).hypot(y - 64.) < 14. {
+                    if eye { 20. + 60. * ((x * 0.9).sin() * (y * 0.7).cos()).abs() } else { 225. }
+                } else {
+                    150. + 50. * (x * 0.31 + (y * 0.17).sin() * 2.).sin() * (y * 0.23).cos()
+                };
+                [v as u8; 3]
+            }).collect();
+            Gray::new(&px, W, H)
+        };
+        let (draft, made) = (face(0., true), face(3., false));
+        let all = vec![1f32; gw * gh];
+        let found = field(&face(0., true).levels(), &face(3., false).levels(), 0, &all);
+        let kept = around_what_differs(&draft, &made, found, |_| 8., gw, gh);
+        for (x, y) in [(9, 7), (10, 7), (9, 8), (10, 8)] {
+            let d = kept[y * gw + x];
+            assert!((d[0] - 3.).abs() < 1. && d[1].abs() < 1., "{d:?}");
+        }
+        // Further than the draft moves anything: not believed anywhere.
+        let far = around_what_differs(&draft, &made, vec![[30., 0.]; gw * gh], |_| 8., gw, gh);
+        assert!(far.iter().all(|d| *d == [0., 0.]));
     }
 
     #[test]
@@ -408,16 +378,5 @@ mod tests {
         assert!(follow(&drafts, &still, &rest, W, H) == drafts);
         // Counts or sizes that do not match: as they came.
         assert!(follow(&drafts, &still[..3], &rest, W, H) == drafts);
-    }
-
-    #[test]
-    fn the_pose_over_an_eye_is_the_faces() {
-        let (gw, gh) = (20, 15);
-        let mut pose = vec![[2f32, -1.]; gw * gh];
-        pose[7 * gw + 10] = [9., 9.];
-        pose[0] = [5., 5.];
-        steady(&mut pose, gw * CELL, gh * CELL, &[[78., 54., 14., 10.]]);
-        assert_eq!(pose[7 * gw + 10], [2., -1.]);
-        assert_eq!(pose[0], [5., 5.], "only around the eye");
     }
 }

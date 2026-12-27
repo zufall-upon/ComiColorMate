@@ -32,6 +32,8 @@ pub struct Rig {
     pub prop: Option<[f64; 5]>,
     /// The face box it was built around, panel pixels (written as "F" parts).
     pub face: Option<Box4>,
+    /// How sure the detector is of that face; 0 for one only estimated from the body.
+    pub face_score: f32,
     /// Tears / sweat seen on that face (`expression::drops`), the "F" part's extra word.
     pub drops: &'static str,
 }
@@ -205,6 +207,7 @@ pub fn rig_tuned(c: &Character, width: usize, height: usize, silhouette: &[f32],
         scale: ((fh / 70.).clamp(0.6, 4.) * 100.) as i64,
         prop: None,
         face: Some(c.face),
+        face_score: 0.,
         drops: "",
     })
 }
@@ -255,11 +258,12 @@ pub fn scene_line_with(rigs: &[Rig], decals: &[crate::sfx::Decal]) -> Option<Str
         }
     }
     // Face boxes, clipped to the scene: the AI loop finds the eyes in them.
-    for (f, drops) in rigs.iter().filter_map(|r| r.face.map(|f| (f, r.drops))) {
+    // Each says how sure the detector is of it ("s82"; "s0": a guess from the body).
+    for (f, score, drops) in rigs.iter().filter_map(|r| r.face.map(|f| (f, r.face_score, r.drops))) {
         let (x0, y0) = ((f[0].round() as i64).max(ux0), (f[1].round() as i64).max(uy0));
         let (x1, y1) = ((f[2].round() as i64).min(ux1), (f[3].round() as i64).min(uy1));
         if x1 - x0 >= 2 && y1 - y0 >= 2 {
-            write!(s, " | F {} {} {} {}", x0 - ux0, y0 - uy0, x1 - x0, y1 - y0).ok()?;
+            write!(s, " | F {} {} {} {} s{:.0}", x0 - ux0, y0 - uy0, x1 - x0, y1 - y0, score * 100.).ok()?;
             if !drops.is_empty() {
                 write!(s, " {drops}").ok()?;
             }

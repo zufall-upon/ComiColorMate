@@ -1,8 +1,9 @@
 //! Eyes and mouths the AI draws where there is no face: asked for a blink and
 //! lips, the video model also opened a navel into a mouth in a part that shows
-//! a face and a belly. Such a thing is a small patch of a colour the draft has
+//! a face and a belly. Such a thing is a small red patch of a colour the draft has
 //! nowhere near it, so there the draft is shown instead. Faces are left alone, and
-//! so is everything that only moves, and large changes (light, cloth).
+//! so is everything that only moves: any new colour held as much as a fifth of a
+//! picture (fingers, hair, folds) to the draft's smaller moves.
 
 /// How far around a pixel the draft may hold its colour, in shares of the longer
 /// side: more than the AI moves a line from the draft.
@@ -12,6 +13,10 @@ const NEW: f32 = 26.;
 /// The longest side of a patch taken for a stray eye or mouth, as a share of the
 /// longer side; a larger one is not touched.
 const LARGEST: f32 = 0.3;
+/// How much redder than the draft there the patch must be (red above the mean of green
+/// and blue, 0-255): the mouths were 40 to 90, also on uncoloured pages; hands, hair
+/// and shadows under 10.
+const RED: f32 = 20.;
 
 /// The parts of a face the AI may redraw, (x, y, w, h): the faces' boxes and
 /// what lies around a found eye or mouth, all wide enough for a turning head.
@@ -113,8 +118,10 @@ fn strays(ai: &[f32], draft: &[f32], w: usize, h: usize, watched: &[bool], reach
                 }
             }
         }
+        let part = &out[first..];
+        let red = |img: &[f32]| part.iter().map(|&i| img[i * 3] - (img[i * 3 + 1] + img[i * 3 + 2]) / 2.).sum::<f32>() / part.len() as f32;
         // A few pixels are noise; one reaching into a face is the face's.
-        if face || out.len() - first < 6 || (x1 - x0).max(y1 - y0) > largest {
+        if face || part.len() < 6 || (x1 - x0).max(y1 - y0) > largest || red(ai) - red(draft) < RED {
             out.truncate(first);
         }
     }
@@ -146,7 +153,9 @@ mod tests {
         assert_eq!(held[20 * W + 50], 0.);
         // The same on the face stays.
         assert!(hold(&loop_of(&mouth), W, H, &[[20., 40., 60., 60.]]).is_none());
-        // A line that only moved, and a change of a large area, stay too.
+        // A line that only moved, and a change of a large area, stay too; so does a
+        // patch as dark that is not red (a finger, a lock of hair).
+        assert!(hold(&loop_of(&skin(&[(50, 70, 8, 6, [90., 75., 70.])])), W, H, &[]).is_none());
         assert!(hold(&loop_of(&skin(&[(51, 71, 6, 2, line)])), W, H, &[]).is_none());
         assert!(hold(&loop_of(&skin(&[(10, 10, 70, 70, [150., 120., 110.])])), W, H, &[]).is_none());
     }
