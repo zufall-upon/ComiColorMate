@@ -217,9 +217,10 @@ mod gpu {
             let mut i = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
             unsafe { self.adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut i) }.ok()?;
             let card = d.DedicatedVideoMemory as f64 / 1e9;
-            // For tests on a larger card: the gates and limits of a smaller one.
-            let card = std::env::var("CCM_VRAM_GB").ok().and_then(|v| v.parse().ok()).map_or(card, |cap: f64| card.min(cap));
-            Some((card, (adapter - i.CurrentUsage as f64).max(0.0) / 1e9))
+            // For tests on a larger card: a smaller one of this size. A test program must hold the
+            // rest of the memory; it does not count among the others.
+            let held = std::env::var("CCM_VRAM_GB").ok().and_then(|v| v.parse().ok()).map_or(0., |size: f64| (card - size).max(0.));
+            Some((card - held, ((adapter - i.CurrentUsage as f64) / 1e9 - held).max(0.)))
         }
     }
 }

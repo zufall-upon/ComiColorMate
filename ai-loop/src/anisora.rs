@@ -756,7 +756,8 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
     // 1 s step rest is skipped. Faces only, for the app's warm worker, the face stack also stays
     // between batches and CLIP runs on the CPU.
     // The v0.5.1 update (overlay) only swaps the tables and the face graph: the same path.
-    let small = gp.vram().is_some_and(|(total, _)| model.small_card(total));
+    let (total, others) = vram_budget(&gp, model)?;
+    let small = model.small_card(total);
     if small {
         // Before ccm-ffn.dll is loaded, which reads it: whole blocks or an error, never the
         // half DirectML way it would open by itself.
@@ -770,7 +771,6 @@ pub fn run_batch_warm(a: &Args, jobs: &[Job], saved: &mut Option<crate::ort::Hyb
         duty.vram_limit = RESIDENT_VRAM_LIMIT_GB;
     }
     {
-        let (total, others) = vram_budget(&gp, model)?;
         // The guard follows the card.
         duty.vram_limit = duty.vram_limit.min(card_limit(model, total, others));
         let must_rest = quick && crate::pace::must_rest(&pack_dir, &gp.name);
