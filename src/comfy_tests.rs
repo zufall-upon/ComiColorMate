@@ -283,8 +283,12 @@ fn what_is_left_to_the_ai_goes_without_a_draft() {
         assert_eq!(input("9", "positive").list().unwrap()[0].text(), Some("7"));
         assert_eq!(input("7", "text"), Json::Text(text));
     }
+    // The texts before stay in the last request, linked to nothing.
+    let seen = fake.seen.lock().unwrap();
+    let sent = String::from_utf8_lossy(&seen.iter().find(|r| r.0 == "POST /prompt").unwrap().1).into_owned();
+    assert!(sent.contains("ccm-recent-1") && !sent.contains("ccm-recent-2") && sent.contains("with no face in it"));
     let workflow = Json::parse(WORKFLOW_ACT).unwrap();
-    assert_eq!((key_count(&workflow), asked_pixels(&workflow)), (Ok(2), Some(624 * 432)));
+    assert_eq!((key_count(&workflow), asked_pixels(&workflow)), (Ok(2), Some(432 * 352)));
     assert!(inspect(WORKFLOW_ACT).is_ok_and(|t| t.words && t.seed));
 }
 

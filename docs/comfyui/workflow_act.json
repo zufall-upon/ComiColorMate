@@ -45,8 +45,8 @@
         "5",
         0
       ],
-      "width": 624,
-      "height": 432,
+      "width": 432,
+      "height": 352,
       "length": 49,
       "positions": "0,48",
       "batch_size": 1
@@ -80,7 +80,7 @@
       ],
       "add_noise": "enable",
       "noise_seed": 0,
-      "steps": 4,
+      "steps": 2,
       "cfg": 1,
       "sampler_name": "euler",
       "scheduler": "simple",
@@ -97,7 +97,7 @@
         2
       ],
       "start_at_step": 0,
-      "end_at_step": 2,
+      "end_at_step": 1,
       "return_with_leftover_noise": "enable"
     },
     "_meta": {
@@ -154,7 +154,7 @@
       ],
       "add_noise": "disable",
       "noise_seed": 0,
-      "steps": 4,
+      "steps": 2,
       "cfg": 1,
       "sampler_name": "euler",
       "scheduler": "simple",
@@ -170,8 +170,8 @@
         "12",
         0
       ],
-      "start_at_step": 2,
-      "end_at_step": 4,
+      "start_at_step": 1,
+      "end_at_step": 2,
       "return_with_leftover_noise": "disable"
     }
   },

@@ -24,7 +24,8 @@
 //!   `workflow_hq.json` there replaces it (workflow_hq_low_only.json).
 //!
 //! A third one leaves the motion to the AI (`--act`): the original as first and last
-//! picture, 49 frames, 2 + 2 steps at 624x432, and words made for each part from what
+//! picture, 49 frames, 1 + 1 steps at 432x352 (2 + 2 at 624x432 took 78 s a part and
+//! filled a 24 GB card until ComfyUI fell over; this takes 13 s), and words made for each part from what
 //! the anime tagger sees in it (scene_words).
 
 use std::io::{BufRead, Read, Write};
@@ -370,6 +371,36 @@ impl Seer {
         seen.push(format!("{:.2}s", started.elapsed().as_secs_f32()));
         Ok((words(score, face), seen.join(", ")))
     }
+}
+
+/// The texts sent lately stay in every request, linked to nothing: ComfyUI keeps the
+/// encodings of the last request's nodes, and reading a text anew takes it about 19 s,
+/// more than making the part. The same scene comes again and again in a book.
+const RECENT: usize = 12;
+
+fn recent_path(data: &Path) -> PathBuf {
+    data.join("comfyui").join("recent-words.json")
+}
+
+fn keep_recent(workflow: &mut Json, path: &Path, text: &str) {
+    let mut texts: Vec<String> = std::fs::read_to_string(path).ok().and_then(|t| Json::parse(&t))
+        .and_then(|j| Some(j.list()?.iter().filter_map(Json::text).map(str::to_owned).collect())).unwrap_or_default();
+    texts.retain(|t| t != text);
+    texts.truncate(RECENT - 1);
+    if let Some((_, plain)) = titled(workflow, "CCM prompt").cloned() {
+        if let (Some((name, _)), Json::Map(nodes)) = (words_input(&plain), workflow) {
+            for (i, text) in texts.iter().enumerate() {
+                let mut node = plain.clone();
+                if let Some(inputs) = node.get_mut("inputs") {
+                    inputs.set(name, Json::Text(text.clone()));
+                }
+                nodes.push((format!("ccm-recent-{i}"), node));
+            }
+        }
+    }
+    texts.insert(0, text.to_owned());
+    let _ = path.parent().map(std::fs::create_dir_all);
+    let _ = std::fs::write(path, Json::List(texts.into_iter().map(Json::Text).collect()).to_string());
 }
 
 /// A part waiting in ComfyUI's queue.
@@ -804,7 +835,12 @@ fn submit(o: &Options, workflow: &Json, index: usize, gif: &Path, png: &Path, ba
     let output = fill(&mut workflow, &names, size, o.seed).map_err(Fail::Server)?;
     match words {
         // Its own words blink and talk where it suits the picture.
-        Some(words) => fill_prompts(&mut workflow, false, words, 0, face),
+        Some(words) => {
+            fill_prompts(&mut workflow, false, words, 0, face);
+            if let Some(data) = &o.act {
+                keep_recent(&mut workflow, &recent_path(data), if face { &words.face } else { &words.no_face });
+            }
+        }
         None => fill_prompts(&mut workflow, o.workflow.is_some(), &o.words, o.expression, face),
     }
     let body = Json::Map(vec![("prompt".to_owned(), workflow)]).to_string();
