@@ -901,8 +901,6 @@ fn submit(o: &Options, workflow: &Json, index: usize, gif: &Path, png: &Path, ba
         }
         return Err(Fail::Refused(refusal(&reply).unwrap_or_else(|| format!("HTTP {status}: {}", reply.chars().take(300).collect::<String>()))));
     };
-    // The cached AVI should also play at the intended pace outside the reader.
-    let loop_s = if o.act.is_some() { crate::ai_loop::ACT_PERIOD_MS as f64 / 1000. } else { loop_s };
     Ok(Sent { id, output, base: base.to_path_buf(), loop_s, kept })
 }
 
