@@ -17,7 +17,7 @@
     "class_type": "CLIPTextEncode",
     "inputs": {
       "clip": [
-        "6",
+        "60",
         0
       ],
       "text": "The anime character keeps the pose of the picture. A slow blink, the shoulders rise and fall with the breath, hair and clothes follow the movement. Lively, continuous, natural motion. Static camera. Clean line art, same character design and colors. There is no text in the video."
@@ -30,7 +30,7 @@
     "class_type": "CCMKeys",
     "inputs": {
       "positive": [
-        "7",
+        "67",
         0
       ],
       "negative": [
@@ -195,6 +195,99 @@
       ],
       "lora_name": "wan2.2_i2v_lightx2v_4steps_lora_v1_low_noise.safetensors",
       "strength_model": 1
+    }
+  },
+  "60": {
+    "class_type": "T5TokenizerOptions",
+    "inputs": {
+      "clip": [
+        "6",
+        0
+      ],
+      "min_padding": 0,
+      "min_length": 0
+    }
+  },
+  "61": {
+    "class_type": "T5TokenizerOptions",
+    "inputs": {
+      "clip": [
+        "6",
+        0
+      ],
+      "min_padding": 0,
+      "min_length": 48
+    }
+  },
+  "62": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "clip": [
+        "61",
+        0
+      ],
+      "text": ""
+    }
+  },
+  "63": {
+    "class_type": "ConditioningZeroOut",
+    "inputs": {
+      "conditioning": [
+        "62",
+        0
+      ]
+    }
+  },
+  "64": {
+    "class_type": "ConditioningConcat",
+    "inputs": {
+      "conditioning_to": [
+        "63",
+        0
+      ],
+      "conditioning_from": [
+        "63",
+        0
+      ]
+    }
+  },
+  "65": {
+    "class_type": "ConditioningConcat",
+    "inputs": {
+      "conditioning_to": [
+        "64",
+        0
+      ],
+      "conditioning_from": [
+        "64",
+        0
+      ]
+    }
+  },
+  "66": {
+    "class_type": "ConditioningConcat",
+    "inputs": {
+      "conditioning_to": [
+        "65",
+        0
+      ],
+      "conditioning_from": [
+        "65",
+        0
+      ]
+    }
+  },
+  "67": {
+    "class_type": "ConditioningConcat",
+    "inputs": {
+      "conditioning_to": [
+        "7",
+        0
+      ],
+      "conditioning_from": [
+        "66",
+        0
+      ]
     }
   },
   "100": {

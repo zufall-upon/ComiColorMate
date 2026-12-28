@@ -280,7 +280,9 @@ fn what_is_left_to_the_ai_goes_without_a_draft() {
         let input = |id: &str, name: &str| sent.get("prompt").unwrap().get(id).unwrap().get("inputs").unwrap().get(name).unwrap().clone();
         assert_eq!(input("9", "length"), Json::Number("49".into()));
         assert_eq!(input("9", "positions"), Json::Text("0,48".into()));
-        assert_eq!(input("9", "positive").list().unwrap()[0].text(), Some("7"));
+        // The text, read without padding, and the empty tokens behind it.
+        assert_eq!(input("9", "positive").list().unwrap()[0].text(), Some("67"));
+        assert_eq!(input("67", "conditioning_to").list().unwrap()[0].text(), Some("7"));
         assert_eq!(input("7", "text"), Json::Text(text));
     }
     // The texts before stay in the last request, linked to nothing.

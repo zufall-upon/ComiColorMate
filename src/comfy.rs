@@ -374,8 +374,10 @@ impl Seer {
 }
 
 /// The texts sent lately stay in every request, linked to nothing: ComfyUI keeps the
-/// encodings of the last request's nodes, and reading a text anew takes it about 19 s,
-/// more than making the part. The same scene comes again and again in a book.
+/// encodings of the last request's nodes, and reading a text anew takes it about 11 s,
+/// as long as making the part. The same scene comes again and again in a book.
+/// (The usual way pads every text to 512 tokens before reading it, 19 s. The workflow
+/// reads the text alone and puts 384 empty ones, read once, behind it: the same motion.)
 const RECENT: usize = 12;
 
 fn recent_path(data: &Path) -> PathBuf {
