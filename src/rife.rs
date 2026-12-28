@@ -139,7 +139,7 @@ pub fn flows(frames: &[Vec<u8>], w: usize, h: usize, say: &dyn Fn(String), stop:
         return None;
     }
     let started = std::time::Instant::now();
-    let chosen = *DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut chosen = *DEVICE.lock().unwrap_or_else(|e| e.into_inner());
     let k = (SIDE as f32 / w.max(h) as f32).min(1.);
     // RIFE's smallest grid is 32 px.
     let up = |v: usize| (((v as f32 * k) / 32.).round() as usize * 32).max(64);
@@ -172,6 +172,10 @@ pub fn flows(frames: &[Vec<u8>], w: usize, h: usize, say: &dyn Fn(String), stop:
             *slot = match open(want).or_else(|e| if want == Device::Cpu { Err(e) } else { open(Device::Cpu) }) {
                 Ok(r) => {
                     ON_GPU.store(r.device != Device::Cpu, Ordering::Relaxed);
+                    if want != Device::Cpu && r.device == Device::Cpu {
+                        // DirectML cannot be opened: not tried again at every pair.
+                        chosen = Device::Cpu;
+                    }
                     Some(r)
                 }
                 Err(e) => {

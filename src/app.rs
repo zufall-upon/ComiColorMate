@@ -1436,11 +1436,12 @@ impl Reader {
                         }
                     }
                     crate::ai_loop::Event::Finished => {
+                        // The job goes on with RIFE's motion for the parts.
                         ahead.finished = true;
-                        ahead.job = None;
                         let names: Vec<_> = ahead.pages.iter().map(|p| p.rsplit(['\\', '/']).next().unwrap_or_default().to_owned()).collect();
                         crate::record(&self.log, &format!("AI先読み: 表示の準備 {}/{} パーツ {names:?}", ahead.parts.len(), ahead.planned.unwrap_or(0)));
                     }
+                    crate::ai_loop::Event::Settled => ahead.job = None,
                     crate::ai_loop::Event::Log(line) => crate::record(&self.log, &line.replacen("AIループ:", "AI先読み:", 1)),
                     _ => {}
                 }
@@ -1553,7 +1554,8 @@ impl Reader {
         let base = self.platform.animation_base();
         // All of them or none: with some missing the usual run finds and makes the rest.
         let shown = parts.clone();
-        self.ai_ahead = None;
+        // RIFE may still be at work on them: its motion then comes to the page on screen.
+        let job = self.ai_ahead.take().and_then(|a| a.job);
         if !self.platform.replay_ai_parts(parts) {
             crate::record(&self.log, &format!("AI先読み: 使いません（表示が変わった） gen={}", self.generation));
             return false;
@@ -1561,7 +1563,7 @@ impl Reader {
         crate::record(&self.log, &format!("AI先読みから表示 gen={} parts={}/{planned} ずれ({dx},{dy}) elapsed={}ms",
             self.generation, planned, self.page_changed.elapsed().as_millis()));
         self.ai_hold = None;
-        self.ai_loop = Some(AiLoopRun { planned: Some(planned), done: shown.len(), finished: true, settled: true, replay_base: Some(base), replay_parts: shown, make,
+        self.ai_loop = Some(AiLoopRun { planned: Some(planned), done: shown.len(), finished: true, settled: job.is_none(), job, replay_base: Some(base), replay_parts: shown, make,
             ..AiLoopRun::idle(self.generation, play.cues.len()) });
         true
     }

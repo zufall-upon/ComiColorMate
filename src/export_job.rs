@@ -367,7 +367,7 @@ impl<'a> AiRun<'a> {
     fn collect(&self, job: &crate::ai_loop::Job, stop: &AtomicBool, gate: &AtomicBool) -> Result<AiParts, Fault> {
         use crate::ai_loop::Event as Made;
         let lost = || Fault::Page("the AI run ended unexpectedly".into());
-        let (mut parts, mut planned) = (Vec::new(), None);
+        let (mut parts, mut planned, mut finished) = (Vec::new(), None, false);
         loop {
             if stop.load(Ordering::Acquire) {
                 return Err(Fault::Stopped);
@@ -387,13 +387,26 @@ impl<'a> AiRun<'a> {
                     (self.report)(parts.len(), planned.unwrap_or(parts.len()));
                 }
                 Ok(Made::Log(line)) => crate::record(self.log, &line.replacen("AIループ:", "書き出し AI:", 1)),
-                Ok(Made::Finished) => break,
+                // RIFE's motion follows the parts: a page is written with it, or without
+                // it where RIFE is not installed (Settled comes at once then).
+                Ok(Made::Motion { frames, flows, times }) => with_motion(&mut parts, &frames, &flows, &times),
+                Ok(Made::Finished) => finished = true,
+                Ok(Made::Settled) => break,
                 Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+                // An early end sends Finished alone.
+                Err(mpsc::RecvTimeoutError::Disconnected) if finished => break,
                 Err(mpsc::RecvTimeoutError::Disconnected) => return Err(lost()),
             }
         }
         let planned = planned.ok_or_else(lost)?;
         Ok(AiParts { parts, planned, blend: None })
+    }
+}
+
+/// Gives RIFE's motion to the part with these very frames.
+fn with_motion(parts: &mut [crate::ai_loop::Part], frames: &Arc<[Vec<u8>]>, flows: &Arc<[crate::interp::Flow]>, times: &Arc<[f32]>) {
+    for part in parts.iter_mut().filter(|p| Arc::ptr_eq(&p.frames, frames)) {
+        part.take_motion(flows.clone(), times.clone(), false);
     }
 }
 
@@ -1148,6 +1161,24 @@ mod tests {
             log: dir.join("test.log"),
             work: dir.join("work"),
         }
+    }
+
+    #[test]
+    fn a_part_gets_the_motion_of_its_own_frames() {
+        let area = crate::layout::Area { x: 0, y: 0, w: 8, h: 8 };
+        let part = |v: u8| crate::ai_loop::Part {
+            cue: 0, area, rect: (0, 0, 8, 8), frame_ms: 80, frames: vec![vec![v; 256]; 2].into(), shown: std::time::Instant::now(),
+            eyes: Vec::new(), flows: Vec::new().into(), times: Vec::new().into(), next: None, last_phase: 0., pinned: false,
+        };
+        // Two parts that look alike: only the one the motion was made from takes it.
+        let mut parts = vec![part(7), part(7)];
+        let frames = parts[1].frames.clone();
+        let flow = || crate::interp::Flow::grid(1, 1, (8., 8.), vec![[1., 0.]]);
+        let flows: Arc<[_]> = vec![flow(), flow()].into();
+        super::with_motion(&mut parts, &frames, &flows, &vec![0., 0.9, 1.].into());
+        assert!(parts[0].flows.is_empty() && parts[0].times.is_empty());
+        assert_eq!((parts[1].flows.len(), &parts[1].times[..]), (2, &[0., 0.9, 1.][..]));
+        assert!(parts[1].next.is_none());
     }
 
     #[test]

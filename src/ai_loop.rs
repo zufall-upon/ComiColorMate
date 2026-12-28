@@ -2180,7 +2180,7 @@ impl Keep {
 
 /// The AI parts of a page of a book export, drawn at the page's own size: saved
 /// ones (`Keep`), else made and saved for the reader too. Parts come as
-/// `Event::Part` / `CachedPart`, then `Finished`.
+/// `Event::Part` / `CachedPart`, then `Finished`; RIFE's `Motion` for them until `Settled`.
 pub fn export(data: PathBuf, model: Model, make: AiMake, exe: PathBuf, util: f32, drafts: mpsc::Receiver<Drafting>, fast17: bool, expression: u8, prompt: Option<crate::ai_prompt::Context>, keep: Keep) -> Job {
     launch(data, model, make, Some(exe), util, None, false, fast17, false, expression.min(100), prompt, None, false, Some(keep), None, Box::new(move |_| Ok((drafts, None))))
 }
@@ -2507,8 +2507,9 @@ fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util:
         }
         drop(hits);
         if ahead {
-            later.finish();
             let _ = tx.send(Event::Finished);
+            later.finish();
+            let _ = tx.send(Event::Settled);
             return;
         }
         if !hidden && !fresh && keep.is_none() {
