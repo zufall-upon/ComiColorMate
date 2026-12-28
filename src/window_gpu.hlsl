@@ -21,6 +21,9 @@ cbuffer Frame : register(b0) {
     int4 airect;    // ps_ai: the AI part's rect in the picture: x, y, w, h
     float4 aim;     // ps_ai: way to the next frame, strength, feather, motion field (1) or none (0)
     float4 aif;     // ps_ai: the field's cell width, height, cells across, down
+    float4 bma[8];  // held bar of a character: mouth x, y, axis x, y (patch pixels)
+    float4 bgo[8];  // its length, radius, travel now, held (1), sliding whole (2) or none (0)
+    float4 bsh[8];  // the travel in whole pixels x, y, feather
 };
 
 Texture2D<float4> Src : register(t0);
@@ -160,6 +163,11 @@ uint3 lettering(Texture2D<float> a, Texture2D<float4> base, int4 r, float4 m, in
     return (uint3)floor(under + cover * (s - under) + 0.5);
 }
 
+float smooth01(float s) {
+    s = saturate(s);
+    return s * s * (3.0 - 2.0 * s);
+}
+
 #define PUPPET(I, TEX) \
     if (I < np && pb[I].w > 0.5) { \
         int2 r = g - prect[I].xy; \
@@ -173,6 +181,45 @@ uint3 lettering(Texture2D<float> a, Texture2D<float4> base, int4 r, float4 m, in
                 dy += hb.x * (pa[I].x * ox + (pa[I].y - 1.0) * oy + pb[I].x + pb[I].z) + hb.y * pa[I].w; \
             } \
         } \
+    }
+
+// PuppetRender::draw_ice_bar: the head (where it is and where it goes) travels
+// along the bar; the bar is compressed toward its held end, or slides whole.
+void held_bar(int k, Texture2D<float2> weights, int2 g, inout float dx, inout float dy) {
+    int2 r = g - prect[k].xy;
+    int4 act = pact[k];
+    if (r.x < act.x || r.x >= act.x + act.z || r.y < act.y || r.y >= act.y + act.w) {
+        return;
+    }
+    int w = prect[k].z, h = prect[k].w;
+    float head = weights.Load(int3(r, 0)).x;
+    int2 s = r - int2((int)bsh[k].x, (int)bsh[k].y);
+    if (s.x >= 0 && s.x < w && s.y >= 0 && s.y < h) {
+        head = max(head, weights.Load(int3(s, 0)).x);
+    }
+    float len = bgo[k].x, radius = bgo[k].y, advance = bgo[k].z, feather = bsh[k].z;
+    float u = (float)g.x - bma[k].x, v = (float)g.y - bma[k].y;
+    float along = u * bma[k].z + v * bma[k].w;
+    float across = abs(u * bma[k].w - v * bma[k].z);
+    float travel = advance * head;
+    if (across < radius + feather && along > -radius && along < len + 2.0 * radius) {
+        float cover = smooth01((radius + feather - across) / feather)
+            * smooth01(1.0 + along / radius)
+            * smooth01((len + 2.0 * radius - along) / radius);
+        float to = bgo[k].w > 1.5 ? advance : advance * saturate((len - along) / (len - advance));
+        travel += cover * (to - travel);
+        dx *= 1.0 - cover;
+        dy *= 1.0 - cover;
+    }
+    int edge = min(min(r.x, w - 1 - r.x), min(r.y, h - 1 - r.y));
+    travel *= smooth01((float)edge / 8.0);
+    dx += bma[k].z * travel;
+    dy += bma[k].w * travel;
+}
+
+#define BAR(I, TEX) \
+    if (I < np && bgo[I].w > 0.5) { \
+        held_bar(I, TEX, g, dx, dy); \
     }
 
 #define LETTERING(I, A, B, F) \
@@ -203,6 +250,14 @@ float4 ps_scene(VSOut i) : SV_Target {
     PUPPET(5, W5)
     PUPPET(6, W6)
     PUPPET(7, W7)
+    BAR(0, W0)
+    BAR(1, W1)
+    BAR(2, W2)
+    BAR(3, W3)
+    BAR(4, W4)
+    BAR(5, W5)
+    BAR(6, W6)
+    BAR(7, W7)
     uint3 rgb = bytes_at(area.xy + g);
     // A twentieth of a pixel does not show.
     if (!(abs(dx) < 0.05 && abs(dy) < 0.05)) {
@@ -245,10 +300,6 @@ float4 ps_scene(VSOut i) : SV_Target {
 // each moved along the motion between them (looked up every 4 pixels of a row),
 // mixed by the way between them, laid over the scene at the strength of the
 // fade-in and the feathered edge. The blend state lays it: out = ai * a + under * (1 - a).
-float smooth01(float s) {
-    s = saturate(s);
-    return s * s * (3.0 - 2.0 * s);
-}
 float ai_edge(int i, int len) {
     return smooth01(((float)min(i, len - 1 - i) + 0.5) / aim.z);
 }

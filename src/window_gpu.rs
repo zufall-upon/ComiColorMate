@@ -5,10 +5,10 @@
 //! and takes over again whenever this one cannot draw: a GPU error, the GPU lent
 //! to the AI tool, a scrolled page, the motion-only page, the reference border.
 //!
-//! What moves on the GPU: the characters' rigs of a scene (head and body), the
-//! shafts that stay put while a face moves along them, the lettering, and the
+//! What moves on the GPU: the characters' rigs of a scene (head and body), the bars
+//! they hold, the shafts that stay put while a face moves along them, the lettering, and the
 //! AI parts laid over them (ps_ai: two frames at a time on the GPU, not the whole
-//! loop). The rest (held bars, a patch with tears or sweat over its AI parts, the
+//! loop). The rest (a patch with tears or sweat over its AI parts, the
 //! simpler motions of a panel without a scene) is drawn by the CPU as before and
 //! only copied to the GPU, at most about every 16 ms.
 use super::*;
@@ -284,7 +284,6 @@ impl Patch {
             && scene.puppets.len() <= PUPPETS
             && scene.sticks.len() <= STICKS
             && scene.decals.len() <= DECALS
-            && scene.puppets.iter().all(|p| !(matches!(p.kind, Kind::IceBar | Kind::SlideBar) && p.stick.is_some()))
     }
 }
 
@@ -307,6 +306,9 @@ struct Consts {
     airect: [i32; 4],
     aim: [f32; 4],
     aif: [f32; 4],
+    bma: [[f32; 4]; PUPPETS],
+    bgo: [[f32; 4]; PUPPETS],
+    bsh: [[f32; 4]; PUPPETS],
 }
 
 /// The GPU's copies of one AI part: two of its frames (the pair being mixed; the
@@ -996,6 +998,13 @@ impl Renderer {
                         c.pb[i] = [f.chin_drop, f.head_x, f.head_y, 1.];
                         moving = true;
                     }
+                    if let Some((bar, advance)) = puppet.bar_advance(seconds, ramp).filter(|b| b.1 > 0.) {
+                        let (ax, ay) = bar.axis;
+                        c.bma[i] = [bar.mouth.0, bar.mouth.1, ax, ay];
+                        c.bgo[i] = [bar.length, bar.radius, advance, if puppet.empty_body { 2. } else { 1. }];
+                        c.bsh[i] = [(advance * ax).round(), (advance * ay).round(), PuppetRender::bar_feather(&bar), 0.];
+                        moving = true;
+                    }
                 }
                 for (k, d) in scene.decals.iter().enumerate() {
                     let length = d.kind.length().as_secs_f32();
@@ -1108,6 +1117,9 @@ pub(in crate::window) fn self_check() -> String {
         ("lettering", format!("{} | S hop 70 20 40 24 8 4 00030300 0 | S pop 20 70 30 20 8 4 0ff00ff0 300 | S shake 90 70 40 30 8 4 ffff0000 100",
             rig("calm", 0, 0, 140, 110, 70, 80, 0)), false, false),
         ("hips and a sway", format!("{} | P ice_bar 70 10 60 90 4 4 {} {} 30 60 200 0", rig("hip_bob", 0, 20, 70, 90, 35, 45, 0), "ff".repeat(16), "00".repeat(16)), false, false),
+        ("held bar", format!("P ice_bar 0 0 140 110 4 4 {} {} 50 60 200 0 40 35 110 85 7", "ff".repeat(6) + &"00".repeat(10), "ff".repeat(16)), false, false),
+        ("cut bar and an expression, pinned", format!("{} | P slide_bar+flushed 10 5 120 100 4 4 {} {} 60 80 200 100 70 40 30 95 9", rig("ice_bar", 70, 20, 60, 80, 30, 0, 0), "ff".repeat(8) + &"00".repeat(8), "00".repeat(8) + &"ff".repeat(8)), true, false),
+        ("sliding bar", format!("P ice_bar 0 0 140 110 4 4 {} {} 50 60 200 0 20 30 100 60 8", "00ff".repeat(8), "00".repeat(16)), false, false),
         ("AI part with RIFE motion and times", rig("angry", 10, 8, 60, 70, 30, 50, 0), false, true),
     ];
     // The AI part: 6 frames of a striped picture moving right and down in pairs,

@@ -364,13 +364,43 @@ impl PuppetRender {
 }
 
 impl PuppetRender {
+    /// How far the head is along its held bar at `seconds`; None without a bar or
+    /// while it rests. The CPU and the GPU drawing take it from here alike.
+    fn bar_advance(&self, seconds: f32, ramp: f32) -> Option<(StickGuard, f32)> {
+        let p = self;
+        let bar = p.stick.filter(|_| matches!(p.kind, Kind::IceBar | Kind::SlideBar))?;
+        let phase = (seconds - p.delay) / p.kind.length().as_secs_f32();
+        if !(0. ..1.).contains(&phase) {
+            return None;
+        }
+        // Rigid assemblies run 1.5x faster than the old three cycles per
+        // slot. Finish four trips and rest, so the slot never cuts a
+        // fifth trip off at full extension.
+        let phase = if matches!(p.kind, Kind::IceBar) && p.empty_body {
+            let cycles = phase * 4.5;
+            if cycles >= 4. {
+                return None;
+            }
+            cycles.fract()
+        } else {
+            phase
+        };
+        // The head travels along a held bar; a lower-body rig thrusts along it.
+        let mode = crate::panel_motion::mode_size(if p.empty_body { crate::panel_motion::SHAFT } else { crate::panel_motion::HEAD });
+        let travel = (24. * mode * p.scale.min(crate::panel_motion::size_limit()) * p.unit).min(0.28 * mode.min(1.4) * bar.length);
+        Some((bar, travel * ramp * motion_beat(phase, 0., 0.55, 1.)))
+    }
+    /// The bar's soft edge.
+    fn bar_feather(bar: &StickGuard) -> f32 {
+        (bar.radius * 0.25).clamp(4., 24.)
+    }
     fn draw_ice_bar(&self, bar: StickGuard, dx: &mut [f32], dy: &mut [f32], width: usize, advance: f32) {
         if advance <= 0. { return; }
         let (x, y, pw, ph) = self.rect;
         let (ax, ay) = bar.axis;
         let shift_x = (advance * ax).round() as isize;
         let shift_y = (advance * ay).round() as isize;
-        let feather = (bar.radius * 0.25).clamp(4., 24.);
+        let feather = Self::bar_feather(&bar);
         let empty_body = self.empty_body;
         let (ox, oy, ow, oh) = self.active;
         rows_in_parallel2(dx, dy, width, y + oy, y + oy + oh, |row, dx_row, dy_row| {
@@ -585,30 +615,10 @@ impl SceneRender {
                 }
             });
         }
-        for p in self.puppets.iter().filter(|p| matches!(p.kind, Kind::IceBar | Kind::SlideBar)) {
-            if let Some(bar) = p.stick {
-                let phase = (seconds - p.delay) / p.kind.length().as_secs_f32();
-                if !(0. ..1.).contains(&phase) {
-                    continue;
-                }
-                // Rigid assemblies run 1.5x faster than the old three cycles per
-                // slot. Finish four trips and rest, so the slot never cuts a
-                // fifth trip off at full extension.
-                let phase = if matches!(p.kind, Kind::IceBar) && p.empty_body {
-                    let cycles = phase * 4.5;
-                    if cycles >= 4. {
-                        continue;
-                    }
-                    cycles.fract()
-                } else {
-                    phase
-                };
-                // The head travels along a held bar; a lower-body rig thrusts along it.
-                let mode = crate::panel_motion::mode_size(if p.empty_body { crate::panel_motion::SHAFT } else { crate::panel_motion::HEAD });
-                let travel = (24. * mode * p.scale.min(crate::panel_motion::size_limit()) * p.unit).min(0.28 * mode.min(1.4) * bar.length);
-                let advance = travel * ramp * motion_beat(phase, 0., 0.55, 1.);
-                // A slide bar is cut by the panel: the head travels along it and
-                // the visible part compresses toward the cut end, as for an ice bar.
+        for p in &self.puppets {
+            // A slide bar is cut by the panel: the head travels along it and
+            // the visible part compresses toward the cut end, as for an ice bar.
+            if let Some((bar, advance)) = p.bar_advance(seconds, ramp) {
                 p.draw_ice_bar(bar, &mut self.dx, &mut self.dy, width, advance);
             }
         }
