@@ -345,8 +345,10 @@ mod tests {
             while !release_gpu() {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
+            let lease = crate::gpu::lend();
             eprintln!("off the GPU {} ms after a lend asked", t.elapsed().as_millis());
             assert!(work.join().unwrap() && last_on_cpu());
+            drop(lease);
         });
     }
 }

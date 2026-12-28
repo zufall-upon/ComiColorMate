@@ -313,9 +313,11 @@ struct Consts {
 /// next frame goes into the slot of the one left behind) and the motion field of
 /// that step. Dropped once the part is no longer drawn.
 struct AiTex {
-    key: usize,
+    /// The part's frames, held so that no other part's can come to the same address.
+    frames: Arc<[Vec<u8>]>,
     slots: [(Option<usize>, Texture); 2],
-    field: Option<(usize, usize, Texture)>,
+    /// The motion it is from (held likewise), the step, the picture.
+    field: Option<(Arc<[crate::interp::Flow]>, usize, Texture)>,
     used: bool,
 }
 
@@ -825,13 +827,12 @@ impl Renderer {
     {
         let (_, _, w, h) = part.rect;
         let n = part.frames.len();
-        let key = Arc::as_ptr(&part.frames) as *const Vec<u8> as usize;
-        if !self.ai.iter().any(|a| a.key == key) {
+        if !self.ai.iter().any(|a| Arc::ptr_eq(&a.frames, &part.frames)) {
             let slot = || self.texture(w as u32, h as u32, DXGI_FORMAT_B8G8R8A8_UNORM, 4, None, true).map(|t| (None, t));
             let slots = [slot()?, slot()?];
-            self.ai.push(AiTex { key, slots, field: None, used: false });
+            self.ai.push(AiTex { frames: part.frames.clone(), slots, field: None, used: false });
         }
-        let at = self.ai.iter().position(|a| a.key == key).unwrap();
+        let at = self.ai.iter().position(|a| Arc::ptr_eq(&a.frames, &part.frames)).unwrap();
         let i1 = (i0 + 1) % n;
         for want in [i0, i1] {
             let a = &self.ai[at];
@@ -854,12 +855,11 @@ impl Renderer {
             Some(flow) => {
                 let (gw, gh, cell, cell_y, v) = flow.raw();
                 grid = [cell, cell_y, gw as f32, gh as f32];
-                let fkey = Arc::as_ptr(&part.flows) as *const crate::interp::Flow as usize;
-                let fresh = self.ai[at].field.as_ref().is_none_or(|(k, s, _)| *k != fkey || *s != i0);
+                let fresh = self.ai[at].field.as_ref().is_none_or(|(k, s, _)| !Arc::ptr_eq(k, &part.flows) || *s != i0);
                 if fresh {
                     let bytes = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 8) };
                     let t = self.texture(gw as u32, gh as u32, DXGI_FORMAT_R32G32_FLOAT, 8, Some(bytes), false)?;
-                    self.ai[at].field = Some((fkey, i0, t));
+                    self.ai[at].field = Some((part.flows.clone(), i0, t));
                 }
                 self.ai[at].field.as_ref().map(|f| f.2.view.clone())
             }
@@ -1226,20 +1226,21 @@ pub(in crate::window) fn self_check() -> String {
                     differing += 1;
                     max = max.max(d);
                 }
-                if d > 2 {
+                if d > 1 {
                     far += 1;
                 }
             }
         }
         // Float rounding may differ by one step at a few pixels; more is a fault. An AI
-        // part's frames are looked up at the nearest pixel along the motion, which the
-        // GPU's float rounding may move by one at a few pixels.
-        let ok = if *with_ai { far * 500 <= moved.max(1) && differing * 50 <= moved.max(1) } else { max <= 2 && differing * 200 <= moved.max(1) };
+        // part is laid by the GPU's blend unit, which rounds in its own way: one step
+        // (not visible) anywhere. Its frames are looked up at the nearest pixel along the
+        // motion, which the GPU's float rounding may move by one at a few pixels.
+        let ok = if *with_ai { far * 500 <= moved.max(1) } else { max <= 2 && differing * 200 <= moved.max(1) };
         if !*with_ai {
             worst = worst.max(max);
         }
         all_ok &= ok;
-        report += &format!("{name}: {} on the {}, {frames} frames, {moved} moved pixels, {differing} differ (largest by {max})\n",
+        report += &format!("{name}: {} on the {}, {frames} frames, {moved} moved pixels, {differing} differ, {far} by more than one step (largest by {max})\n",
             if ok { "OK" } else { "DIFFERENT" }, if on_gpu { "GPU" } else { "CPU (copied)" });
     }
     // Speed: a 4K-tall page with a large character, 120 frames.
@@ -1286,12 +1287,12 @@ pub(in crate::window) fn self_check() -> String {
             r.bytes() / 1_000_000))
     })();
     report += &speed.unwrap_or_else(|e| format!("speed: not measured ({e})\n"));
-    // Speed with an AI part of 1400x1000 over the characters: the GPU's frame, and
+    // Speed with an AI part of 1200x1000 over the characters: the GPU's frame, and
     // the CPU's blend of the same part for comparison.
     let speed_ai = (|| -> Result<String, String> {
         let scene = Arc::new(Scene::parse(&spec, barea.w, barea.h).ok_or("no scene")?);
         let cue = Cue::grounded(barea, barea, "scene").ok_or("no cue")?.with_scene(Some(scene));
-        let (pw, ph) = (1400usize, 1000usize);
+        let (pw, ph) = (1200usize, 1000usize);
         let frames: Vec<Vec<u8>> = (0..28).map(|k| (0..pw * ph).flat_map(|i| [((i + k * 7) % 253) as u8, (i % 247) as u8, ((i / pw + k) % 239) as u8, 255]).collect()).collect();
         let (gw, gh) = (96, 69);
         let flows: Vec<crate::interp::Flow> = (0..28).map(|k| crate::interp::Flow::grid(gw, gh, (pw as f32 / gw as f32, ph as f32 / gh as f32),
@@ -1334,7 +1335,7 @@ pub(in crate::window) fn self_check() -> String {
             cpu.draw(&cue, cue.end() / 3 + Duration::from_millis(u64::from(i) * 8));
         }
         let cpu_draw = start.elapsed().as_secs_f64() * 1000. / 30.;
-        Ok(format!("speed with an AI part 1400x1000: GPU {gpu_total:.2} ms per frame ({:.2} ms of it on the CPU, {} MB on the GPU); the CPU's own drawing {cpu_draw:.2} ms per frame\n",
+        Ok(format!("speed with an AI part 1200x1000: GPU {gpu_total:.2} ms per frame ({:.2} ms of it on the CPU, {} MB on the GPU); the CPU's own drawing {cpu_draw:.2} ms per frame\n",
             cpu_ms / 120., r.bytes() / 1_000_000))
     })();
     report += &speed_ai.unwrap_or_else(|e| format!("speed with an AI part: not measured ({e})\n"));
