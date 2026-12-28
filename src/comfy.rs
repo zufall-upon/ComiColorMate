@@ -396,15 +396,22 @@ fn key_pictures(gif: &Path, png: &Path, face: bool, count: usize, pixels: Option
         img.write_to(&mut bytes, image::ImageOutputFormat::Png).map_err(|e| e.to_string())?;
         Ok::<_, String>(bytes.into_inner())
     };
-    let original = png_of(&clean)?;
-    let mut keys = vec![original.clone()];
     let last = count.saturating_sub(1);
-    for k in 1..last {
-        let frame = &anim.frames[at(loop_s * k as f64 / last as f64)];
-        let frame = image::RgbImage::from_raw(anim.width as u32, anim.height as u32, frame.clone()).ok_or("下絵の大きさが合いません")?;
-        keys.push(png_of(&frame)?);
-    }
-    keys.push(original);
+    // Each picture on its own thread: the resize and the PNG of one do not wait for the others.
+    let middle: Vec<Result<Vec<u8>, String>> = std::thread::scope(|scope| {
+        let jobs: Vec<_> = (1..last).map(|k| {
+            let (anim, at, png_of) = (&anim, &at, &png_of);
+            scope.spawn(move || {
+                let frame = &anim.frames[at(loop_s * k as f64 / last as f64)];
+                let frame = image::RgbImage::from_raw(anim.width as u32, anim.height as u32, frame.clone()).ok_or("下絵の大きさが合いません")?;
+                png_of(&frame)
+            })
+        }).collect();
+        let original = png_of(&clean);
+        std::iter::once(original).chain(jobs.into_iter().map(|j| j.join().unwrap_or_else(|_| Err("下絵を作れません".to_owned())))).collect()
+    });
+    let mut keys = middle.into_iter().collect::<Result<Vec<_>, _>>()?;
+    keys.push(keys[0].clone());
     Ok((keys, size, loop_s))
 }
 
@@ -726,10 +733,15 @@ fn submit(o: &Options, workflow: &Json, index: usize, gif: &Path, png: &Path, ba
     let pixels = asked_pixels(workflow);
     let (keys, size, loop_s) = key_pictures(gif, png, o.face, count, pixels).map_err(Fail::Part)?;
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
-    let mut names = Vec::with_capacity(keys.len());
-    for (k, picture) in keys.iter().enumerate() {
-        names.push(upload(&o.address, &format!("ccm-{stamp}-{index}-{k}.png"), picture).map_err(Fail::Server)?);
-    }
+    // All of a part's pictures at once, each on its own connection.
+    let names: Vec<Result<String, String>> = std::thread::scope(|scope| {
+        let jobs: Vec<_> = keys.iter().enumerate().map(|(k, picture)| {
+            let address = &o.address;
+            scope.spawn(move || upload(address, &format!("ccm-{stamp}-{index}-{k}.png"), picture))
+        }).collect();
+        jobs.into_iter().map(|j| j.join().unwrap_or_else(|_| Err("upload failed".to_owned()))).collect()
+    });
+    let names = names.into_iter().collect::<Result<Vec<_>, _>>().map_err(Fail::Server)?;
     let mut workflow = workflow.clone();
     let output = fill(&mut workflow, &names, size, o.seed).map_err(Fail::Server)?;
     fill_prompts(&mut workflow, o.workflow.is_some(), &o.words, o.expression, face);
