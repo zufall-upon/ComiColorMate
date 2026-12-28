@@ -43,6 +43,8 @@ pub struct Prefetch {
     pub page: String,
 }
 const PREPARED_PAGES: usize = crate::prefetch::MAX_NEXT;
+/// Pages colored ahead by "model\npage"; None: a color page, shown as it is.
+type PreparedPages = Arc<Mutex<VecDeque<(String, Option<Arc<crate::prefetch::Prepared>>)>>>;
 pub struct Finished {
     pub status: String,
     pub generation: u64,
@@ -209,7 +211,7 @@ pub struct Worker {
     exporting: Arc<AtomicBool>,
     recent: Arc<Mutex<Recent>>,
     /// Pages colored ahead (by model id and page path), shared with the processor.
-    prepared: Arc<Mutex<VecDeque<(String, Arc<crate::prefetch::Prepared>)>>>,
+    prepared: PreparedPages,
     pub completed: mpsc::Receiver<WorkerEvent>,
 }
 
@@ -412,16 +414,17 @@ impl Worker {
     /// One page colored ahead by this model.
     pub fn colored_page(&self, model: Model, page: &str) -> Option<Arc<crate::prefetch::Prepared>> {
         let key = format!("{}\n{page}", model.id());
-        self.prepared.lock().unwrap().iter().find(|(k, _)| *k == key).map(|(_, v)| Arc::clone(v))
+        self.prepared.lock().unwrap().iter().find(|(k, _)| *k == key).and_then(|(_, v)| v.clone())
     }
-    /// The pages colored ahead by this model, in the given order; None if any is missing.
-    pub fn colored_pages(&self, model: Model, pages: &[String]) -> Option<Vec<Arc<crate::prefetch::Prepared>>> {
+    /// The pages colored ahead by this model, in the given order (None among them: a
+    /// color page, shown as it is); None if any is missing.
+    pub fn colored_pages(&self, model: Model, pages: &[String]) -> Option<Vec<Option<Arc<crate::prefetch::Prepared>>>> {
         let all = self.prepared.lock().unwrap();
         pages
             .iter()
             .map(|p| {
                 let key = format!("{}\n{p}", model.id());
-                all.iter().find(|(k, _)| *k == key).map(|(_, v)| Arc::clone(v))
+                all.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone())
             })
             .collect()
     }
@@ -550,7 +553,7 @@ struct Processor {
     loader: crate::prefetch::Loader,
     /// Pages colored ahead, keyed by model id and page path; oldest first.
     /// Shared with the app (Worker::colored_pages) for the AI prebuild.
-    prepared: Arc<Mutex<VecDeque<(String, Arc<crate::prefetch::Prepared>)>>>,
+    prepared: PreparedPages,
     /// A finished page to save once its result is on the way (book, page, variant, rgb).
     deferred: Option<(String, String, &'static str, Vec<u8>, String, Vec<u8>)>,
 }
@@ -572,7 +575,7 @@ impl Processor {
         db: PathBuf,
         log: PathBuf,
         recent: Arc<Mutex<Recent>>,
-        prepared: Arc<Mutex<VecDeque<(String, Arc<crate::prefetch::Prepared>)>>>,
+        prepared: PreparedPages,
     ) -> Result<Self, String> {
         Ok(Self {
             selected: Model::ColorUnet,
@@ -839,6 +842,14 @@ impl Processor {
             None => "この作品にはこのモデルの保存がまだない".into(),
         }
     }
+    fn keep_prepared(&self, key: String, page: Option<Arc<crate::prefetch::Prepared>>) {
+        let mut all = self.prepared.lock().unwrap();
+        all.retain(|(k, _)| *k != key);
+        all.push_back((key, page));
+        while all.len() > PREPARED_PAGES {
+            all.pop_front();
+        }
+    }
     fn prepared(&self, page: &str) -> Option<Arc<crate::prefetch::Prepared>> {
         let key = format!("{}\n{page}", self.selected.id());
         self.prepared
@@ -846,7 +857,7 @@ impl Processor {
             .unwrap()
             .iter()
             .find(|(k, _)| *k == key)
-            .map(|(_, p)| Arc::clone(p))
+            .and_then(|(_, p)| p.clone())
     }
     /// Colors a page file ahead. Failures only leave the page to the screen path.
     fn prefetch(&mut self, item: &Prefetch, wanted: &dyn Fn() -> bool, color_active: &dyn Fn() -> bool) {
@@ -876,6 +887,9 @@ impl Processor {
         }
         if !crate::prefetch::wants_color(&source) {
             crate::record(&self.log, &format!("prefetch skip {name}: color, blank or wide"));
+            if crate::prefetch::stays_as_drawn(&source) {
+                self.keep_prepared(format!("{}\n{}", item.model.id(), item.page), None);
+            }
             return;
         }
         let book = item.book.as_str();
@@ -908,11 +922,7 @@ impl Processor {
             return;
         }
         if let Some(prepared) = crate::prefetch::Prepared::new(&source, &colored) {
-            let mut all = self.prepared.lock().unwrap();
-            all.push_back((format!("{}\n{}", item.model.id(), item.page), Arc::new(prepared)));
-            while all.len() > PREPARED_PAGES {
-                all.pop_front();
-            }
+            self.keep_prepared(format!("{}\n{}", item.model.id(), item.page), Some(Arc::new(prepared)));
         }
         crate::record(
             &self.log,

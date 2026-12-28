@@ -2207,6 +2207,26 @@ pub fn export(data: PathBuf, model: Model, make: AiMake, exe: PathBuf, util: f32
 
 type Drafts = Box<dyn FnOnce(PathBuf) -> Result<(mpsc::Receiver<Drafting>, Option<Placed>), String> + Send>;
 
+/// The screen a ComfyUI with a GPU of its own is making ahead now: its page files and the
+/// variant. Held by that run's thread.
+struct MakingAhead {
+    files: Vec<String>,
+    variant: String,
+}
+static MAKING_AHEAD: std::sync::Mutex<std::sync::Weak<MakingAhead>> = std::sync::Mutex::new(std::sync::Weak::new());
+
+fn making_ahead(files: &[String], variant: &str) -> Arc<MakingAhead> {
+    let now = Arc::new(MakingAhead { files: files.to_vec(), variant: variant.to_owned() });
+    *MAKING_AHEAD.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&now);
+    now
+}
+
+/// Whether these pages are being made ahead with the same settings right now.
+fn is_made_ahead(files: &[String], variant: &str) -> bool {
+    MAKING_AHEAD.lock().unwrap_or_else(|e| e.into_inner()).upgrade()
+        .is_some_and(|m| m.variant == variant && m.files.len() == files.len() && files.iter().all(|f| m.files.contains(f)))
+}
+
 /// `hidden`: a prebuild (no previews or parts sent). `ahead`: only saved parts,
 /// finished and sent, nothing filed or generated (see `ahead`). `keep`: a book
 /// export's page (see `export`).
@@ -2429,6 +2449,60 @@ fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util:
         let loose = if placed.is_none() && !all_exact && cache.is_some() { screen.as_ref().and_then(locate_loose) } else { None };
         let mut todo: Vec<(usize, Draft, String)> = Vec::new();
         let mut hits: Vec<(usize, Draft, Vec<u8>)> = Vec::new();
+        // A part's saved motion, filed under this draft's own key and place as well.
+        let find_saved = |n: usize, d: &Draft, key: &str, raw: Option<Vec<u8>>| -> Option<Vec<u8>> {
+            let variant = &*part_variant(variant, d.face);
+            let spot = spots[n].as_ref();
+            // (key found, frames, near look, in the AI cache, moved and scaled from -> to)
+            let exact = raw.map(|raw| (key.to_owned(), raw, false, true, None));
+            // Filed under its page at its place (made off screen, or the capture changed).
+            let by_page = || {
+                let (c, p, s) = (cache.as_ref()?, placed.as_ref()?, spot?);
+                let (from, at) = on_page(c, &p.pages, s, variant)?;
+                let to = [(d.area.x as usize + d.rect.0) as f64, (d.area.y as usize + d.rect.1) as f64, d.rect.2 as f64, d.rect.3 as f64];
+                let raw = fit_raw(&c.read(&from, variant)?, at, to)?;
+                say(format!("AIループ: パーツ{n} 同じページの保存 ずれ({:.0},{:.0}) 大きさ{:.3}倍", at[0] - to[0], at[1] - to[1], to[2] / at[2]));
+                Some((from, raw, false, true, Some((at, to))))
+            };
+            let in_cache = || cache.as_ref().and_then(|c| cached(&c.index, d, key, variant).and_then(|(from, _, near)| c.read(&from, variant).filter(|raw| raw_layout(raw).is_some()).map(|raw| (from, raw, near, true, None))));
+            let by_loose = || {
+                let (c, pages) = (cache.as_ref()?, loose.as_ref()?);
+                let s = loose_spot(pages, d)?;
+                let (from, at) = on_page(c, pages, &s, variant)?;
+                let to = [(d.area.x as usize + d.rect.0) as f64, (d.area.y as usize + d.rect.1) as f64, d.rect.2 as f64, d.rect.3 as f64];
+                let raw = fit_raw(&c.read(&from, variant)?, at, to)?;
+                say(format!("AIループ: パーツ{n} 同じページの保存（位置の確認なし） ずれ({:.0},{:.0}) 大きさ{:.3}倍", at[0] - to[0], at[1] - to[1], to[2] / at[2]));
+                Some((from, raw, false, true, Some((at, to))))
+            };
+            let found = exact.or_else(by_page).or_else(in_cache).or_else(|| store.as_ref().and_then(|s| cached(s, d, key, variant)).filter(|(_, raw, _)| raw_layout(raw).is_some()).map(|(from, raw, near)| (from, raw, near, false, None))).or_else(by_loose);
+            let (from, raw, near, moved, fit) = found?;
+            say(format!("AIループ: パーツ{n} 保存データから{} {from}", if near { "（ほぼ同じ下絵）" } else { "" }));
+            // Under this draft's own key too (with its look), so the next return finds
+            // it at once: a link to the saved part (no second AVI); parts from the main
+            // database move to the AI cache.
+            let linked = || {
+                let c = cache.as_ref().filter(|_| moved && !ahead)?;
+                let filed = c.link(key, variant, &from, fit, &look(d)).and_then(|()| match spot {
+                    Some(s) => c.add_page_part(&s.page, variant, s.rect, key),
+                    None => Ok(()),
+                });
+                filed.map_err(|e| say(format!("AIループ: パーツ{n} リンクにできません（{e}）"))).ok()
+            };
+            if from != key || !moved {
+                if linked().is_none() {
+                    save(key, &raw, d, spot);
+                }
+            } else if let (Some(c), Some(s)) = (cache.as_ref().filter(|_| !ahead), spot) {
+                // Found by its own key: filed again where it is on its page now. Parts
+                // filed before the pages were found on screen sat where a centred page
+                // would be, and no draft overlapped them (NOTES 2026-12-19).
+                let filed = c.page_parts(&s.page, variant).into_iter().any(|(r, k)| k == key && (0..4).all(|i| (r[i] - s.rect[i]).abs() < 1.));
+                if !filed {
+                    let _ = c.add_page_part(&s.page, variant, s.rect, key);
+                }
+            }
+            Some(raw)
+        };
         for (n, (d, (key, raw))) in waiting.into_iter().zip(exact_hits).enumerate() {
             if stop.load(Ordering::Relaxed) {
                 return;
@@ -2445,59 +2519,10 @@ fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util:
                 }
                 continue;
             }
-            let spot = spots[n].as_ref();
-            // (key found, frames, near look, in the AI cache, moved and scaled from -> to)
-            let exact = raw.map(|raw| (key.clone(), raw, false, true, None));
-            // Filed under its page at its place (made off screen, or the capture changed).
-            let by_page = || {
-                let (c, p, s) = (cache.as_ref()?, placed.as_ref()?, spot?);
-                let (from, at) = on_page(c, &p.pages, s, variant)?;
-                let to = [(d.area.x as usize + d.rect.0) as f64, (d.area.y as usize + d.rect.1) as f64, d.rect.2 as f64, d.rect.3 as f64];
-                let raw = fit_raw(&c.read(&from, variant)?, at, to)?;
-                say(format!("AIループ: パーツ{n} 同じページの保存 ずれ({:.0},{:.0}) 大きさ{:.3}倍", at[0] - to[0], at[1] - to[1], to[2] / at[2]));
-                Some((from, raw, false, true, Some((at, to))))
-            };
-            let in_cache = || cache.as_ref().and_then(|c| cached(&c.index, &d, &key, variant).and_then(|(from, _, near)| c.read(&from, variant).filter(|raw| raw_layout(raw).is_some()).map(|raw| (from, raw, near, true, None))));
-            let by_loose = || {
-                let (c, pages) = (cache.as_ref()?, loose.as_ref()?);
-                let s = loose_spot(pages, &d)?;
-                let (from, at) = on_page(c, pages, &s, variant)?;
-                let to = [(d.area.x as usize + d.rect.0) as f64, (d.area.y as usize + d.rect.1) as f64, d.rect.2 as f64, d.rect.3 as f64];
-                let raw = fit_raw(&c.read(&from, variant)?, at, to)?;
-                say(format!("AIループ: パーツ{n} 同じページの保存（位置の確認なし） ずれ({:.0},{:.0}) 大きさ{:.3}倍", at[0] - to[0], at[1] - to[1], to[2] / at[2]));
-                Some((from, raw, false, true, Some((at, to))))
-            };
-            let found = exact.or_else(by_page).or_else(in_cache).or_else(|| store.as_ref().and_then(|s| cached(s, &d, &key, variant)).filter(|(_, raw, _)| raw_layout(raw).is_some()).map(|(from, raw, near)| (from, raw, near, false, None))).or_else(by_loose);
-            match found {
-                Some((from, raw, near, moved, fit)) => {
-                    say(format!("AIループ: パーツ{n} 保存データから{} {from}", if near { "（ほぼ同じ下絵）" } else { "" }));
-                    // Under this draft's own key too (with its look), so the next return finds
-                    // it at once: a link to the saved part (no second AVI); parts from the main
-                    // database move to the AI cache.
-                    let linked = || {
-                        let c = cache.as_ref().filter(|_| moved && !ahead)?;
-                        let filed = c.link(&key, variant, &from, fit, &look(&d)).and_then(|()| match spot {
-                            Some(s) => c.add_page_part(&s.page, variant, s.rect, &key),
-                            None => Ok(()),
-                        });
-                        filed.map_err(|e| say(format!("AIループ: パーツ{n} リンクにできません（{e}）"))).ok()
-                    };
-                    if from != key || !moved {
-                        if linked().is_none() {
-                            save(&key, &raw, &d, spot);
-                        }
-                    } else if let (Some(c), Some(s)) = (cache.as_ref().filter(|_| !ahead), spot) {
-                        // Found by its own key: filed again where it is on its page now. Parts
-                        // filed before the pages were found on screen sat where a centred page
-                        // would be, and no draft overlapped them (NOTES 2026-12-19).
-                        let filed = c.page_parts(&s.page, variant).into_iter().any(|(r, k)| k == key && (0..4).all(|i| (r[i] - s.rect[i]).abs() < 1.));
-                        if !filed {
-                            let _ = c.add_page_part(&s.page, variant, s.rect, &key);
-                        }
-                    }
-                    hits.push((n, d, raw));
-                }
+            match find_saved(n, &d, &key, raw) {
+                Some(raw) => hits.push((n, d, raw)),
                 None => {
+                    let spot = spots[n].as_ref();
                     let faceless = if is_remote && !faces && !d.face { " 顔なし" } else { "" };
                     say(format!("AIループ: パーツ{n} 保存なし {key} rect={:?}{}{faceless}", d.rect, if spot.is_some() { " ページ位置あり" } else { " 下絵で保存" }));
                     todo.push((n, d, key));
@@ -2553,6 +2578,34 @@ fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util:
         // to move off it and no stopping for the app's GPU work. On this PC's GPU
         // it is like the tool.
         let own_gpu = remote.as_ref().is_some_and(|r| !r.shares_gpu);
+        let page_files = screen.as_ref().map(|s| s.files.as_slice()).unwrap_or_default();
+        let ahead_now = (own_gpu && hidden && !todo.is_empty()).then(|| making_ahead(page_files, variant));
+        // This page is being made ahead right now: its parts are taken as they are done,
+        // the app does not stop them meanwhile (comes_first). What is then still missing
+        // is made below.
+        if own_gpu && !hidden && !fresh && keep.is_none() && is_made_ahead(page_files, variant) {
+            say(format!("AIループ: 先に作っている途中のページです。残り{}個をそこから受け取ります", todo.len()));
+            loop {
+                let going = is_made_ahead(page_files, variant);
+                let mut left = Vec::new();
+                for (n, d, key) in std::mem::take(&mut todo) {
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    match find_saved(n, &d, &key, None) {
+                        Some(raw) => if !show(n, &d, &raw, false) {
+                            return;
+                        },
+                        None => left.push((n, d, key)),
+                    }
+                }
+                todo = left;
+                if todo.is_empty() || !going {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        }
         let always = AtomicBool::new(true);
         let gpu_free = if own_gpu { &always } else { &*gpu };
         let warm = (remote.is_none() && model == Model::AniSora && faces && !fast17 && prompt.is_none() && keep.is_none() && noise.is_none())
@@ -2673,6 +2726,7 @@ fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util:
             }
         }
         drop(server);
+        drop(ahead_now);
         busy.store(false, Ordering::Relaxed);
         if fresh && total != 0 && staged_preview.len() == total && !stop.load(Ordering::Relaxed) {
             if let Some(scratch) = scratch.take() {
@@ -3736,6 +3790,53 @@ mod tests {
         let cache = crate::ai_cache::Cache::open(&dir).unwrap();
         assert!(cache.read(&missing_key, variant).is_none());
         drop(cache);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_page_opened_while_it_is_made_ahead_takes_its_parts_as_they_come() {
+        let dir = std::env::temp_dir().join(format!("ccm-ai-handover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let make = AiMake::ComfyAct;
+        let own = own_tag(None, comfy_seed());
+        let variant = tuned_variant(Model::AniSora.variant(make, false), make, strength(&dir, make, 0), None, &own);
+        let draft = || {
+            let frame = vec![90; 32 * 32 * 3];
+            Draft { cue: 0, area: Area { x: 0, y: 0, w: 32, h: 32 }, rect: (0, 0, 32, 32),
+                clean: frame.clone(), frames: vec![frame; 2], eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: false, face: true, lively: Vec::new(), moods: Vec::new() }
+        };
+        let page = ["handover-page.png".to_owned()];
+        // The same pages with other settings are not waited for.
+        let ahead = making_ahead(&page, &variant);
+        assert!(is_made_ahead(&page, &variant) && !is_made_ahead(&page, "other") && !is_made_ahead(&[], &variant));
+        let (tx, rx) = mpsc::channel();
+        tx.send(Drafting::Count(1, String::new(), 0)).unwrap();
+        tx.send(Drafting::Part(draft())).unwrap();
+        drop(tx);
+        let screen = ScreenFiles { fast17: false, files: page.to_vec(), width: 32, height: 32, view: (32, 0), background: [0; 3], check: None, capture: None };
+        let job = launch(dir.clone(), Model::AniSora, make, Some(dir.join("unused.exe")), 0.5, Some(screen), false, false, false, 0, None, None, false, None, None,
+            Box::new(move |_| Ok((rx, None))));
+        let (mut waiting, mut shown) = (false, 0);
+        loop {
+            match job.events.recv_timeout(Duration::from_secs(10)).unwrap() {
+                Event::Log(line) if line.contains("先に作っている途中") => {
+                    // Not in the way of the run that makes it.
+                    assert!(!job.comes_first());
+                    waiting = true;
+                    let d = draft();
+                    crate::ai_cache::Cache::open(&dir).unwrap()
+                        .put(&key(&d), &part_variant(&variant, true), &encode_raw(32, 32, 80, &[d.clean.clone(), d.clean.clone()]), &look(&d)).unwrap();
+                }
+                Event::Log(line) => assert!(!line.contains("失敗") && !line.contains("起動できません"), "{line}"),
+                Event::Part(_) => shown += 1,
+                Event::Finished => break,
+                _ => {}
+            }
+        }
+        assert!(waiting && shown == 1 && !job.gpu_failed());
+        drop(ahead);
+        assert!(!is_made_ahead(&page, &variant));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

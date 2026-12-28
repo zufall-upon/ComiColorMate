@@ -531,6 +531,13 @@ pub fn wants_color(page: &Frame) -> bool {
         && scene::inspect(page.width, page.height, &page.rgb).is_some_and(|i| !i.blank && !i.is_color)
 }
 
+/// Whether a page file is a color page the colorizer leaves as it is on screen. Of a
+/// wide one both halves: the other half would be colored there.
+pub fn stays_as_drawn(page: &Frame) -> bool {
+    let wide = f64::from(page.width) / f64::from(page.height) >= 1.14;
+    scene::inspect(page.width, page.height, &page.rgb).is_some_and(|i| if wide { i.left_color && i.right_color } else { i.is_color })
+}
+
 /// A page colored ahead from its file: its luminance and the model's colors.
 pub struct Prepared {
     width: usize,
@@ -1555,6 +1562,20 @@ mod tests {
         assert_eq!(pages.version, 2);
         assert_eq!(Pages::parse(&pages.encode()).unwrap().version, 2);
         assert_eq!(Pages::parse("pid\t1\nbook\tx\nview\ty\n").unwrap().version, 0);
+    }
+
+    #[test]
+    fn only_color_pages_stay_as_drawn() {
+        // Stripes, red where `red` says so.
+        let page = |w: u32, h: u32, red: fn(u32) -> bool| Frame { width: w, height: h, rgb: (0..h).flat_map(|y| (0..w).flat_map(move |x| match (y / 9 % 2, red(x)) {
+            (0, true) => [220u8, 40, 40],
+            (0, false) => [90; 3],
+            _ => [255; 3],
+        })).collect() };
+        assert!(stays_as_drawn(&page(300, 200, |_| true)) && stays_as_drawn(&page(200, 300, |_| true)));
+        assert!(!stays_as_drawn(&page(300, 200, |_| false)) && !stays_as_drawn(&page(200, 300, |_| false)));
+        assert!(!stays_as_drawn(&page(300, 200, |x| x < 150)));
+        assert!(!wants_color(&page(200, 300, |_| true)) && wants_color(&page(200, 300, |_| false)));
     }
 
     #[test]

@@ -1475,7 +1475,7 @@ impl Reader {
         let color_ok = self.color_enabled && self.platform.model() != crate::engine::Model::Sana;
         let colored = if color_ok {
             match self.worker.colored_pages(self.platform.model(), &screen.pages) {
-                Some(c) => Some(c.into_iter().map(Some).collect()),
+                Some(c) => Some(c),
                 None => {
                     // Its colors are still being made: again shortly.
                     self.ai_ahead_wait = Some((screen, Instant::now()));
@@ -1578,6 +1578,11 @@ impl Reader {
         const LEFT_ALONE: Duration = Duration::from_secs(300);
         let reader_front = self.view.as_ref().is_some_and(|v| crate::window::is_front(v.hwnd));
         !reader_front || crate::window::input_idle() >= LEFT_ALONE
+    }
+
+    /// The parts are made on another PC: nothing on this one waits for them.
+    fn made_elsewhere(&self, make: AiMake) -> bool {
+        make.comfy() && !self.comfy_shares_gpu
     }
 
     /// The folder prebuild's choices, read from the settings once.
@@ -2769,6 +2774,16 @@ impl Reader {
             !entry.batch && is_immediate_ahead(&pages.next, self.motion_span, &entry.pages))
     }
 
+    /// The nearest screen still to come: a page already passed is not made while reading.
+    fn next_ai_ahead(&self) -> Option<usize> {
+        let (pages, view) = (self.pages.as_ref()?, self.view.as_ref()?);
+        if !reader_pages(pages, view, &self.book) {
+            return None;
+        }
+        self.prebuild_queue.iter().enumerate().filter(|(_, s)| !s.batch)
+            .filter_map(|(i, s)| Some((pages_to_come(&pages.next, &s.pages)?, i))).min().map(|(_, i)| i)
+    }
+
     /// The folder's make-ahead goes on with what is chosen in the window now.
     fn set_batch_make(&mut self, make: AiMake) {
         let Some(b) = self.batch.as_mut() else { return };
@@ -2813,7 +2828,8 @@ impl Reader {
         // while the reader is behind other windows or nobody has touched the PC for a while.
         let running_batch = self.prebuild.as_ref().is_some_and(|r| r.screen.batch);
         let batch_held = self.batch.as_ref().is_some_and(|b| b.paused);
-        let allowed = self.prebuild_allowed(running_batch);
+        let elsewhere = self.prebuild.as_ref().is_some_and(|r| r.job.remote) && !self.comfy_shares_gpu;
+        let allowed = self.prebuild_allowed(running_batch) || elsewhere && !running_batch;
         if self.prebuild.is_some() && (page_wants || off || !allowed || (running_batch && batch_held)) {
             let why = if off { "設定がオフ" } else if page_wants { "表示中のページを優先" } else if running_batch && batch_held { "一時停止" } else { "読書に戻った" };
             crate::record(&self.log, &format!("AI作り置き: 中断（{why}）"));
@@ -2865,16 +2881,24 @@ impl Reader {
             } else if finished {
                 let names: Vec<_> = run.screen.pages.iter().map(|p| p.rsplit(['\\', '/']).next().unwrap_or_default().to_owned()).collect();
                 crate::record(&self.log, &format!("AI作り置き: 完了 {names:?} 残り{}画面", self.prebuild_queue.len()));
-                let batch = run.screen.batch;
-                self.prebuild = None;
-                if batch {
+                let screen = self.prebuild.take().unwrap().screen;
+                if screen.batch {
                     self.batch_screen_done();
+                } else if self.ai_ahead.as_ref().is_none_or(|a| a.pages == screen.pages && a.planned != Some(a.parts.len()))
+                    && self.ai_ahead_wait.as_ref().is_none_or(|(s, _)| s.pages == screen.pages)
+                {
+                    // The next screen's parts are saved now: made ready to show.
+                    self.ai_ahead = None;
+                    self.ai_ahead_wait = Some((screen, Instant::now()));
                 }
             }
             return;
         }
         const QUIET: Duration = Duration::from_secs(2);
-        let reader_ok = !self.prebuild_queue.is_empty() && self.prebuild_allowed(false);
+        let alone = self.prebuild_allowed(false);
+        let elsewhere = self.made_elsewhere(self.motion_profile.ai_make);
+        let while_reading = if !alone && elsewhere { self.next_ai_ahead() } else { None };
+        let reader_ok = !self.prebuild_queue.is_empty() && (alone || while_reading.is_some());
         let first_screen = reader_ok.then(|| self.closest_ai_ahead()).flatten();
         let batch_ok = self.batch_ready.is_some() && !batch_held && self.prebuild_allowed(true);
         if page_ai
@@ -2884,12 +2908,12 @@ impl Reader {
             // with NeeView closed or minimized it waited there for ever (Second 2026-12-19 13:25).
             || (first_screen.is_none() && self.view.is_some()
                 && (!self.prefetch_queue.is_empty() || !self.motion_queue.is_empty()))
-            || !gpu_free
+            || !(gpu_free || reader_ok && elsewhere)
             || self.page_changed.elapsed() < QUIET
         {
             return;
         }
-        let Some(screen) = (if let Some(slot) = first_screen {
+        let Some(screen) = (if let Some(slot) = first_screen.or(while_reading) {
             self.prebuild_queue.remove(slot)
         } else if reader_ok {
             self.prebuild_queue.pop_front()
@@ -2904,6 +2928,10 @@ impl Reader {
             Some(b) if screen.batch => b.make,
             _ => self.motion_profile.ai_make,
         });
+        if while_reading.is_some() && !self.made_elsewhere(make) {
+            crate::record(&self.log, &format!("AI作り置き: 飛ばす {names:?}（このPCで作るページは、読書中は先に作りません）"));
+            return;
+        }
         let model = match self.ai_model(make) {
             Ok(model) => model,
             Err(why) if own.is_some() => {
@@ -2934,7 +2962,7 @@ impl Reader {
             Some(screen.pages.iter().map(|p| self.worker.colored_page(self.platform.model(), p)).collect())
         } else if color_ok {
             match self.worker.colored_pages(self.platform.model(), &screen.pages) {
-                Some(c) => Some(c.into_iter().map(Some).collect()),
+                Some(c) => Some(c),
                 None => {
                     crate::record(&self.log, &format!("AI作り置き: 飛ばす {names:?}（先読みの色がない）"));
                     self.prebuild_skipped = Some(Instant::now());
@@ -3849,8 +3877,10 @@ impl Reader {
         // A prebuild queue is not progress on the current view. Only
         // show a prebuild's percentage while its worker reports work.
         if let Some(run) = &self.prebuild {
-            if let Some(progress) = run.job.progress().filter(|p| *p >= 0.01) {
-                rows.push(Row::generation(Some(progress)));
+            // ComfyUI's first number takes seconds: shown as busy until then.
+            let progress = run.job.progress().filter(|p| *p >= 0.01);
+            if progress.is_some() || run.job.remote && run.job.comes_first() {
+                rows.push(Row::generation(progress));
             }
         } else if self.prebuild_queue.is_empty() && recent(self.prebuild_skipped) {
             rows.push(Row { color: AI, fraction: Some(0.), number: crate::meter::SKIPPED, stages: None, parts: None, generation: false });
@@ -5372,13 +5402,14 @@ impl Reader {
             || self.ai_rerun == Some(self.generation)
             // A reader prebuild is given an exclusive chance to obtain its GPU
             // lease before additional distant color or motion jobs are submitted.
-            || self.prebuild.as_ref().is_some_and(|r| !r.screen.batch)
+            // Made on another PC, they need none of it.
+            || self.prebuild.as_ref().is_some_and(|r| !r.screen.batch && (!r.job.remote || self.comfy_shares_gpu))
             || now.duration_since(self.page_changed) < PREFETCH_QUIET
             || self.view.as_ref().is_none_or(|v| self.pages.as_ref().is_none_or(|p| !reader_pages(p, v, &self.book)))
             || self.candidate.as_ref().is_none_or(|c| c.frame.is_some() || c.pending_motion.is_some() || c.scene.blank)
             || !self.worker.idle()
             || !self.qwen.idle()
-            || self.ai_loop.as_ref().is_some_and(|r| r.job.is_some() && !r.finished)
+            || self.ai_loop.as_ref().is_some_and(|r| r.job.as_ref().is_some_and(|j| !j.remote || self.comfy_shares_gpu) && !r.finished)
             // The page's own AI first: it starts once the page's motion is in.
             || (self.motion_profile.ai_loop && !self.motion_profile.ai_draft_only && self.playback.is_some()
                 && self.ai_loop.as_ref().is_none_or(|r| r.generation != self.generation)
@@ -6305,8 +6336,24 @@ fn is_immediate_ahead(next: &[String], view_count: usize, candidate: &[String]) 
         || (n == 2 && candidate.len() == 2 && candidate[0] == next[1] && candidate[1] == next[0]))
 }
 
+/// How many pages before a screen's first page, when all of it is still to come.
+fn pages_to_come(next: &[String], screen: &[String]) -> Option<usize> {
+    let at: Option<Vec<usize>> = screen.iter().map(|p| next.iter().position(|n| n == p)).collect();
+    at?.into_iter().min()
+}
+
 #[cfg(test)]
 mod scheduling_tests {
+    #[test]
+    fn only_pages_to_come_are_made_while_reading() {
+        let next: Vec<String> = ["p3", "p4", "p5"].map(Into::into).into();
+        let screen = |names: &[&str]| -> Vec<String> { names.iter().map(|n| (*n).to_owned()).collect() };
+        assert_eq!(super::pages_to_come(&next, &screen(&["p3"])), Some(0));
+        assert_eq!(super::pages_to_come(&next, &screen(&["p5", "p4"])), Some(1));
+        assert_eq!(super::pages_to_come(&next, &screen(&["p2", "p3"])), None);
+        assert_eq!(super::pages_to_come(&next, &[]), None);
+    }
+
     #[test]
     fn a_new_preset_never_takes_a_number_a_book_still_names() {
         assert_eq!(super::next_preset_id(&[], &[]), 1);
