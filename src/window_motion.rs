@@ -1992,7 +1992,8 @@ pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole:
                 .iter()
                 .map(|&r| Draft { face: faces || crate::ai_loop::shows_face([f64::from(patch.area.x) + r.0 as f64, f64::from(patch.area.y) + r.1 as f64, r.2 as f64, r.3 as f64], seen), cue: *i, area: patch.area, rect: r, clean: rgb(&patch.clean, r), frames: Vec::with_capacity(FRAMES), eyes: eyes.len(), mouths: mouths.len(), eye_rects: eyes.iter().map(|e| (e.x, e.y, e.w, e.h)).collect(), whole: whole(*i) && !faces,
                     lively: lively.iter().map(|b| [b[0] - f64::from(patch.area.x), b[1] - f64::from(patch.area.y), b[2], b[3]]).collect(),
-                    faces: crate::ai_loop::faces_shown([f64::from(patch.area.x) + r.0 as f64, f64::from(patch.area.y) + r.1 as f64, r.2 as f64, r.3 as f64], seen).max(usize::from(faces)) })
+                    faces: crate::ai_loop::faces_shown([f64::from(patch.area.x) + r.0 as f64, f64::from(patch.area.y) + r.1 as f64, r.2 as f64, r.3 as f64], seen).max(usize::from(faces)),
+                    motions: if make.act() { motions_in(cue, r) } else { Vec::new() } })
                 .collect();
             for k in 0..FRAMES {
                 // A blink or an open mouth: the warp reads from a page with the
@@ -2221,9 +2222,36 @@ impl Platform {
     }
 }
 
+/// A rig belongs to the part containing its centre, in cue-local coordinates.
+/// Report each motion once, even with several rigs or a second expression.
+fn motions_in(cue: &Cue, (x, y, w, h): (usize, usize, usize, usize)) -> Vec<&'static str> {
+    let Some(scene) = &cue.effect.scene else { return Vec::new() };
+    crate::scene_words::MOTIONS.iter().filter_map(|&(kind, name)| {
+        scene.puppets.iter().any(|p| {
+            (p.kind == kind || p.also == Some(kind))
+                && (x..x + w).contains(&((p.rect.x + p.rect.w / 2) as usize))
+                && (y..y + h).contains(&((p.rect.y + p.rect.h / 2) as usize))
+        }).then_some(name)
+    }).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn motion_words_belong_to_the_part_even_when_a_rig_has_an_expression() {
+        let area = Area { x: 70, y: 40, w: 160, h: 80 };
+        let scene = Scene::parse(
+            "P slide_bar+flushed 0 0 80 80 1 1 ff ff 40 40 100 0 40 40 55 45 3 | \
+             P hip_bob 80 0 80 80 1 1 00 ff 40 40 100 0 | P hip_bob 90 5 30 50 1 1 00 ff 15 20 100 0",
+            area.w, area.h).unwrap();
+        let cue = Cue::grounded(area, area, "sway").unwrap().with_scene(Some(std::sync::Arc::new(scene)));
+        assert_eq!(motions_in(&cue, (0, 0, 80, 80)), ["slide_bar"]);
+        assert_eq!(motions_in(&cue, (80, 0, 80, 80)), ["hip_bob"]);
+        assert_eq!(motions_in(&cue, (0, 0, 160, 80)), ["slide_bar", "hip_bob"]);
+        assert!(motions_in(&cue, (0, 0, 40, 80)).is_empty());
+    }
 
     #[test]
     fn first_frame_is_already_generated_when_replayed_and_plain_when_off() {

@@ -44,6 +44,8 @@ pub const FLAG: &str = "--comfy-bridge";
 pub const NO_FACE: &str = "noface";
 /// Before how many faces a part shows, where it is more than one ("faces=2"), for `ACT`.
 pub const FACES: &str = "faces=";
+/// The app's motion names in this part, for example "motions=slide_bar,hip_bob".
+pub const MOTIONS: &str = "motions=";
 /// The bridge's option for face crops, made smaller.
 pub const FACE: &str = "--face";
 /// The bridge's option for a file with the user's own words (`Words`).
@@ -282,7 +284,11 @@ fn batch(o: &Options, jobs: &[String], closed: &AtomicBool, out: &mut impl Write
             [gif, png, base, ref more @ ..] => {
                 let face = !more.contains(&NO_FACE);
                 let faces = more.iter().find_map(|f| f.strip_prefix(FACES)?.parse().ok()).unwrap_or(usize::from(face));
-                let seen = o.act.as_ref().map(|data| seer.words(data, &o.words, Path::new(png), Path::new(base), faces));
+                let seen = o.act.as_ref().map(|data| {
+                    let motions: Vec<_> = more.iter().find_map(|f| f.strip_prefix(MOTIONS))
+                        .into_iter().flat_map(|names| names.split(',')).collect();
+                    seer.words(data, &o.words, Path::new(png), Path::new(base), faces, &motions)
+                });
                 submit(o, &workflow, i, Path::new(gif), Path::new(png), Path::new(base), face, seen.as_ref())
             }
             _ => Err(Fail::Part("bad job line".to_owned())),
@@ -355,13 +361,15 @@ type Seen = (Words, Option<crate::balloons::Found>);
 
 impl Seer {
     /// What was seen and said goes beside the part's result too, for the app's log.
-    fn words(&mut self, data: &Path, own: &Words, png: &Path, base: &Path, faces: usize) -> Seen {
+    fn words(&mut self, data: &Path, own: &Words, png: &Path, base: &Path, faces: usize, motions: &[&str]) -> Seen {
         let picture = Self::picture(png);
         // Without the finder, or where it fails, the part is made all the same.
         let kept = picture.as_ref().ok().and_then(|p| self.balloons(data, p).ok().flatten());
-        let (text, seen) = picture.and_then(|p| self.look(data, p, faces, kept.as_ref().map(crate::balloons::Found::lettering)))
-            .unwrap_or_else(|e| (crate::scene_words::words(|_| 0., faces, kept.as_ref().map(crate::balloons::Found::lettering)), e));
-        let _ = std::fs::write(base.with_extension("words"), format!("{seen}, {FACES}{faces}{} -> {text}",
+        let lettering = kept.as_ref().map(crate::balloons::Found::lettering);
+        let (text, seen) = picture.and_then(|p| self.look(data, p, faces, motions, lettering))
+            .unwrap_or_else(|e| (crate::scene_words::words(|_| 0., faces, motions, lettering), e));
+        let found = if motions.is_empty() { String::new() } else { format!(", {MOTIONS}{}", motions.join(",")) };
+        let _ = std::fs::write(base.with_extension("words"), format!("{seen}, {FACES}{faces}{found}{} -> {text}",
             if kept.is_some() { ", balloons kept" } else { "" }));
         let pick = |set: &str| if set.trim().is_empty() { text.clone() } else { format!("{} {text}", set.trim()) };
         (Words { face: pick(&own.face), no_face: pick(&own.no_face) }, kept)
@@ -381,7 +389,7 @@ impl Seer {
         Ok(crate::balloons::find(picture, &finder.detect(picture)?))
     }
 
-    fn look(&mut self, data: &Path, picture: ccm_motion_core::img::Rgb, faces: usize, lettering: Option<bool>) -> Result<(String, String), String> {
+    fn look(&mut self, data: &Path, picture: ccm_motion_core::img::Rgb, faces: usize, motions: &[&str], lettering: Option<bool>) -> Result<(String, String), String> {
         use ccm_motion_core::expression::Tagger;
         use crate::scene_words::{words, TAGS};
         let started = Instant::now();
@@ -393,7 +401,7 @@ impl Seer {
         let score = |tag: &str| scores.get(tag) as f32;
         let mut seen: Vec<_> = TAGS.iter().filter(|t| score(t) >= 0.2).map(|t| format!("{t} {:.2}", score(t))).collect();
         seen.push(format!("{:.2}s", started.elapsed().as_secs_f32()));
-        Ok((words(score, faces, lettering), seen.join(", ")))
+        Ok((words(score, faces, motions, lettering), seen.join(", ")))
     }
 }
 

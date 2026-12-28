@@ -266,9 +266,9 @@ fn what_is_left_to_the_ai_goes_without_a_draft() {
     let own = Words { face: "Mine.".into(), no_face: String::new() };
     std::fs::write(parts.0.join("own.json"), own.encode(None)).unwrap();
     for (extra, lines, text) in [
-        (vec![], parts.batch(1), crate::scene_words::words(|_| 0., 1, None)),
-        (vec![], batch, crate::scene_words::words(|_| 0., 0, None)),
-        (vec![WORDS.to_owned(), parts.0.join("own.json").display().to_string()], two, format!("Mine. {}", crate::scene_words::words(|_| 0., 2, None))),
+        (vec![], parts.batch(1), crate::scene_words::words(|_| 0., 1, &[], None)),
+        (vec![], batch, crate::scene_words::words(|_| 0., 0, &[], None)),
+        (vec![WORDS.to_owned(), parts.0.join("own.json").display().to_string()], two, format!("Mine. {}", crate::scene_words::words(|_| 0., 2, &[], None))),
     ] {
         fake.seen.lock().unwrap().clear();
         let mut args = vec![fake.address.as_str(), HQ, ACT, &data, "--expression", "80"];
@@ -294,6 +294,33 @@ fn what_is_left_to_the_ai_goes_without_a_draft() {
     let workflow = Json::parse(WORKFLOW_ACT).unwrap();
     assert_eq!((key_count(&workflow), asked_pixels(&workflow)), (Ok(2), Some(432 * 352)));
     assert!(inspect(WORKFLOW_ACT).is_ok_and(|t| t.words && t.seed));
+}
+
+#[test]
+fn act_sends_each_parts_motion_even_without_the_tagger() {
+    let fake = Fake::start(Mode::Done);
+    let parts = Parts::new("act-motion");
+    let own = Words { face: "Mine.".into(), no_face: "Detail.".into() };
+    let file = parts.0.join("own.json");
+    std::fs::write(&file, own.encode(None)).unwrap();
+    let mut lines = parts.batch(3);
+    lines[1] += "\tfaces=2\tmotions=slide_bar,hip_bob";
+    lines[2] += "\tnoface\tmotions=hip_bob";
+    let result = bridge(&[&fake.address, ACT, parts.0.to_str().unwrap(), WORDS, file.to_str().unwrap()], lines);
+    assert!(result.ends_with("JOB ok\n"), "{result}");
+    let seen = fake.seen.lock().unwrap();
+    let sent: Vec<String> = seen.iter().filter(|r| r.0 == "POST /prompt").map(|r| {
+        let request = Json::parse(std::str::from_utf8(&r.1).unwrap()).unwrap();
+        request.get("prompt").unwrap().get("7").unwrap().get("inputs").unwrap().get("text").unwrap().text().unwrap().to_owned()
+    }).collect();
+    assert_eq!(sent.len(), 3);
+    assert!(sent[0].starts_with("Mine. The head moves") && sent[0].contains("hips rise and fall"), "{sent:?}");
+    assert!(sent[1].starts_with("Detail. The hips") && !sent[1].contains("blink"), "{sent:?}");
+    assert!(sent[2].contains("the pose stays") && !sent[2].contains("hips"), "{sent:?}");
+    let log = std::fs::read_to_string(parts.0.join("part0-ai.words")).unwrap();
+    assert!(log.contains("faces=2, motions=slide_bar,hip_bob"), "{log}");
+    let recent = Json::parse(&std::fs::read_to_string(recent_path(&parts.0)).unwrap()).unwrap();
+    assert_eq!(recent.list().unwrap().iter().map(|s| s.text().unwrap()).collect::<Vec<_>>(), sent.iter().rev().collect::<Vec<_>>());
 }
 
 /// What the installed lettering detector finds in SCENE_PICTURES and what is kept of it, as
@@ -328,7 +355,7 @@ fn words_for_pictures() {
     let data = PathBuf::from(std::env::var("CCM_DATA").unwrap());
     let mut seer = Seer::default();
     for picture in std::env::var("SCENE_PICTURES").unwrap().split(';') {
-        let (text, seen) = seer.look(&data, Seer::picture(Path::new(picture)).unwrap(), usize::from(!picture.contains("noface")), None).unwrap();
+        let (text, seen) = seer.look(&data, Seer::picture(Path::new(picture)).unwrap(), usize::from(!picture.contains("noface")), &[], None).unwrap();
         println!("{picture}\n  {seen}\n  {text}");
     }
 }

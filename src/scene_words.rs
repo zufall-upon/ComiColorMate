@@ -1,7 +1,15 @@
-//! Words for the video model from what the anime tagger sees in a part: fixed rules,
+//! Words for the video model from the anime tags and the app's motion in a part: fixed rules,
 //! no language model. For the choice that leaves the motion to the AI (AiMake::ComfyAct):
 //! no draft leads it there, so the words say what goes on in the picture. With one text
 //! for every picture a character eating noodles put them back and began to talk.
+
+use crate::panel_motion::Kind;
+
+// These come from the app's rigs, not the tagger. Keep the vocabulary small:
+// every new combination of sentences needs another text encoding in ComfyUI.
+const SLIDE_BAR: &str = "slide_bar";
+const HIP_BOB: &str = "hip_bob";
+pub const MOTIONS: &[(Kind, &str)] = &[(Kind::SlideBar, SLIDE_BAR), (Kind::HipBob, HIP_BOB)];
 
 /// The tags the rules ask for (Danbooru's, as wd-tagger names them).
 pub const TAGS: &[&str] = &[
@@ -26,7 +34,7 @@ const LIKELY: f32 = 0.3;
 /// `lettering`: the video model sees some (its balloons were taken out); None: only the
 /// tags can say.
 /// What the rules do not know stays calm: a blink, the breath, hair and clothes.
-pub fn words(score: impl Fn(&str) -> f32, faces: usize, lettering: Option<bool>) -> String {
+pub fn words(score: impl Fn(&str) -> f32, faces: usize, motions: &[&str], lettering: Option<bool>) -> String {
     let face = faces > 0;
     let has = |tags: &[&str]| tags.iter().any(|tag| score(tag) >= SURE);
     let (girl, boy) = (has(&["1girl"]), has(&["1boy"]));
@@ -47,15 +55,23 @@ pub fn words(score: impl Fn(&str) -> f32, faces: usize, lettering: Option<bool>)
     } else {
         (who, she, low.as_str(), her, s)
     };
+    let asleep = has(&["sleeping"]);
+    let slide = !asleep && motions.contains(&SLIDE_BAR);
     if face {
-        let done = face_action(&has, face_she, face_low, face_her, face_s);
+        let done = face_action(&has, slide, face_she, face_low, face_her, face_s);
         acts |= done.is_some();
         say.extend(done);
+    } else if slide {
+        say.push("The movement slides gently back and forth along the same line.".to_owned());
+        acts = true;
     }
-    let done = body_action(&has, face, she, her, s);
+    // HipBob can be assigned to any upright body. Keep a more specific action
+    // such as walking rather than asking for two different rhythms.
+    let done = body_action(&has, face, she, her, s).or_else(|| {
+        (!asleep && motions.contains(&HIP_BOB)).then(|| "The hips rise and fall slightly in a steady rhythm.".to_owned())
+    });
     acts |= done.is_some();
     say.extend(done);
-    let asleep = has(&["sleeping"]);
     say.push(match (face, asleep) {
         (true, true) => format!("{face_who} sleep{face_s}: the eyes stay closed, the chest rises and falls slowly, hair and clothes follow the breath."),
         (true, false) => format!("{face_who} blink{face_s} slowly, {face_her} shoulders rise and fall with the breath, hair and clothes follow the movement."),
@@ -100,7 +116,7 @@ pub fn words(score: impl Fn(&str) -> f32, faces: usize, lettering: Option<bool>)
 }
 
 /// What the face is busy with: the first that fits.
-fn face_action(has: &dyn Fn(&[&str]) -> bool, she: &str, low: &str, her: &str, s: &str) -> Option<String> {
+fn face_action(has: &dyn Fn(&[&str]) -> bool, slide: bool, she: &str, low: &str, her: &str, s: &str) -> Option<String> {
     let food = ["mochi", "rice", "onigiri", "cake", "bread", "burger", "ice_cream", "fruit", "cookie"].into_iter()
         .find(|food| has(&[food])).map_or("food".to_owned(), |food| food.replace('_', " "));
     Some(if has(&["mochi_trail"]) {
@@ -124,6 +140,9 @@ fn face_action(has: &dyn Fn(&[&str]) -> bool, she: &str, low: &str, her: &str, s
         format!("{she} shout{s}: the mouth opens wide and closes again, the head moves with it.")
     } else if has(&["singing"]) {
         format!("{she} sing{s}: the lips open and close, the body sways to the song.")
+    } else if slide {
+        // An open mouth beside a held object does not imply speech.
+        "The head moves gently back and forth along the object already at the lips. The object stays in place.".to_owned()
     } else if has(&["open_mouth"]) && has(&["smile"]) {
         format!("{she} smile{s} brightly and speak{s}: the lips open and close, the head tilts a little, the eyes shine.")
     } else if has(&["open_mouth"]) {
@@ -178,7 +197,7 @@ mod tests {
 
     fn of(tags: &[&str], face: bool) -> String {
         assert!(tags.iter().all(|t| TAGS.contains(t)), "{tags:?}");
-        words(|t| if tags.contains(&t) { 0.9 } else { 0.1 }, if face { 2 } else { 0 }, None)
+        words(|t| if tags.contains(&t) { 0.9 } else { 0.1 }, if face { 2 } else { 0 }, &[], None)
     }
 
     #[test]
@@ -205,17 +224,33 @@ mod tests {
     }
 
     #[test]
+    fn motion_cues_fill_in_missing_actions_without_replacing_specific_ones() {
+        let said = |tags: &[&str], faces, motions: &[&str]| words(|t| if tags.contains(&t) { 0.9 } else { 0. }, faces, motions, None);
+        let both = said(&["open_mouth", "smile"], 1, &[SLIDE_BAR, HIP_BOB, SLIDE_BAR]);
+        assert_eq!(both.matches("back and forth").count(), 1);
+        assert!(both.contains("hips rise and fall") && both.contains("Lively") && !both.contains("speak"), "{both}");
+        let no_face = said(&["open_mouth"], 0, &[SLIDE_BAR, HIP_BOB]);
+        assert!(no_face.contains("back and forth") && no_face.contains("hips rise and fall"), "{no_face}");
+        assert!(!["head", "eye", "blink", "mouth", "lips"].iter().any(|word| no_face.contains(word)), "{no_face}");
+        for (tags, motion) in [(&["running"][..], HIP_BOB), (&["eating", "noodles"], SLIDE_BAR)] {
+            assert_eq!(said(tags, 1, &[motion]), said(tags, 1, &[]));
+        }
+        assert_eq!(said(&["sleeping"], 1, &[SLIDE_BAR, HIP_BOB]), said(&["sleeping"], 1, &[]));
+        assert_eq!(said(&[], 1, &["happy", "flushed"]), said(&[], 1, &[]));
+    }
+
+    #[test]
     fn found_lettering_is_never_denied() {
-        let text = words(|_| 0., 1, Some(true));
+        let text = words(|_| 0., 1, &[], Some(true));
         assert!(text.contains("Speech balloons") && !text.contains("no text"));
         // The balloons were taken out of the picture: not a word of them.
-        let text = words(|t| if t == "speech_bubble" { 0.9 } else { 0. }, 1, Some(false));
+        let text = words(|t| if t == "speech_bubble" { 0.9 } else { 0. }, 1, &[], Some(false));
         assert!(!text.contains("balloon") && text.contains("no text"));
     }
 
     #[test]
     fn of_several_people_only_the_face_that_shows_is_spoken_of() {
-        let said = |tags: &[&str], faces| words(|t| if tags.contains(&t) { 0.9 } else { 0.1 }, faces, None);
+        let said = |tags: &[&str], faces| words(|t| if tags.contains(&t) { 0.9 } else { 0.1 }, faces, &[], None);
         let one = said(&["1girl", "1boy", "crying", "hug"], 1);
         assert!(one.starts_with("The character whose face shows cries: ") && one.contains("whose face shows blinks slowly") && one.contains("They hold on"), "{one}");
         assert!(!one.contains("The anime characters"), "{one}");
@@ -243,7 +278,7 @@ mod tests {
     fn every_tag_the_rules_ask_for_is_asked_of_the_tagger() {
         let asked = std::cell::RefCell::new(std::collections::BTreeSet::new());
         for faces in [2, 1, 0] {
-            words(|t| { asked.borrow_mut().insert(t.to_owned()); 0. }, faces, None);
+            words(|t| { asked.borrow_mut().insert(t.to_owned()); 0. }, faces, &[], None);
         }
         for tag in asked.borrow().iter() {
             assert!(TAGS.contains(&tag.as_str()), "{tag}");
