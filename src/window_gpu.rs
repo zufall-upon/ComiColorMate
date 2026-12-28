@@ -383,6 +383,8 @@ struct Renderer {
     smooth: bool,
     /// Milliseconds between two refreshes of the screen, as last measured (60 Hz until then).
     refresh: f32,
+    /// The longest it can be: 60 Hz, or what Windows says of a slower screen.
+    slowest: f32,
     waits: Vec<f32>,
     last_wait: Option<Instant>,
 }
@@ -427,6 +429,29 @@ fn refreshes(smooth: bool, refresh: f32) -> u32 {
         // Halfway (75 Hz) takes the slower one, however the measured rate wavers.
         ((1000. / 30. / refresh + 0.6) as u32).max(1)
     }
+}
+
+/// Milliseconds between two refreshes of the window's screen, if it is a slow one
+/// (4K at 30 Hz over an older cable) as set in Windows.
+fn slow_screen(window: Handle) -> Option<f32> {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn MonitorFromWindow(hwnd: Handle, flags: u32) -> Handle;
+        fn GetMonitorInfoW(monitor: Handle, info: *mut c_void) -> i32;
+        fn EnumDisplaySettingsW(device: *const u16, mode: u32, settings: *mut c_void) -> i32;
+    }
+    // MONITORINFOEXW: size, two rects, flags, then the device's name at byte 40.
+    let mut info = [0u32; 26];
+    info[0] = 104;
+    // DEVMODEW: its size at byte 68, dmDisplayFrequency at byte 184.
+    let mut mode = [0u32; 55];
+    mode[17] = 220;
+    let ok = unsafe {
+        GetMonitorInfoW(MonitorFromWindow(window, 2), info.as_mut_ptr().cast()) != 0
+            && EnumDisplaySettingsW(info.as_ptr().add(10).cast(), u32::MAX, mode.as_mut_ptr().cast()) != 0 // ENUM_CURRENT_SETTINGS
+    };
+    let hz = mode[46];
+    (ok && (20..=50).contains(&hz)).then(|| 1000. / hz as f32)
 }
 
 /// The window the GPU shows its frames in (0: none), for the tray's window procedure.
@@ -592,6 +617,7 @@ impl Renderer {
             shown: false,
             smooth: true,
             refresh: 1000. / 60.,
+            slowest: 1000. / 60.,
             waits: Vec::new(),
             last_wait: None,
         })
@@ -691,8 +717,8 @@ impl Renderer {
                 if self.waits.len() == LOOKED {
                     let mut w = self.waits.clone();
                     w.sort_by(f32::total_cmp);
-                    // Frames that took too long look like a slow screen: never below 60 Hz.
-                    self.refresh = w[LOOKED / 2].clamp(1., 1000. / 60.);
+                    // Frames that took too long look like a slow screen.
+                    self.refresh = w[LOOKED / 2].clamp(1., self.slowest);
                 }
             }
         }
@@ -740,6 +766,9 @@ impl Renderer {
                 }
             }
             if !self.shown {
+                let slow = slow_screen(window);
+                self.slowest = slow.unwrap_or(1000. / 60.);
+                self.refresh = slow.unwrap_or(self.refresh.min(self.slowest));
                 SetWindowDisplayAffinity(window, if exclude { 0x11 } else { 0 });
                 ShowWindow(window, 4); // SW_SHOWNOACTIVATE
                 self.shown = true;
@@ -1362,7 +1391,7 @@ mod tests {
     #[test]
     fn the_frames_follow_the_screen_or_stay_at_30_a_second() {
         let fps = |smooth, hz: f32| hz / refreshes(smooth, 1000. / hz) as f32;
-        for (hz, on, off) in [(60., 60., 30.), (59.94, 59.94, 29.97), (75., 75., 25.), (120., 120., 30.), (144., 72., 28.8), (165., 82.5, 27.5), (240., 120., 30.)] {
+        for (hz, on, off) in [(24., 24., 24.), (30., 30., 30.), (50., 50., 25.), (60., 60., 30.), (59.94, 59.94, 29.97), (75., 75., 25.), (120., 120., 30.), (144., 72., 28.8), (165., 82.5, 27.5), (240., 120., 30.)] {
             assert_eq!((fps(true, hz), fps(false, hz)), (on, off), "{hz} Hz");
         }
     }
