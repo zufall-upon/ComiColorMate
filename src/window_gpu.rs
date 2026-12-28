@@ -49,18 +49,11 @@ unsafe extern "system" {
     fn DwmFlush() -> i32;
 }
 
-/// On unless CCM_GPU_MOTION=0 or a file `gpu-motion-off.txt` lies next to the exe.
-/// CCM_GPU_MOTION=nolayered tries the window without the layered style.
+/// On unless `gpu_motion = off` in ccm-test.txt (see test_switches), a file
+/// `gpu-motion-off.txt` next to the exe or CCM_GPU_MOTION=0. Looked at again
+/// while running. CCM_GPU_MOTION=nolayered tries the window without the layered style.
 pub(in crate::window) fn wanted() -> bool {
-    static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *WANTED.get_or_init(|| match std::env::var("CCM_GPU_MOTION").as_deref() {
-        Ok("0") => false,
-        Ok(_) => true,
-        Err(_) => !std::env::current_exe()
-            .ok()
-            .and_then(|exe| exe.parent().map(|d| d.join("gpu-motion-off.txt")))
-            .is_some_and(|f| f.is_file()),
-    })
+    crate::test_switches::get().gpu_motion
 }
 fn layered() -> bool {
     std::env::var("CCM_GPU_MOTION").as_deref() != Ok("nolayered")
@@ -84,6 +77,10 @@ pub(in crate::window) struct Slot {
     notes: Vec<String>,
     /// CPU time of the last frame, without the wait for the screen.
     pub cpu: Duration,
+    /// Why the CPU drew the last frame (empty: the GPU did).
+    pub why: &'static str,
+    /// Parts the CPU drew into the GPU's frame (AI parts and others the shader lacks).
+    pub cpu_parts: usize,
 }
 
 impl Slot {
@@ -120,6 +117,16 @@ impl Platform {
     }
     pub fn take_gpu_motion_notes(&mut self) -> Vec<String> {
         self.gpu.take_notes()
+    }
+    /// Who drew the last motion frame, for the fps line: "GPU", "GPU (2 parts by
+    /// the CPU)" or "CPU (switch off)".
+    pub fn motion_path(&self) -> String {
+        match (self.gpu.active, self.gpu.cpu_parts) {
+            (true, 0) => "GPU".into(),
+            (true, n) => format!("GPU ({n} parts by the CPU)"),
+            (false, _) if self.gpu.why.is_empty() => "CPU".into(),
+            (false, _) => format!("CPU ({})", self.gpu.why),
+        }
     }
     /// CPU time of the last motion frame and whether the GPU drew it.
     pub fn motion_frame_cost(&self) -> (bool, Duration) {
@@ -165,19 +172,30 @@ impl Platform {
     /// Draws a motion frame on the GPU; false: the CPU draws it.
     pub(in crate::window) fn gpu_motion_frame(&mut self, cues: &[Cue], elapsed: Duration, strength: f32) -> bool {
         let entered = Instant::now();
-        if !wanted() || self.gpu.failed {
+        if !wanted() {
+            // Turned off while running: back to the CPU now, the VRAM freed.
+            if self.gpu.active || self.gpu.renderer.is_some() {
+                self.release_gpu_motion();
+            }
+            self.gpu.why = "switch off";
+            return false;
+        }
+        if self.gpu.failed {
+            self.gpu.why = "GPU error";
             return false;
         }
         if crate::gpu::lent() {
             if self.gpu.active || self.gpu.renderer.is_some() {
                 self.release_gpu_motion();
             }
+            self.gpu.why = "GPU lent to the AI tool";
             return false;
         }
         if self.surface.original_only || self.surface.reference_border || self.scrolled.is_some()
             || self.surface.bgra.is_empty() || self.surface.info.width <= 0
         {
             self.stop_gpu_motion(false);
+            self.gpu.why = "original, scrolled or empty view";
             return false;
         }
         if self.gpu.renderer.is_none() {
@@ -190,6 +208,7 @@ impl Platform {
                 }
                 Err(e) => {
                     self.gpu.failed = true;
+                    self.gpu.why = "GPU error";
                     self.gpu.note(format!("GPU motion: could not start, the CPU draws ({e})"));
                     return false;
                 }
@@ -207,6 +226,8 @@ impl Platform {
         match result {
             Ok(()) => {
                 self.gpu.cpu = busy.elapsed();
+                self.gpu.why = "";
+                self.gpu.cpu_parts = self.gpu.renderer.as_ref().map_or(0, |r| r.patches.iter().filter(|k| !k.ready).count());
                 self.gpu.last = Some((cues.to_vec(), elapsed, strength));
                 if !self.gpu.active {
                     // The GPU window shows the frame now; the overlay under it goes.
@@ -224,6 +245,7 @@ impl Platform {
             }
             Err(e) => {
                 self.gpu.failed = true;
+                self.gpu.why = "GPU error";
                 self.gpu.note(format!("GPU motion: error, the CPU draws from now on ({e})"));
                 self.stop_gpu_motion(true);
                 self.gpu.release();

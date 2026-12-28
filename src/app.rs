@@ -391,7 +391,7 @@ impl Preview {
 /// Frame-rate log for motion playback: every 2 s of continuous playback, one
 /// line with the frames shown, the CPU time per frame (GPU: without the wait for
 /// the screen) and the whole app's CPU use.
-static MOTION_FPS: std::sync::Mutex<Option<(Instant, Instant, Vec<u32>, u64, bool)>> = std::sync::Mutex::new(None);
+static MOTION_FPS: std::sync::Mutex<Option<(Instant, Instant, Vec<u32>, u64, String)>> = std::sync::Mutex::new(None);
 
 fn process_cpu_100ns() -> u64 {
     #[link(name = "kernel32")]
@@ -406,17 +406,20 @@ fn process_cpu_100ns() -> u64 {
     k + u
 }
 
-fn motion_fps_sample(log: &Path, cost: (bool, Duration), drawn: Instant, view: Option<(u32, u32)>) {
+/// Every 2 s of playback, one line: fps, who drew (GPU or CPU and why), the CPU
+/// time per frame, the app's CPU share, the AI parts' in-between motion and the
+/// test switches (ccm-test.txt).
+fn motion_fps_sample(log: &Path, cost: (bool, Duration), path: String, drawn: Instant, view: Option<(u32, u32)>) {
     let now = Instant::now();
     let (gpu, gpu_cpu) = cost;
     let draw_us = if gpu { gpu_cpu } else { now.duration_since(drawn) }.as_micros();
     let draw_us = u32::try_from(draw_us).unwrap_or(u32::MAX);
     let mut guard = MOTION_FPS.lock().unwrap_or_else(|e| e.into_inner());
     // A pause longer than half a second (no playback) or a change of drawing starts a new window.
-    if guard.as_ref().is_some_and(|(_, last, _, _, was)| now.duration_since(*last) > Duration::from_millis(500) || *was != gpu) {
+    if guard.as_ref().is_some_and(|(_, last, _, _, was)| now.duration_since(*last) > Duration::from_millis(500) || *was != path) {
         *guard = None;
     }
-    let (start, last, samples, cpu0, _) = guard.get_or_insert_with(|| (drawn, drawn, Vec::new(), process_cpu_100ns(), gpu));
+    let (start, last, samples, cpu0, _) = guard.get_or_insert_with(|| (drawn, drawn, Vec::new(), process_cpu_100ns(), path.clone()));
     *last = now;
     samples.push(draw_us);
     let span = now.duration_since(*start);
@@ -430,9 +433,9 @@ fn motion_fps_sample(log: &Path, cost: (bool, Duration), drawn: Instant, view: O
         crate::record(
             log,
             &format!(
-                "motion fps {:.1} by {} frames={} cpu per frame med {:.2}ms p95 {:.2}ms max {:.2}ms app cpu {:.1}% of {} cores view={}x{}",
+                "motion fps {:.1} by {} frames={} cpu per frame med {:.2}ms p95 {:.2}ms max {:.2}ms app cpu {:.1}% of {} cores view={}x{} | AI in-between {} | {}",
                 (sorted.len() - 1) as f64 / span.as_secs_f64(),
-                if gpu { "GPU" } else { "CPU" },
+                path,
                 sorted.len(),
                 at(0.5),
                 at(0.95),
@@ -440,7 +443,9 @@ fn motion_fps_sample(log: &Path, cost: (bool, Duration), drawn: Instant, view: O
                 100. * used / span.as_secs_f64() / cores,
                 cores,
                 w,
-                h
+                h,
+                crate::ai_loop::in_between(),
+                crate::test_switches::get().line()
             ),
         );
         *guard = None;
@@ -4780,7 +4785,7 @@ impl Reader {
                 for line in self.platform.take_gpu_motion_notes() {
                     crate::record(&self.log, &line);
                 }
-                motion_fps_sample(&self.log, self.platform.motion_frame_cost(), drawn,
+                motion_fps_sample(&self.log, self.platform.motion_frame_cost(), self.platform.motion_path(), drawn,
                     self.view.as_ref().map(|v| (v.width, v.height)));
                 if drawn.elapsed() >= Duration::from_millis(40) {
                     crate::record(

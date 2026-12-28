@@ -1311,6 +1311,8 @@ fn finish_with(ai: &[Vec<u8>], w: usize, h: usize, d: &Draft, detail: bool, dire
     let soft = |img: &[u8]| soften(&img.iter().map(|&v| f32::from(v)).collect::<Vec<_>>(), w, h);
     // AniSora: each frame's tone match and both softened pictures, made once for
     // the stray check and the line test below (they were made twice).
+    // `comfy_fast = off` in ccm-test.txt: made twice, as in v0.7.1 (same frames).
+    let once = crate::test_switches::get().comfy_fast;
     let (toned_all, pairs): (Vec<Vec<u8>>, Vec<(Vec<f32>, Vec<f32>)>) = if direct {
         ai.iter().zip(&lows).map(|(a, low)| {
             let toned = match_tone(a, low);
@@ -1321,6 +1323,7 @@ fn finish_with(ai: &[Vec<u8>], w: usize, h: usize, d: &Draft, detail: bool, dire
         (Vec::new(), Vec::new())
     };
     let held = direct.then(|| crate::stray::hold(&pairs, w, h, &free)).flatten();
+    let (toned_all, pairs) = if once { (toned_all, pairs) } else { (Vec::new(), Vec::new()) };
     ai.iter()
         .enumerate()
         .map(|(o, a)| {
@@ -2105,7 +2108,7 @@ fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util:
         if !note.is_empty() {
             say(format!("AIループ: {note}"));
         }
-        say(format!("AIループ: 動きパーツ {total} 個（下絵の準備 {:.2}秒）", drafting.elapsed().as_secs_f32()));
+        say(format!("AIループ: 動きパーツ {total} 個（下絵の準備 {:.2}秒） [{}]", drafting.elapsed().as_secs_f32(), crate::test_switches::get().line()));
         let _ = tx.send(Event::Planned(total));
         let _ = tx.send(Event::SavedOnPage(saved_on_page));
         // Parts go to the AI cache (files + index); the main database is only
@@ -2207,12 +2210,15 @@ fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util:
             let frames = finish(&frames, w, h, d, true);
             // Every part's in-between motion from RIFE where it is installed; the
             // block matching (faces, or the faster pack) without it.
-            let flows = match crate::rife::flows(&frames, d.rect.2, d.rect.3, &|line| say(line)) {
-                Some(flows) => flows,
-                None if faces || fast17 => crate::interp::flows(&frames, d.rect.2, d.rect.3),
-                None => Vec::new(),
+            // `rife = off` in ccm-test.txt: as in v0.7.1.
+            let rife = if crate::test_switches::get().rife { crate::rife::flows(&frames, d.rect.2, d.rect.3, &|line| say(line)) } else { None };
+            let (flows, mode) = match rife {
+                Some(flows) => (flows, if crate::rife::last_on_cpu() { "RIFE (CPU)" } else { "RIFE (DirectML)" }),
+                None if faces || fast17 => (crate::interp::flows(&frames, d.rect.2, d.rect.3), "block matching (v0.7.1)"),
+                None => (Vec::new(), "none (v0.7.1)"),
             };
-            say(format!("AIループ: パーツ{n} 仕上げ {:.2}秒 {}x{}→{}x{}", t.elapsed().as_secs_f32(), w, h, d.rect.2, d.rect.3));
+            set_in_between(mode);
+            say(format!("AIループ: パーツ{n} 仕上げ {:.2}秒 {}x{}→{}x{} 中割り {mode} [{}]", t.elapsed().as_secs_f32(), w, h, d.rect.2, d.rect.3, crate::test_switches::get().line()));
             if stop.load(Ordering::Relaxed) {
                 return false;
             }
@@ -2959,6 +2965,15 @@ impl Drop for Server {
 
 /// One part's draft (GIF) and clean picture (PNG) for the tool. `indexed`: for the
 /// ComfyUI bridge, the GIF's colors uncompressed (gif_record::encode_indexed).
+static IN_BETWEEN: std::sync::Mutex<&str> = std::sync::Mutex::new("no AI part yet");
+fn set_in_between(mode: &'static str) {
+    *IN_BETWEEN.lock().unwrap_or_else(|e| e.into_inner()) = mode;
+}
+/// How the last AI part shown got its in-between motion, for the fps line.
+pub fn in_between() -> &'static str {
+    *IN_BETWEEN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn write_draft(dir: &Path, n: usize, d: &Draft, indexed: bool) -> Result<(PathBuf, PathBuf), String> {
     // Page-sized drafts shrunk first: the tool reads all of the GIF into memory.
     let (w, h) = (d.rect.2, d.rect.3);
@@ -3006,7 +3021,8 @@ fn run_batch(server: &mut Server, dir: &Path, ckpt_dir: &Path, todo: &[(usize, D
     let mut written = Vec::with_capacity(todo.len());
     for few in todo.chunks(4) {
         std::thread::scope(|sc| {
-            let indexed = server.remote;
+            // `comfy_fast = off` in ccm-test.txt: GIF drafts, as in v0.7.1.
+            let indexed = server.remote && crate::test_switches::get().comfy_fast;
             let jobs: Vec<_> = few.iter().map(|(n, d, _)| sc.spawn(move || write_draft(dir, *n, d, indexed))).collect();
             jobs.into_iter().try_for_each(|j| {
                 written.push(j.join().unwrap_or_else(|_| Err("下絵を書き出せません".into()))?);

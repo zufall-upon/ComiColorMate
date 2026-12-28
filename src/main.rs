@@ -78,6 +78,7 @@ mod settings;
 mod settings_window;
 mod welcome;
 mod scene;
+mod test_switches;
 mod scroll;
 mod store;
 mod webp;

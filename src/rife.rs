@@ -50,6 +50,12 @@ pub fn installed() -> bool {
 }
 
 /// Before the GPU is lent: a DirectML session goes now (one in use goes after its pair).
+static LAST_ON_CPU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether the last part's RIFE ran on the CPU (the GPU lent, or no DirectML).
+pub fn last_on_cpu() -> bool {
+    LAST_ON_CPU.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn release_gpu() {
     if let Ok(mut slot) = SESSION.try_lock() {
         if slot.as_ref().is_some_and(|r| r.device != Device::Cpu) {
@@ -162,6 +168,7 @@ pub fn flows(frames: &[Vec<u8>], w: usize, h: usize, say: &dyn Fn(String)) -> Op
         out.push(crate::interp::Flow::grid(gw, gh, (w as f32 / gw as f32, h as f32 / gh as f32), v));
     }
     let device = slot.as_ref().map(|r| r.device);
+    LAST_ON_CPU.store(device == Some(Device::Cpu), std::sync::atomic::Ordering::Relaxed);
     // A DirectML session is not kept for later: the VRAM is the AI tool's to take.
     if device != Some(Device::Cpu) {
         *slot = None;

@@ -398,18 +398,24 @@ fn key_pictures(gif: &Path, png: &Path, face: bool, count: usize, pixels: Option
     };
     let last = count.saturating_sub(1);
     // Each picture on its own thread: the resize and the PNG of one do not wait for the others.
-    let middle: Vec<Result<Vec<u8>, String>> = std::thread::scope(|scope| {
-        let jobs: Vec<_> = (1..last).map(|k| {
-            let (anim, at, png_of) = (&anim, &at, &png_of);
-            scope.spawn(move || {
-                let frame = &anim.frames[at(loop_s * k as f64 / last as f64)];
-                let frame = image::RgbImage::from_raw(anim.width as u32, anim.height as u32, frame.clone()).ok_or("下絵の大きさが合いません")?;
-                png_of(&frame)
-            })
-        }).collect();
-        let original = png_of(&clean);
-        std::iter::once(original).chain(jobs.into_iter().map(|j| j.join().unwrap_or_else(|_| Err("下絵を作れません".to_owned())))).collect()
-    });
+    let one = |k: usize| {
+        let frame = &anim.frames[at(loop_s * k as f64 / last as f64)];
+        let frame = image::RgbImage::from_raw(anim.width as u32, anim.height as u32, frame.clone()).ok_or("下絵の大きさが合いません")?;
+        png_of(&frame)
+    };
+    // `comfy_fast = off` in ccm-test.txt: one after another, as in v0.7.1.
+    let middle: Vec<Result<Vec<u8>, String>> = if !crate::test_switches::get().comfy_fast {
+        std::iter::once(png_of(&clean)).chain((1..last).map(one)).collect()
+    } else {
+        std::thread::scope(|scope| {
+            let jobs: Vec<_> = (1..last).map(|k| {
+                let one = &one;
+                scope.spawn(move || one(k))
+            }).collect();
+            let original = png_of(&clean);
+            std::iter::once(original).chain(jobs.into_iter().map(|j| j.join().unwrap_or_else(|_| Err("下絵を作れません".to_owned())))).collect()
+        })
+    };
     let mut keys = middle.into_iter().collect::<Result<Vec<_>, _>>()?;
     keys.push(keys[0].clone());
     Ok((keys, size, loop_s))
@@ -734,13 +740,17 @@ fn submit(o: &Options, workflow: &Json, index: usize, gif: &Path, png: &Path, ba
     let (keys, size, loop_s) = key_pictures(gif, png, o.face, count, pixels).map_err(Fail::Part)?;
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
     // All of a part's pictures at once, each on its own connection.
-    let names: Vec<Result<String, String>> = std::thread::scope(|scope| {
-        let jobs: Vec<_> = keys.iter().enumerate().map(|(k, picture)| {
-            let address = &o.address;
-            scope.spawn(move || upload(address, &format!("ccm-{stamp}-{index}-{k}.png"), picture))
-        }).collect();
-        jobs.into_iter().map(|j| j.join().unwrap_or_else(|_| Err("upload failed".to_owned()))).collect()
-    });
+    let names: Vec<Result<String, String>> = if !crate::test_switches::get().comfy_fast {
+        keys.iter().enumerate().map(|(k, picture)| upload(&o.address, &format!("ccm-{stamp}-{index}-{k}.png"), picture)).collect()
+    } else {
+        std::thread::scope(|scope| {
+            let jobs: Vec<_> = keys.iter().enumerate().map(|(k, picture)| {
+                let address = &o.address;
+                scope.spawn(move || upload(address, &format!("ccm-{stamp}-{index}-{k}.png"), picture))
+            }).collect();
+            jobs.into_iter().map(|j| j.join().unwrap_or_else(|_| Err("upload failed".to_owned()))).collect()
+        })
+    };
     let names = names.into_iter().collect::<Result<Vec<_>, _>>().map_err(Fail::Server)?;
     let mut workflow = workflow.clone();
     let output = fill(&mut workflow, &names, size, o.seed).map_err(Fail::Server)?;
