@@ -1992,7 +1992,7 @@ pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole:
                 .iter()
                 .map(|&r| Draft { face: faces || crate::ai_loop::shows_face([f64::from(patch.area.x) + r.0 as f64, f64::from(patch.area.y) + r.1 as f64, r.2 as f64, r.3 as f64], seen), cue: *i, area: patch.area, rect: r, clean: rgb(&patch.clean, r), frames: Vec::with_capacity(FRAMES), eyes: eyes.len(), mouths: mouths.len(), eye_rects: eyes.iter().map(|e| (e.x, e.y, e.w, e.h)).collect(), whole: whole(*i) && !faces,
                     lively: lively.iter().map(|b| [b[0] - f64::from(patch.area.x), b[1] - f64::from(patch.area.y), b[2], b[3]]).collect(),
-                    moods: moods_in(cue, r) })
+                    faces: crate::ai_loop::faces_shown([f64::from(patch.area.x) + r.0 as f64, f64::from(patch.area.y) + r.1 as f64, r.2 as f64, r.3 as f64], seen).max(usize::from(faces)) })
                 .collect();
             for k in 0..FRAMES {
                 // A blink or an open mouth: the warp reads from a page with the
@@ -2219,22 +2219,6 @@ impl Platform {
             }
         }
     }
-}
-
-/// The moods of the characters whose middle is in this part of the cue, the largest first.
-fn moods_in(cue: &Cue, (x, y, w, h): (usize, usize, usize, usize)) -> Vec<&'static str> {
-    let mut found: Vec<(u32, &'static str)> = cue.effect.scene.iter().flat_map(|s| &s.puppets).filter(|p| {
-        let (cx, cy) = ((p.rect.x + p.rect.w / 2) as usize, (p.rect.y + p.rect.h / 2) as usize);
-        (x..x + w).contains(&cx) && (y..y + h).contains(&cy)
-    }).filter_map(|p| Some((p.rect.w * p.rect.h, crate::scene_words::mood(p.also.unwrap_or(p.kind))?))).collect();
-    found.sort_by_key(|(size, _)| std::cmp::Reverse(*size));
-    let mut out = Vec::new();
-    for (_, mood) in found {
-        if !out.contains(&mood) {
-            out.push(mood);
-        }
-    }
-    out
 }
 
 #[cfg(test)]

@@ -19,7 +19,7 @@ ComiColorMateの「AI生成補完」を、自分で用意した[ComfyUI](https:/
 | 測ったVRAM（カード全体の最大） | 23.1 GiB | 14.5 GiB |
 | 1パーツの時間: 体と顔 | 約8秒 | 約8秒 |
 | 1パーツの時間: 体と顔（高画質） | 約17秒 | 約17秒 |
-| 1パーツの時間: AIにおまかせ（大きく動く） | 初めての場面は約29秒、同じ文の場面は約18秒 | 使えません |
+| 1パーツの時間: AIにおまかせ（大きく動く） | 初めての場面は約24秒、同じ文の場面は約14秒 | 使えません |
 | 絵の違い | こちらを基準に調整しています | 口や体の動きが小さくなり、色合いが揺れることがあります |
 
 時間はRX 7900 XTXで、2パーツ目からの値です。ComfyUIを起動した直後の1パーツ目は、モデルの読み込みで約1分かかりました。使ったPCのメモリ（RAM）は32 GBです。
@@ -77,7 +77,7 @@ ComiColorMateにつなぐ前に、サンプルの下絵で動くか確かめら�
 
 **AIにおまかせ（大きく動く）**（v0.7.1より後の版から）: 下絵を使わず、元の絵だけから、場面に合わせて大きく動かします。
 
-- ComiColorMateが絵の中身（笑顔、食べている、風、動物など）を小さなAIで見分け、決まった規則で英語の文にして送ります。何か分からない絵では、まばたき・呼吸・髪と服の揺れだけを頼みます。アプリの動き解析が喜び・悲しみなどの気分を見つけたパーツでは、それも文に足します。
+- ComiColorMateが絵の中身（笑顔、食べている、風、動物など）を小さなAIで見分け、決まった規則で英語の文にして送ります。何か分からない絵では、まばたき・呼吸・髪と服の揺れだけを頼みます。
 - フキダシと、まわりが動かない所の文字は、元の絵のまま残します。フキダシを消した絵をComfyUIに送り、できた動きの上に元のフキダシを戻します。見つけられなかったフキダシや、動く所にある描き文字は、形が変わることがあります。
 - 「ComfyUIの作り方…」に自分の文を入れると、自動の文の前に付きます。シードも効きます。「まばたき・口の動き」のつまみと、選んだワークフローは使いません。いつも同梱の [`workflow_act.json`](workflow_act.json) と同じ作り方です。
 - 標準の2モデル（HIGHとLOW）が必要です。
@@ -134,7 +134,7 @@ How to have ComiColorMate's AI generation made by a [ComfyUI](https://github.com
 | VRAM measured (peak of the whole card) | 23.1 GiB | 14.5 GiB |
 | Time for a part: body and face | about 8 s | about 8 s |
 | Time for a part: body and face (high quality) | about 17 s | about 17 s |
-| Time for a part: left to the AI (large motion) | about 29 s for a new scene, about 18 s when the text is the same as before | cannot be used |
+| Time for a part: left to the AI (large motion) | about 24 s for a new scene, about 14 s when the text is the same as before | cannot be used |
 | Picture | the one the app is tuned for | mouths and bodies move less, and the colors may shift a little |
 
 Times are for an RX 7900 XTX, from the second part on. The first part after ComfyUI starts took about a minute, as the models are loaded. The PC had 32 GB of RAM.
@@ -192,7 +192,7 @@ Motion made with "Regenerate preview" on the AI tab is a trial and is not saved 
 
 **Left to the AI (large motion)** (versions after v0.7.1): no drafts; from the original picture alone, with a large motion that suits the scene.
 
-- ComiColorMate recognizes what is in the picture (a smile, eating, wind, an animal and so on) with a small AI and turns it into an English text by fixed rules. For a picture it cannot make out, it asks only for a blink, breathing, and hair and clothes that sway. Where the app's own motion analysis found a mood (joy, sadness and so on), that goes into the text too.
+- ComiColorMate recognizes what is in the picture (a smile, eating, wind, an animal and so on) with a small AI and turns it into an English text by fixed rules. For a picture it cannot make out, it asks only for a blink, breathing, and hair and clothes that sway.
 - Speech balloons, and lettering where nothing round it moves, stay as in the original: the picture is sent to ComfyUI without its balloons, and the original ones are put back over the motion. A balloon that was not found, and lettering drawn over moving parts, may change shape.
 - Your own prompt, if you set one, goes before the automatic text, and the seed works too. The blink & mouth cue and a workflow you have chosen are not used: it is always made as in [`workflow_act.json`](workflow_act.json).
 - It needs both standard models (HIGH and LOW).
@@ -249,7 +249,7 @@ While the app's prompt is empty, the text in your workflow is used. While the se
 | 实测显存（整张显卡的峰值） | 23.1 GiB | 14.5 GiB |
 | 每个部件的时间：身体和脸 | 约 8 秒 | 约 8 秒 |
 | 每个部件的时间：身体和脸（高画质） | 约 17 秒 | 约 17 秒 |
-| 每个部件的时间：交给AI（大幅动作） | 新场景约 29 秒，提示词与之前相同时约 18 秒 | 无法使用 |
+| 每个部件的时间：交给AI（大幅动作） | 新场景约 24 秒，提示词与之前相同时约 14 秒 | 无法使用 |
 | 画面差别 | 应用按此调整 | 嘴和身体的动作较小，色调可能略有波动 |
 
 时间为 RX 7900 XTX 上从第二个部件起的数值。ComfyUI 启动后的第一个部件因加载模型，约需 1 分钟。所用电脑的内存为 32 GB。
@@ -307,7 +307,7 @@ While the app's prompt is empty, the text in your workflow is used. While the se
 
 **交给AI（大幅动作）**（v0.7.1 之后的版本）：不使用草图，只根据原图，按场景做出大幅动作。
 
-- ComiColorMate 用小型 AI 识别画面内容（笑容、吃东西、风、动物等），并按固定规则写成英文提示词。无法识别的画面只要求眨眼、呼吸以及头发和衣服的摆动。如果应用自身的动作分析发现了喜悦、悲伤等情绪，也会写入提示词。
+- ComiColorMate 用小型 AI 识别画面内容（笑容、吃东西、风、动物等），并按固定规则写成英文提示词。无法识别的画面只要求眨眼、呼吸以及头发和衣服的摆动。
 - 对话框以及周围没有动作的文字保持原图不变：发送给 ComfyUI 的图片会去掉对话框，再把原来的对话框放回生成的动作之上。未能识别的对话框和画在运动部分上的文字可能会变形。
 - 如果填写了自己的提示词，会放在自动提示词之前，种子也有效。不使用眨眼与口部动作的滑块和所选的工作流，始终按 [`workflow_act.json`](workflow_act.json) 生成。
 - 需要标准的两个模型（HIGH 和 LOW）。

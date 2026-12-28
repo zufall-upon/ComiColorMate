@@ -24,8 +24,8 @@
 //!   `workflow_hq.json` there replaces it (workflow_hq_low_only.json).
 //!
 //! A third one leaves the motion to the AI (`--act`): the original as first and last
-//! picture, 49 frames, 2 + 1 steps at 432x352 (2 + 2 at 624x432 took 78 s a part and
-//! filled a 24 GB card until ComfyUI fell over; this takes 17 s; 1 + 1 moved a third less), and words made for each part from what
+//! picture, 49 frames, 1 + 1 steps at 432x352 (2 + 2 at 624x432 took 78 s a part and
+//! filled a 24 GB card until ComfyUI fell over; this takes 13 s; with 2 + 1 the motion was overdone and faces changed), and words made for each part from what
 //! the anime tagger sees in it (scene_words).
 
 use std::io::{BufRead, Read, Write};
@@ -42,8 +42,8 @@ mod draft_gif;
 pub const FLAG: &str = "--comfy-bridge";
 /// The field after a job line's four for a part that shows no face.
 pub const NO_FACE: &str = "noface";
-/// Before the moods the app read in the part's faces ("moods=happy,sad"), for `ACT`.
-pub const MOODS: &str = "moods=";
+/// Before how many faces a part shows, where it is more than one ("faces=2"), for `ACT`.
+pub const FACES: &str = "faces=";
 /// The bridge's option for face crops, made smaller.
 pub const FACE: &str = "--face";
 /// The bridge's option for a file with the user's own words (`Words`).
@@ -281,8 +281,8 @@ fn batch(o: &Options, jobs: &[String], closed: &AtomicBool, out: &mut impl Write
         let result = match fields[..] {
             [gif, png, base, ref more @ ..] => {
                 let face = !more.contains(&NO_FACE);
-                let moods: Vec<&str> = more.iter().find_map(|f| f.strip_prefix(MOODS)).map(|m| m.split(',').collect()).unwrap_or_default();
-                let seen = o.act.as_ref().map(|data| seer.words(data, &o.words, Path::new(png), Path::new(base), face, &moods));
+                let faces = more.iter().find_map(|f| f.strip_prefix(FACES)?.parse().ok()).unwrap_or(usize::from(face));
+                let seen = o.act.as_ref().map(|data| seer.words(data, &o.words, Path::new(png), Path::new(base), faces));
                 submit(o, &workflow, i, Path::new(gif), Path::new(png), Path::new(base), face, seen.as_ref())
             }
             _ => Err(Fail::Part("bad job line".to_owned())),
@@ -355,14 +355,14 @@ type Seen = (Words, Option<crate::balloons::Found>);
 
 impl Seer {
     /// What was seen and said goes beside the part's result too, for the app's log.
-    fn words(&mut self, data: &Path, own: &Words, png: &Path, base: &Path, face: bool, moods: &[&str]) -> Seen {
+    fn words(&mut self, data: &Path, own: &Words, png: &Path, base: &Path, faces: usize) -> Seen {
         let picture = Self::picture(png);
         // Without the finder, or where it fails, the part is made all the same.
         let kept = picture.as_ref().ok().and_then(|p| self.balloons(data, p).ok().flatten());
-        let (text, seen) = picture.and_then(|p| self.look(data, p, face, moods, kept.as_ref().map(crate::balloons::Found::lettering)))
-            .unwrap_or_else(|e| (crate::scene_words::words(|_| 0., face, moods, kept.as_ref().map(crate::balloons::Found::lettering)), e));
-        let _ = std::fs::write(base.with_extension("words"), format!("{seen}{}{} -> {text}",
-            if moods.is_empty() { String::new() } else { format!(", {MOODS}{}", moods.join("+")) }, if kept.is_some() { ", balloons kept" } else { "" }));
+        let (text, seen) = picture.and_then(|p| self.look(data, p, faces, kept.as_ref().map(crate::balloons::Found::lettering)))
+            .unwrap_or_else(|e| (crate::scene_words::words(|_| 0., faces, kept.as_ref().map(crate::balloons::Found::lettering)), e));
+        let _ = std::fs::write(base.with_extension("words"), format!("{seen}, {FACES}{faces}{} -> {text}",
+            if kept.is_some() { ", balloons kept" } else { "" }));
         let pick = |set: &str| if set.trim().is_empty() { text.clone() } else { format!("{} {text}", set.trim()) };
         (Words { face: pick(&own.face), no_face: pick(&own.no_face) }, kept)
     }
@@ -381,7 +381,7 @@ impl Seer {
         Ok(crate::balloons::find(picture, &finder.detect(picture)?))
     }
 
-    fn look(&mut self, data: &Path, picture: ccm_motion_core::img::Rgb, face: bool, moods: &[&str], lettering: Option<bool>) -> Result<(String, String), String> {
+    fn look(&mut self, data: &Path, picture: ccm_motion_core::img::Rgb, faces: usize, lettering: Option<bool>) -> Result<(String, String), String> {
         use ccm_motion_core::expression::Tagger;
         use crate::scene_words::{words, TAGS};
         let started = Instant::now();
@@ -393,7 +393,7 @@ impl Seer {
         let score = |tag: &str| scores.get(tag) as f32;
         let mut seen: Vec<_> = TAGS.iter().filter(|t| score(t) >= 0.2).map(|t| format!("{t} {:.2}", score(t))).collect();
         seen.push(format!("{:.2}s", started.elapsed().as_secs_f32()));
-        Ok((words(score, face, moods, lettering), seen.join(", ")))
+        Ok((words(score, faces, lettering), seen.join(", ")))
     }
 }
 

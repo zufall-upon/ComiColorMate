@@ -261,14 +261,14 @@ fn what_is_left_to_the_ai_goes_without_a_draft() {
     let data = parts.0.display().to_string();
     let mut batch = parts.batch(1);
     batch[1] += "\tnoface";
-    let mut happy = parts.batch(1);
-    happy[1] += "\tmoods=happy";
+    let mut two = parts.batch(1);
+    two[1] += "\tfaces=2";
     let own = Words { face: "Mine.".into(), no_face: String::new() };
     std::fs::write(parts.0.join("own.json"), own.encode(None)).unwrap();
     for (extra, lines, text) in [
-        (vec![], parts.batch(1), crate::scene_words::words(|_| 0., true, &[], None)),
-        (vec![], batch, crate::scene_words::words(|_| 0., false, &["happy"], None)),
-        (vec![WORDS.to_owned(), parts.0.join("own.json").display().to_string()], happy, format!("Mine. {}", crate::scene_words::words(|_| 0., true, &["happy"], None))),
+        (vec![], parts.batch(1), crate::scene_words::words(|_| 0., 1, None)),
+        (vec![], batch, crate::scene_words::words(|_| 0., 0, None)),
+        (vec![WORDS.to_owned(), parts.0.join("own.json").display().to_string()], two, format!("Mine. {}", crate::scene_words::words(|_| 0., 2, None))),
     ] {
         fake.seen.lock().unwrap().clear();
         let mut args = vec![fake.address.as_str(), HQ, ACT, &data, "--expression", "80"];
@@ -328,7 +328,7 @@ fn words_for_pictures() {
     let data = PathBuf::from(std::env::var("CCM_DATA").unwrap());
     let mut seer = Seer::default();
     for picture in std::env::var("SCENE_PICTURES").unwrap().split(';') {
-        let (text, seen) = seer.look(&data, Seer::picture(Path::new(picture)).unwrap(), !picture.contains("noface"), &[], None).unwrap();
+        let (text, seen) = seer.look(&data, Seer::picture(Path::new(picture)).unwrap(), usize::from(!picture.contains("noface")), None).unwrap();
         println!("{picture}\n  {seen}\n  {text}");
     }
 }
