@@ -2317,6 +2317,20 @@ mod tests {
             crate::comfy_window::refresh(&made);
             pump(300);
             shot_of(crate::comfy_window::hwnd(), format!("{code}-comfy-act-made.png"));
+            // Typed over, then applied with new words for every picture: they make the picture
+            // again with a new text sent, and what was typed stays, still to be made.
+            let over = "[1] The head tilts to the right, slowly.\n\n[2] A hand waves slowly. The sleeve follows it.";
+            assert_eq!(crate::comfy_window::type_over(Some(over)), over);
+            crate::comfy_window::type_face("smiling");
+            assert!(matches!(&crate::comfy_window::press_apply()[..], [crate::ai_window::Change::ComfyApply { words, .. }] if words.face == "smiling"));
+            let applied = crate::comfy_window::View { sent: Some(format!("smiling. {typed}")), keep: None, words: crate::comfy::Words { face: "smiling".to_owned(), ..made.words.clone() }, ..made.clone() };
+            crate::comfy_window::refresh(&applied);
+            assert_eq!(crate::comfy_window::type_over(None), over, "what was typed is not lost to new words");
+            assert!(matches!(&crate::comfy_window::press_apply()[..], [crate::ai_window::Change::ComfyRemake(1, text)] if text == over));
+            crate::comfy_window::refresh(&made);
+            crate::comfy_window::refresh(&applied);
+            assert_eq!(crate::comfy_window::type_over(None), over, "and it stays with that picture");
+            crate::comfy_window::refresh(&made);
             comfy.sent = None;
             comfy.own = [false, true];
             comfy.state[1] = format!("{}\n{}", crate::i18n::trf("自分のワークフロー: {}", &[&"my-workflow.json"]), tr("「CCM prompt」と「CCM seed」がないので、アプリの文・まばたき・口の動き・シードは効きません。"));

@@ -135,6 +135,10 @@ thread_local! {
     /// What was typed over the text sent, by picture and that text: there again when the
     /// picture is, also after the window was closed. Not saved.
     static TYPED: RefCell<HashMap<(String, String), String>> = RefCell::new(HashMap::new());
+    /// What was typed over the text sent when 適用 changed the words for every picture (the
+    /// picture, the text sent then and what was typed): that picture's next text sent, made
+    /// with those words, takes it over.
+    static CARRIED: RefCell<Option<(String, String, String)>> = const { RefCell::new(None) };
 }
 
 pub fn hwnd() -> Handle {
@@ -356,6 +360,11 @@ pub fn press_apply() -> Vec<Change> {
     command(ID_APPLY);
     crate::ai_window::take_changes()
 }
+/// Types `face` into the words for every picture with a face (the shots' test).
+#[cfg(test)]
+pub fn type_face(face: &str) {
+    set_text(ID_FACE, face);
+}
 /// Says whether the text in the field is the one sent.
 fn mark() {
     let Some(view) = VIEW.with(|v| v.borrow().clone()) else { return };
@@ -425,7 +434,20 @@ pub fn refresh(view: &View) {
             put_by(old);
         }
         if let Some(sent) = &view.sent {
-            let typed = TYPED.with(|t| t.borrow().get(&(view.place.clone(), sent.clone())).cloned());
+            let key = (view.place.clone(), sent.clone());
+            let carried = CARRIED.with(|c| {
+                let mut c = c.borrow_mut();
+                let ours = c.as_ref().is_some_and(|(place, before, _)| *place == view.place && before != sent);
+                if ours { c.take().map(|(.., typed)| typed) } else { None }
+            });
+            let typed = TYPED.with(|t| {
+                let mut t = t.borrow_mut();
+                match carried.filter(|typed| typed.trim() != sent.trim()) {
+                    Some(typed) if !t.contains_key(&key) => { t.insert(key.clone(), typed); }
+                    _ => {}
+                }
+                t.get(&key).cloned()
+            });
             set_text(ID_SENT, typed.as_ref().unwrap_or(sent));
         }
     }
@@ -460,6 +482,13 @@ pub fn refresh(view: &View) {
 fn apply() {
     if let Some(view) = VIEW.with(|v| v.borrow().clone()) {
         let (words, seed) = typed(&view);
+        // New words make the picture again with a new text sent; what was typed over this one
+        // goes with it, still to be made.
+        if let (Some(sent), Some(over)) = (view.sent.clone(), typed_over(&view)) {
+            if words != set(&view) {
+                CARRIED.with(|c| *c.borrow_mut() = Some((view.place.clone(), sent, over)));
+            }
+        }
         push(Change::ComfyApply { words, seed });
     }
 }
