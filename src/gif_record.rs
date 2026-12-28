@@ -60,6 +60,30 @@ pub fn moves(clip: &Clip) -> bool {
 /// A looping GIF: one shared 255-color palette, and after the first frame
 /// only the changed rectangle, with unchanged pixels transparent.
 pub fn encode(clip: &Clip) -> Result<Vec<u8>, String> {
+    let (palette, frames) = quantize(clip)?;
+    encode_body(clip, palette, frames)
+}
+
+/// A draft for the ComfyUI bridge: the GIF's own colors (`quantize`), uncompressed,
+/// so the bridge reads the pictures the GIF holds without coding 44 frames there
+/// and back (comfy.rs key_pictures). "CCMKQ001", width, height, frames and the
+/// delay of one frame in 1/100 s (u32 LE), the 256-color palette, one byte a pixel.
+pub const INDEXED_MAGIC: &[u8; 8] = b"CCMKQ001";
+pub fn encode_indexed(clip: &Clip) -> Result<Vec<u8>, String> {
+    let (palette, frames) = quantize(clip)?;
+    let mut out = INDEXED_MAGIC.to_vec();
+    for v in [clip.width as u32, clip.height as u32, frames.len() as u32, 100 / FPS] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out.extend_from_slice(&palette);
+    for f in &frames {
+        out.extend_from_slice(f);
+    }
+    Ok(out)
+}
+
+/// The palette (256 RGB) and each frame's palette indices, as `encode` writes them.
+fn quantize(clip: &Clip) -> Result<(Vec<u8>, Vec<Vec<u8>>), String> {
     let (w, h) = (clip.width, clip.height);
     if clip.frames.is_empty() || w == 0 || h == 0 || w > 65535 || h > 65535 {
         return Err("empty recording".into());
@@ -78,7 +102,6 @@ pub fn encode(clip: &Clip) -> Result<Vec<u8>, String> {
     let quant = color_quant::NeuQuant::new(10, 255, &samples);
     let mut palette = quant.color_map_rgb();
     palette.resize(256 * 3, 0);
-    const CLEAR: u8 = 255;
     // 15-bit color to palette index, filled as colors appear.
     let mut table = vec![u16::MAX; 1 << 15];
     let mut index = |p: &[u8]| -> u8 {
@@ -90,7 +113,12 @@ pub fn encode(clip: &Clip) -> Result<Vec<u8>, String> {
         table[key] as u8
     };
     let frames: Vec<Vec<u8>> = clip.frames.iter().map(|f| f.chunks_exact(3).map(&mut index).collect()).collect();
+    Ok((palette, frames))
+}
 
+fn encode_body(clip: &Clip, palette: Vec<u8>, frames: Vec<Vec<u8>>) -> Result<Vec<u8>, String> {
+    let (w, h) = (clip.width, clip.height);
+    const CLEAR: u8 = 255;
     let mut out = Vec::new();
     {
         let mut encoder = gif::Encoder::new(&mut out, w as u16, h as u16, &palette).map_err(|e| e.to_string())?;

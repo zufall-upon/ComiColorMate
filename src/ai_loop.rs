@@ -2951,16 +2951,21 @@ impl Drop for Server {
     }
 }
 
-/// One part's draft (GIF) and clean picture (PNG) for the tool.
-fn write_draft(dir: &Path, n: usize, d: &Draft) -> Result<(PathBuf, PathBuf), String> {
+/// One part's draft (GIF) and clean picture (PNG) for the tool. `indexed`: for the
+/// ComfyUI bridge, the GIF's colors uncompressed (gif_record::encode_indexed).
+fn write_draft(dir: &Path, n: usize, d: &Draft, indexed: bool) -> Result<(PathBuf, PathBuf), String> {
     // Page-sized drafts shrunk first: the tool reads all of the GIF into memory.
     let (w, h) = (d.rect.2, d.rect.3);
     let s = (TOOL_MAX as f32 / w.max(h) as f32).min(1.);
     let (tw, th) = (((w as f32 * s).round() as usize).max(32), ((h as f32 * s).round() as usize).max(32));
     let small = |img: &[u8]| if (tw, th) == (w, h) { img.to_vec() } else { shrink(img, w, h, tw, th) };
     let clip = crate::gif_record::Clip { width: tw, height: th, frames: d.frames.iter().map(|f| small(f)).collect() };
-    let gif = dir.join(format!("part{n}.gif"));
-    std::fs::write(&gif, crate::gif_record::encode(&clip)?).map_err(|e| e.to_string())?;
+    let (gif, bytes) = if indexed {
+        (dir.join(format!("part{n}.keys")), crate::gif_record::encode_indexed(&clip)?)
+    } else {
+        (dir.join(format!("part{n}.gif")), crate::gif_record::encode(&clip)?)
+    };
+    std::fs::write(&gif, bytes).map_err(|e| e.to_string())?;
     let png = dir.join(format!("part{n}.png"));
     image::RgbImage::from_raw(tw as u32, th as u32, small(&d.clean))
         .ok_or("clean image size")?
@@ -2995,7 +3000,8 @@ fn run_batch(server: &mut Server, dir: &Path, ckpt_dir: &Path, todo: &[(usize, D
     let mut written = Vec::with_capacity(todo.len());
     for few in todo.chunks(4) {
         std::thread::scope(|sc| {
-            let jobs: Vec<_> = few.iter().map(|(n, d, _)| sc.spawn(move || write_draft(dir, *n, d))).collect();
+            let indexed = server.remote;
+            let jobs: Vec<_> = few.iter().map(|(n, d, _)| sc.spawn(move || write_draft(dir, *n, d, indexed))).collect();
             jobs.into_iter().try_for_each(|j| {
                 written.push(j.join().unwrap_or_else(|_| Err("下絵を書き出せません".into()))?);
                 Ok::<_, String>(())

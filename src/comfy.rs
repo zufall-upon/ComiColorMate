@@ -353,12 +353,30 @@ fn scaled(size: (usize, usize), pixels: usize) -> (usize, usize) {
     (side(size.0), side(size.1))
 }
 
+/// gif_record::encode_indexed's draft as the GIF reader gives the same GIF:
+/// the frames in the palette's colors, each frame's delay as the reader turns
+/// 1/100 s into seconds.
+fn read_indexed(bytes: &[u8]) -> Result<draft_gif::Anim, String> {
+    let num = |i: usize| bytes.get(8 + 4 * i..12 + 4 * i).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize);
+    let (Some(w), Some(h), Some(n), Some(cs)) = (num(0), num(1), num(2), num(3)) else { return Err("下絵が壊れています".into()) };
+    let palette = bytes.get(24..24 + 768).ok_or("下絵が壊れています")?;
+    let body = bytes.get(24 + 768..).filter(|b| w > 0 && h > 0 && n > 0 && b.len() == w * h * n).ok_or("下絵が壊れています")?;
+    let frames = body.chunks_exact(w * h).map(|f| f.iter().flat_map(|&i| {
+        let i = 3 * usize::from(i);
+        [palette[i], palette[i + 1], palette[i + 2]]
+    }).collect()).collect();
+    // As the GIF reader: (delay * 10 ms, at least 10) in seconds.
+    let delay = (cs as f64 * 10.0).max(10.0) / 1000.0;
+    Ok(draft_gif::Anim { width: w, height: h, frames, delays: vec![delay; n] })
+}
+
 /// The `count` pictures the video is made from (evenly spaced over the loop, the
 /// original first and last), their size, and the loop's length in seconds.
 /// `pixels`: the size the workflow asks, when it is to be followed.
 fn key_pictures(gif: &Path, png: &Path, face: bool, count: usize, pixels: Option<usize>) -> Result<(Vec<Vec<u8>>, (usize, usize), f64), String> {
     use image::imageops::FilterType;
-    let anim = draft_gif::read(&std::fs::read(gif).map_err(|e| e.to_string())?)?;
+    let bytes = std::fs::read(gif).map_err(|e| e.to_string())?;
+    let anim = if bytes.starts_with(crate::gif_record::INDEXED_MAGIC) { read_indexed(&bytes)? } else { draft_gif::read(&bytes)? };
     let clean = image::open(png).map_err(|e| e.to_string())?.to_rgb8();
     let size = size_for(clean.width() as usize, clean.height() as usize, face);
     let size = pixels.map_or(size, |pixels| scaled(size, pixels));
