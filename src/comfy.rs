@@ -46,6 +46,11 @@ pub const NO_FACE: &str = "noface";
 pub const FACES: &str = "faces=";
 /// The app's motion names and measured directions, e.g. "motions=slide_bar:left,hip_bob".
 pub const MOTIONS: &str = "motions=";
+/// ... and with the text the user typed for this very part (JSON), sent as it is (`ACT`).
+const TEXT: &str = "text=";
+pub fn text_field(text: &str) -> String {
+    format!("{TEXT}{}", Json::Text(text.to_owned()))
+}
 /// The bridge's option for face crops, made smaller.
 pub const FACE: &str = "--face";
 /// The bridge's option for a file with the user's own words (`Words`).
@@ -310,7 +315,11 @@ fn batch(o: &Options, jobs: &[String], closed: &AtomicBool, out: &mut impl Write
                 let seen = o.act.as_ref().map(|data| {
                     let motions: Vec<_> = more.iter().find_map(|f| f.strip_prefix(MOTIONS))
                         .into_iter().flat_map(|names| names.split(',')).collect();
-                    seer.words(data, &o.words, Path::new(png), Path::new(base), faces, &motions)
+                    let typed = more.iter().find_map(|f| Json::parse(f.strip_prefix(TEXT)?)?.text().map(str::to_owned));
+                    match typed {
+                        Some(text) => seer.typed(data, text, Path::new(png)),
+                        None => seer.words(data, &o.words, Path::new(png), Path::new(base), faces, &motions),
+                    }
                 });
                 submit(o, &workflow, i, Path::new(gif), Path::new(png), Path::new(base), face, seen.as_ref())
             }
@@ -429,6 +438,12 @@ impl Seer {
             if kept.is_some() { ", balloons kept" } else { "" }));
         let pick = |set: &str| if set.trim().is_empty() { text.clone() } else { format!("{} {text}", set.trim()) };
         (Words { face: pick(&own.face), no_face: pick(&own.no_face) }, kept)
+    }
+
+    /// The user's own text for this part: only its balloons are looked for.
+    fn typed(&mut self, data: &Path, text: String, png: &Path) -> Seen {
+        let kept = Self::picture(png).ok().and_then(|p| self.balloons(data, &p).ok().flatten());
+        (Words { face: text.clone(), no_face: text }, kept)
     }
 
     fn picture(png: &Path) -> Result<ccm_motion_core::img::Rgb, String> {

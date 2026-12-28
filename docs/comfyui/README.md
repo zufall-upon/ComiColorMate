@@ -79,7 +79,8 @@ ComiColorMateにつなぐ前に、サンプルの下絵で動くか確かめら�
 
 - ComiColorMateが絵の中身（笑顔、食べている、風、動物など）を小さなAIで見分け、決まった規則で英語の文にして送ります。何か分からない絵では、まばたき・呼吸・髪と服の揺れだけを頼みます。
 - フキダシと、まわりが動かない所の文字は、元の絵のまま残します。フキダシを消した絵をComfyUIに送り、できた動きの上に元のフキダシを戻します。見つけられなかったフキダシや、動く所にある描き文字は、形が変わることがあります。
-- 「ComfyUIの作り方…」に自分の文を入れると、自動の文の前に付きます。シードも効きます。「まばたき・口の動き」のつまみと、選んだワークフローは使いません。いつも同梱の [`workflow_act.json`](workflow_act.json) と同じ作り方です。
+- 「ComfyUIの作り方…」には、いまの絵に送った文が出ます。直して「この文で作り直す」を押すと、その絵の動きだけを直した文で作り直します。残すには「このページに保存」を押します。文を消して空にした所は、自動の文に戻ります。動く所がいくつもあるときは [1] [2] と番号が付くので、番号は行の始めに残してください。
+- 「どの絵にも足す文」に自分の文を入れると、自動の文の前に付きます。シードも効きます。「まばたき・口の動き」のつまみと、選んだワークフローは使いません。いつも同梱の [`workflow_act.json`](workflow_act.json) と同じ作り方です。
 - 標準の2モデル（HIGHとLOW）が必要です。
 - 元の絵にない物（しっぽ、鳥、湯気など）が一瞬出る、細い線や小さな模様が動いている間にくずれる、ということがあります。気に入らないときは、作り直すか、ほかの項目を選んでください。
 
@@ -194,7 +195,8 @@ Motion made with "Regenerate preview" on the AI tab is a trial and is not saved 
 
 - ComiColorMate recognizes what is in the picture (a smile, eating, wind, an animal and so on) with a small AI and turns it into an English text by fixed rules. For a picture it cannot make out, it asks only for a blink, breathing, and hair and clothes that sway.
 - Speech balloons, and lettering where nothing round it moves, stay as in the original: the picture is sent to ComfyUI without its balloons, and the original ones are put back over the motion. A balloon that was not found, and lettering drawn over moving parts, may change shape.
-- Your own prompt, if you set one, goes before the automatic text, and the seed works too. The blink & mouth cue and a workflow you have chosen are not used: it is always made as in [`workflow_act.json`](workflow_act.json).
+- "ComfyUI settings…" shows the prompt sent for the picture on screen. Edit it and press "Make again with this" to make the motion of that picture alone again with it; "Save to this page" keeps the result. A prompt you clear goes back to the automatic one. With several moving parts they are numbered [1], [2]…: keep the numbers at the start of their lines.
+- Your own prompt, if you set one in "Added for every picture", goes before the automatic text, and the seed works too. The blink & mouth cue and a workflow you have chosen are not used: it is always made as in [`workflow_act.json`](workflow_act.json).
 - It needs both standard models (HIGH and LOW).
 - Things that are not in the picture (a tail, a bird, steam) may show for a moment, and thin lines and small patterns may break up while they move. If you do not like the result, make it again or choose another item.
 
@@ -309,7 +311,8 @@ While the app's prompt is empty, the text in your workflow is used. While the se
 
 - ComiColorMate 用小型 AI 识别画面内容（笑容、吃东西、风、动物等），并按固定规则写成英文提示词。无法识别的画面只要求眨眼、呼吸以及头发和衣服的摆动。
 - 对话框以及周围没有动作的文字保持原图不变：发送给 ComfyUI 的图片会去掉对话框，再把原来的对话框放回生成的动作之上。未能识别的对话框和画在运动部分上的文字可能会变形。
-- 如果填写了自己的提示词，会放在自动提示词之前，种子也有效。不使用眨眼与口部动作的滑块和所选的工作流，始终按 [`workflow_act.json`](workflow_act.json) 生成。
+- “ComfyUI 生成设置…”中会显示已为当前图片发送的提示词。修改后按“用此提示词重新生成”，只用它重新生成这张图片的动画；要保留请按“保存到此页”。清空的部分会恢复为自动提示词。有多个动作部分时会标上 [1]、[2] 等编号，请把编号保留在行首。
+- 如果在“每张图片都附加的提示词”中填写了自己的提示词，会放在自动提示词之前，种子也有效。不使用眨眼与口部动作的滑块和所选的工作流，始终按 [`workflow_act.json`](workflow_act.json) 生成。
 - 需要标准的两个模型（HIGH 和 LOW）。
 - 可能会短暂出现原图中没有的东西（尾巴、鸟、热气等），细线和小图案在动作中也可能变形。不满意时，请重新生成或选择其他项目。
 

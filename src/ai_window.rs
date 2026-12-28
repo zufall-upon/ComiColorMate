@@ -205,6 +205,8 @@ pub enum Change {
     ComfyPick(bool, PathBuf),
     ComfyExport(bool, PathBuf),
     ComfyReset(bool),
+    /// The screen's parts made again, as a preview, with the text typed for them.
+    ComfyRemake(u64, String),
     WhileReading(bool),
     Folder(String),
     Depth(usize),

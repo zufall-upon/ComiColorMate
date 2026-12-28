@@ -6,6 +6,7 @@ use crate::comfy::Words;
 use crate::i18n::tr;
 use crate::look::{self, Role, Tone};
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
 type Handle = isize;
@@ -82,6 +83,14 @@ pub struct View {
     /// The motion is left to the AI, with a text for each picture: what was sent for the
     /// one on screen. The words set go in front of it, the standard ones are not used.
     pub sent: Option<String>,
+    /// The picture `sent` is for: a text typed over it stays with that picture.
+    pub place: String,
+    /// `sent` is all there and can be typed over.
+    pub editable: bool,
+    /// The screen (its generation) whose parts can be made again with the text typed, and
+    /// the one whose try-out can be kept.
+    pub remake: Option<u64>,
+    pub keep: Option<u64>,
 }
 
 impl View {
@@ -91,7 +100,7 @@ impl View {
     }
 }
 
-const W: i32 = 500;
+const W: i32 = 640;
 const H: i32 = 660;
 const ID_FACE: usize = 20;
 const ID_NO_FACE: usize = 21;
@@ -112,6 +121,9 @@ const ID_FACE_LABEL: usize = 41;
 const ID_NO_FACE_LABEL: usize = 42;
 const ID_SENT_LABEL: usize = 43;
 const ID_SENT: usize = 44;
+const ID_REMAKE: usize = 45;
+const ID_KEEP: usize = 46;
+const ID_UNDO: usize = 47;
 /// Whole numbers ComfyUI's page keeps exactly are up to 2^53.
 const SEED_DIGITS: usize = 15;
 
@@ -120,6 +132,9 @@ static FONT: AtomicIsize = AtomicIsize::new(0);
 static PICKING: AtomicBool = AtomicBool::new(false);
 thread_local! {
     static VIEW: RefCell<Option<View>> = const { RefCell::new(None) };
+    /// What was typed over the text sent, by picture and that text: there again when the
+    /// picture is, also after the window was closed. Not saved.
+    static TYPED: RefCell<HashMap<(String, String), String>> = RefCell::new(HashMap::new());
 }
 
 pub fn hwnd() -> Handle {
@@ -247,9 +262,12 @@ fn build(window: Handle, s: f32) {
     create("STATIC", tr("変えた条件で作った動きは、標準とは別に自動で保存します。標準に戻すと、前に作った動きをまた使います。"), 0, x, 10, full, 34, look::ID_NOTE);
     heading(tr("ComfyUIに送る文"), 48);
     // Where these go: `arrange`.
-    create("STATIC", tr("いまの絵に送った文（自動・見るだけ）"), 0, x, 0, full, 0, ID_SENT_LABEL);
-    // As the fields below, ES_READONLY
-    create("EDIT", "", 0x0080_0000 | 0x0001_0000 | 0x0020_0000 | 0x4 | 0x40 | 0x800, x, 0, full, 0, ID_SENT);
+    create("STATIC", "", 0, x, 0, full, 0, ID_SENT_LABEL);
+    // As the fields below, ES_READONLY until it can be typed over (refresh)
+    create("EDIT", "", 0x0080_0000 | 0x0001_0000 | 0x0020_0000 | 0x4 | 0x40 | 0x1000 | 0x800, x, 0, full, 0, ID_SENT);
+    button(tr("この文で作り直す"), x, 194, 180, ID_REMAKE);
+    button(tr("このページに保存"), x + 188, 194, 180, ID_KEEP);
+    button(tr("送った文に戻す"), x + full - 160, 194, 160, ID_UNDO);
     create("STATIC", "", 0, x, 0, full, 0, ID_FACE_LABEL);
     words(ID_FACE);
     create("STATIC", "", 0, x, 0, full, 0, ID_NO_FACE_LABEL);
@@ -279,29 +297,78 @@ fn build(window: Handle, s: f32) {
     button(tr("閉じる"), x + full - 108, H - 40, 108, ID_CLOSE);
 }
 
-/// The upper part: the two fields, or above them, smaller, the text sent for the picture.
+/// The upper part: the two fields, or the text sent for the picture and, smaller and side
+/// by side below it, those two.
 fn arrange(sent: bool) {
     let s = scale();
     let px = |v: i32| (v as f32 * s) as i32;
     let full = W - 32;
-    let rows: [(usize, i32, i32); 6] = if sent {
-        [(ID_SENT_LABEL, 75, 18), (ID_SENT, 94, 88), (ID_FACE_LABEL, 187, 18), (ID_FACE, 205, 32), (ID_NO_FACE_LABEL, 240, 18), (ID_NO_FACE, 258, 32)]
+    let (half, right) = ((full - 8) / 2, 16 + (full + 8) / 2);
+    let rows: [(usize, i32, i32, i32, i32); 6] = if sent {
+        [(ID_SENT_LABEL, 16, 75, full, 18), (ID_SENT, 16, 94, full, 94), (ID_FACE_LABEL, 16, 227, half, 18), (ID_FACE, 16, 246, half, 40),
+            (ID_NO_FACE_LABEL, right, 227, half, 18), (ID_NO_FACE, right, 246, half, 40)]
     } else {
-        [(ID_SENT_LABEL, 0, 0), (ID_SENT, 0, 0), (ID_FACE_LABEL, 75, 18), (ID_FACE, 94, 92), (ID_NO_FACE_LABEL, 192, 18), (ID_NO_FACE, 211, 70)]
+        [(ID_SENT_LABEL, 16, 0, full, 0), (ID_SENT, 16, 0, full, 0), (ID_FACE_LABEL, 16, 75, full, 18), (ID_FACE, 16, 94, full, 92),
+            (ID_NO_FACE_LABEL, 16, 192, full, 18), (ID_NO_FACE, 16, 211, full, 70)]
     };
     unsafe {
-        for (id, y, h) in rows {
-            MoveWindow(ctl(id), px(16), px(y), px(full), px(h), 1);
+        for (id, x, y, w, h) in rows {
+            MoveWindow(ctl(id), px(x), px(y), px(w), px(h), 1);
         }
-        for id in [ID_SENT_LABEL, ID_SENT] {
+        for id in [ID_SENT_LABEL, ID_SENT, ID_REMAKE, ID_KEEP, ID_UNDO] {
             ShowWindow(ctl(id), if sent { 5 } else { 0 });
         }
-        let (y, h, w) = if sent { (293, 32, full) } else { (286, 34, full - 148) };
+        let (y, h, w) = if sent { (289, 34, full) } else { (286, 34, full - 148) };
         MoveWindow(ctl(ID_BLANK), px(16), px(y), px(w), px(h), 1);
         ShowWindow(ctl(ID_STANDARD), if sent { 0 } else { 5 });
     }
-    set_text(ID_FACE_LABEL, if sent { tr("どの絵にも足す文: 顔が写っている所") } else { tr("顔が写っている所") });
-    set_text(ID_NO_FACE_LABEL, if sent { tr("どの絵にも足す文: 顔が写っていない所（手・服など）") } else { tr("顔が写っていない所（手・服など）") });
+    set_text(ID_FACE_LABEL, if sent { tr("どの絵にも足す文: 顔あり") } else { tr("顔が写っている所") });
+    set_text(ID_NO_FACE_LABEL, if sent { tr("どの絵にも足す文: 顔なし（手・服など）") } else { tr("顔が写っていない所（手・服など）") });
+}
+
+/// The text typed over the one sent; None: it is as it was sent.
+fn typed_over(view: &View) -> Option<String> {
+    let sent = view.sent.as_ref()?;
+    Some(get_text(ID_SENT)).filter(|typed| typed.trim() != sent.trim())
+}
+/// Keeps what is typed over the text of `view`, the picture shown until now.
+fn put_by(view: &View) {
+    let Some(sent) = &view.sent else { return };
+    let (key, typed) = ((view.place.clone(), sent.clone()), typed_over(view));
+    TYPED.with(|t| match typed {
+        Some(typed) => { t.borrow_mut().insert(key, typed); }
+        None => { t.borrow_mut().remove(&key); }
+    });
+}
+/// The text in the field for the picture, after typing `text` over it (the shots' test).
+#[cfg(test)]
+pub fn type_over(text: Option<&str>) -> String {
+    if let Some(text) = text {
+        set_text(ID_SENT, text);
+        mark();
+    }
+    get_text(ID_SENT)
+}
+/// The change a press of 適用 queues (the shots' test).
+#[cfg(test)]
+pub fn press_apply() -> Vec<Change> {
+    let _ = crate::ai_window::take_changes();
+    command(ID_APPLY);
+    crate::ai_window::take_changes()
+}
+/// Says whether the text in the field is the one sent.
+fn mark() {
+    let Some(view) = VIEW.with(|v| v.borrow().clone()) else { return };
+    let typed = typed_over(&view).is_some();
+    let label = match (typed, view.editable) {
+        (true, _) => tr("直した文（この絵だけ。まだこの文の動きではありません）"),
+        (false, true) => tr("いまの絵に送った文（直せます。この絵だけに効きます）"),
+        (false, false) => tr("いまの絵に送った文"),
+    };
+    if get_text(ID_SENT_LABEL) != label {
+        set_text(ID_SENT_LABEL, label);
+    }
+    unsafe { EnableWindow(ctl(ID_UNDO), Bool::from(typed && view.editable)) };
 }
 
 fn ctl(id: usize) -> Handle {
@@ -351,9 +418,21 @@ pub fn refresh(view: &View) {
     if old.as_ref().is_none_or(|o| o.sent.is_some() != view.sent.is_some()) {
         arrange(view.sent.is_some());
     }
-    // Only a new text: setting it scrolls back to its start.
-    if let Some(sent) = view.sent.as_ref().filter(|sent| old.as_ref().is_none_or(|o| o.sent.as_ref() != Some(*sent))) {
-        set_text(ID_SENT, sent);
+    // Only a new text: setting it scrolls back to its start. What was typed over the one
+    // before is kept for that picture.
+    if old.as_ref().is_none_or(|o| (&o.sent, &o.place) != (&view.sent, &view.place)) {
+        if let Some(old) = &old {
+            put_by(old);
+        }
+        if let Some(sent) = &view.sent {
+            let typed = TYPED.with(|t| t.borrow().get(&(view.place.clone(), sent.clone())).cloned());
+            set_text(ID_SENT, typed.as_ref().unwrap_or(sent));
+        }
+    }
+    unsafe {
+        SendMessageW(ctl(ID_SENT), 0x00CF, usize::from(!view.editable), 0); // EM_SETREADONLY
+        EnableWindow(ctl(ID_REMAKE), Bool::from(view.remake.is_some()));
+        EnableWindow(ctl(ID_KEEP), Bool::from(view.keep.is_some()));
     }
     if !typing || old.as_ref().is_some_and(|o| o.words != view.words) {
         set_text(ID_FACE, &shown(&view.words.face, Words::STANDARD[0], own));
@@ -375,6 +454,7 @@ pub fn refresh(view: &View) {
     }
     set_text(ID_STATUS, &view.status);
     VIEW.with(|v| *v.borrow_mut() = Some(view.clone()));
+    mark();
 }
 
 fn apply() {
@@ -408,7 +488,21 @@ fn command(id: usize) {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |t| t.as_nanos());
             set_text(ID_SEED, &(1 + crate::ai_prompt::digest(&now.to_le_bytes()) % 999_999_999).to_string());
         }
-        ID_APPLY => apply(),
+        ID_APPLY | ID_REMAKE | ID_KEEP | ID_UNDO => {
+            let Some(view) = VIEW.with(|v| v.borrow().clone()) else { return };
+            // With only this picture's text changed, applying means making it again.
+            let id = if id == ID_APPLY && !unapplied() && view.remake.is_some() && typed_over(&view).is_some() { ID_REMAKE } else { id };
+            match (id, view.remake, view.keep, view.sent) {
+                (ID_APPLY, ..) => apply(),
+                (ID_REMAKE, Some(generation), ..) => push(Change::ComfyRemake(generation, get_text(ID_SENT))),
+                (ID_KEEP, _, Some(generation), _) => push(Change::SavePagePreview(generation)),
+                (ID_UNDO, .., Some(sent)) => {
+                    set_text(ID_SENT, &sent);
+                    mark();
+                }
+                _ => {}
+            }
+        }
         ID_CLOSE => unsafe {
             SendMessageW(hwnd(), 0x0010, 0, 0); // WM_CLOSE
         },
@@ -434,6 +528,8 @@ unsafe extern "system" fn proc_(window: Handle, msg: u32, wp: usize, lp: isize) 
                 // WM_COMMAND: a button pressed
                 if lp != 0 && wp >> 16 == 0 {
                     command(wp & 0xffff);
+                } else if lp != 0 && wp >> 16 == 0x300 && wp & 0xffff == ID_SENT {
+                    mark(); // EN_CHANGE
                 }
                 0
             }
@@ -462,6 +558,9 @@ unsafe extern "system" fn proc_(window: Handle, msg: u32, wp: usize, lp: isize) 
                 0
             }
             0x0002 => {
+                if let Some(view) = VIEW.with(|v| v.borrow().clone()) {
+                    put_by(&view);
+                }
                 HWND.store(0, Ordering::Relaxed);
                 0
             }

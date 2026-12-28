@@ -752,19 +752,24 @@ struct PagePreviewTask {
     done: std::sync::mpsc::Receiver<Result<(), String>>,
 }
 
-type SentText = (usize, Option<std::sync::Arc<str>>);
+type SentText = (crate::ai_loop::PartAt, Option<std::sync::Arc<str>>);
+
+#[cfg(test)]
+fn at(cue: usize) -> crate::ai_loop::PartAt {
+    (cue, (0, 0, 8, 8))
+}
 
 #[test]
 fn the_text_sent_is_shown_in_the_pages_order() {
     use crate::i18n::tr;
-    assert_eq!(sent_note(&[(0, Some("she waves".into()))], false), "she waves");
-    assert_eq!(sent_note(&[(2, None), (0, Some("she waves".into()))], true), format!("[1] she waves\n\n[2] {}", tr("（文の記録なし）")));
-    assert_eq!(sent_note(&[(0, None)], false), tr("文を残していなかったころの動きなので、分かりません。作り直すと出ます。"));
+    assert_eq!(sent_note(&[(at(0), Some("she waves".into()))], false), "she waves");
+    assert_eq!(sent_note(&[(at(2), None), (at(0), Some("she waves".into()))], true), format!("[1] she waves\n\n[2] {}", tr("（文の記録なし）")));
+    assert_eq!(sent_note(&[(at(0), None)], false), tr("文を残していなかったころの動きなので、分かりません。作り直すと出ます。"));
     assert_ne!(sent_note(&[], true), sent_note(&[], false));
 }
 
 fn sent_texts(parts: &[AiPart]) -> Vec<SentText> {
-    parts.iter().map(|p| (p.cue, p.sent.clone())).collect()
+    parts.iter().map(|p| ((p.cue, p.rect), p.sent.clone())).collect()
 }
 
 /// What the ComfyUI window says was sent for the screen's parts, in the page's order;
@@ -778,7 +783,7 @@ fn sent_note(sent: &[SentText], making: bool) -> String {
         return tr("文を残していなかったころの動きなので、分かりません。作り直すと出ます。").to_owned();
     }
     let mut sent: Vec<_> = sent.iter().collect();
-    sent.sort_by_key(|(cue, _)| *cue);
+    sent.sort_by_key(|(at, _)| *at);
     let one = sent.len() == 1;
     sent.iter().enumerate().map(|(i, (_, text))| {
         let text = text.as_deref().unwrap_or(tr("（文の記録なし）"));
@@ -786,7 +791,66 @@ fn sent_note(sent: &[SentText], making: bool) -> String {
     }).collect::<Vec<_>>().join("\n\n")
 }
 
-/// The AI's parts on screen: what they were made as, and the cue and the text sent to
+/// The texts typed over `sent_note`'s, for the parts they are for. A part whose text was
+/// taken out gets its automatic one again (it is not among them). None: the numbers that
+/// tell the parts apart are not all there.
+fn typed_texts(typed: &str, sent: &[SentText]) -> Option<Vec<(crate::ai_loop::PartAt, std::sync::Arc<str>)>> {
+    let mut parts: Vec<_> = sent.iter().map(|(at, _)| *at).collect();
+    parts.sort_unstable();
+    let mut texts = vec![String::new(); parts.len()];
+    if let [text] = &mut texts[..] {
+        typed.clone_into(text);
+    } else {
+        let mut n = 0;
+        for line in typed.lines() {
+            let numbered = line.trim_start().strip_prefix(&format!("[{}]", n + 1)).filter(|_| n < parts.len());
+            if numbered.is_some() {
+                n += 1;
+            } else if n == 0 {
+                if line.trim().is_empty() { continue; }
+                return None;
+            }
+            let text = &mut texts[n - 1];
+            text.push_str(numbered.unwrap_or(line));
+            text.push('\n');
+        }
+        if n != parts.len() {
+            return None;
+        }
+    }
+    let unknown = crate::i18n::tr("（文の記録なし）");
+    Some(parts.into_iter().zip(texts).filter_map(|(at, text)| {
+        let text = text.trim();
+        (!text.is_empty() && text != unknown).then(|| (at, text.into()))
+    }).collect())
+}
+
+#[test]
+fn a_text_typed_over_the_one_sent_goes_to_its_part() {
+    let one = [(at(3), Some("she waves".into()))];
+    assert_eq!(typed_texts(" she sings\n\nsoftly\n", &one), Some(vec![(at(3), "she sings\n\nsoftly".into())]));
+    assert_eq!(typed_texts("\n", &one), Some(Vec::new()), "the automatic one again");
+    // As they are shown: in the page's order, not the one they were made in.
+    let more = [(at(2), None), (at(1), Some("wind".into())), (at(0), Some("she waves".into()))];
+    let shown = sent_note(&more, false);
+    assert_eq!(typed_texts(&shown, &more), Some(vec![(at(0), "she waves".into()), (at(1), "wind".into())]));
+    assert_eq!(typed_texts(&shown.replace("wind", "rain\nand wind"), &more), Some(vec![(at(0), "she waves".into()), (at(1), "rain\nand wind".into())]));
+    assert_eq!(typed_texts(&shown.replace("wind", ""), &more), Some(vec![(at(0), "she waves".into())]));
+    for broken in ["", "she waves", "[1] she waves", "[1] she waves\n[3] wind", "text\n[1] a\n[2] b\n[3] c"] {
+        assert_eq!(typed_texts(broken, &more), None, "{broken}");
+    }
+}
+
+/// A rerun with the texts typed in the ComfyUI window (`Change::ComfyRemake`).
+struct TypedRerun {
+    generation: u64,
+    make: AiMake,
+    texts: Vec<(crate::ai_loop::PartAt, std::sync::Arc<str>)>,
+    /// Nothing was changed: another motion with the same texts.
+    again: bool,
+}
+
+/// The AI's parts on screen: what they were made as, and the place and the text sent to
 /// ComfyUI (where known) of each (`Part::sent`). Kept through a rerun until its parts replace them.
 struct AiShown {
     generation: u64,
@@ -808,8 +872,8 @@ fn sent_view(shown: Option<(AiMake, &[SentText])>, making: Option<AiMake>, page:
 #[test]
 fn the_text_sent_goes_by_the_motion_on_screen() {
     let (act, body) = (AiMake::ComfyAct, AiMake::ComfyBody);
-    let waves = [(0, Some("she waves".into()))];
-    let nothing = [(0, None)];
+    let waves = [(at(0), Some("she waves".into()))];
+    let nothing = [(at(0), None)];
     // Tried for this page only: the page's own choice is still another.
     assert_eq!(sent_view(Some((act, &waves)), None, body).as_deref(), Some("she waves"));
     assert_eq!(sent_view(Some((body, &nothing)), None, act), None);
@@ -992,6 +1056,7 @@ struct Reader {
     replay_cache: ReplayCache,
     ai_rerun: Option<u64>,
     ai_shown: Option<AiShown>,
+    ai_typed: Option<TypedRerun>,
     ai_rerun_expression: u8,
     /// The last preview's page and choices.
     ai_last_rerun: Option<(u64, (AiMake, u8, Option<u64>, String))>,
@@ -1354,7 +1419,7 @@ impl Reader {
                         let ready = part.clone();
                         if self.platform.add_ai_part(part, instant) {
                             self.ai_shown.get_or_insert_with(|| AiShown { generation: run.generation, make: run.make, sent: Vec::new() })
-                                .sent.push((ready.cue, ready.sent.clone()));
+                                .sent.push(((ready.cue, ready.rect), ready.sent.clone()));
                             run.replay_parts.push(ready);
                             run.done += 1;
                             if instant {
@@ -1428,7 +1493,8 @@ impl Reader {
         let fresh = self.ai_rerun == Some(self.generation);
         // Made anew, the motion before stays on screen until it is replaced.
         if !fresh { self.ai_shown = None; }
-        let make = self.ai_binding_make.filter(|_| fresh).unwrap_or(self.page_make());
+        let typed = self.ai_typed.as_ref().filter(|t| fresh && t.generation == self.generation).map(|t| t.make);
+        let make = typed.or(self.ai_binding_make.filter(|_| fresh)).unwrap_or(self.page_make());
         let model = match crate::ai_loop::Model::available(&data, &mut self.ai_card, make)
             .and_then(|m| play.cues.iter().any(|c| c.effect.scene.is_some()).then_some(m).ok_or("動きパーツなし"))
         {
@@ -1449,6 +1515,7 @@ impl Reader {
         let whole = whole_cues(&play.cues, places, c.illustration || c.scene.is_color && !browser, c.area.w, c.area.h);
         let draft_only = self.motion_profile.ai_draft_only;
         self.ai_rerun = None;
+        let typed = self.ai_typed.take().filter(|_| typed.is_some());
         // A choice made before the files were kept with it.
         if let (Some(0), Some(p), Some(v)) = (self.ai_binding_source, &self.pages, &self.view) {
             if reader_pages(p, v, &self.book) {
@@ -1490,16 +1557,20 @@ impl Reader {
             self.ai_hold = None;
         }
         // A preview asked for with nothing changed would only be what is shown already.
-        let noise = if fresh {
+        let another = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |t| t.as_millis() as u64);
+        let noise = if let Some(typed) = &typed {
+            typed.again.then(another)
+        } else if fresh {
             let asked = (make, expression, prompt.as_ref().map(|p| p.id), self.recipe(make));
             let shown = (self.page_make(), self.ai_bound_expression, self.effective_prompt().map(|p| p.id), self.recipe(self.page_make()));
             let again = asked == shown || self.ai_last_rerun.as_ref().is_some_and(|(g, last)| *g == self.generation && *last == asked);
             self.ai_last_rerun = Some((self.generation, asked));
-            again.then(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |t| t.as_millis() as u64))
+            again.then(another)
         } else {
             None
         };
-        let job = Some(crate::ai_loop::start(data.clone(), model, make, exe, self.platform.ai_drafts(&cues, &whole, make, expression, data, screen.clone()), model.gpu_duty(self.motion_profile.ai_gentle), screen, fast17, fresh, expression, prompt.clone(), if fresh { None } else { self.ai_saved_preview }, noise));
+        let again = fresh.then(|| crate::ai_loop::Again { noise, texts: typed.map(|t| t.texts).unwrap_or_default() });
+        let job = Some(crate::ai_loop::start(data.clone(), model, make, exe, self.platform.ai_drafts(&cues, &whole, make, expression, data, screen.clone()), model.gpu_duty(self.motion_profile.ai_gentle), screen, fast17, fresh, expression, prompt.clone(), if fresh { None } else { self.ai_saved_preview }, again));
         let preview_choice = fresh.then_some((expression, self.ai_prompt_draft));
         self.ai_loop = Some(AiLoopRun { job, draft_only, make, fresh, preview_choice, replay_base, ..AiLoopRun::idle(self.generation, play.cues.len()) });
     }
@@ -2091,6 +2162,60 @@ impl Reader {
         ready.then_some(self.generation)
     }
 
+    fn rerun(&mut self, generation: u64) {
+        self.ai_loop = None;
+        self.ai_rerun = Some(generation);
+        self.ai_save_status = None;
+        self.ai_rerun_expression = self.ai_tuning.expression;
+    }
+
+    /// The parts on screen made again with the texts typed for them, as a preview: only
+    /// "このページに保存" keeps it.
+    fn rerun_typed(&mut self, generation: u64, typed: &str) {
+        let Some(shown) = self.ai_shown.as_ref().filter(|s| s.generation == generation && s.make.act()) else { return };
+        let (make, texts) = (shown.make, typed_texts(typed, &shown.sent));
+        let known: Vec<_> = shown.sent.iter().filter_map(|(at, text)| Some((*at, text.clone()?))).collect();
+        if self.rerun_generation() != Some(generation) || self.ai_model(make).is_err() {
+            return;
+        }
+        let Some(texts) = texts else {
+            self.comfy_note = crate::i18n::tr("作り直していません。[1] などの番号は、行の始めに残してください。").to_owned();
+            return;
+        };
+        let again = texts.len() == known.len() && known.iter().all(|(at, text)| texts.iter().any(|(a, t)| a == at && **t == *text.trim()));
+        self.comfy_note.clear();
+        self.ai_typed = Some(TypedRerun { generation, make, texts, again });
+        self.rerun(generation);
+    }
+
+    /// The try-out on screen that "このページに保存" would keep.
+    fn save_page_generation(&self) -> Option<u64> {
+        (self.ai_save_task.is_none() && self.current_tuning_key(0).is_some()
+            && self.ai_loop.as_ref().is_some_and(|r| r.generation == self.generation && r.fresh && r.finished && r.preview_save.is_some()))
+            .then_some(self.generation)
+    }
+
+    /// How the try-out of the page on screen stands.
+    fn preview_note(&self) -> Option<&'static str> {
+        use crate::i18n::tr;
+        let fresh_run = self.ai_loop.as_ref().filter(|r| r.generation == self.generation && r.fresh);
+        if let Some(status) = self.ai_save_status { Some(tr(status)) } else if self.ai_rerun == Some(self.generation) || fresh_run.is_some_and(|r| !r.finished) {
+            Some(tr("この画面を再生成中です。ページをめくると中止します。"))
+        } else if let Some(r) = fresh_run {
+            if r.planned.is_some_and(|p| p != 0 && p == r.done) {
+                Some(tr(if r.preview_save.is_some() {
+                    "試しの再生成が完了しました。残すには「このページに保存」。"
+                } else {
+                    "再生成は完了しましたが、この結果は保存できません。"
+                }))
+            } else {
+                Some(tr("この画面の再生成は一部または全部が完了しませんでした。"))
+            }
+        } else {
+            None
+        }
+    }
+
     /// Changes the text for one of the two places; the other's stays.
     fn change_prompt(&mut self, change: impl Fn(&mut crate::comfy::Words, &mut Option<u64>)) {
         match crate::ai_prompt::change(self.log.parent().unwrap(), self.ai_prompt_active, self.ai_prompt_draft, change) {
@@ -2201,17 +2326,24 @@ impl Reader {
                 }
             },
         });
+        let shown = self.ai_shown.as_ref().filter(|s| s.generation == self.generation);
+        let making = self.ai_loop.as_ref().filter(|r| r.generation == self.generation && r.job.is_some() && !r.finished).map(|r| r.make);
+        let sent = sent_view(shown.map(|s| (s.make, &s.sent[..])), making, self.page_make());
+        // Once all the parts are there, and only with a text to start from.
+        let editable = making.is_none() && self.ai_rerun != Some(self.generation)
+            && shown.is_some_and(|s| s.make.act() && s.sent.iter().any(|(_, text)| text.is_some()));
+        let status = [Some(self.comfy_note.as_str()).filter(|n| !n.is_empty()), self.preview_note().filter(|_| sent.is_some())];
         crate::comfy_window::View {
             words: self.ai_prompt_draft.map(|id| crate::ai_prompt::both(data, id).0).unwrap_or_default(),
             seed: crate::ai_loop::comfy_seed().unwrap_or(0),
             own: own.map(|own| own.is_some()),
             state,
-            status: self.comfy_note.clone(),
-            sent: sent_view(
-                self.ai_shown.as_ref().filter(|s| s.generation == self.generation).map(|s| (s.make, &s.sent[..])),
-                self.ai_loop.as_ref().filter(|r| r.generation == self.generation && r.job.is_some() && !r.finished).map(|r| r.make),
-                self.page_make(),
-            ),
+            status: status.into_iter().flatten().collect::<Vec<_>>().join("\n"),
+            place: self.current_tuning_key(0).unwrap_or_else(|| self.generation.to_string()),
+            editable,
+            remake: self.rerun_generation().filter(|_| editable),
+            keep: self.save_page_generation().filter(|_| sent.is_some()),
+            sent,
         }
     }
 
@@ -2431,12 +2563,11 @@ impl Reader {
             Change::Rerun(generation) => {
                 // Do not let a click queued by the old window state rerun a new page.
                 if self.rerun_generation() == Some(generation) && self.ai_model(self.ai_binding_make.unwrap_or(self.page_make())).is_ok() {
-                    self.ai_loop = None;
-                    self.ai_rerun = Some(generation);
-                    self.ai_save_status = None;
-                    self.ai_rerun_expression = self.ai_tuning.expression;
+                    self.ai_typed = None;
+                    self.rerun(generation);
                 }
             }
+            Change::ComfyRemake(generation, typed) => self.rerun_typed(generation, &typed),
             Change::PauseResume => {
                 if let Some(b) = self.batch.as_mut() {
                     b.paused = !b.paused;
@@ -2549,23 +2680,8 @@ impl Reader {
         }
         let paused = self.batch.as_ref().is_some_and(|b| b.paused);
         let page_ai = self.ai_loop.as_ref().and_then(|r| r.job.as_ref()).is_some_and(|j| j.comes_first());
-        let fresh_run = self.ai_loop.as_ref().filter(|r| r.generation == self.generation && r.fresh);
         // What concerns the page on screen; else each tab says what it does next.
-        let page_note = if let Some(status) = self.ai_save_status { Some(tr(status)) } else if self.ai_rerun == Some(self.generation) || fresh_run.is_some_and(|r| !r.finished) {
-            Some(tr("この画面を再生成中です。ページをめくると中止します。"))
-        } else if let Some(r) = fresh_run {
-            if r.planned.is_some_and(|p| p != 0 && p == r.done) {
-                Some(tr(if r.preview_save.is_some() {
-                    "試しの再生成が完了しました。残すには「このページに保存」。"
-                } else {
-                    "再生成は完了しましたが、この結果は保存できません。"
-                }))
-            } else {
-                Some(tr("この画面の再生成は一部または全部が完了しませんでした。"))
-            }
-        } else {
-            None
-        };
+        let page_note = self.preview_note();
         // Off before what is missing: nothing is needed until one is chosen.
         let off = |model: Result<_, &'static str>| match model {
             _ if mode == 0 => Some(tr("AI生成補完はオフです。上のメニューから選ぶと、表示中のページの動きをAIが作ります。")),
@@ -2612,8 +2728,7 @@ impl Reader {
             // This PC's text says all by itself; ComfyUI's is added to.
             expression_on: if page_comfy { takes_words } else { !own_words },
             rerun_generation: self.rerun_generation(),
-            save_page_generation: (self.ai_save_task.is_none() && self.current_tuning_key(0).is_some()
-                && fresh_run.is_some_and(|r| r.finished && r.preview_save.is_some())).then_some(self.generation),
+            save_page_generation: self.save_page_generation(),
             mode,
             gentle: p.ai_gentle,
             few: p.ai_few,
@@ -6242,6 +6357,7 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         replay_cache: ReplayCache::default(),
         ai_rerun: None,
         ai_shown: None,
+        ai_typed: None,
         ai_rerun_expression: 0,
         ai_last_rerun: None,
         comfy_note: String::new(),

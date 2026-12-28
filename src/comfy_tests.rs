@@ -345,6 +345,27 @@ fn act_sends_each_parts_motion_even_without_the_tagger() {
     assert_eq!(recent.list().unwrap().iter().map(|s| s.text().unwrap()).collect::<Vec<_>>(), sent.iter().rev().collect::<Vec<_>>());
 }
 
+/// A text typed for one part goes out as it is, without the words for every picture (they are
+/// in it already where it was typed over a text sent); the other part keeps its own.
+#[test]
+fn act_sends_a_typed_text_for_its_part_only() {
+    let fake = Fake::start(Mode::Done);
+    let parts = Parts::new("act-typed");
+    let file = parts.0.join("own.json");
+    std::fs::write(&file, Words { face: "Mine.".into(), no_face: "Detail.".into() }.encode(None)).unwrap();
+    let typed = "Mine. She \"waves\",\n\tslowly – 手を振る \\o/";
+    let mut lines = parts.batch(2);
+    lines[1] += &format!("\tnoface\tmotions=hip_bob\t{}", text_field(typed));
+    let result = bridge(&[&fake.address, ACT, parts.0.to_str().unwrap(), WORDS, file.to_str().unwrap()], lines);
+    assert!(result.ends_with("JOB ok\n"), "{result}");
+    let sent = |i: usize| std::fs::read_to_string(parts.0.join(format!("part{i}-ai.sent"))).unwrap();
+    assert_eq!(sent(0), typed);
+    assert!(sent(1).starts_with("Mine. ") && sent(1) != typed);
+    let seen = fake.seen.lock().unwrap();
+    let out = seen.iter().filter(|r| r.0 == "POST /prompt").map(|r| Json::parse(std::str::from_utf8(&r.1).unwrap()).unwrap()).next().unwrap();
+    assert_eq!(out.get("prompt").unwrap().get("7").unwrap().get("inputs").unwrap().get("text").unwrap().text(), Some(typed));
+}
+
 /// What the installed lettering detector finds in SCENE_PICTURES and what is kept of it, as
 /// pictures beside them ("-kept.png": kept in red); CCM_DATA as below.
 #[test]

@@ -255,6 +255,29 @@ pub struct Draft {
     pub motions: Vec<String>,
 }
 
+/// Where a part is on the screen: its cue, and its rect in the cue's patch.
+pub type PartAt = (usize, (usize, usize, usize, usize));
+
+/// A preview made again otherwise than the settings say.
+#[derive(Default)]
+pub struct Again {
+    /// Another motion than the settings' own.
+    pub noise: Option<u64>,
+    /// The texts typed for some of its parts (ComfyAct); the others get their automatic ones.
+    pub texts: Vec<(PartAt, Arc<str>)>,
+}
+
+/// The text typed for a part: the one at its place, or, drafted a little differently now,
+/// where most of it is.
+fn typed_for(texts: &[(PartAt, Arc<str>)], cue: usize, rect: (usize, usize, usize, usize)) -> Option<&str> {
+    let sides = |r: (usize, usize, usize, usize)| [r.0 as f64, r.1 as f64, r.2 as f64, r.3 as f64];
+    texts.iter().filter(|((c, _), _)| *c == cue)
+        .map(|((_, r), text)| (overlap(&sides(*r), &sides(rect)), text))
+        .filter(|(shared, _)| *shared > 0.5)
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, text)| &**text)
+}
+
 /// How sure the detector must be of a face (0-100) for ComfyUI to be told of it.
 /// Whole faces score 57 to 82; an eye alone, part of a cheek or the back of a
 /// head 47 and less, and every body without one has a guessed box of 0.
@@ -2162,9 +2185,9 @@ pub fn fit_raw(raw: &[u8], from: [f64; 4], to: [f64; 4]) -> Option<Vec<u8>> {
 /// `util`: model-specific GPU duty, with 1.0 denoting unpaced Wan inference.
 /// `screen`: the page files on screen, to file and find parts by page.
 /// Without a reliable page match the draft's own key still identifies the part.
-/// `noise`: another motion than the settings' own (a preview made again).
-pub fn start(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, drafts: mpsc::Receiver<Drafting>, util: f32, screen: Option<ScreenFiles>, fast17: bool, fresh: bool, expression: u8, prompt: Option<crate::ai_prompt::Context>, saved: Option<u64>, noise: Option<u64>) -> Job {
-    launch(data, model, make, exe, util, screen, false, fast17, fresh, expression.min(100), prompt, saved, false, None, noise, Box::new(move |_| Ok((drafts, None))))
+/// `again`: a preview made again, otherwise than the settings say.
+pub fn start(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, drafts: mpsc::Receiver<Drafting>, util: f32, screen: Option<ScreenFiles>, fast17: bool, fresh: bool, expression: u8, prompt: Option<crate::ai_prompt::Context>, saved: Option<u64>, again: Option<Again>) -> Job {
+    launch(data, model, make, exe, util, screen, false, fast17, fresh, expression.min(100), prompt, saved, false, None, again, Box::new(move |_| Ok((drafts, None))))
 }
 
 /// Makes the AI parts of a screen not shown yet and saves them (filed by page):
@@ -2301,7 +2324,8 @@ fn is_made_ahead(files: &[String], variant: &str) -> bool {
 /// `hidden`: a prebuild (no previews or parts sent). `ahead`: only saved parts,
 /// finished and sent, nothing filed or generated (see `ahead`). `keep`: a book
 /// export's page (see `export`).
-fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util: f32, screen: Option<ScreenFiles>, hidden: bool, fast17: bool, fresh: bool, expression: u8, prompt: Option<crate::ai_prompt::Context>, saved: Option<u64>, ahead: bool, keep: Option<Keep>, noise: Option<u64>, drafts: Drafts) -> Job {
+fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util: f32, screen: Option<ScreenFiles>, hidden: bool, fast17: bool, fresh: bool, expression: u8, prompt: Option<crate::ai_prompt::Context>, saved: Option<u64>, ahead: bool, keep: Option<Keep>, again: Option<Again>, drafts: Drafts) -> Job {
+    let Again { noise, texts: typed } = again.unwrap_or_default();
     let expression = strength(&data, make, expression);
     let cancel = Arc::new(AtomicBool::new(false));
     let gpu_free = Arc::new(AtomicBool::new(false));
@@ -2726,7 +2750,7 @@ fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util:
             let count = left.min(BATCH);
             let mut handled = Vec::new();
             let mut gone = false;
-            let r = run_batch(&mut server.as_mut().unwrap().0, &dir, &ckpt_dir, &todo[..count], &stop, gpu_free, &stop_file, own_gpu && hidden, &why, &|fraction| {
+            let r = run_batch(&mut server.as_mut().unwrap().0, &dir, &ckpt_dir, &todo[..count], &stop, gpu_free, &stop_file, own_gpu && hidden, &typed, &why, &|fraction| {
                 // Retries have fewer parts and can start from a checkpoint.
                 let p = (total.saturating_sub(left) as f32 + count as f32 * fraction) / total.max(1) as f32;
                 meter.fetch_max((p * 1000.) as u32, Ordering::Relaxed);
@@ -3331,20 +3355,22 @@ fn write_draft(dir: &Path, n: usize, d: &Draft, indexed: bool) -> Result<(PathBu
 }
 
 /// One part's line of a batch: "GIF PNG OUT CKPT", the tool's. Only the ComfyUI
-/// bridge receives the extra fields for visible faces and motion cues.
-fn job_line(paths: [&Path; 4], noface: bool, faces: usize, motions: &[String]) -> String {
+/// bridge receives the extra fields for visible faces, motion cues and a text typed for it.
+fn job_line(paths: [&Path; 4], noface: bool, faces: usize, motions: &[String], text: Option<&str>) -> String {
     let [gif, png, base, ckpt] = paths.map(|p| p.display().to_string());
     let noface = if noface { format!("\t{}", crate::comfy::NO_FACE) } else { String::new() };
     let faces = if faces < 2 { String::new() } else { format!("\t{}{faces}", crate::comfy::FACES) };
     let motions = if motions.is_empty() { String::new() } else { format!("\t{}{}", crate::comfy::MOTIONS, motions.join(",")) };
-    format!("{gif}\t{png}\t{base}\t{ckpt}{noface}{faces}{motions}\n")
+    let text = text.map(|t| format!("\t{}", crate::comfy::text_field(t))).unwrap_or_default();
+    format!("{gif}\t{png}\t{base}\t{ckpt}{noface}{faces}{motions}{text}\n")
 }
 
 /// Sends the parts to the tool as one batch and hands each over as the tool
 /// reports it: `part(index in todo, raw frames or its error)`; false stops.
 /// `nearly`: when the page changed, a part ComfyUI has nearly done is still finished.
+/// `typed`: the texts typed for some of the parts (`Again`).
 #[allow(clippy::too_many_arguments)]
-fn run_batch(server: &mut Server, dir: &Path, ckpt_dir: &Path, todo: &[(usize, Draft, String)], stop: &AtomicBool, gpu_free: &AtomicBool, stop_file: &Path, nearly: bool, problem: &std::sync::Mutex<Option<String>>, progress: &dyn Fn(f32), part: &mut dyn FnMut(usize, Result<Vec<u8>, String>) -> bool) -> Result<(), String> {
+fn run_batch(server: &mut Server, dir: &Path, ckpt_dir: &Path, todo: &[(usize, Draft, String)], stop: &AtomicBool, gpu_free: &AtomicBool, stop_file: &Path, nearly: bool, typed: &[(PartAt, Arc<str>)], problem: &std::sync::Mutex<Option<String>>, progress: &dyn Fn(f32), part: &mut dyn FnMut(usize, Result<Vec<u8>, String>) -> bool) -> Result<(), String> {
     use std::io::Write;
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     server.weights_cached = false;
@@ -3375,7 +3401,8 @@ fn run_batch(server: &mut Server, dir: &Path, ckpt_dir: &Path, todo: &[(usize, D
         // The denoise state after each step, by draft: a part stopped for the GPU goes on from there.
         let ckpt = ckpt_dir.join(format!("{}.ckpt", key.rsplit('/').next().unwrap_or(key)));
         let (noface, faces, motions) = if server.remote { (!d.face, d.faces, d.motions.as_slice()) } else { (false, 1, &[][..]) };
-        batch += &job_line([&gif, &png, &base, &ckpt], noface, faces, motions);
+        let text = typed_for(typed, d.cue, d.rect).filter(|_| server.remote);
+        batch += &job_line([&gif, &png, &base, &ckpt], noface, faces, motions, text);
         outs.push(out);
     }
     let stdin = server.stdin.as_mut().ok_or("tool input closed")?;
@@ -3679,11 +3706,23 @@ mod tests {
     #[test]
     fn only_the_comfyui_bridge_is_told_of_a_part_without_a_face() {
         let paths = ["a.gif", "a.png", "a-ai", "a.ckpt"].map(Path::new);
-        assert_eq!(job_line(paths, false, 1, &[]), "a.gif\ta.png\ta-ai\ta.ckpt\n");
-        assert_eq!(job_line(paths, false, 2, &[]), "a.gif\ta.png\ta-ai\ta.ckpt\tfaces=2\n");
-        assert_eq!(job_line(paths, true, 0, &[]), "a.gif\ta.png\ta-ai\ta.ckpt\tnoface\n");
-        assert_eq!(job_line(paths, false, 2, &["slide_bar:left".into(), "ice_bar:body:down".into()]), "a.gif\ta.png\ta-ai\ta.ckpt\tfaces=2\tmotions=slide_bar:left,ice_bar:body:down\n");
-        assert_eq!(job_line(paths, true, 0, &["hip_bob".into()]), "a.gif\ta.png\ta-ai\ta.ckpt\tnoface\tmotions=hip_bob\n");
+        assert_eq!(job_line(paths, false, 1, &[], None), "a.gif\ta.png\ta-ai\ta.ckpt\n");
+        assert_eq!(job_line(paths, false, 2, &[], None), "a.gif\ta.png\ta-ai\ta.ckpt\tfaces=2\n");
+        assert_eq!(job_line(paths, true, 0, &[], None), "a.gif\ta.png\ta-ai\ta.ckpt\tnoface\n");
+        assert_eq!(job_line(paths, false, 2, &["slide_bar:left".into(), "ice_bar:body:down".into()], None), "a.gif\ta.png\ta-ai\ta.ckpt\tfaces=2\tmotions=slide_bar:left,ice_bar:body:down\n");
+        assert_eq!(job_line(paths, true, 0, &["hip_bob".into()], None), "a.gif\ta.png\ta-ai\ta.ckpt\tnoface\tmotions=hip_bob\n");
+        // One line, whatever was typed.
+        assert_eq!(job_line(paths, false, 1, &[], Some("She\twaves.\nSlowly.")), "a.gif\ta.png\ta-ai\ta.ckpt\ttext=\"She\\u0009waves.\\u000aSlowly.\"\n");
+    }
+
+    #[test]
+    fn a_typed_text_goes_to_its_own_part() {
+        let texts: Vec<(PartAt, Arc<str>)> = vec![((0, (0, 0, 100, 100)), "left".into()), ((0, (120, 0, 100, 100)), "right".into()), ((2, (0, 0, 50, 50)), "below".into())];
+        assert_eq!(typed_for(&texts, 0, (120, 0, 100, 100)), Some("right"));
+        assert_eq!(typed_for(&texts, 0, (2, 0, 100, 100)), Some("left"));
+        assert_eq!(typed_for(&texts, 0, (60, 0, 100, 100)), None);
+        assert_eq!(typed_for(&texts, 1, (0, 0, 100, 100)), None);
+        assert_eq!(typed_for(&texts, 2, (0, 0, 50, 50)), Some("below"));
     }
 
     #[test]
@@ -4253,7 +4292,7 @@ mod tests {
                 kind
             });
             let mut got = Vec::new();
-            let r = run_batch(&mut server, &dir, &dir, &todo, &AtomicBool::new(true), &AtomicBool::new(true), &stop_file, nearly, &Default::default(), &|_| {}, &mut |j, raw| {
+            let r = run_batch(&mut server, &dir, &dir, &todo, &AtomicBool::new(true), &AtomicBool::new(true), &stop_file, nearly, &[], &Default::default(), &|_| {}, &mut |j, raw| {
                 got.push((j, raw));
                 true
             });
