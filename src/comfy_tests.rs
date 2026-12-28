@@ -261,12 +261,14 @@ fn what_is_left_to_the_ai_goes_without_a_draft() {
     let data = parts.0.display().to_string();
     let mut batch = parts.batch(1);
     batch[1] += "\tnoface";
+    let mut happy = parts.batch(1);
+    happy[1] += "\tmoods=happy";
     let own = Words { face: "Mine.".into(), no_face: String::new() };
     std::fs::write(parts.0.join("own.json"), own.encode(None)).unwrap();
     for (extra, lines, text) in [
-        (vec![], parts.batch(1), crate::scene_words::words(|_| 0., true)),
-        (vec![], batch, crate::scene_words::words(|_| 0., false)),
-        (vec![WORDS.to_owned(), parts.0.join("own.json").display().to_string()], parts.batch(1), format!("Mine. {}", crate::scene_words::words(|_| 0., true))),
+        (vec![], parts.batch(1), crate::scene_words::words(|_| 0., true, &[], None)),
+        (vec![], batch, crate::scene_words::words(|_| 0., false, &["happy"], None)),
+        (vec![WORDS.to_owned(), parts.0.join("own.json").display().to_string()], happy, format!("Mine. {}", crate::scene_words::words(|_| 0., true, &["happy"], None))),
     ] {
         fake.seen.lock().unwrap().clear();
         let mut args = vec![fake.address.as_str(), HQ, ACT, &data, "--expression", "80"];
@@ -294,6 +296,30 @@ fn what_is_left_to_the_ai_goes_without_a_draft() {
     assert!(inspect(WORKFLOW_ACT).is_ok_and(|t| t.words && t.seed));
 }
 
+/// What the installed lettering detector finds in SCENE_PICTURES and what is kept of it, as
+/// pictures beside them ("-kept.png": kept in red); CCM_DATA as below.
+#[test]
+#[ignore = "needs CCM_DATA and SCENE_PICTURES"]
+fn balloons_in_pictures() {
+    use ccm_motion_core::sfx::LetterDetector;
+    let data = PathBuf::from(std::env::var("CCM_DATA").unwrap());
+    let mut finder = crate::lite::lettering(&data).unwrap().unwrap();
+    for path in std::env::var("SCENE_PICTURES").unwrap().split(';') {
+        let picture = Seer::picture(Path::new(path)).unwrap();
+        let letters = finder.detect(&picture).unwrap();
+        for (kind, list) in [("balloon", &letters.bubble), ("text", &letters.text), ("sound", &letters.sound)] {
+            list.iter().for_each(|l| println!("{path} {kind} {:.2} at {},{} {}x{}", l.score, l.x, l.y, l.w, l.h));
+        }
+        let Some(found) = crate::balloons::find(&picture, &letters) else { continue };
+        let kept = crate::balloons::Kept::new(&found, picture.px.clone(), (picture.w, picture.h));
+        let mut red = vec![[255u8, 0, 0].repeat(picture.w * picture.h)];
+        kept.put_back(&mut red, (picture.w, picture.h));
+        let save = |px: Vec<u8>, name: &str| image::RgbImage::from_raw(picture.w as u32, picture.h as u32, px).unwrap().save(path.replace(".png", name)).unwrap();
+        save(red.remove(0), "-kept.png");
+        save(kept.cleared(), "-sent.png");
+    }
+}
+
 /// What the installed light tagger sees in SCENE_PICTURES (";" between) and the words made of
 /// it; CCM_DATA: the app's data folder, with motion-lite beside it.
 #[test]
@@ -302,7 +328,7 @@ fn words_for_pictures() {
     let data = PathBuf::from(std::env::var("CCM_DATA").unwrap());
     let mut seer = Seer::default();
     for picture in std::env::var("SCENE_PICTURES").unwrap().split(';') {
-        let (text, seen) = seer.look(&data, Path::new(picture), !picture.contains("noface")).unwrap();
+        let (text, seen) = seer.look(&data, Seer::picture(Path::new(picture)).unwrap(), !picture.contains("noface"), &[], None).unwrap();
         println!("{picture}\n  {seen}\n  {text}");
     }
 }

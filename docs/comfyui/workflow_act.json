@@ -80,7 +80,7 @@
       ],
       "add_noise": "enable",
       "noise_seed": 0,
-      "steps": 2,
+      "steps": 3,
       "cfg": 1,
       "sampler_name": "euler",
       "scheduler": "simple",
@@ -97,7 +97,7 @@
         2
       ],
       "start_at_step": 0,
-      "end_at_step": 1,
+      "end_at_step": 2,
       "return_with_leftover_noise": "enable"
     },
     "_meta": {
@@ -154,7 +154,7 @@
       ],
       "add_noise": "disable",
       "noise_seed": 0,
-      "steps": 2,
+      "steps": 3,
       "cfg": 1,
       "sampler_name": "euler",
       "scheduler": "simple",
@@ -170,8 +170,8 @@
         "12",
         0
       ],
-      "start_at_step": 1,
-      "end_at_step": 2,
+      "start_at_step": 2,
+      "end_at_step": 3,
       "return_with_leftover_noise": "disable"
     }
   },

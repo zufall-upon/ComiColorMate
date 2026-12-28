@@ -14,6 +14,7 @@ mod app;
 #[cfg(windows)]
 mod avif;
 #[cfg(windows)]
+mod balloons;
 mod browser;
 mod comfy;
 #[cfg(windows)]

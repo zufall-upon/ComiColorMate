@@ -34,6 +34,13 @@ pub fn tagger(data: &Path) -> Option<Result<WdTagger, String>> {
     dir.join(TAGS).is_file().then(|| WdTagger::open(&library.to_string_lossy(), &file, &dir.join(TAGS), threads(), true))
 }
 
+/// The finder of balloons and lettering alone, on the CPU; None where its file is not there.
+pub fn lettering(data: &Path) -> Option<Result<Koharu, String>> {
+    let file = models_dir(data).join(LETTERS);
+    let library = data.join("runtime-0.1").join("onnxruntime.dll");
+    file.is_file().then(|| Koharu::open(&library.to_string_lossy(), &file, threads(), true))
+}
+
 /// The GPU pack's full-size models (ComiColorMate-data/qwen-motion), run
 /// by this same analysis on DirectML. Older packs also hold a Python
 /// runtime, which is no longer used.

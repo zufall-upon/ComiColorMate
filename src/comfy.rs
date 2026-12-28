@@ -24,8 +24,8 @@
 //!   `workflow_hq.json` there replaces it (workflow_hq_low_only.json).
 //!
 //! A third one leaves the motion to the AI (`--act`): the original as first and last
-//! picture, 49 frames, 1 + 1 steps at 432x352 (2 + 2 at 624x432 took 78 s a part and
-//! filled a 24 GB card until ComfyUI fell over; this takes 13 s), and words made for each part from what
+//! picture, 49 frames, 2 + 1 steps at 432x352 (2 + 2 at 624x432 took 78 s a part and
+//! filled a 24 GB card until ComfyUI fell over; this takes 17 s; 1 + 1 moved a third less), and words made for each part from what
 //! the anime tagger sees in it (scene_words).
 
 use std::io::{BufRead, Read, Write};
@@ -42,6 +42,8 @@ mod draft_gif;
 pub const FLAG: &str = "--comfy-bridge";
 /// The field after a job line's four for a part that shows no face.
 pub const NO_FACE: &str = "noface";
+/// Before the moods the app read in the part's faces ("moods=happy,sad"), for `ACT`.
+pub const MOODS: &str = "moods=";
 /// The bridge's option for face crops, made smaller.
 pub const FACE: &str = "--face";
 /// The bridge's option for a file with the user's own words (`Words`).
@@ -279,8 +281,9 @@ fn batch(o: &Options, jobs: &[String], closed: &AtomicBool, out: &mut impl Write
         let result = match fields[..] {
             [gif, png, base, ref more @ ..] => {
                 let face = !more.contains(&NO_FACE);
-                let words = o.act.as_ref().map(|data| seer.words(data, &o.words, Path::new(png), Path::new(base), face));
-                submit(o, &workflow, i, Path::new(gif), Path::new(png), Path::new(base), face, words.as_ref())
+                let moods: Vec<&str> = more.iter().find_map(|f| f.strip_prefix(MOODS)).map(|m| m.split(',').collect()).unwrap_or_default();
+                let seen = o.act.as_ref().map(|data| seer.words(data, &o.words, Path::new(png), Path::new(base), face, &moods));
+                submit(o, &workflow, i, Path::new(gif), Path::new(png), Path::new(base), face, seen.as_ref())
             }
             _ => Err(Fail::Part("bad job line".to_owned())),
         };
@@ -344,18 +347,41 @@ fn batch(o: &Options, jobs: &[String], closed: &AtomicBool, out: &mut impl Write
 #[derive(Default)]
 struct Seer {
     tagger: Option<Option<ccm_motion_ort::WdTagger>>,
+    lettering: Option<Option<ccm_motion_ort::Koharu>>,
 }
+
+/// The words for a part, and where its balloons and lettering are.
+type Seen = (Words, Option<crate::balloons::Found>);
 
 impl Seer {
     /// What was seen and said goes beside the part's result too, for the app's log.
-    fn words(&mut self, data: &Path, own: &Words, png: &Path, base: &Path, face: bool) -> Words {
-        let (text, seen) = self.look(data, png, face).unwrap_or_else(|e| (crate::scene_words::words(|_| 0., face), e));
-        let _ = std::fs::write(base.with_extension("words"), format!("{seen} -> {text}"));
+    fn words(&mut self, data: &Path, own: &Words, png: &Path, base: &Path, face: bool, moods: &[&str]) -> Seen {
+        let picture = Self::picture(png);
+        // Without the finder, or where it fails, the part is made all the same.
+        let kept = picture.as_ref().ok().and_then(|p| self.balloons(data, p).ok().flatten());
+        let (text, seen) = picture.and_then(|p| self.look(data, p, face, moods, kept.as_ref().map(crate::balloons::Found::lettering)))
+            .unwrap_or_else(|e| (crate::scene_words::words(|_| 0., face, moods, kept.as_ref().map(crate::balloons::Found::lettering)), e));
+        let _ = std::fs::write(base.with_extension("words"), format!("{seen}{}{} -> {text}",
+            if moods.is_empty() { String::new() } else { format!(", {MOODS}{}", moods.join("+")) }, if kept.is_some() { ", balloons kept" } else { "" }));
         let pick = |set: &str| if set.trim().is_empty() { text.clone() } else { format!("{} {text}", set.trim()) };
-        Words { face: pick(&own.face), no_face: pick(&own.no_face) }
+        (Words { face: pick(&own.face), no_face: pick(&own.no_face) }, kept)
     }
 
-    fn look(&mut self, data: &Path, png: &Path, face: bool) -> Result<(String, String), String> {
+    fn picture(png: &Path) -> Result<ccm_motion_core::img::Rgb, String> {
+        let image = image::open(png).map_err(|e| e.to_string())?.to_rgb8();
+        Ok(ccm_motion_core::img::Rgb { w: image.width() as usize, h: image.height() as usize, px: image.into_raw() })
+    }
+
+    fn balloons(&mut self, data: &Path, picture: &ccm_motion_core::img::Rgb) -> Result<Option<crate::balloons::Found>, String> {
+        use ccm_motion_core::sfx::LetterDetector;
+        if self.lettering.is_none() {
+            self.lettering = Some(crate::lite::lettering(data).transpose()?);
+        }
+        let Some(finder) = self.lettering.as_mut().and_then(Option::as_mut) else { return Ok(None) };
+        Ok(crate::balloons::find(picture, &finder.detect(picture)?))
+    }
+
+    fn look(&mut self, data: &Path, picture: ccm_motion_core::img::Rgb, face: bool, moods: &[&str], lettering: Option<bool>) -> Result<(String, String), String> {
         use ccm_motion_core::expression::Tagger;
         use crate::scene_words::{words, TAGS};
         let started = Instant::now();
@@ -363,13 +389,11 @@ impl Seer {
             self.tagger = Some(crate::lite::tagger(data).transpose()?);
         }
         let tagger = self.tagger.as_mut().and_then(Option::as_mut).ok_or("no tagger")?;
-        let image = image::open(png).map_err(|e| e.to_string())?.to_rgb8();
-        let image = ccm_motion_core::img::Rgb { w: image.width() as usize, h: image.height() as usize, px: image.into_raw() };
-        let scores = tagger.scores(&[image], TAGS)?.pop().ok_or("no tags")?;
+        let scores = tagger.scores(&[picture], TAGS)?.pop().ok_or("no tags")?;
         let score = |tag: &str| scores.get(tag) as f32;
         let mut seen: Vec<_> = TAGS.iter().filter(|t| score(t) >= 0.2).map(|t| format!("{t} {:.2}", score(t))).collect();
         seen.push(format!("{:.2}s", started.elapsed().as_secs_f32()));
-        Ok((words(score, face), seen.join(", ")))
+        Ok((words(score, face, moods, lettering), seen.join(", ")))
     }
 }
 
@@ -411,6 +435,8 @@ struct Sent {
     output: String,
     base: PathBuf,
     loop_s: f64,
+    /// The balloons and lettering to put back in every frame (`ACT`).
+    kept: Option<crate::balloons::Kept>,
 }
 
 /// The size asked of ComfyUI for a w x h part: the shape this PC's tool would
@@ -815,10 +841,22 @@ fn refusal(reply: &str) -> Option<String> {
 
 /// Uploads the part's pictures and queues its workflow.
 #[allow(clippy::too_many_arguments)]
-fn submit(o: &Options, workflow: &Json, index: usize, gif: &Path, png: &Path, base: &Path, face: bool, words: Option<&Words>) -> Result<Sent, Fail> {
+fn submit(o: &Options, workflow: &Json, index: usize, gif: &Path, png: &Path, base: &Path, face: bool, seen: Option<&Seen>) -> Result<Sent, Fail> {
     let count = key_count(workflow).map_err(|flaw| Fail::Refused(flaw.code()))?;
     let pixels = asked_pixels(workflow);
-    let (keys, size, loop_s) = key_pictures(gif, png, o.face, count, pixels).map_err(Fail::Part)?;
+    let (mut keys, size, loop_s) = key_pictures(gif, png, o.face, count, pixels).map_err(Fail::Part)?;
+    let kept = seen.and_then(|(_, found)| found.as_ref()).and_then(|found| {
+        let sent = image::load_from_memory(&keys[0]).ok()?.to_rgb8();
+        Some(crate::balloons::Kept::new(found, sent.into_raw(), size))
+    });
+    if let Some(kept) = &kept {
+        // Left to the AI, every picture sent is the original.
+        let mut png = std::io::Cursor::new(Vec::new());
+        let cleared = image::RgbImage::from_raw(size.0 as u32, size.1 as u32, kept.cleared());
+        if cleared.is_some_and(|p| p.write_to(&mut png, image::ImageOutputFormat::Png).is_ok()) {
+            keys.fill(png.into_inner());
+        }
+    }
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
     // All of a part's pictures at once, each on its own connection.
     let names: Vec<Result<String, String>> = if !crate::test_switches::get().comfy_fast {
@@ -835,9 +873,9 @@ fn submit(o: &Options, workflow: &Json, index: usize, gif: &Path, png: &Path, ba
     let names = names.into_iter().collect::<Result<Vec<_>, _>>().map_err(Fail::Server)?;
     let mut workflow = workflow.clone();
     let output = fill(&mut workflow, &names, size, o.seed).map_err(Fail::Server)?;
-    match words {
+    match seen {
         // Its own words blink and talk where it suits the picture.
-        Some(words) => {
+        Some((words, _)) => {
             fill_prompts(&mut workflow, false, words, 0, face);
             if let Some(data) = &o.act {
                 keep_recent(&mut workflow, &recent_path(data), if face { &words.face } else { &words.no_face });
@@ -855,7 +893,7 @@ fn submit(o: &Options, workflow: &Json, index: usize, gif: &Path, png: &Path, ba
         }
         return Err(Fail::Refused(refusal(&reply).unwrap_or_else(|| format!("HTTP {status}: {}", reply.chars().take(300).collect::<String>()))));
     };
-    Ok(Sent { id, output, base: base.to_path_buf(), loop_s })
+    Ok(Sent { id, output, base: base.to_path_buf(), loop_s, kept })
 }
 
 /// Waits for a queued part, fetches its frames and writes them as the tool does.
@@ -885,6 +923,9 @@ fn collect(o: &Options, part: &Sent, stopped: &dyn Fn() -> bool) -> Result<(), F
         return Err(Fail::Stop);
     }
     let (w, h) = shape.unwrap_or_default();
+    if let Some(kept) = &part.kept {
+        kept.put_back(&mut frames, (w as usize, h as usize));
+    }
     let frame_ms = (part.loop_s * 1000. / frames.len() as f64).round().max(10.) as u32;
     let raw = crate::ai_loop::encode_raw(w as usize, h as usize, frame_ms, &frames);
     std::fs::write(part.base.with_extension("rgb"), raw).map_err(|e| Fail::Part(e.to_string()))
