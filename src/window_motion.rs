@@ -907,9 +907,40 @@ fn union(a: Option<(usize, usize, usize, usize)>, b: Option<(usize, usize, usize
 /// frames hold one loop period of the cue (ai_loop::draft_time). A cue played
 /// once holds the end of that period, its rest, until it plays again.
 /// With the AI window's double speed (set_ai_fast) the frames play twice a period.
-fn ai_phase(cue: &Cue, since: f32) -> f32 {
+fn ai_phase(cue: &Cue, since: f32) -> AiTime {
     let times = if crate::panel_motion::Tuning::current().ai_fast { 2. } else { 1. };
-    loop_phase(since, cue.loop_period().as_secs_f32(), cue.repeat.is_some(), times)
+    let repeat = cue.repeat.is_some();
+    AiTime { native: loop_phase(since, cue.loop_period().as_secs_f32(), repeat, times), since, repeat }
+}
+
+#[derive(Default)]
+struct AiTime {
+    native: f32,
+    since: f32,
+    repeat: bool,
+}
+
+fn act_period() -> Duration {
+    let speed = if crate::panel_motion::Tuning::current().ai_fast { 2 } else { 1 };
+    Duration::from_millis(crate::ai_loop::ACT_PERIOD_MS / speed)
+}
+
+impl AiTime {
+    fn phase(&self, clock: Option<&mut crate::ai_loop::ActClock>, export: Option<(f32, f32)>) -> f32 {
+        let Some(clock) = clock else { return self.native };
+        if let Some((at, period)) = export {
+            return at / period;
+        }
+        // Each finished part starts at its first frame, even if generation
+        // took several cue periods. The cue clock respects pauses and seeks.
+        if self.since < clock.last {
+            clock.start = Some(0.);
+        }
+        clock.last = self.since;
+        let start = *clock.start.get_or_insert(self.since);
+        let phase = (self.since - start) / act_period().as_secs_f32();
+        if self.repeat { phase.rem_euclid(1.) } else { phase.min(1.) }
+    }
 }
 
 /// `ai_phase` for a loop of `period` seconds played `times` a period.
@@ -1263,7 +1294,7 @@ impl Patch {
 
     /// A rest of the cue: the page, with the AI loop playing on over it. Only
     /// the first rest frame after the movement repaints the whole patch.
-    fn rest_with_ai(&mut self, phase: f32, seconds: f32) -> Option<Rect> {
+    fn rest_with_ai(&mut self, phase: AiTime, seconds: f32) -> Option<Rect> {
         let full = !self.resting || !self.animated;
         let old_fx = if full {
             self.pixels.copy_from_slice(&self.clean);
@@ -1299,7 +1330,7 @@ impl Patch {
     /// has faded in, and gives a part RIFE's motion that came after it went on
     /// screen at its loop's start again (or while the loop holds still), so nothing
     /// jumps. blend_ai and the GPU (window_gpu) draw from it alike.
-    pub(super) fn ai_plan(&mut self, phase: f32) -> Vec<(usize, usize, f32, f32)> {
+    fn ai_plan(&mut self, time: AiTime) -> Vec<(usize, usize, f32, f32)> {
         let gone: Vec<bool> = (0..self.ai.len())
             .map(|i| self.ai[i + 1..].iter().any(|q| q.rect == self.ai[i].rect && q.shown.elapsed().as_secs_f32() >= 0.3))
             .collect();
@@ -1308,6 +1339,7 @@ impl Patch {
         let blend = f32::from(crate::panel_motion::Tuning::current().ai_blend) * 0.01;
         let mut plan = Vec::with_capacity(self.ai.len());
         for (k, part) in self.ai.iter_mut().enumerate() {
+            let phase = time.phase(part.act.as_mut(), self.fx_loop);
             if part.next.is_some() && (phase < part.last_phase - 1e-4 || (phase - part.last_phase).abs() < 1e-6) {
                 if let Some((flows, times)) = part.next.take() {
                     part.flows = flows;
@@ -1326,7 +1358,7 @@ impl Patch {
         plan
     }
 
-    fn blend_ai(&mut self, phase: f32) -> Option<(usize, usize, usize, usize)> {
+    fn blend_ai(&mut self, phase: AiTime) -> Option<(usize, usize, usize, usize)> {
         let plan = self.ai_plan(phase);
         let width = self.area.w as usize;
         let mut union: Option<(usize, usize, usize, usize)> = None;
@@ -1722,7 +1754,10 @@ impl PageMotion {
                 patch.ai.push(crate::ai_loop::Part { shown, ..part });
             }
         }
-        let period = drawn.iter().map(|(_, cue, _)| cue.effect.duration()).max()? + crate::panel_motion::SHORTEST_REST;
+        let mut period = drawn.iter().map(|(_, cue, _)| cue.effect.duration()).max()? + crate::panel_motion::SHORTEST_REST;
+        if drawn.iter().any(|(_, _, p)| p.ai.iter().any(|part| part.act.is_some())) {
+            period = period.max(act_period());
+        }
         let cues = drawn
             .into_iter()
             .map(|(_, cue, patch)| {
@@ -1880,7 +1915,7 @@ pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole:
             let (pw, ph) = (patch.area.w as usize, patch.area.h as usize);
             if faces {
                 // Faces only: a square around each.
-                for f in known {
+                for &f in &known {
                     if let Some(r) = crate::ai_loop::face_rect(f, pw, ph) {
                         let on_screen = [f64::from(patch.area.x) + f.0 as f64, f64::from(patch.area.y) + f.1 as f64, f.2 as f64, f.3 as f64];
                         face_squares.push((rigged.len(), on_screen, r));
@@ -1897,7 +1932,7 @@ pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole:
                     ranked.push((rigged.len(), r));
                 }
             }
-            rigged.push((i, cue, patch, eyes, mouths));
+            rigged.push((i, cue, patch, known, eyes, mouths));
         }
         // A face in the overlap of two areas is found by both: made once (NOTES 2026-12-19,
         // one face made twice on a picture split in two), then the squares of a cue merged.
@@ -1971,7 +2006,7 @@ pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole:
         // The drafted cues side by side; their parts go out in the cues' order.
         let (seen, lively) = (&seen, &lively);
         let drawn: Vec<Vec<Draft>> = std::thread::scope(|sc| {
-            let work: Vec<_> = rigged.iter_mut().enumerate().filter_map(|(j, (i, cue, patch, eyes, mouths))| {
+            let work: Vec<_> = rigged.iter_mut().enumerate().filter_map(|(j, (i, cue, patch, known, eyes, mouths))| {
             let rects: Vec<_> = ranked.iter().filter(|(k, _)| *k == j).map(|(_, r)| *r).collect();
             if rects.is_empty() {
                 return None;
@@ -1990,10 +2025,17 @@ pub fn ai_drafts_from(bgra: &[u8], width: u32, height: u32, cues: &[Cue], whole:
             };
             let mut parts: Vec<Draft> = rects
                 .iter()
-                .map(|&r| Draft { face: faces || crate::ai_loop::shows_face([f64::from(patch.area.x) + r.0 as f64, f64::from(patch.area.y) + r.1 as f64, r.2 as f64, r.3 as f64], seen), cue: *i, area: patch.area, rect: r, clean: rgb(&patch.clean, r), frames: Vec::with_capacity(FRAMES), eyes: eyes.len(), mouths: mouths.len(), eye_rects: eyes.iter().map(|e| (e.x, e.y, e.w, e.h)).collect(), whole: whole(*i) && !faces,
+                .map(|&r| {
+                    let mut motions = if make.act() { motions_in(cue, r) } else { Vec::new() };
+                    let close_ups = if make.act() { crate::ai_loop::close_up::find(r, known, eyes, mouths) } else { Vec::new() };
+                    if !close_ups.is_empty() {
+                        motions.push("close_up".to_owned());
+                    }
+                    Draft { face: faces || crate::ai_loop::shows_face([f64::from(patch.area.x) + r.0 as f64, f64::from(patch.area.y) + r.1 as f64, r.2 as f64, r.3 as f64], seen), cue: *i, area: patch.area, rect: r, clean: rgb(&patch.clean, r), frames: Vec::with_capacity(FRAMES), eyes: eyes.len(), mouths: mouths.len(), eye_rects: eyes.iter().map(|e| (e.x, e.y, e.w, e.h)).collect(), whole: whole(*i) && !faces,
                     lively: lively.iter().map(|b| [b[0] - f64::from(patch.area.x), b[1] - f64::from(patch.area.y), b[2], b[3]]).collect(),
                     faces: crate::ai_loop::faces_shown([f64::from(patch.area.x) + r.0 as f64, f64::from(patch.area.y) + r.1 as f64, r.2 as f64, r.3 as f64], seen).max(usize::from(faces)),
-                    motions: if make.act() { motions_in(cue, r) } else { Vec::new() } })
+                    motions, close_ups }
+                })
                 .collect();
             for k in 0..FRAMES {
                 // A blink or an open mouth: the warp reads from a page with the
@@ -2180,6 +2222,17 @@ impl Platform {
         ai_drafts_from(&self.surface.bgra, width, self.surface.info.height.unsigned_abs(), cues, whole, make, expression, data, snap, Vec::new())
     }
 
+    /// A scheduled or one-shot page must finish its AI clips before the
+    /// shorter native cues can end the page or start the next pass.
+    pub fn act_playing(&self, cues: &[Cue], elapsed: Duration) -> bool {
+        self.surface.motion.regions.iter().zip(cues).any(|(patch, cue)| {
+            let since = elapsed.saturating_sub(cue.delay).as_secs_f32();
+            patch.ai.iter().filter_map(|p| p.act.as_ref()).any(|clock| {
+                since < clock.start.unwrap_or(0.) + act_period().as_secs_f32()
+            })
+        })
+    }
+
     pub fn add_ai_part(&mut self, part: crate::ai_loop::Part, instant: bool) -> bool {
         self.surface.add_ai_part(part, instant)
     }
@@ -2223,8 +2276,8 @@ impl Platform {
 }
 
 /// A rig belongs to the part containing its centre, in cue-local coordinates.
-/// For each moving region use the largest rig. A head and a lower body can
-/// both be IceBar, with independent axes in a single part.
+/// Quantize relative to the submitted crop, not the page. Only collapse
+/// duplicates in the same region, even when several rigs share a name.
 fn motions_in(cue: &Cue, (x, y, w, h): (usize, usize, usize, usize)) -> Vec<String> {
     let Some(scene) = &cue.effect.scene else { return Vec::new() };
     let mut rigs: Vec<_> = scene.puppets.iter().filter(|p| {
@@ -2233,9 +2286,24 @@ fn motions_in(cue: &Cue, (x, y, w, h): (usize, usize, usize, usize)) -> Vec<Stri
     }).collect();
     rigs.sort_by_key(|p| std::cmp::Reverse(u64::from(p.rect.w) * u64::from(p.rect.h)));
     let mut motions = Vec::new();
+    let mut accepted: Vec<(String, Area)> = Vec::new();
     for &kind in crate::scene_words::MOTIONS {
         for p in rigs.iter().filter(|p| p.kind == kind || p.also == Some(kind)) {
-            if let Some(name) = crate::scene_words::motion_name(kind, p) {
+            if let Some(mut name) = crate::scene_words::motion_name(kind, p) {
+                // An inset detection of the same rig must not acquire a
+                // second instruction when its centre crosses a side boundary.
+                let r = p.rect;
+                if accepted.iter().any(|(n, b)| *n == name && r.x >= b.x && r.y >= b.y
+                    && r.x + r.w <= b.x + b.w && r.y + r.h <= b.y + b.h) {
+                    continue;
+                }
+                accepted.push((name.clone(), r));
+                let cx = (r.x + r.w / 2) as usize - x;
+                let side = if cx * 100 < w * 35 { "left" } else if cx * 100 >= w * 65 { "right" } else { "center" };
+                if side != "center" || p.rect.w as usize * 4 < w * 3 {
+                    name.push('@');
+                    name.push_str(side);
+                }
                 if !motions.contains(&name) {
                     motions.push(name);
                 }
@@ -2259,7 +2327,7 @@ mod tests {
         let cue = Cue::grounded(area, area, "sway").unwrap().with_scene(Some(std::sync::Arc::new(scene)));
         assert_eq!(motions_in(&cue, (0, 0, 80, 80)), ["slide_bar:right"]);
         assert_eq!(motions_in(&cue, (80, 0, 80, 80)), ["hip_bob"]);
-        assert_eq!(motions_in(&cue, (0, 0, 160, 80)), ["slide_bar:right", "hip_bob"]);
+        assert_eq!(motions_in(&cue, (0, 0, 160, 80)), ["slide_bar:right@left", "hip_bob@right"]);
         assert!(motions_in(&cue, (0, 0, 40, 80)).is_empty());
     }
 
@@ -2279,7 +2347,25 @@ mod tests {
         let names: Vec<_> = motions.iter().map(String::as_str).collect();
         let prompt = crate::scene_words::words(|_| 0., 1, &names, None);
         assert!(prompt.contains("head moves diagonally down and left") && prompt.contains("lower body moves straight up"));
-        assert!(!prompt.contains("sway from side to side"));
+        assert!(prompt.contains("On the right, the hips sway from side to side"), "{prompt}");
+    }
+
+    #[test]
+    fn a_spread_keeps_all_three_hips_and_deduplicates_the_middle_rig() {
+        let area = Area { x: 0, y: 0, w: 2707, h: 1685 };
+        let scene = Scene::parse(
+            "P hip_bob 1208 590 556 1088 1 1 ff 00 280 0 400 250 | \
+             P hip_bob 1383 620 1288 1064 1 1 ff 00 645 0 400 750 | \
+             P hip_bob 1208 590 556 1088 1 1 ff 00 280 0 400 1250 | \
+             P hip_bob 0 597 1496 1088 1 1 ff 00 748 0 400 1750",
+            area.w, area.h).unwrap();
+        let cue = Cue::grounded(area, area, "sway").unwrap().with_scene(Some(std::sync::Arc::new(scene)));
+        let motions = motions_in(&cue, (0, 0, 2707, 1685));
+        assert_eq!(motions, ["hip_bob@left", "hip_bob@right", "hip_bob@center"]);
+        let names: Vec<_> = motions.iter().map(String::as_str).collect();
+        let text = crate::scene_words::words(|_| 0., 2, &names, None);
+        assert_eq!(text.matches("hips rise").count(), 3, "{text}");
+        assert!(text.contains("On the left") && text.contains("In the center") && text.contains("On the right"));
     }
 
     #[test]
@@ -2299,7 +2385,7 @@ mod tests {
         let part = crate::ai_loop::Part {
             cue: 0, area, rect, frame_ms: 80,
             frames: vec![vec![230; 32 * 24 * 4]].into(), shown: std::time::Instant::now(),
-            eyes: Vec::new(), flows: Vec::new().into(), times: Vec::new().into(), next: None, last_phase: 0., pinned: false,
+            eyes: Vec::new(), flows: Vec::new().into(), times: Vec::new().into(), next: None, last_phase: 0., pinned: false, act: None,
         };
         assert!(warm.replace_ai_parts(vec![part], Some(1), true));
         assert!(warm.motion.regions[0].draw(&cue, Duration::ZERO).is_some());
@@ -2374,7 +2460,7 @@ mod tests {
         assert_eq!(flows.is_empty(), !moving);
         let part = crate::ai_loop::Part {
             cue: 0, area, rect, frame_ms: 80, frames: frames.into(), shown: std::time::Instant::now(),
-            eyes: Vec::new(), flows: flows.into(), times: Vec::new().into(), next: None, last_phase: 0., pinned: false,
+            eyes: Vec::new(), flows: flows.into(), times: Vec::new().into(), next: None, last_phase: 0., pinned: false, act: None,
         };
         assert!(surface.replace_ai_parts(vec![part], Some(1), true));
         (surface.motion.regions.remove(0), cue)
@@ -2393,7 +2479,7 @@ mod tests {
                     patch.pixels.copy_from_slice(&patch.clean);
                     let mut plain = patch.pixels.clone();
                     blend_plain(&mut plain, w, &patch.ai[0], phase);
-                    patch.blend_ai(phase);
+                    patch.blend_ai(AiTime { native: phase, ..Default::default() });
                     assert_ne!(patch.pixels, patch.clean);
                     assert!(patch.pixels == plain, "{w}x{h} moving={moving} phase={phase}");
                 }
@@ -2424,7 +2510,7 @@ mod tests {
             blend_plain(&mut plain, w, &patch.ai[0], at);
             times[2].push(started.elapsed().as_secs_f32() * 1000.);
             let started = std::time::Instant::now();
-            patch.blend_ai(at);
+            patch.blend_ai(AiTime { native: at, ..Default::default() });
             times[3].push(started.elapsed().as_secs_f32() * 1000.);
             assert!(plain == patch.pixels);
         }
@@ -2481,7 +2567,7 @@ mod tests {
         let part = |x, v| crate::ai_loop::Part {
             cue: 0, area, rect: (x, 0, 8, 8), frame_ms: 80,
             frames: vec![vec![v; 8 * 8 * 4]].into(), shown: std::time::Instant::now(),
-            eyes: Vec::new(), flows: Vec::new().into(), times: Vec::new().into(), next: None, last_phase: 0., pinned: false,
+            eyes: Vec::new(), flows: Vec::new().into(), times: Vec::new().into(), next: None, last_phase: 0., pinned: false, act: None,
         };
         assert!(surface.add_ai_part(part(0, 90), true));
         assert!(surface.add_ai_part(part(8, 91), true));
@@ -2625,6 +2711,27 @@ mod tests {
         // Two faces in one area are merged later, not dropped here.
         let one_area = [(0, [0., 0., 100., 100.], (0, 0, 275, 275)), (0, [10., 10., 100., 100.], (0, 0, 275, 275))];
         assert_eq!(one_square_per_face(&one_area), vec![true, true]);
+    }
+
+    #[test]
+    fn act_uses_one_full_gesture_independent_of_the_native_speed_and_arrival_time() {
+        use crate::panel_motion::Tuning;
+        let (mut patch, mut cue) = ai_patch(96, 80, 3, false);
+        let _fixed = Tuning { speed: 150, ai_fast: false, ..Tuning::current() }.apply();
+        cue.repeat = Some(cue.loop_period());
+        patch.ai[0].act = Some(Default::default());
+        for (at, expect) in [(8., 0.), (9.35, 0.25), (10.7, 0.5), (12.05, 0.75), (13.41, 0.01 / 5.4)] {
+            patch.ai_plan(ai_phase(&cue, at));
+            assert!((patch.ai[0].last_phase - expect).abs() < 1e-4);
+        }
+        cue.repeat = None;
+        for (at, expect) in [(0., 0.), (2.7, 0.5), (5.5, 1.)] {
+            patch.ai_plan(ai_phase(&cue, at));
+            assert!((patch.ai[0].last_phase - expect).abs() < 1e-4);
+        }
+        let _fast = Tuning { ai_fast: true, ..Tuning::current() }.apply();
+        assert_eq!(act_period(), Duration::from_millis(2700));
+        assert_eq!(ai_phase(&cue, 1.).phase(patch.ai[0].act.as_mut(), Some((1.5, 6.))), 0.25);
     }
 
     #[test]

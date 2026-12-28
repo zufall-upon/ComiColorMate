@@ -306,6 +306,7 @@ fn act_sends_each_parts_motion_even_without_the_tagger() {
     let mut lines = parts.batch(3);
     lines[1] += "\tfaces=2\tmotions=slide_bar:down-left,ice_bar:body:right";
     lines[2] += "\tnoface\tmotions=hip_bob";
+    lines[3] += "\tmotions=close_up,slide_bar:down-right@left,hip_bob@left,ice_bar@right";
     let result = bridge(&[&fake.address, ACT, parts.0.to_str().unwrap(), WORDS, file.to_str().unwrap()], lines);
     assert!(result.ends_with("JOB ok\n"), "{result}");
     let seen = fake.seen.lock().unwrap();
@@ -316,7 +317,12 @@ fn act_sends_each_parts_motion_even_without_the_tagger() {
     assert_eq!(sent.len(), 3);
     assert!(sent[0].starts_with("Mine. The head moves diagonally down and left") && sent[0].contains("lower body moves to the right"), "{sent:?}");
     assert!(sent[1].starts_with("Detail. The hips") && !sent[1].contains("blink"), "{sent:?}");
-    assert!(sent[2].contains("the pose stays") && !sent[2].contains("hips"), "{sent:?}");
+    assert!(sent[2].contains("nearly still") && sent[2].contains("On the left, the hips rise")
+        && sent[2].contains("On the right, the hips sway"), "{sent:?}");
+    assert!(sent.iter().all(|text| text.contains("One continuous") && !text.contains("twice")), "{sent:?}");
+    let raw = std::fs::read(parts.0.join("part2-ai.rgb")).unwrap();
+    let (_, _, ms, frames) = crate::ai_loop::decode(&raw).unwrap();
+    assert_eq!(u64::from(ms) * frames.len() as u64, crate::ai_loop::ACT_PERIOD_MS);
     let log = std::fs::read_to_string(parts.0.join("part0-ai.words")).unwrap();
     assert!(log.contains("faces=2, motions=slide_bar:down-left,ice_bar:body:right"), "{log}");
     let recent = Json::parse(&std::fs::read_to_string(recent_path(&parts.0)).unwrap()).unwrap();

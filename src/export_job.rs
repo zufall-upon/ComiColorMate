@@ -1171,7 +1171,7 @@ mod tests {
         let area = crate::layout::Area { x: 0, y: 0, w: 8, h: 8 };
         let part = |v: u8| crate::ai_loop::Part {
             cue: 0, area, rect: (0, 0, 8, 8), frame_ms: 80, frames: vec![vec![v; 256]; 2].into(), shown: std::time::Instant::now(),
-            eyes: Vec::new(), flows: Vec::new().into(), times: Vec::new().into(), next: None, last_phase: 0., pinned: false,
+            eyes: Vec::new(), flows: Vec::new().into(), times: Vec::new().into(), next: None, last_phase: 0., pinned: false, act: None,
         };
         // Two parts that look alike: only the one the motion was made from takes it.
         let mut parts = vec![part(7), part(7)];

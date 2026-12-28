@@ -1174,7 +1174,7 @@ pub(in crate::window) fn self_check() -> String {
         crate::ai_loop::Part {
             cue: 0, area, rect: (20, 15, pw, ph), frame_ms: 80, frames: frames.into(),
             shown: now.checked_sub(Duration::from_secs(1)).unwrap_or(now), eyes: Vec::new(),
-            flows: flows.into(), times: times.into(), next: None, last_phase: 0., pinned: false,
+            flows: flows.into(), times: times.into(), next: None, last_phase: 0., pinned: false, act: None,
         }
     };
     let desc = D3D11_TEXTURE2D_DESC {
@@ -1343,7 +1343,7 @@ pub(in crate::window) fn self_check() -> String {
         let part = crate::ai_loop::Part {
             cue: 0, area: barea, rect: (50, 300, pw, ph), frame_ms: 80, frames: frames.into(),
             shown: now.checked_sub(Duration::from_secs(1)).unwrap_or(now), eyes: Vec::new(),
-            flows: flows.into(), times: times.into(), next: None, last_phase: 0., pinned: false,
+            flows: flows.into(), times: times.into(), next: None, last_phase: 0., pinned: false, act: None,
         };
         let make = || Patch::from_surface(&big, barea).and_then(|p| p.with_scene(cue.effect.scene.as_deref())).map(|mut p| {
             p.ai.push(part.clone());

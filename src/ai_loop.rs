@@ -227,6 +227,9 @@ pub fn merge_faces(mut rects: Vec<(usize, usize, usize, usize)>, pw: usize, ph: 
     }
 }
 
+#[path = "close_up.rs"]
+pub mod close_up;
+
 /// One moving part drawn off screen, RGB.
 pub struct Draft {
     /// Index of the cue in the playlist, and its patch, to find it again.
@@ -253,6 +256,8 @@ pub struct Draft {
     pub faces: usize,
     /// Motion cues in this part for ComfyAct, in the bridge's vocabulary.
     pub motions: Vec<String>,
+    /// Large confirmed faces, in this part's coordinates. ComfyAct only.
+    pub close_ups: Vec<close_up::Face>,
 }
 
 /// How sure the detector must be of a face (0-100) for ComfyUI to be told of it.
@@ -349,14 +354,17 @@ const COMFY_NOFACE: &str = "ai-loop-comfy-noface-1";
 const COMFY_HQ: &str = "ai-loop-comfy-hq-6";
 const COMFY_HQ_NOFACE: &str = "ai-loop-comfy-hq-noface-6";
 /// Another number when the words of scene_words change what is made.
-const COMFY_ACT: &str = "ai-loop-comfy-act-4";
-const COMFY_ACT_NOFACE: &str = "ai-loop-comfy-act-noface-4";
+const COMFY_ACT: &str = "ai-loop-comfy-act-5";
+/// One continuous gesture, independent of the native puppet's speed.
+pub const ACT_PERIOD_MS: u64 = 5400;
+const COMFY_ACT_NOFACE: &str = "ai-loop-comfy-act-noface-5";
 const COMFY_FACE: &str = "ai-loop-comfy-face-1";
 const COMFY_FACE_NOFACE: &str = "ai-loop-comfy-face-noface-1";
 /// The names after the first four are only read, for the parts chosen for a page
 /// (`chosen_parts`).
-const BODY_VARIANTS: [(&str, &str); 16] = [
+const BODY_VARIANTS: [(&str, &str); 17] = [
     (COMFY_BODY, COMFY_NOFACE), (COMFY_HQ, COMFY_HQ_NOFACE), (COMFY_FACE, COMFY_FACE_NOFACE), (COMFY_ACT, COMFY_ACT_NOFACE),
+    ("ai-loop-comfy-act-4", "ai-loop-comfy-act-noface-4"),
     ("ai-loop-comfy-act-3", "ai-loop-comfy-act-noface-3"),
     ("ai-loop-comfy-act-2", "ai-loop-comfy-act-noface-2"),
     ("ai-loop-comfy-act-1", "ai-loop-comfy-act-noface-1"),
@@ -948,6 +956,15 @@ pub struct Part {
     /// Made in ComfyUI: the motion around it keeps inside the panel
     /// as its drafts did.
     pub pinned: bool,
+    /// Only a finished ComfyAct clip owns its playback clock. Draft previews
+    /// and other models stay synchronized to the underlying cue.
+    pub act: Option<ActClock>,
+}
+
+#[derive(Clone, Default)]
+pub struct ActClock {
+    pub start: Option<f32>,
+    pub last: f32,
 }
 
 impl Part {
@@ -1449,7 +1466,7 @@ fn finish_act(ai: &[Vec<u8>], w: usize, h: usize, d: &Draft) -> Vec<Vec<u8>> {
 }
 
 fn still(d: &Draft) -> Draft {
-    Draft { cue: d.cue, area: d.area, rect: d.rect, clean: d.clean.clone(), frames: vec![d.clean.clone()], eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: d.whole, face: d.face, lively: Vec::new(), faces: d.faces, motions: d.motions.clone() }
+    Draft { cue: d.cue, area: d.area, rect: d.rect, clean: d.clean.clone(), frames: vec![d.clean.clone()], eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: d.whole, face: d.face, lively: Vec::new(), faces: d.faces, motions: d.motions.clone(), close_ups: d.close_ups.clone() }
 }
 
 /// `follow`: onto the draft's poses, and held to it where the AI strayed.
@@ -1472,7 +1489,16 @@ fn finish_with(ai: &[Vec<u8>], w: usize, h: usize, d: &Draft, detail: bool, dire
     let rows_per = rh.div_ceil(threads).max(1);
     let frame = |i: usize| -> &[u8] { d.frames.get(i).or(d.frames.last()).unwrap_or(&d.clean) };
     // AniSora's frames onto the draft's pose first: of a quick sway it sees too little.
-    let lows: Vec<Vec<u8>> = if direct { (0..ai.len()).map(|o| shrink(frame(direct_frame(o, ai.len(), d.frames.len())), rw, rh, w, h)).collect() } else { Vec::new() };
+    // ComfyAct uses the same full-size drawing for every frame. Shrink
+    // and soften it just once, and avoid storing a clip of identical copies.
+    let fixed = direct && !follow && d.frames.len() == 1;
+    let lows: Vec<Vec<u8>> = if fixed {
+        vec![shrink(frame(0), rw, rh, w, h)]
+    } else if direct {
+        (0..ai.len()).map(|o| shrink(frame(direct_frame(o, ai.len(), d.frames.len())), rw, rh, w, h)).collect()
+    } else {
+        Vec::new()
+    };
     // Where faces are, in the AI's pixels.
     let free: Vec<[f64; 4]> = d.lively.iter().map(|b| {
         let (sx, sy) = (w as f64 / rw as f64, h as f64 / rh as f64);
@@ -1487,7 +1513,8 @@ fn finish_with(ai: &[Vec<u8>], w: usize, h: usize, d: &Draft, detail: bool, dire
     // the stray check and the line test below (they were made twice).
     // `comfy_fast = off` in ccm-test.txt: made twice, as in v0.7.1 (same frames).
     let once = crate::test_switches::get().comfy_fast;
-    let (toned_all, pairs): (Vec<Vec<u8>>, Vec<(Vec<f32>, Vec<f32>)>) = if direct {
+    let shared_soft = fixed.then(|| soft(&lows[0]));
+    let (toned_all, pairs): (Vec<Vec<u8>>, Vec<(Vec<f32>, Vec<f32>)>) = if direct && !fixed {
         ai.iter().zip(&lows).map(|(a, low)| {
             let toned = match_tone(a, low);
             let pair = (soft(&toned), soft(low));
@@ -1497,6 +1524,7 @@ fn finish_with(ai: &[Vec<u8>], w: usize, h: usize, d: &Draft, detail: bool, dire
         (Vec::new(), Vec::new())
     };
     let held = (direct && follow).then(|| crate::stray::hold(&pairs, w, h, &free)).flatten();
+    let guards: Vec<_> = d.close_ups.iter().map(|face| face.guard(w, h)).collect();
     let (toned_all, pairs) = if once { (toned_all, pairs) } else { (Vec::new(), Vec::new()) };
     ai.iter()
         .enumerate()
@@ -1510,7 +1538,7 @@ fn finish_with(ai: &[Vec<u8>], w: usize, h: usize, d: &Draft, detail: bool, dire
             let (da, db) = (frame(ia), frame(ib));
             // Direct timing uses a single source frame. Avoid downsampling the
             // same page-sized buffer twice and blending it with itself.
-            let mut low = lows.get(o).cloned().unwrap_or_else(|| shrink(da, rw, rh, w, h));
+            let mut low = lows.get(if fixed { 0 } else { o }).cloned().unwrap_or_else(|| shrink(da, rw, rh, w, h));
             if mix != 0. && ia != ib {
                 for (p, q) in low.iter_mut().zip(shrink(db, rw, rh, w, h)) {
                     *p = (f32::from(*p) + mix * (f32::from(q) - f32::from(*p))).round() as u8;
@@ -1519,16 +1547,31 @@ fn finish_with(ai: &[Vec<u8>], w: usize, h: usize, d: &Draft, detail: bool, dire
             // The AI frame in the draft frame's tone (per channel mean and spread):
             // AniSora's frames drifted lighter and paler towards the loop's end, and
             // the jump back at the seam flickered (user GIF 21:09, luma 141 -> 181).
-            let made;
+            let (made, soft_low);
             let (a, sa, sl): (&[u8], &[f32], &[f32]) = match (toned_all.get(o), pairs.get(o)) {
                 (Some(toned), Some((sa, sl))) => (toned, sa, sl),
                 _ => {
                     let toned = match_tone(a, &low);
-                    let (sa, sl) = (soft(&toned), soft(&low));
-                    made = (toned, sa, sl);
-                    (&made.0, &made.1, &made.2)
+                    let sa = soft(&toned);
+                    made = (toned, sa);
+                    let sl = match &shared_soft {
+                        Some(sl) => sl,
+                        None => {
+                            soft_low = soft(&low);
+                            &soft_low
+                        }
+                    };
+                    (&made.0, &made.1, sl)
                 }
             };
+            let portrait = (!guards.is_empty()).then(|| {
+                let mut weights = vec![0.; w * h];
+                for guard in &guards {
+                    guard.apply(sl, sa, &mut weights);
+                }
+                weights
+            });
+            let held = portrait.as_ref().or(held.as_ref());
             // How closely the AI kept to the draft: 1 = same, 0 = redrawn.
             let mut keep = vec![0f32; w * h];
             for (i, k) in keep.iter_mut().enumerate() {
@@ -1557,7 +1600,7 @@ fn finish_with(ai: &[Vec<u8>], w: usize, h: usize, d: &Draft, detail: bool, dire
             let mut out = vec![255u8; rw * rh * 4];
             std::thread::scope(|s| {
                 for (band, chunk) in out.chunks_mut(rows_per * rw * 4).enumerate() {
-                    let (xt, yt, low, keep, held) = (&xt, &yt, &low, &keep, held.as_ref());
+                    let (xt, yt, low, keep, held) = (&xt, &yt, &low, &keep, held);
                     let (da, db) = (da, db);
                     s.spawn(move || {
                         for (r, row) in chunk.chunks_exact_mut(rw * 4).enumerate() {
@@ -2376,7 +2419,7 @@ fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util:
                 say(format!("AIループ: パーツ{n} まばたき（目{}個） 口{}個", d.eyes, d.mouths));
             }
             if !hidden && !fresh && exe.is_none() {
-                let part = Part { cue: d.cue, area: d.area, rect: d.rect, frame_ms: FRAME_MS, frames: preview(&d, true).into(), shown: std::time::Instant::now(), eyes: d.eye_rects.clone(), flows: Vec::new().into(), times: Vec::new().into(), next: None, last_phase: 0., pinned: is_remote };
+                let part = Part { cue: d.cue, area: d.area, rect: d.rect, frame_ms: FRAME_MS, frames: preview(&d, true).into(), shown: std::time::Instant::now(), eyes: d.eye_rects.clone(), flows: Vec::new().into(), times: Vec::new().into(), next: None, last_phase: 0., pinned: is_remote, act: None };
                 if tx.send(Event::Part(part)).is_err() {
                     return;
                 }
@@ -2403,6 +2446,10 @@ fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util:
                 return true;
             };
             let t = std::time::Instant::now();
+            if make.act() {
+                say(format!("AIループ: act-5 パーツ{n} 顔アップ保護={} 動作={} 基本周期={}ms",
+                    d.close_ups.len(), d.motions.join(","), ACT_PERIOD_MS));
+            }
             let frames: Arc<[Vec<u8>]> = if make.act() { finish_act(&frames, w, h, d) } else { finish(&frames, w, h, d, true) }.into();
             // Every part's in-between motion from RIFE where it is installed, with the
             // frames' times from its motion (interp::retime). The part goes on screen
@@ -2424,7 +2471,7 @@ fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util:
             if stop.load(Ordering::Relaxed) {
                 return false;
             }
-            let part = Part { cue: d.cue, area: d.area, rect: d.rect, frame_ms, frames: frames.clone(), shown: std::time::Instant::now(), eyes: d.eye_rects.clone(), flows, times: times.into(), next: None, last_phase: 0., pinned: is_remote };
+            let part = Part { cue: d.cue, area: d.area, rect: d.rect, frame_ms, frames: frames.clone(), shown: std::time::Instant::now(), eyes: d.eye_rects.clone(), flows, times: times.into(), next: None, last_phase: 0., pinned: is_remote, act: make.act().then(ActClock::default) };
             let sent = tx.send(if cached { Event::CachedPart(part) } else { Event::Part(part) }).is_ok();
             if sent && later_too {
                 later.push(frames, d.rect.2, d.rect.3, print, n);
@@ -2581,7 +2628,7 @@ fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util:
                 if stop.load(Ordering::Relaxed) {
                     return;
                 }
-                let part = Part { cue: d.cue, area: d.area, rect: d.rect, frame_ms: FRAME_MS, frames: preview(d, true).into(), shown: std::time::Instant::now(), eyes: d.eye_rects.clone(), flows: Vec::new().into(), times: Vec::new().into(), next: None, last_phase: 0., pinned: is_remote };
+                let part = Part { cue: d.cue, area: d.area, rect: d.rect, frame_ms: FRAME_MS, frames: preview(d, true).into(), shown: std::time::Instant::now(), eyes: d.eye_rects.clone(), flows: Vec::new().into(), times: Vec::new().into(), next: None, last_phase: 0., pinned: is_remote, act: None };
                 if tx.send(Event::Preview(part)).is_err() {
                     return;
                 }
@@ -3471,7 +3518,7 @@ mod tests {
             }
             f
         }).collect();
-        let d = Draft { cue: 0, area: Area { x: 0, y: 0, w: w as u32, h: h as u32 }, rect: (0, 0, w, h), clean: grey.clone(), frames: drafts, eyes: 1, mouths: 0, eye_rects: vec![(2, 2, 4, 4)], whole: false, face: true, lively: Vec::new(), faces: 1, motions: Vec::new() };
+        let d = Draft { cue: 0, area: Area { x: 0, y: 0, w: w as u32, h: h as u32 }, rect: (0, 0, w, h), clean: grey.clone(), frames: drafts, eyes: 1, mouths: 0, eye_rects: vec![(2, 2, 4, 4)], whole: false, face: true, lively: Vec::new(), faces: 1, motions: Vec::new(), close_ups: Vec::new() };
         // 28 as made now; 64 as in parts kept for a page.
         for n in [28, 64] {
             let out = finish(&vec![grey.clone(); n], w, h, &d, true);
@@ -3607,10 +3654,10 @@ mod tests {
         // Another name makes everything saved so far anew. (ComfyUI's usual ones
         // went back to 1 with the recipe those were made by.)
         assert_eq!(AiMake::ALL.map(|make| Model::AniSora.variant(make, false)), [
-            "ai-loop-anisora-face-2", "ai-loop-anisora-2", "ai-loop-comfy-face-1", "ai-loop-comfy-1", "ai-loop-comfy-hq-6", "ai-loop-comfy-act-4",
+            "ai-loop-anisora-face-2", "ai-loop-anisora-2", "ai-loop-comfy-face-1", "ai-loop-comfy-1", "ai-loop-comfy-hq-6", "ai-loop-comfy-act-5",
         ]);
-        assert_eq!(part_variant(COMFY_ACT, false), "ai-loop-comfy-act-noface-4");
-        for n in [1, 2, 3] {
+        assert_eq!(part_variant(COMFY_ACT, false), "ai-loop-comfy-act-noface-5");
+        for n in [1, 2, 3, 4] {
             assert_eq!(faceless(&format!("ai-loop-comfy-act-{n}")), Some(format!("ai-loop-comfy-act-noface-{n}")));
         }
     }
@@ -3647,7 +3694,7 @@ mod tests {
         let frame = vec![90; 32 * 32 * 3];
         let d = Draft { cue: 0, area: Area { x: 0, y: 0, w: 32, h: 32 }, rect: (0, 0, 32, 32),
             clean: frame.clone(), frames: vec![frame.clone(); 2], eyes: 0, mouths: 0,
-            eye_rects: Vec::new(), whole: false, face: true, lively: Vec::new(), faces: 1, motions: Vec::new() };
+            eye_rects: Vec::new(), whole: false, face: true, lively: Vec::new(), faces: 1, motions: Vec::new(), close_ups: Vec::new() };
         let cache = crate::ai_cache::Cache::open(&dir).unwrap();
         cache.put(&key(&d), model.variant(AiMake::LocalBody, false), &encode_raw(32, 32, 80, &[frame.clone(), frame]), &look(&d)).unwrap();
         drop(cache);
@@ -3687,7 +3734,7 @@ mod tests {
         let page = data.join("sample.zip").join("1.png");
         assert_eq!(crate::prefetch::loaded_size(400, 3200), (200, 1600));
         let draft = |colour: [u8; 3], y: usize| Draft { cue: 0, area: Area { x: 0, y: 0, w: 400, h: 3200 }, rect: (100, y, 64, 64),
-            clean: solid(colour), frames: vec![solid(colour); 2], eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: false, face: true, lively: Vec::new(), faces: 1, motions: Vec::new() };
+            clean: solid(colour), frames: vec![solid(colour); 2], eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: false, face: true, lively: Vec::new(), faces: 1, motions: Vec::new(), close_ups: Vec::new() };
         let part = |colour: [u8; 3]| encode_raw(64, 64, 80, &[solid(colour), solid(colour)]);
         // The reader's: one under the draft's key, one filed on the page, and one
         // made while the page showed uncolored.
@@ -3787,7 +3834,7 @@ mod tests {
         let draft = |shade: u8, x: u32| {
             let frame = vec![shade; 32 * 32 * 3];
             Draft { cue: 0, area: Area { x, y: 0, w: 32, h: 32 }, rect: (0, 0, 32, 32),
-                clean: frame.clone(), frames: vec![frame; 2], eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: false, face: true, lively: Vec::new(), faces: 1, motions: Vec::new() }
+                clean: frame.clone(), frames: vec![frame; 2], eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: false, face: true, lively: Vec::new(), faces: 1, motions: Vec::new(), close_ups: Vec::new() }
         };
         let (saved, missing) = (draft(90, 0), draft(30, 40));
         let frame = vec![90; 32 * 32 * 3];
@@ -3843,7 +3890,7 @@ mod tests {
         let draft = || {
             let frame = vec![90; 32 * 32 * 3];
             Draft { cue: 0, area: Area { x: 0, y: 0, w: 32, h: 32 }, rect: (0, 0, 32, 32),
-                clean: frame.clone(), frames: vec![frame; 2], eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: false, face: true, lively: Vec::new(), faces: 1, motions: Vec::new() }
+                clean: frame.clone(), frames: vec![frame; 2], eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: false, face: true, lively: Vec::new(), faces: 1, motions: Vec::new(), close_ups: Vec::new() }
         };
         let page = ["handover-page.png".to_owned()];
         // The same pages with other settings are not waited for.
@@ -3887,7 +3934,7 @@ mod tests {
         let draft = |shade: u8, x: u32, face: bool| {
             let frame = vec![shade; 32 * 32 * 3];
             Draft { cue: 0, area: Area { x, y: 0, w: 32, h: 32 }, rect: (0, 0, 32, 32),
-                clean: frame.clone(), frames: vec![frame; 2], eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: false, face, lively: Vec::new(), faces: 1, motions: Vec::new() }
+                clean: frame.clone(), frames: vec![frame; 2], eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: false, face, lively: Vec::new(), faces: 1, motions: Vec::new(), close_ups: Vec::new() }
         };
         let model = Model::AniSora;
         for (id, make, old, old_noface) in [
@@ -3978,7 +4025,7 @@ mod tests {
         for y in r.1..r.1 + r.3 {
             clean.extend_from_slice(&shown.rgb[(y * shown.width as usize + r.0) * 3..(y * shown.width as usize + r.0 + r.2) * 3]);
         }
-        Draft { cue: 0, area: Area { x: 0, y: 0, w: shown.width, h: shown.height }, rect: r, clean, frames: Vec::new(), eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: false, face: true, lively: Vec::new(), faces: 1, motions: Vec::new() }
+        Draft { cue: 0, area: Area { x: 0, y: 0, w: shown.width, h: shown.height }, rect: r, clean, frames: Vec::new(), eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: false, face: true, lively: Vec::new(), faces: 1, motions: Vec::new(), close_ups: Vec::new() }
     }
 
     #[test]
@@ -4060,7 +4107,7 @@ mod tests {
         let s = crate::store::Store::open(&dir.join("t.sqlite3")).unwrap();
         let (rw, rh) = (64, 48);
         let img: Vec<u8> = (0..rw * rh * 3).map(|i| (i * 7 % 251) as u8).collect();
-        let d = Draft { cue: 0, area: Area { x: 0, y: 0, w: 64, h: 48 }, rect: (0, 0, rw, rh), clean: img.clone(), frames: vec![img.clone(); FRAMES], eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: false, face: true, lively: Vec::new(), faces: 1, motions: Vec::new() };
+        let d = Draft { cue: 0, area: Area { x: 0, y: 0, w: 64, h: 48 }, rect: (0, 0, rw, rh), clean: img.clone(), frames: vec![img.clone(); FRAMES], eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: false, face: true, lively: Vec::new(), faces: 1, motions: Vec::new(), close_ups: Vec::new() };
         let k = key(&d);
         assert!(k.starts_with("ai-loop/64x48-"));
         s.put_motion(&k, "v", b"raw").unwrap();
@@ -4107,11 +4154,65 @@ mod tests {
     }
 
     #[test]
+    fn act_finishing_keeps_the_original_outline_and_allows_a_blink() {
+        let rect = (0, 0, 100, 100);
+        let clean = vec![130; 100 * 100 * 3];
+        let mut made = clean.clone();
+        for (x, y) in [(50, 15), (38, 48), (50, 65), (3, 3)] {
+            for row in y - 2..y + 3 {
+                let offset = (row * 100 + x - 2) * 3;
+                made[offset..offset + 15].fill(35);
+            }
+        }
+        let mut d = Draft {
+            cue: 0, area: Area { x: 0, y: 0, w: 100, h: 100 }, rect, clean, frames: Vec::new(),
+            eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: true, face: true, lively: Vec::new(),
+            faces: 1, motions: vec!["close_up".into()],
+            close_ups: close_up::find(rect, &[(20, 20, 60, 60)], &[], &[]),
+        };
+        let out = finish_act(std::slice::from_ref(&made), 100, 100, &d);
+        assert_eq!(out[0][1550 * 4], 130);
+        for i in [4838, 6550, 303] {
+            assert!(out[0][i * 4] < 100, "{i} -> {}", out[0][i * 4]);
+        }
+        d.close_ups.clear();
+        let ai = [made, d.clean.clone()];
+        let plain = finish_act(&ai, 100, 100, &d);
+        assert!(plain[0][1550 * 4] < 100);
+        d.frames = vec![d.clean.clone(); 2];
+        assert!(plain == finish_with(&ai, 100, 100, &d, true, true, false));
+    }
+
+    /// Compare finishing costs on an already cached AVI without starting a
+    /// generation or writing pictures. Its first frame stands in for the page.
+    #[test]
+    #[ignore = "set ACT_AVI to a cached ComfyAct clip"]
+    fn act_portrait_finishing_time() {
+        let bytes = std::fs::read(std::env::var_os("ACT_AVI").unwrap()).unwrap();
+        let (w, h, _, ai) = crate::ai_cache::read_avi(&bytes).unwrap();
+        let img = image::RgbImage::from_raw(w as u32, h as u32, ai[0].clone()).unwrap();
+        let clean = image::imageops::resize(&img, 2424, 1680, image::imageops::FilterType::Triangle).into_raw();
+        let rect = (0, 0, 2424, 1680);
+        let mut d = Draft {
+            cue: 0, area: Area { x: 0, y: 0, w: 2424, h: 1680 }, rect, frames: vec![clean.clone(); 2], clean,
+            eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: true, face: true, lively: Vec::new(),
+            faces: 1, motions: Vec::new(), close_ups: Vec::new(),
+        };
+        let faces = close_up::find(rect, &[(721, 382, 942, 1019)], &[], &[]);
+        for guarded in [false, true, true, false, false, true] {
+            d.close_ups = if guarded { faces.clone() } else { Vec::new() };
+            let t = std::time::Instant::now();
+            let result = if guarded { finish_act(&ai, w, h, &d) } else { finish_with(&ai, w, h, &d, true, true, false) };
+            eprintln!("{} frames, protected={guarded}, {:.3}s", result.len(), t.elapsed().as_secs_f64());
+        }
+    }
+
+    #[test]
     fn finish_keeps_the_draft_where_the_ai_followed_it() {
         // A sharp 8x8 checker drafted at full size; the AI returns its 2x2 average.
         let (rw, rh) = (8, 8);
         let clean: Vec<u8> = (0..rw * rh).flat_map(|i| if (i % rw + i / rw) % 2 == 0 { [200, 40, 40] } else { [40, 200, 40] }).collect();
-        let d = Draft { cue: 0, area: Area { x: 0, y: 0, w: 8, h: 8 }, rect: (0, 0, rw, rh), clean: clean.clone(), frames: vec![clean.clone(); FRAMES], eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: false, face: true, lively: Vec::new(), faces: 1, motions: Vec::new() };
+        let d = Draft { cue: 0, area: Area { x: 0, y: 0, w: 8, h: 8 }, rect: (0, 0, rw, rh), clean: clean.clone(), frames: vec![clean.clone(); FRAMES], eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: false, face: true, lively: Vec::new(), faces: 1, motions: Vec::new(), close_ups: Vec::new() };
         let ai = vec![shrink(&clean, rw, rh, 2, 2); 37];
         let out = finish(&ai, 2, 2, &d, false);
         assert_eq!(out.len(), 37);
@@ -4147,7 +4248,7 @@ mod tests {
         // to the draft's first (match_tone), so a part and a whole CG both keep it.
         let (rw, rh) = (8, 8);
         let clean: Vec<u8> = (0..rw * rh).flat_map(|i| if (i % rw + i / rw) % 2 == 0 { [200, 40, 40] } else { [40, 200, 40] }).collect();
-        let part = Draft { cue: 0, area: Area { x: 0, y: 0, w: 8, h: 8 }, rect: (0, 0, rw, rh), clean: clean.clone(), frames: vec![clean.clone(); FRAMES], eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: false, face: true, lively: Vec::new(), faces: 1, motions: Vec::new() };
+        let part = Draft { cue: 0, area: Area { x: 0, y: 0, w: 8, h: 8 }, rect: (0, 0, rw, rh), clean: clean.clone(), frames: vec![clean.clone(); FRAMES], eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: false, face: true, lively: Vec::new(), faces: 1, motions: Vec::new(), close_ups: Vec::new() };
         let ai: Vec<u8> = shrink(&clean, rw, rh, 2, 2).iter().map(|&v| v + 30).collect();
         let contrast = |d: &Draft| {
             let out = finish(&[ai.clone()], 2, 2, d, false);
@@ -4218,7 +4319,7 @@ mod tests {
             .map(|p| rgb(p).into_raw()).collect();
         assert!(direct || frames.len() == FRAMES);
         let (w, h, _, ai) = decode(&std::fs::read(dir.join("part0-ai.rgb")).unwrap()).unwrap();
-        let d = Draft { cue: 0, area: Area { x: 0, y: 0, w: rw as u32, h: rh as u32 }, rect: (0, 0, rw, rh), clean: clean.into_raw(), frames, eyes: 0, mouths: 0, eye_rects: Vec::new(), whole, face: true, lively: Vec::new(), faces: 1, motions: Vec::new() };
+        let d = Draft { cue: 0, area: Area { x: 0, y: 0, w: rw as u32, h: rh as u32 }, rect: (0, 0, rw, rh), clean: clean.into_raw(), frames, eyes: 0, mouths: 0, eye_rects: Vec::new(), whole, face: true, lively: Vec::new(), faces: 1, motions: Vec::new(), close_ups: Vec::new() };
         let runs: &[(&str, bool, bool)] = if direct { &[("nofollow", true, false), ("fin", true, true)] } else { &[("old", false, false), ("new", true, false)] };
         for &(name, detail, follow) in runs {
             let t = std::time::Instant::now();
@@ -4284,7 +4385,7 @@ mod tests {
     #[test]
     fn preview_holds_one_loop_of_the_draft_in_bgra() {
         let frames: Vec<Vec<u8>> = (0..FRAMES as u8).map(|k| vec![k, 1, 2]).collect();
-        let d = Draft { cue: 0, area: crate::layout::Area { x: 0, y: 0, w: 1, h: 1 }, rect: (0, 0, 1, 1), clean: vec![0, 1, 2], frames, eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: false, face: true, lively: Vec::new(), faces: 1, motions: Vec::new() };
+        let d = Draft { cue: 0, area: crate::layout::Area { x: 0, y: 0, w: 1, h: 1 }, rect: (0, 0, 1, 1), clean: vec![0, 1, 2], frames, eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: false, face: true, lively: Vec::new(), faces: 1, motions: Vec::new(), close_ups: Vec::new() };
         let p = preview(&d, false);
         assert_eq!(p.len(), TOOL_CLIP - TOOL_XFADE);
         assert_eq!(p[0], vec![2, 1, 0, 255]);
