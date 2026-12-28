@@ -58,7 +58,7 @@
 <h3>やめるとき（アンインストール）</h3>
 <ol>
 <li>アイコンを右クリック →「終了」でアプリを終了します。</li>
-<li><b>NeeViewに登録した場合は、先にスクリプトを消します。</b>残すと、アプリのフォルダーを消したあとも、NeeViewがページをめくるたびに、なくなったexeを呼び出そうとします。NeeViewの「オプション → スクリプト フォルダーを開く」で開いた場所から、<code>ComiColorMate</code> で始まる <code>.nvjs</code> と、<code>OnPageChanged.nvjs</code>・<code>OnBookLoaded.nvjs</code> を削除してください。この2つに自分で書いた処理があるときは、ファイルは残し、<code>include("ComiColorMatePages.nvjs");</code> と <code>include("ComiColorMateBook.nvjs");</code> の行だけを消します。「ファイル → 外部アプリで開く」にComiColorMateの項目があれば、NeeViewの外部アプリの設定から消します。最後にNeeViewを起動し直します。</li>
+<li><b>NeeViewに登録した場合は、先にスクリプトを消します。</b>残すと、アプリのフォルダーを消したあとも、NeeViewがページをめくるたびに、なくなったexeを呼び出そうとします。NeeViewの「オプション → スクリプト フォルダーを開く」で開いた場所から、<code>ComiColorMate</code> で始まる <code>.nvjs</code> と、<code>OnPageChanged.nvjs</code>・<code>OnBookLoaded.nvjs</code> を削除してください。この2つに自分で書いた処理があるときは、ファイルは残し、<code>;include("ComiColorMatePages.nvjs");</code> と <code>;include("ComiColorMateBook.nvjs");</code> の行だけを、行ごと消します。「ファイル → 外部アプリで開く」にComiColorMateの項目があれば、NeeViewの外部アプリの設定から消します。最後にNeeViewを起動し直します。</li>
 <li><code>ComiColorMate.exe</code> のあるフォルダーを削除します。設定、保存した色と動き、ダウンロードしたパックも一緒に消えます。レジストリには何も書き込んでいません。保存した動画は「ビデオ」の <code>ComiColorMate</code> フォルダーに残ります。</li>
 </ol>
 <h3>前の版</h3>
@@ -111,7 +111,7 @@
 <h3>Uninstalling</h3>
 <ol>
 <li>Exit the app: right-click the icon and choose Exit.</li>
-<li><b>If you registered it with NeeView, delete the scripts first.</b> If they stay, NeeView goes on trying to call the missing EXE at every page turn, even after the app's folder is gone. In NeeView, choose Option → Open scripts folder, and delete the <code>.nvjs</code> files whose names start with <code>ComiColorMate</code>, plus <code>OnPageChanged.nvjs</code> and <code>OnBookLoaded.nvjs</code>. If you wrote code of your own in those two, keep the files and delete only the lines <code>include("ComiColorMatePages.nvjs");</code> and <code>include("ComiColorMateBook.nvjs");</code>. If File → Open in external app lists ComiColorMate items, remove them in NeeView's external app settings. Then restart NeeView.</li>
+<li><b>If you registered it with NeeView, delete the scripts first.</b> If they stay, NeeView goes on trying to call the missing EXE at every page turn, even after the app's folder is gone. In NeeView, choose Option → Open scripts folder, and delete the <code>.nvjs</code> files whose names start with <code>ComiColorMate</code>, plus <code>OnPageChanged.nvjs</code> and <code>OnBookLoaded.nvjs</code>. If you wrote code of your own in those two, keep the files and delete only these whole lines: <code>;include("ComiColorMatePages.nvjs");</code> and <code>;include("ComiColorMateBook.nvjs");</code>. If File → Open in external app lists ComiColorMate items, remove them in NeeView's external app settings. Then restart NeeView.</li>
 <li>Delete the folder that holds <code>ComiColorMate.exe</code>. The settings, the saved colors and motion and the downloaded packs go with it. The app writes nothing to the registry. Videos you saved stay in the <code>ComiColorMate</code> folder in Videos.</li>
 </ol>
 <h3>Previous version</h3>
@@ -164,7 +164,7 @@
 <h3>卸载</h3>
 <ol>
 <li>右键单击图标 →"退出"，退出程序。</li>
-<li><b>如果已在 NeeView 中注册，请先删除脚本。</b>如果保留脚本，即使删除了程序文件夹，NeeView 仍会在每次翻页时尝试调用已不存在的 exe。在 NeeView 中选择"选项 → 打开脚本文件夹"，删除以 <code>ComiColorMate</code> 开头的 <code>.nvjs</code> 文件，以及 <code>OnPageChanged.nvjs</code> 和 <code>OnBookLoaded.nvjs</code>。如果这两个文件中有自己编写的内容，请保留文件，只删除 <code>include("ComiColorMatePages.nvjs");</code> 和 <code>include("ComiColorMateBook.nvjs");</code> 这两行。如果"文件 → 用外部应用打开"中有 ComiColorMate 的项目，请在 NeeView 的外部应用设置中删除。最后重新启动 NeeView。</li>
+<li><b>如果已在 NeeView 中注册，请先删除脚本。</b>如果保留脚本，即使删除了程序文件夹，NeeView 仍会在每次翻页时尝试调用已不存在的 exe。在 NeeView 中选择"选项 → 打开脚本文件夹"，删除以 <code>ComiColorMate</code> 开头的 <code>.nvjs</code> 文件，以及 <code>OnPageChanged.nvjs</code> 和 <code>OnBookLoaded.nvjs</code>。如果这两个文件中有自己编写的内容，请保留文件，只删除 <code>;include("ComiColorMatePages.nvjs");</code> 和 <code>;include("ComiColorMateBook.nvjs");</code> 这两整行。如果"文件 → 用外部应用打开"中有 ComiColorMate 的项目，请在 NeeView 的外部应用设置中删除。最后重新启动 NeeView。</li>
 <li>删除 <code>ComiColorMate.exe</code> 所在的文件夹。设置、保存的颜色和动画以及下载的包会一并删除。程序不会写入注册表。已保存的视频会留在"视频"中的 <code>ComiColorMate</code> 文件夹。</li>
 </ol>
 <h3>上一版本</h3>

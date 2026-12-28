@@ -61,12 +61,12 @@ v0.6.0以前にはこの機能がないので、アプリを終了し、新し�
 ### ほかの着色モデル
 
 - **Sana Manga Coloring**: 設定の「導入」タブからダウンロードできます（約2.7 GB）。
-- **[lookx2/manga-colorization](https://huggingface.co/lookx2/manga-colorization)** と **[Manga Light Colorizer V6](https://huggingface.co/sharky172/manga-light-colorizer/tree/main/models)**（CC BY-NC-SA 4.0、非商用）: ZIPには入っていません。配布元から `manga-colorizer-int8.onnx` か `v6_generator.onnx` をダウンロードして `ComiColorMate-data\models` に入れ、アプリを起動し直すと、「着色」タブの「モデル」で選べます。[くわしく](docs/details-ja.md#追加モデルの置き方)
+- **[lookx2/manga-colorization](https://huggingface.co/lookx2/manga-colorization)**（配布元に「ライセンス未確定」とあります）と **[Manga Light Colorizer V6](https://huggingface.co/sharky172/manga-light-colorizer/tree/main/models)**（CC BY-NC-SA 4.0、非商用）: ZIPには入っていません。配布元から `manga-colorizer-int8.onnx` か `v6_generator.onnx` をダウンロードして `ComiColorMate-data\models` に入れ、アプリを起動し直すと、「着色」タブの「モデル」で選べます。[くわしく](docs/details-ja.md#追加モデルの置き方)
 
 ### やめるとき（アンインストール）
 
 1. アイコンを右クリック →「終了」でアプリを終了します。
-2. **NeeViewに登録した場合は、先にスクリプトを消します。** 残すと、アプリのフォルダーを消したあとも、NeeViewがページをめくるたびに、なくなったexeを呼び出そうとします。NeeViewの「オプション → スクリプト フォルダーを開く」で開いた場所から、`ComiColorMate` で始まる `.nvjs` と、`OnPageChanged.nvjs`・`OnBookLoaded.nvjs` を削除してください。この2つに自分で書いた処理があるときは、ファイルは残し、`include("ComiColorMatePages.nvjs");` と `include("ComiColorMateBook.nvjs");` の行だけを消します。「ファイル → 外部アプリで開く」に「ComiColorMate 再開」「ComiColorMate 一時停止」「ComiColorMate 終了」があれば、NeeViewの外部アプリの設定から消します。最後にNeeViewを起動し直します。
+2. **NeeViewに登録した場合は、先にスクリプトを消します。** 残すと、アプリのフォルダーを消したあとも、NeeViewがページをめくるたびに、なくなったexeを呼び出そうとします。NeeViewの「オプション → スクリプト フォルダーを開く」で開いた場所から、`ComiColorMate` で始まる `.nvjs` と、`OnPageChanged.nvjs`・`OnBookLoaded.nvjs` を削除してください。この2つに自分で書いた処理があるときは、ファイルは残し、`;include("ComiColorMatePages.nvjs");` と `;include("ComiColorMateBook.nvjs");` の行だけを、行ごと消します。「ファイル → 外部アプリで開く」に「ComiColorMate 再開」「ComiColorMate 一時停止」「ComiColorMate 終了」があれば、NeeViewの外部アプリの設定から消します。最後にNeeViewを起動し直します。
 3. `ComiColorMate.exe` のあるフォルダーを削除します。設定、保存した色と動き、ダウンロードしたパックも一緒に消えます。レジストリには何も書き込んでいません。保存した動画は「ビデオ」の `ComiColorMate` フォルダーに残ります。
 
 ### ComfyUIで作る（実験的）
@@ -119,12 +119,12 @@ v0.6.0 and earlier do not have this: exit the app and extract the new ZIP over y
 ### Other coloring models
 
 - **Sana Manga Coloring**: download it on the Setup tab in Settings (about 2.7 GB).
-- **[lookx2/manga-colorization](https://huggingface.co/lookx2/manga-colorization)** and **[Manga Light Colorizer V6](https://huggingface.co/sharky172/manga-light-colorizer/tree/main/models)** (CC BY-NC-SA 4.0, non-commercial): these are not in the ZIP. Download `manga-colorizer-int8.onnx` or `v6_generator.onnx` from its page, put it in `ComiColorMate-data\models` and restart the app. It can then be chosen under Model on the Coloring tab.
+- **[lookx2/manga-colorization](https://huggingface.co/lookx2/manga-colorization)** (its page says that the license is not established) and **[Manga Light Colorizer V6](https://huggingface.co/sharky172/manga-light-colorizer/tree/main/models)** (CC BY-NC-SA 4.0, non-commercial): these are not in the ZIP. Download `manga-colorizer-int8.onnx` or `v6_generator.onnx` from its page, put it in `ComiColorMate-data\models` and restart the app. It can then be chosen under Model on the Coloring tab.
 
 ### Uninstalling
 
 1. Exit the app: right-click the icon → Exit.
-2. **If you registered it with NeeView, delete the scripts first.** If they stay, NeeView goes on trying to call the missing EXE at every page turn, even after the app's folder is gone. In NeeView, choose Option → Open scripts folder, and delete the `.nvjs` files whose names start with `ComiColorMate`, plus `OnPageChanged.nvjs` and `OnBookLoaded.nvjs`. If you wrote code of your own in those two, keep the files and delete only the lines `include("ComiColorMatePages.nvjs");` and `include("ComiColorMateBook.nvjs");`. If File → Open in external app lists "ComiColorMate 再開", "ComiColorMate 一時停止" and "ComiColorMate 終了", remove them in NeeView's external app settings. Then restart NeeView.
+2. **If you registered it with NeeView, delete the scripts first.** If they stay, NeeView goes on trying to call the missing EXE at every page turn, even after the app's folder is gone. In NeeView, choose Option → Open scripts folder, and delete the `.nvjs` files whose names start with `ComiColorMate`, plus `OnPageChanged.nvjs` and `OnBookLoaded.nvjs`. If you wrote code of your own in those two, keep the files and delete only these whole lines: `;include("ComiColorMatePages.nvjs");` and `;include("ComiColorMateBook.nvjs");`. If File → Open in external app lists "ComiColorMate 再開", "ComiColorMate 一時停止" and "ComiColorMate 終了", remove them in NeeView's external app settings. Then restart NeeView.
 3. Delete the folder that holds `ComiColorMate.exe`. The settings, the saved colors and motion and the downloaded packs go with it. The app writes nothing to the registry. Videos you saved stay in the `ComiColorMate` folder in Videos.
 
 ### Making the motion with ComfyUI (experimental)
@@ -177,12 +177,12 @@ v0.6.0 及更早版本没有此功能：请退出程序后，将新的 ZIP 解�
 ### 其他上色模型
 
 - **Sana Manga Coloring**：可在设置的"安装"标签页下载（约 2.7 GB）。
-- **[lookx2/manga-colorization](https://huggingface.co/lookx2/manga-colorization)** 和 **[Manga Light Colorizer V6](https://huggingface.co/sharky172/manga-light-colorizer/tree/main/models)**（CC BY-NC-SA 4.0，非商用）：ZIP 中不包含。请从发布页下载 `manga-colorizer-int8.onnx` 或 `v6_generator.onnx`，放入 `ComiColorMate-data\models` 并重新启动程序，即可在"上色"标签页的"模型"中选择。
+- **[lookx2/manga-colorization](https://huggingface.co/lookx2/manga-colorization)**（发布页注明许可尚未确定）和 **[Manga Light Colorizer V6](https://huggingface.co/sharky172/manga-light-colorizer/tree/main/models)**（CC BY-NC-SA 4.0，非商用）：ZIP 中不包含。请从发布页下载 `manga-colorizer-int8.onnx` 或 `v6_generator.onnx`，放入 `ComiColorMate-data\models` 并重新启动程序，即可在"上色"标签页的"模型"中选择。
 
 ### 卸载
 
 1. 右键单击图标 →"退出"，退出程序。
-2. **如果已在 NeeView 中注册，请先删除脚本。** 如果保留脚本，即使删除了程序文件夹，NeeView 仍会在每次翻页时尝试调用已不存在的 exe。在 NeeView 中选择"选项 → 打开脚本文件夹"，删除以 `ComiColorMate` 开头的 `.nvjs` 文件，以及 `OnPageChanged.nvjs` 和 `OnBookLoaded.nvjs`。如果这两个文件中有自己编写的内容，请保留文件，只删除 `include("ComiColorMatePages.nvjs");` 和 `include("ComiColorMateBook.nvjs");` 这两行。如果"文件 → 用外部应用打开"中有"ComiColorMate 再開""ComiColorMate 一時停止""ComiColorMate 終了"，请在 NeeView 的外部应用设置中删除。最后重新启动 NeeView。
+2. **如果已在 NeeView 中注册，请先删除脚本。** 如果保留脚本，即使删除了程序文件夹，NeeView 仍会在每次翻页时尝试调用已不存在的 exe。在 NeeView 中选择"选项 → 打开脚本文件夹"，删除以 `ComiColorMate` 开头的 `.nvjs` 文件，以及 `OnPageChanged.nvjs` 和 `OnBookLoaded.nvjs`。如果这两个文件中有自己编写的内容，请保留文件，只删除 `;include("ComiColorMatePages.nvjs");` 和 `;include("ComiColorMateBook.nvjs");` 这两整行。如果"文件 → 用外部应用打开"中有"ComiColorMate 再開""ComiColorMate 一時停止""ComiColorMate 終了"，请在 NeeView 的外部应用设置中删除。最后重新启动 NeeView。
 3. 删除 `ComiColorMate.exe` 所在的文件夹。设置、保存的颜色和动画以及下载的包会一并删除。程序不会写入注册表。已保存的视频会留在"视频"中的 `ComiColorMate` 文件夹。
 
 ### 使用 ComfyUI 生成（实验性）
