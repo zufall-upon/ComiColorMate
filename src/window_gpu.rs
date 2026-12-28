@@ -379,6 +379,18 @@ fn compile(entry: &str, target: &str) -> Result<Vec<u8>, String> {
     Ok(code)
 }
 
+/// The window the GPU shows its frames in (0: none), for the tray's window procedure.
+static WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// Hides the GPU's picture at once, as the tray menu does with the overlay before it
+/// opens. The page is shown anew when the menu closes (app: menu_closed).
+pub(in crate::window) fn hide_window() {
+    let window = WINDOW.load(std::sync::atomic::Ordering::Relaxed);
+    if window != 0 {
+        unsafe { ShowWindow(window, 0) };
+    }
+}
+
 const SHADERS: [(&str, &str); 4] = [("vs_main", "vs_4_0"), ("ps_copy", "ps_4_0"), ("ps_fill", "ps_4_0"), ("ps_scene", "ps_4_0")];
 
 /// Compiles the shaders ahead of the first motion, on a thread of its own: done on
@@ -444,7 +456,10 @@ impl Renderer {
             Ok(Output { window, _target: target, visual, dcomp })
         })();
         match made {
-            Ok(out) => r.out = Some(out),
+            Ok(out) => {
+                WINDOW.store(out.window, std::sync::atomic::Ordering::Relaxed);
+                r.out = Some(out);
+            }
             Err(e) => {
                 unsafe { DestroyWindow(window) };
                 return Err(e);
@@ -880,6 +895,7 @@ impl Drop for Renderer {
             self.context.ClearState();
             self.context.Flush();
             if let Some(out) = &self.out {
+                WINDOW.store(0, std::sync::atomic::Ordering::Relaxed);
                 DestroyWindow(out.window);
             }
         }

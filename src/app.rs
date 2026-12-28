@@ -418,6 +418,9 @@ fn record_gpu_motion_notes(platform: &mut Platform, log: &Path) {
 /// time per frame, the app's CPU share, the AI parts' in-between motion and the
 /// test switches (ccm-test.txt).
 fn motion_fps_sample(log: &Path, cost: (bool, Duration), path: String, drawn: Instant, view: Option<(u32, u32)>) {
+    if !crate::test_switches::measuring() {
+        return;
+    }
     let now = Instant::now();
     let (gpu, gpu_cpu) = cost;
     let draw_us = if gpu { gpu_cpu } else { now.duration_since(drawn) }.as_micros();

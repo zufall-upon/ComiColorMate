@@ -1061,6 +1061,7 @@ unsafe extern "system" fn tray_proc(hwnd: Handle, msg: u32, wp: usize, lp: isize
                     // TrackPopupMenu runs a nested message loop. Hide the topmost
                     // layer now, before tracking of the foreground reader pauses.
                     ShowWindow(state.overlay, 0);
+                    animation::gpu::hide_window();
                     SetForegroundWindow(hwnd);
                     let command =
                         TrackPopupMenu(menu, 0x0100 | 0x0002, pt.x, pt.y, 0, hwnd, null());
@@ -2224,12 +2225,13 @@ impl Platform {
             self.hold_compare(false);
         }
     }
-    fn hold_compare(&self, on: bool) {
+    fn hold_compare(&mut self, on: bool) {
         if let Some(alpha) = self.compare.hold(on) {
-            // The GPU window takes the comparison from `compare` on its next frame.
-            if !self.gpu.active {
-                unsafe { SetLayeredWindowAttributes(self.overlay, 0, alpha, 2) };
-            }
+            // The GPU window follows only on its next frame, which is seconds away while
+            // the motion rests: the overlay takes over in the same pose, and the next
+            // frame goes back to the GPU.
+            self.stop_gpu_motion(true);
+            unsafe { SetLayeredWindowAttributes(self.overlay, 0, alpha, 2) };
         }
     }
     pub fn set_opacity(&self, alpha: u8) -> Result<(), String> {

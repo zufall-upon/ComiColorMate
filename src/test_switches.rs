@@ -65,6 +65,13 @@ pub fn parse(text: &str) -> Switches {
     s
 }
 
+/// Whether the numbers are wanted in the log: with a ccm-test.txt only (a line every
+/// 2 s of motion would push the rest of the log out within hours).
+pub fn measuring() -> bool {
+    get();
+    SEEN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|s| s.stamp).is_some_and(|(file, _)| file.is_some())
+}
+
 /// The switches now (looked at again at most once a second).
 pub fn get() -> Switches {
     let mut guard = SEEN.lock().unwrap_or_else(|e| e.into_inner());
