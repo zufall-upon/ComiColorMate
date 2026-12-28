@@ -309,8 +309,9 @@ fn act_sends_each_parts_motion_even_without_the_tagger() {
     let own = Words { face: "Mine.".into(), no_face: "Detail.".into() };
     let file = parts.0.join("own.json");
     std::fs::write(&file, own.encode(None)).unwrap();
-    let mut lines = parts.batch(5);
+    let mut lines = parts.batch(6);
     lines[1] += "\tfaces=2\tmotions=slide_bar:down-left,ice_bar:body:right";
+    lines[6] += "\tmotions=close_up,slide_bar:down-right,hip_bob";
     lines[4] += "\tmotions=slide_bar:down-right,hip_bob@left,ice_bar@right";
     lines[5] += "\tfaces=2\tmotions=slide_bar:down-left,hip_bob@left,hip_bob@right";
     lines[2] += "\tnoface\tmotions=hip_bob";
@@ -321,11 +322,13 @@ fn act_sends_each_parts_motion_even_without_the_tagger() {
         let request = Json::parse(std::str::from_utf8(&r.1).unwrap()).unwrap();
         request.get("prompt").unwrap().get("7").unwrap().get("inputs").unwrap().get("text").unwrap().text().unwrap().to_owned()
     }).collect();
-    assert_eq!(sent.len(), 5);
-    assert!(sent[3].starts_with("Mine. The head moves diagonally down and right and returns along the same path. On the left, the hips rise and fall vertically in a steady rhythm. On the right, the hips sway from side to side and return to center."), "{sent:?}");
-    assert!(sent[4].contains("On both the left and the right, the hips rise and fall vertically in a steady rhythm."), "{sent:?}");
+    assert_eq!(sent.len(), 6);
+    assert!(sent[3].starts_with("Mine. On the left, the hips pump straight up and down") && sent[3].contains("On the right, the hips drive from side to side"), "{sent:?}");
+    assert!(sent[4].contains("On both the left and the right, the hips pump straight up and down in long, forceful strokes"), "{sent:?}");
+    assert!(sent[5].contains("subtle changes") && sent[5].contains("slides diagonally down and right along the existing bar"), "{sent:?}");
+    assert!(sent[3..].iter().all(|s| !s.contains("mouth") && !s.contains("lips") && !s.contains("nearly still")));
     assert!(sent[3..].iter().all(|s| s.contains("Repeat the motion twice") && s.contains("Keep the original facial features")));
-    assert!(sent[0].starts_with("Mine. The head moves diagonally down and left") && sent[0].contains("lower body moves to the right"), "{sent:?}");
+    assert!(sent[0].starts_with("Mine. The hips drive to the right") && sent[0].contains("The head slides diagonally down and left"), "{sent:?}");
     assert!(sent[1].starts_with("Detail. The hips") && !sent[1].contains("blink"), "{sent:?}");
     assert!(sent[2].contains("the pose stays") && !sent[2].contains("hips"), "{sent:?}");
     let log = std::fs::read_to_string(parts.0.join("part0-ai.words")).unwrap();

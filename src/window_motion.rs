@@ -2261,6 +2261,17 @@ fn motions_in(cue: &Cue, (x, y, w, h): (usize, usize, usize, usize)) -> Vec<Stri
             motions.push(format!("{right}@right"));
         }
     }
+    // Use the visible face in this crop, never a guessed head or the size
+    // of a puppet. This is a wording cue only, with no mask or motion limit.
+    if scene.faces.iter().zip(&scene.scores).any(|(f, &score)| {
+        let (l, t, fw, fh) = (f.x as usize, f.y as usize, f.w as usize, f.h as usize);
+        let vw = (l + fw).min(x + w).saturating_sub(l.max(x));
+        let vh = (t + fh).min(y + h).saturating_sub(t.max(y));
+        score >= 70 && vw * vh * 10 >= fw * fh * 7 && vw * vh * 5 >= w * h
+            && (vw * 100 >= w * 55 || vh * 100 >= h * 55)
+    }) {
+        motions.push("close_up".to_owned());
+    }
     motions
 }
 
@@ -2297,12 +2308,12 @@ mod tests {
         let motions = motions_in(&cue, (0, 0, 240, 80));
         let names: Vec<_> = motions.iter().map(String::as_str).collect();
         let prompt = crate::scene_words::words(|_| 0., 1, &names, None);
-        assert!(prompt.contains("head moves diagonally down and left") && prompt.contains("lower body moves straight up"));
-        assert!(!prompt.contains("sway from side to side"));
+        assert!(prompt.contains("head slides diagonally down and left") && prompt.contains("hips drive straight up"));
+        assert!(!prompt.contains("drive from side to side"));
     }
 
     #[test]
-    fn spread_hips_keep_the_original_strength_head_and_two_repeats() {
+    fn spread_hips_lead_with_forceful_strokes_and_keep_the_slide_and_two_repeats() {
         // Two outer bodies plus a duplicate in the middle of one wide part.
         let area = Area { x: 0, y: 0, w: 2707, h: 1685 };
         let scene = Scene::parse(
@@ -2319,8 +2330,26 @@ mod tests {
         let before = say(&["slide_bar:down-left", "hip_bob"]);
         let now = say(&motions.iter().map(String::as_str).collect::<Vec<_>>());
         assert_eq!(now, before.replace("The hips", "On both the left and the right, the hips"));
-        assert!(now.contains("rise and fall vertically in a steady rhythm. Repeat the motion twice"));
+        assert!(now.starts_with("On both the left and the right, the hips pump straight up and down"));
+        assert!(now.contains("forceful strokes") && now.contains("head slides diagonally down and left") && now.contains("Repeat the motion twice"));
         assert_eq!(motions_in(&cue, (0, 0, 1350, 1685)), ["hip_bob"]);
+    }
+
+    #[test]
+    fn only_a_large_confident_face_inside_the_current_part_gets_the_expression_cue() {
+        let area = Area { x: 0, y: 0, w: 2424, h: 1680 };
+        let has_cue = |face: &str, crop| {
+            let spec = format!("P calm 0 0 2424 1680 1 1 ff ff 1200 700 100 0 | F {face}");
+            let scene = Scene::parse(&spec, area.w, area.h).unwrap();
+            let cue = Cue::grounded(area, area, "sway").unwrap().with_scene(Some(std::sync::Arc::new(scene)));
+            motions_in(&cue, crop).iter().any(|m| m == "close_up")
+        };
+        let full = (0, 0, 2424, 1680);
+        assert!(has_cue("721 382 942 1019 s83", full));
+        assert!(!has_cue("721 382 942 1019 s44", full));
+        assert!(!has_cue("297 357 617 647 s74", full));
+        assert!(!has_cue("721 382 942 1019 s83", (1350, 300, 800, 1100)));
+        assert!(has_cue("297 357 617 647 s74", (220, 240, 900, 960)));
     }
 
     #[test]

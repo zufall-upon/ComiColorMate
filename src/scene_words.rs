@@ -72,16 +72,16 @@ impl Hip {
 
     fn action(self) -> String {
         match self {
-            Self::Bob => "hips rise and fall vertically in a steady rhythm.".into(),
-            Self::Sway => "hips sway from side to side and return to center.".into(),
-            Self::Along(way) => format!("lower body moves {way} and returns along the same path."),
+            Self::Bob => "hips pump straight up and down in long, forceful strokes with quick reversals.".into(),
+            Self::Sway => "hips drive from side to side in strong, quick strokes and return to center.".into(),
+            Self::Along(way) => format!("hips drive {way} in a long, forceful stroke and snap back along the same axis."),
         }
     }
 }
 
 /// The two suffixes are added together, only to lower-body cues. Keep the
 /// unsuffixed job format for every other picture.
-pub fn hip_pair<'a>(motions: impl Iterator<Item = &'a str>) -> Option<[Hip; 2]> {
+fn hip_pair<'a>(motions: impl Iterator<Item = &'a str>) -> Option<[Hip; 2]> {
     let (mut left, mut right) = (None, None);
     for motion in motions {
         if let Some((name, side)) = motion.split_once('@') {
@@ -144,6 +144,7 @@ pub fn words(score: impl Fn(&str) -> f32, faces: usize, motions: &[&str], letter
         (who, she, low.as_str(), her, s)
     };
     let asleep = has(&["sleeping"]);
+    let close = face && motions.contains(&"close_up");
     let head = along(motions, "slide_bar:").or_else(|| along(motions, "ice_bar:head:"));
     let slide = head.is_some() || motions.contains(&"slide_bar");
     let pair = hip_pair(motions.iter().copied());
@@ -151,13 +152,7 @@ pub fn words(score: impl Fn(&str) -> f32, faces: usize, motions: &[&str], letter
     let body = motions.iter().rev().filter_map(|m| Hip::from_name(m)).max_by_key(|m| m.priority());
     let guided = slide || body.is_some() || pair.is_some();
 
-    // Describe each moving region once. An observed axis takes precedence over
-    // an inferred sway or bob, and a held object over a guess about speech.
-    if slide {
-        let subject = if face { "The head" } else { "The visible part" };
-        let way = head.unwrap_or("along the same line");
-        say.push(format!("{subject} moves {way} and returns along the same path."));
-    }
+    // Lead with the main motion. Give each side its own axis where needed.
     if let Some([left, right]) = pair {
         if left == right {
             say.push(format!("On both the left and the right, the {}", left.action()));
@@ -168,6 +163,12 @@ pub fn words(score: impl Fn(&str) -> f32, faces: usize, motions: &[&str], letter
     } else if let Some(hip) = body {
         say.push(format!("The {}", hip.action()));
     }
+    if slide {
+        // Naming an obscured feature invites the model to uncover or draw it.
+        let subject = if face { "The head" } else { "The visible part" };
+        let way = head.map(|way| format!(" {way}")).unwrap_or_default();
+        say.push(format!("{subject} slides{way} along the existing bar and travels fully back. The bar stays fixed. Maintain contact and keep hidden details covered."));
+    }
     if guided {
         say.push("Repeat the motion twice in a smooth rhythm, returning to the starting pose each time.".into());
         say.push(if face {
@@ -176,9 +177,12 @@ pub fn words(score: impl Fn(&str) -> f32, faces: usize, motions: &[&str], letter
             "Keep the original contours and clothing intact."
         }.into());
     }
+    if close {
+        say.push("Keep the original expression with only subtle changes around the eyes.".into());
+    }
     let crying = face && !asleep && score("crying") >= CRYING;
     let tear = face && !asleep && has(&["tears"]);
-    if face && !asleep && !slide && !crying {
+    if face && !asleep && !slide && !close && !crying {
         let done = face_action(&has, face_she, face_low, face_her, face_s);
         acts |= done.is_some();
         say.extend(done);
@@ -186,10 +190,10 @@ pub fn words(score: impl Fn(&str) -> f32, faces: usize, motions: &[&str], letter
             say.push(format!("{face_she} keep{face_s} the same gentle smile."));
         }
     }
-    if crying {
+    if crying && !slide && !close {
         say.push(format!("{face_she} cr{} quietly. A tear rolls slowly down {face_her} cheek and {face_her} lips quiver slightly.",
             if face_s.is_empty() { "y" } else { "ies" }));
-    } else if tear {
+    } else if tear || crying {
         say.push("The eyes glisten. A single tear slowly traces the cheek.".into());
     }
     if !guided && !asleep {
@@ -202,6 +206,7 @@ pub fn words(score: impl Fn(&str) -> f32, faces: usize, motions: &[&str], letter
         (true, true) => format!("{face_who} sleep{face_s}: the eyes stay closed, the chest rises and falls slowly, hair and clothes follow the breath."),
         (true, false) if guided || crying => format!("{face_who} blink{face_s} slowly."),
         (true, false) => format!("{face_who} blink{face_s} slowly, {face_her} shoulders rise and fall with the breath, hair and clothes follow the movement."),
+        (false, _) if guided => "Keep the framing and all cropped edges as drawn.".to_owned(),
         (false, _) => "This is a close view with no face in it: skin and cloth keep their drawn shapes and markings, the body rises and falls with the breath, hair and clothes follow the movement.".to_owned(),
     });
     let air: [(&[&str], &str); 16] = [
@@ -223,8 +228,11 @@ pub fn words(score: impl Fn(&str) -> f32, faces: usize, motions: &[&str], letter
         (&["electricity", "sparks"], "Sparks flash."),
     ];
     let likely = |tags: &[&str]| tags.iter().any(|tag| score(tag) >= LIKELY);
-    say.extend(air.iter().filter(|(tags, _)| likely(tags) && (face || tags != &["breath"])).map(|(_, text)| (*text).to_owned()));
-    if crying && !guided {
+    say.extend(air.iter().filter(|(tags, _)| likely(tags) && ((face && !slide && !close) || tags != &["breath"])).map(|(_, text)| (*text).to_owned()));
+    // Holding the expression should never imply holding the whole pose.
+    if close && !guided && !asleep && !acts {
+        say.push("The movement flows naturally.".into());
+    } else if crying && !guided {
         say.push("The expression stays subtle.".into());
     } else if !guided {
         say.push(if acts { "Lively, continuous, natural motion." } else { "Small, calm, natural motion; the pose stays." }.to_owned());
@@ -352,21 +360,41 @@ mod tests {
         let said = |tags: &[&str], faces, motions: &[&str]| words(|t| if tags.contains(&t) { 0.9 } else { 0. }, faces, motions, None);
         let cues = ["slide_bar:down-right", "hip_bob"];
         let both = said(&["open_mouth", "smile", "hug", "tears"], 1, &cues);
-        assert!(both.starts_with("The head moves diagonally down and right") && both.contains("hips rise and fall"), "{both}");
+        assert!(both.starts_with("The hips pump straight up and down") && both.contains("The head slides diagonally down and right along the existing bar"), "{both}");
         assert!(both.contains("twice") && both.contains("facial features") && both.contains("clothing"), "{both}");
         assert!(!["hold on", "speak", "pose stays", "shake", "cries"].iter().any(|s| both.contains(s)), "{both}");
         let no_face = said(&["open_mouth", "tears", "crying"], 0, &cues);
-        assert!(no_face.contains("diagonally down and right") && no_face.contains("hips rise and fall"), "{no_face}");
+        assert!(no_face.contains("diagonally down and right") && no_face.contains("hips pump straight up and down"), "{no_face}");
         assert!(!["head", "eye", "blink", "mouth", "lips"].iter().any(|word| no_face.contains(word)), "{no_face}");
         let crying = said(&["crying", "hug"], 1, &cues);
-        assert!(crying.starts_with("The head moves") && crying.contains("hips rise") && !crying.contains("shake"), "{crying}");
+        assert!(crying.contains("The head slides") && crying.contains("hips pump") && !crying.contains("shake"), "{crying}");
         let axial = said(&["running"], 0, &["ice_bar:body:up", "hip_bob"]);
-        assert!(axial.contains("lower body moves straight up") && !axial.contains("running") && !axial.contains("hips rise"), "{axial}");
-        assert!(said(&["eating"], 1, &["ice_bar:head:left"]).starts_with("The head moves to the left"));
-        assert!(said(&[], 0, &["ice_bar"]).contains("sway from side to side"));
+        assert!(axial.contains("hips drive straight up") && !axial.contains("running") && !axial.contains("hips pump"), "{axial}");
+        assert!(said(&["eating"], 1, &["ice_bar:head:left"]).starts_with("The head slides to the left along the existing bar"));
+        assert!(said(&[], 0, &["ice_bar"]).contains("drive from side to side"));
         let shut = said(&["sleeping"], 1, &cues);
-        assert!(shut.contains("hips rise") && shut.contains("eyes stay closed") && !shut.contains("blink"), "{shut}");
+        assert!(shut.contains("hips pump") && shut.contains("eyes stay closed") && !shut.contains("blink"), "{shut}");
         assert_eq!(said(&[], 1, &["happy", "flushed"]), said(&[], 1, &[]));
+    }
+
+    #[test]
+    fn a_covered_feature_stays_unmentioned_even_with_breath_and_crying_tags() {
+        let score = |t: &str| if ["open_mouth", "crying", "breath", "shouting", "singing"].contains(&t) { 0.9 } else { 0. };
+        for faces in [0, 1] {
+            let text = words(score, faces, &["slide_bar:left", "close_up", "hip_bob"], None);
+            assert!(text.starts_with("The hips pump") && text.contains("forceful strokes") && text.contains("quick reversals"), "{text}");
+            assert!(text.contains("slides to the left along the existing bar and travels fully back") && text.contains("Maintain contact"), "{text}");
+            assert!(text.contains("Repeat the motion twice"), "{text}");
+            assert!(!["mouth", "lips", "speak", "shout", "breath", "quiver", "nearly still"].iter().any(|s| text.contains(s)), "{text}");
+            assert_eq!(text.contains("subtle changes"), faces == 1);
+            assert_eq!(text.contains("single tear"), faces == 1);
+        }
+        let close = words(score, 1, &["close_up"], None);
+        assert!(!close.contains("lips") && close.contains("subtle changes") && close.contains("blink"), "{close}");
+        let open = |t: &str| if t == "open_mouth" { 1. } else { 0. };
+        assert!(words(open, 1, &[], None).contains("speak"));
+        let portrait = words(open, 1, &["close_up"], None);
+        assert!(!portrait.contains("speak") && !portrait.contains("pose stays"), "{portrait}");
     }
 
     #[test]
