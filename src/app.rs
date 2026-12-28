@@ -407,6 +407,13 @@ fn process_cpu_100ns() -> u64 {
     k + u
 }
 
+/// What the GPU motion has to say, written when it happens.
+fn record_gpu_motion_notes(platform: &mut Platform, log: &Path) {
+    for line in platform.take_gpu_motion_notes() {
+        crate::record(log, &line);
+    }
+}
+
 /// Every 2 s of playback, one line: fps, who drew (GPU or CPU and why), the CPU
 /// time per frame, the app's CPU share, the AI parts' in-between motion and the
 /// test switches (ccm-test.txt).
@@ -1219,6 +1226,7 @@ impl Reader {
                     crate::record(&self.log, &format!("AIループ: 着色と動き解析のモデルをGPUから外して{}に渡します", job.model.name()));
                     // The GPU motion's pictures leave the VRAM first (the AI tool counts what is free).
                     self.platform.release_gpu_motion();
+                    record_gpu_motion_notes(&mut self.platform, &self.log);
                     crate::rife::release_gpu();
                     run.lending = Some((crate::gpu::lend(), self.worker.release_gpu(), self.qwen.release_gpu()));
                 }
@@ -1742,6 +1750,7 @@ impl Reader {
             crate::record(&self.log, "書き出し AI: 着色と動き解析のモデルをGPUから外してAniSoraに渡します");
             // The GPU motion's pictures leave the VRAM first (the AI tool counts what is free).
             self.platform.release_gpu_motion();
+            record_gpu_motion_notes(&mut self.platform, &self.log);
             crate::rife::release_gpu();
             self.export_lending = Some((crate::gpu::lend(), self.worker.release_gpu(), self.qwen.release_gpu()));
         }
@@ -2796,6 +2805,7 @@ impl Reader {
                 crate::record(&self.log, &format!("AI作り置き: 着色と動き解析のモデルをGPUから外して{}に渡します", run.job.model.name()));
                 // The GPU motion's pictures leave the VRAM first (the AI tool counts what is free).
                 self.platform.release_gpu_motion();
+                record_gpu_motion_notes(&mut self.platform, &self.log);
                 crate::rife::release_gpu();
                 run.lending = Some((crate::gpu::lend(), self.worker.release_gpu(), self.qwen.release_gpu()));
             }
@@ -4785,9 +4795,7 @@ impl Reader {
                 let large = self.view.as_ref().is_some_and(|v| big_view(v.width, v.height));
                 self.platform.set_cpu_patch_pace(Duration::from_millis(motion_period(self.motion_profile.fps60, large)));
                 self.platform.draw_motion(&play.cues, elapsed, 1.);
-                for line in self.platform.take_gpu_motion_notes() {
-                    crate::record(&self.log, &line);
-                }
+                record_gpu_motion_notes(&mut self.platform, &self.log);
                 motion_fps_sample(&self.log, self.platform.motion_frame_cost(), self.platform.motion_path(), drawn,
                     self.view.as_ref().map(|v| (v.width, v.height)));
                 if drawn.elapsed() >= Duration::from_millis(40) {
