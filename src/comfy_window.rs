@@ -137,7 +137,8 @@ thread_local! {
     static TYPED: RefCell<HashMap<(String, String), String>> = RefCell::new(HashMap::new());
     /// What was typed over the text sent when 適用 changed the words for every picture (the
     /// picture, the text sent then and what was typed): that picture's next text sent, made
-    /// with those words, takes it over.
+    /// with those words, takes it over, once the field can be typed in again (not the notes
+    /// shown while it is made).
     static CARRIED: RefCell<Option<(String, String, String)>> = const { RefCell::new(None) };
 }
 
@@ -437,7 +438,7 @@ pub fn refresh(view: &View) {
             let key = (view.place.clone(), sent.clone());
             let carried = CARRIED.with(|c| {
                 let mut c = c.borrow_mut();
-                let ours = c.as_ref().is_some_and(|(place, before, _)| *place == view.place && before != sent);
+                let ours = c.as_ref().is_some_and(|(place, before, _)| view.editable && *place == view.place && before != sent);
                 if ours { c.take().map(|(.., typed)| typed) } else { None }
             });
             let typed = TYPED.with(|t| {
@@ -523,7 +524,10 @@ fn command(id: usize) {
             let id = if id == ID_APPLY && !unapplied() && view.remake.is_some() && typed_over(&view).is_some() { ID_REMAKE } else { id };
             match (id, view.remake, view.keep, view.sent) {
                 (ID_APPLY, ..) => apply(),
-                (ID_REMAKE, Some(generation), ..) => push(Change::ComfyRemake(generation, get_text(ID_SENT))),
+                (ID_REMAKE, Some(generation), ..) => {
+                    CARRIED.with(|c| c.borrow_mut().take());
+                    push(Change::ComfyRemake(generation, get_text(ID_SENT)));
+                }
                 (ID_KEEP, _, Some(generation), _) => push(Change::SavePagePreview(generation)),
                 (ID_UNDO, .., Some(sent)) => {
                     set_text(ID_SENT, &sent);

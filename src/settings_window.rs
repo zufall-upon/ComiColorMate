@@ -2331,6 +2331,21 @@ mod tests {
             crate::comfy_window::refresh(&applied);
             assert_eq!(crate::comfy_window::type_over(None), over, "and it stays with that picture");
             crate::comfy_window::refresh(&made);
+            // As in the app: another picture's note, the picture's own while it is made, then
+            // its new text sent.
+            let over = "[1] The head shakes once, slowly.\n\n[2] A hand waves slowly. The sleeve follows it.";
+            assert_eq!(crate::comfy_window::type_over(Some(over)), over);
+            crate::comfy_window::type_face("waving");
+            assert!(matches!(&crate::comfy_window::press_apply()[..], [crate::ai_window::Change::ComfyApply { .. }]));
+            let waving = crate::comfy::Words { face: "waving".to_owned(), ..made.words.clone() };
+            let note = |place: &str, text: &'static str| crate::comfy_window::View { place: place.to_owned(), sent: Some(tr(text).to_owned()), editable: false, remake: None, keep: None, words: waving.clone(), ..made.clone() };
+            crate::comfy_window::refresh(&note("other", "この絵には、まだ送っていません。"));
+            crate::comfy_window::refresh(&note(&made.place, "作っているところです。できあがると、ここに出ます。"));
+            assert_eq!(crate::comfy_window::type_over(None), tr("作っているところです。できあがると、ここに出ます。"));
+            let done = crate::comfy_window::View { sent: Some(format!("waving. {typed}")), keep: None, words: waving.clone(), ..made.clone() };
+            crate::comfy_window::refresh(&done);
+            assert_eq!(crate::comfy_window::type_over(None), over, "what was typed is there once the picture is made");
+            crate::comfy_window::refresh(&made);
             comfy.sent = None;
             comfy.own = [false, true];
             comfy.state[1] = format!("{}\n{}", crate::i18n::trf("自分のワークフロー: {}", &[&"my-workflow.json"]), tr("「CCM prompt」と「CCM seed」がないので、アプリの文・まばたき・口の動き・シードは効きません。"));
