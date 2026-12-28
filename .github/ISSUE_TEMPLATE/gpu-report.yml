@@ -1,0 +1,80 @@
+name: GPUでの動作報告 / GPU report / GPU 运行报告
+description: AI生成補完が動いた・動かなかった / AI generation worked or did not work on your GPU / AI 生成补全能否运行
+title: "[GPU] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        動いた場合も、動かなかった場合も助かります。日本語・英語・中国語のどれでもかまいません。
+        Reports of success and of failure both help. Japanese, English or Chinese is fine.
+        无论能否运行，您的报告都很有帮助。日语、英语、中文均可。
+  - type: input
+    id: version
+    attributes:
+      label: ComiColorMateの版 / Version / 版本
+      placeholder: "0.7.1"
+    validations:
+      required: true
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU名 / GPU name / GPU 名称
+      description: タスクマネージャーの「パフォーマンス」→「GPU」の右上に出ます。 / Task Manager → Performance → GPU, top right. / 任务管理器 → 性能 → GPU 右上角。
+      placeholder: "例 / e.g. GeForce RTX 3060"
+    validations:
+      required: true
+  - type: input
+    id: vram
+    attributes:
+      label: 専用VRAM（専用GPUメモリ） / Dedicated GPU memory / 专用 GPU 内存
+      description: 同じ画面の「専用GPUメモリ」の、右側の数字です。 / The number on the right of "Dedicated GPU memory" on the same screen. / 同一界面中"专用 GPU 内存"右侧的数字。
+      placeholder: "12 GB"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Windowsの版とGPUドライバーの版 / Windows and GPU driver version / Windows 与 GPU 驱动版本
+      placeholder: "Windows 11 25H2 / 32.0.15.0000"
+  - type: dropdown
+    id: mode
+    attributes:
+      label: 選んだ項目 / What you chose / 选择的项目
+      options:
+        - このPC・体と顔 / This PC, body and face / 本机·身体和脸
+        - このPC・顔のみ / This PC, faces only / 本机·仅脸部
+        - ComfyUI
+        - 着色やコマの動きだけ / Coloring or panel motion only / 仅上色或分格动画
+    validations:
+      required: true
+  - type: dropdown
+    id: fast
+    attributes:
+      label: 「高速版にする」 / "Make faster" / "启用加速版"
+      options:
+        - 押した / Pressed / 已启用
+        - 押していない / Not pressed / 未启用
+        - 分からない・関係ない / Not sure or not relevant / 不清楚或无关
+  - type: dropdown
+    id: result
+    attributes:
+      label: 結果 / Result / 结果
+      options:
+        - 動いた / It worked / 可以运行
+        - 途中で止まった・エラーが出た / It stopped or showed an error / 中途停止或报错
+        - 動いたが見た目がおかしい / It worked but looks wrong / 可以运行但画面异常
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: 1パーツにかかった時間や、気づいたこと / Time for one part, and anything you noticed / 每个部件的时间及其他情况
+  - type: textarea
+    id: log
+    attributes:
+      label: ログ / Log / 日志
+      description: |
+        `ComiColorMate-data\ComiColorMate.log` の終わりのほうを貼ってください。AI生成補完のことなら、exeの隣の `ai-loop-log.jsonl` の最後の数行もお願いします。**だれでも読めるので、本の名前や個人的なフォルダー名が入っていたら消してから貼ってください。**
+        Paste the end of `ComiColorMate-data\ComiColorMate.log`. For AI generation, also the last lines of `ai-loop-log.jsonl` next to the EXE. **Anyone can read this: remove book titles and personal folder names first.**
+        请粘贴 `ComiColorMate-data\ComiColorMate.log` 的末尾部分。如与 AI 生成有关，也请粘贴 exe 旁边 `ai-loop-log.jsonl` 的最后几行。**任何人都能看到，请先删除书名和个人文件夹名。**
+      render: text

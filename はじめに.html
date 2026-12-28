@@ -21,6 +21,7 @@
 <li>NeeView、Chrome、Edge、Firefoxのどれかで白黒漫画を開き、そのウィンドウを手前にします。ページを止めると色がつき、コマが動きます。オフラインでも使えます（ネットにつながるときは、新しい版をGitHubに自動で確かめます）。</li>
 <li>着色や解析の途中は、画面の右上に小さなゲージと数字が出ます（橙: このページの着色、水色: 動きの解析、灰色: 先読みで残っているページ数）。</li>
 </ol>
+<p><b>「WindowsによってPCが保護されました」と出たら</b>: exeに発行元の署名がないために出る警告です。<a href="https://github.com/zufall-upon/ComiColorMate/releases">GitHubのReleases</a>から入手したZIPなら、「詳細情報」→「実行」で起動できます。</p>
 <h3>設定ウィンドウ</h3>
 <p>ComiColorMateのアイコンを左クリックで開きます（右クリック →「設定…」でも開けます）。開いたままでも着色とアニメーションは動き、変更はすぐ反映されます。位置は次回も同じ場所に出ます。一番上に、いまの状態と、設定が全作品向けかプリセット向けかが出ます。プリセットの設定を変えたときは、そこの「変更を保存」で保存します。</p>
 <ul>
@@ -41,7 +42,7 @@
 <h3>GPUでより細かく動かす</h3>
 <p>「導入」タブでGPUパックをダウンロードし（導入時は約3 GBの空きが必要）、「着色」タブの使うGPU・CPUでGPUを選びます。方式が「自動」なら高品質（GPU）で動きます。GPUで解析済みのページはその結果を優先して使います。高品質も軽量と同じ解析をアプリ内で行うので、検出の調整や判定表示も使えます。</p>
 <h3>AI生成補完（専用VRAM 12GB以上）</h3>
-<p>表示中のページの動きのパーツを、AI（Index-AniSora V3.1）が裏で作り直して重ねます。「導入」タブでAI生成補完パック（約11.4 GB、導入時は約23 GBの空きが必要）をダウンロードし、タスクトレイのメニューか「動き」タブの「AI生成補完・作り置き…」で「このPC・体と顔」か「このPC・顔のみ」を選びます。VRAMが12GBのGPUでは、先に「導入」タブの「高速版にする」も押してください（実物の12GBのGPUでは未確認です）。1パーツに約1分（RX 6950 XT）かかり、AIがGPUを使っている間は画面の動きが止まります。できたパーツはページごとに保存され、次に開くとすぐ動きます。</p>
+<p>表示中のページの動きのパーツを、AI（Index-AniSora V3.1）が裏で作り直して重ねます。「導入」タブでAI生成補完パック（約11.4 GB、導入時は約23 GBの空きが必要）をダウンロードし、タスクトレイのメニューか「動き」タブの「AI生成補完・作り置き…」で「このPC・体と顔」か「このPC・顔のみ」を選びます。VRAMが12GBのGPUでは、先に「導入」タブの「高速版にする」も押してください（実物の12GBのGPUでは未確認です）。1パーツにかかる時間は、RX 6950 XTで、体が高速版で約25秒（高速版なしで約75秒）、顔が約14秒（同じく約55〜60秒）です。AIがGPUを使っている間は画面の動きが止まります。できたパーツはページごとに保存され、次に開くとすぐ動きます。</p>
 <p>同じ画面で、フォルダーの本を先に作り置きできます。とても時間がかかり、数百画面で十数時間になることがあります。読書中は待ち、NeeViewを最小化しているときや5分操作がないときに進めます（「読書中も作る」で読書中も進めます）。NeeViewを閉じても続き、終わるとアプリも終了します。</p>
 <p><strong>お試しの実験機能です。</strong>保存の仕組みは今後の版で変わることがあり、そのときは作り置きしたパーツが使えなくなって、作り直しになることがあります。要望や不具合は、なるべく<a href="https://github.com/zufall-upon/ComiColorMate/issues">GitHubのIssues</a>に書いてください（GitHubのアカウントが必要です）。</p>
 <p>「ComfyUI・」で始まる項目は、自分で用意したComfyUIに絵を送って作ります（実験的）。このパックは要りません。送る文、ワークフロー、シードは「ComfyUIの作り方…」で変えられます。<a href="docs/comfyui/README.md">ComfyUIの用意のしかた</a></p>
@@ -54,6 +55,12 @@
 <p>漫画を手前に表示し、アニメが見えている状態で「この作品」タブの「GIFに保存」「WebPに保存」「MP4に保存」のどれかを押します。GIFとWebPは6秒のくり返し（WebPのほうがなめらかで色もきれいです）、MP4は6・15・30秒から選べて、GIFよりなめらかです（音はありません）。「ビデオ」内の <code>ComiColorMate</code> に保存します。進み具合と結果はボタンの下に出て、「保存先を開く」でフォルダーを開けます。FFmpegや再起動は不要で、NeeView以外のビューアやブラウザでも使えます。録画中は右上のゲージを隠し、設定ウィンドウも映りません。録画中にページをめくっても録画は続きます。ビューアのウィンドウを動かしたり、大きさを変えたりすると中断します。録画するのはページの部分だけで、タイトルバーは入りません。ページの上にほかのウィンドウや通知が重なると、それも映ります。</p>
 <h3>着色した本の書き出し</h3>
 <p>zip・cbz・画像フォルダーの本を着色して、新しい本（zip、またはページごとの画像）を作ります。元の本は変えません。タスクトレイのメニューの「着色した本の書き出し…」か、「作り置き」タブの中の「本の書き出し」で開きます。「動き」を「軽い動き」にすると、動くページをくり返し動くWebPにします。「このPC・」か「ComfyUI・」で始まる項目にすると、AI生成補完の動きも入れます（「このPC・」はパックと専用VRAM 12GB以上のGPU、「ComfyUI・」は別に用意したComfyUIが必要で、1ページに数分かかることがあります）。読書中に作ったAIの動きは、作り直さずに使います。描き直したページは <code>.webp</code> になり、そのまま入るページは名前も中身も変わりません。</p>
+<h3>やめるとき（アンインストール）</h3>
+<ol>
+<li>アイコンを右クリック →「終了」でアプリを終了します。</li>
+<li><b>NeeViewに登録した場合は、先にスクリプトを消します。</b>残すと、アプリのフォルダーを消したあとも、NeeViewがページをめくるたびに、なくなったexeを呼び出そうとします。NeeViewの「オプション → スクリプト フォルダーを開く」で開いた場所から、<code>ComiColorMate</code> で始まる <code>.nvjs</code> と、<code>OnPageChanged.nvjs</code>・<code>OnBookLoaded.nvjs</code> を削除してください。この2つに自分で書いた処理があるときは、ファイルは残し、<code>include("ComiColorMatePages.nvjs");</code> と <code>include("ComiColorMateBook.nvjs");</code> の行だけを消します。「ファイル → 外部アプリで開く」にComiColorMateの項目があれば、NeeViewの外部アプリの設定から消します。最後にNeeViewを起動し直します。</li>
+<li><code>ComiColorMate.exe</code> のあるフォルダーを削除します。設定、保存した色と動き、ダウンロードしたパックも一緒に消えます。レジストリには何も書き込んでいません。保存した動画は「ビデオ」の <code>ComiColorMate</code> フォルダーに残ります。</li>
+</ol>
 <h3>前の版</h3>
 <p>前の動きのほうがよい場合は v0.3.16 をお使いください。<code>ComiColorMate-data</code> はどちらの版でもそのまま使えます。</p>
 </section>
@@ -67,6 +74,7 @@
 <li>Open a black-and-white manga in NeeView, Chrome, Edge or Firefox and bring its window to the front. When the page stays still, it is colored and its panels move. It works offline (when online, it automatically asks GitHub for new versions).</li>
 <li>While coloring or analysis runs, a small gauge with numbers appears at the top right (orange: coloring this page, light blue: motion analysis, gray: pages left to color ahead).</li>
 </ol>
+<p><b>If "Windows protected your PC" appears</b>: Windows shows this because the EXE is not signed by a publisher. If you downloaded the ZIP from <a href="https://github.com/zufall-upon/ComiColorMate/releases">Releases on GitHub</a>, choose "More info", then "Run anyway".</p>
 <h3>The settings window</h3>
 <p>Left-click the ComiColorMate icon to open it (or right-click and choose Settings…). Coloring and animation keep running while it is open, and changes apply at once. It opens where you left it. The top line shows the current state.</p>
 <ul>
@@ -87,7 +95,7 @@
 <h3>Finer motion on the GPU</h3>
 <p>Download the GPU pack on the Setup tab (about 3 GB of free space is needed while installing), then choose your GPU under GPU / CPU on the Coloring tab. With the method on Auto, motion uses high quality (GPU). Pages already analysed on the GPU keep that result. High quality runs the same analysis as light inside the app, so detection tuning and its overlay work there too.</p>
 <h3>AI generation (12 GB or more of dedicated VRAM)</h3>
-<p>The AI (Index-AniSora V3.1) remakes the moving parts of the page on screen in the background and lays them over the motion. Download the AI generation pack on the Setup tab (about 11.4 GB; about 23 GB of free space is needed while installing), then choose "This PC: body and face" or "This PC: faces only" in "AI generation and make-ahead…" from the system tray menu or the Motion tab. With a 12 GB GPU, press "Make faster" on the Setup tab first (not yet tested on a real 12 GB card). A part takes about a minute (RX 6950 XT), and the screen's motion pauses while the AI uses the GPU. Finished parts are saved by page and move at once the next time you open it.</p>
+<p>The AI (Index-AniSora V3.1) remakes the moving parts of the page on screen in the background and lays them over the motion. Download the AI generation pack on the Setup tab (about 11.4 GB; about 23 GB of free space is needed while installing), then choose "This PC: body and face" or "This PC: faces only" in "AI generation and make-ahead…" from the system tray menu or the Motion tab. With a 12 GB GPU, press "Make faster" on the Setup tab first (not yet tested on a real 12 GB card). On an RX 6950 XT a body part takes about 25 seconds with the fast version (about 75 without it), and a face about 14 (about 55 to 60 without it). The screen's motion pauses while the AI uses the GPU. Finished parts are saved by page and move at once the next time you open it.</p>
 <p>The same window makes parts ahead for the books in a folder. It is very slow: a few hundred screens can take over ten hours. It waits while you read and works while NeeView is minimized or nobody has used the PC for 5 minutes ("Also while reading" lets it go on while you read). It keeps going after NeeView closes, and the app exits when it is done.</p>
 <p><strong>This is an experimental trial feature.</strong> How parts are saved may change in later versions; parts made ahead may then no longer be used and have to be made again. Please post requests and problems to <a href="https://github.com/zufall-upon/ComiColorMate/issues">GitHub Issues</a> where you can (a GitHub account is needed).</p>
 <p>The choices starting with "ComfyUI" send pictures to a ComfyUI you set up yourself (experimental) and do not need this pack. Change the prompt, workflow and seed in "ComfyUI settings…". <a href="docs/comfyui/README.md">Setting up ComfyUI</a></p>
@@ -100,6 +108,12 @@
 <p>Bring the manga to the front with its motion playing, then press Save GIF, Save WebP or Save MP4 on the This title tab. The GIF and the WebP loop for six seconds (the WebP is smoother and has better color); the MP4 can be 6, 15 or 30 seconds long and is smoother (no sound). They are saved in <code>Videos\ComiColorMate</code>. Progress and the result appear under the button, and Open folder shows the folder. No FFmpeg or restart is needed, and it works with any supported viewer or browser. The gauge at the top right is hidden while recording, and the settings window does not appear in the file. You can turn pages while recording; moving or resizing the viewer's window stops it. Only the page is recorded, not the title bar. Other windows or notifications over the page will appear.</p>
 <h3>Export a colored book</h3>
 <p>Colors a zip, cbz or image folder into a new book (a zip, or one picture per page). The original is not changed. Open it with Export colored book… in the tray menu, or Export book inside the Make ahead tab. With Motion set to Light motion, pages that move become looping animated WebP. A choice starting with "This PC" or "ComfyUI" puts the AI generation motion in as well ("This PC" needs the pack and a GPU with 12 GB or more of dedicated VRAM, "ComfyUI" one you set up yourself; a page can take minutes). AI motion made while reading is used as it is. Redrawn pages become <code>.webp</code>; pages that go in as they are keep their name and content.</p>
+<h3>Uninstalling</h3>
+<ol>
+<li>Exit the app: right-click the icon and choose Exit.</li>
+<li><b>If you registered it with NeeView, delete the scripts first.</b> If they stay, NeeView goes on trying to call the missing EXE at every page turn, even after the app's folder is gone. In NeeView, choose Option → Open scripts folder, and delete the <code>.nvjs</code> files whose names start with <code>ComiColorMate</code>, plus <code>OnPageChanged.nvjs</code> and <code>OnBookLoaded.nvjs</code>. If you wrote code of your own in those two, keep the files and delete only the lines <code>include("ComiColorMatePages.nvjs");</code> and <code>include("ComiColorMateBook.nvjs");</code>. If File → Open in external app lists ComiColorMate items, remove them in NeeView's external app settings. Then restart NeeView.</li>
+<li>Delete the folder that holds <code>ComiColorMate.exe</code>. The settings, the saved colors and motion and the downloaded packs go with it. The app writes nothing to the registry. Videos you saved stay in the <code>ComiColorMate</code> folder in Videos.</li>
+</ol>
 <h3>Previous version</h3>
 <p>If you prefer the previous motion, keep using v0.3.16. The <code>ComiColorMate-data</code> folder works with both versions.</p>
 </section>
@@ -113,6 +127,7 @@
 <li>在 NeeView、Chrome、Edge 或 Firefox 中打开黑白漫画，并把窗口放到前台。页面停留时会上色，分格也会动起来。可离线使用（联网时会自动向 GitHub 检查新版本）。</li>
 <li>上色或分析进行中时，画面右上角会显示小进度条和数字（橙色：本页上色，浅蓝：动画分析，灰色：预读剩余页数）。</li>
 </ol>
+<p><b>如果出现"Windows 已保护你的电脑"</b>：这是因为 exe 没有发布者签名。如果 ZIP 是从 <a href="https://github.com/zufall-upon/ComiColorMate/releases">GitHub 的 Releases</a> 下载的，请点击"更多信息"→"仍要运行"。</p>
 <h3>设置窗口</h3>
 <p>左键单击 ComiColorMate 图标即可打开（也可右键单击并选择"设置…"）。窗口打开时上色和动画照常运行，修改立即生效。下次会在相同位置打开。最上方一行显示当前状态。</p>
 <ul>
@@ -133,7 +148,7 @@
 <h3>用 GPU 获得更细致的动画</h3>
 <p>在"安装"标签页下载 GPU 包（安装时需要约 3 GB 空闲空间），再在"上色"标签页的"使用的GPU/CPU"中选择 GPU。方式为"自动"时会使用高质量（GPU）。已用 GPU 分析过的页面会优先使用该结果。高质量与轻量在应用内进行相同的分析，因此检测调整及其显示也可使用。</p>
 <h3>AI 生成补全（需要专用显存 12GB 以上）</h3>
-<p>AI（Index-AniSora V3.1）会在后台重新生成当前页面的动作部件并叠加显示。在"安装"标签页下载 AI 生成补全包（约 11.4 GB，安装时需要约 23 GB 空闲空间），再在系统托盘菜单或"动作"标签页的"AI生成补全・预先生成…"中选择"本机·身体和脸"或"本机·仅脸部"。使用 12GB 显存的 GPU 时，请先在"安装"标签页按"启用加速版"（尚未在真实的 12GB 显卡上确认）。每个部件约需 1 分钟（RX 6950 XT），AI 使用 GPU 期间画面的动画会暂停。完成的部件按页面保存，下次打开时立即动起来。</p>
+<p>AI（Index-AniSora V3.1）会在后台重新生成当前页面的动作部件并叠加显示。在"安装"标签页下载 AI 生成补全包（约 11.4 GB，安装时需要约 23 GB 空闲空间），再在系统托盘菜单或"动作"标签页的"AI生成补全・预先生成…"中选择"本机·身体和脸"或"本机·仅脸部"。使用 12GB 显存的 GPU 时，请先在"安装"标签页按"启用加速版"（尚未在真实的 12GB 显卡上确认）。在 RX 6950 XT 上，每个身体部件在加速版下约 25 秒（未启用时约 75 秒），脸部约 14 秒（未启用时约 55〜60 秒）。AI 使用 GPU 期间画面的动画会暂停。完成的部件按页面保存，下次打开时立即动起来。</p>
 <p>在同一窗口中可以为文件夹中的书预先生成。这非常耗时，几百个画面可能需要十几个小时。阅读期间会等待，在 NeeView 最小化或 5 分钟无操作时进行（开启"阅读时也生成"后阅读期间也会继续）。关闭 NeeView 后也会继续，完成后应用也会退出。</p>
 <p><strong>这是试验性的体验功能。</strong>保存方式在今后的版本中可能改变，届时预先生成的部件可能无法再使用，需要重新生成。需求和问题请尽量写在 <a href="https://github.com/zufall-upon/ComiColorMate/issues">GitHub Issues</a>（需要 GitHub 账号）。</p>
 <p>以"ComfyUI·"开头的项目会把图片发送到自行准备的 ComfyUI 来生成（实验性），无需此包。提示词、工作流和种子可在"ComfyUI 生成设置…"中更改。<a href="docs/comfyui/README.md">ComfyUI 的准备方法</a></p>
@@ -146,6 +161,12 @@
 <p>把漫画放到前台并在动画播放时，按"此作品"标签页中的"保存 GIF"、"保存 WebP"或"保存 MP4"。GIF 和 WebP 为 6 秒循环（WebP 更流畅，色彩更好），MP4 可选 6、15 或 30 秒，更加流畅（无声音）。文件保存在"视频"中的 <code>ComiColorMate</code>。进度和结果显示在按钮下方，"打开保存位置"可打开文件夹。无需 FFmpeg 或重启，NeeView 以外的阅读器和浏览器也能用。录制时右上角的进度条会隐藏，设置窗口也不会被录进去。录制过程中翻页不会中断；移动阅读器窗口或改变其大小会中断。只录制页面部分，不包含标题栏。页面上方叠加的其他窗口或通知会被录进去。</p>
 <h3>导出上色书籍</h3>
 <p>将 zip、cbz 或图片文件夹中的书上色，生成一本新书（zip，或每页一张图片）。原书保持不变。可从托盘菜单的"导出上色书籍…"或"预先生成"标签页内的"导出书籍"打开。将"动画"设为"轻微动画"后，会动的页面会保存为循环播放的动画 WebP。设为以"本机·"或"ComfyUI·"开头的项目时，还会写入 AI 生成补全的动作（"本机·"需要对应的包和 12GB 以上专用显存的 GPU，"ComfyUI·"需要自行准备的 ComfyUI，一页可能需要数分钟）。阅读时生成的 AI 动画会直接使用，不会重新生成。重新绘制的页面变为 <code>.webp</code>，原样放入的页面名称和内容都不变。</p>
+<h3>卸载</h3>
+<ol>
+<li>右键单击图标 →"退出"，退出程序。</li>
+<li><b>如果已在 NeeView 中注册，请先删除脚本。</b>如果保留脚本，即使删除了程序文件夹，NeeView 仍会在每次翻页时尝试调用已不存在的 exe。在 NeeView 中选择"选项 → 打开脚本文件夹"，删除以 <code>ComiColorMate</code> 开头的 <code>.nvjs</code> 文件，以及 <code>OnPageChanged.nvjs</code> 和 <code>OnBookLoaded.nvjs</code>。如果这两个文件中有自己编写的内容，请保留文件，只删除 <code>include("ComiColorMatePages.nvjs");</code> 和 <code>include("ComiColorMateBook.nvjs");</code> 这两行。如果"文件 → 用外部应用打开"中有 ComiColorMate 的项目，请在 NeeView 的外部应用设置中删除。最后重新启动 NeeView。</li>
+<li>删除 <code>ComiColorMate.exe</code> 所在的文件夹。设置、保存的颜色和动画以及下载的包会一并删除。程序不会写入注册表。已保存的视频会留在"视频"中的 <code>ComiColorMate</code> 文件夹。</li>
+</ol>
 <h3>上一版本</h3>
 <p>如果更喜欢之前的动画，请继续使用 v0.3.16。<code>ComiColorMate-data</code> 文件夹两个版本都能直接使用。</p>
 </section>

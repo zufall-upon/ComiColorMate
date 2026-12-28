@@ -98,6 +98,8 @@ if ($NeeViewSetupOnly) {
     foreach ($name in @('README.txt', 'animeface-2009.bin', 'koharu-layout-768-int8.onnx', 'rtdetr-1280-int8.onnx', 'selected_tags.csv', 'wd-convnext-int8.onnx')) {
         $files['motion-lite/' + $name] = (Get-Item -LiteralPath (Join-Path $MotionLiteDirectory $name)).FullName
     }
+    # animeface-2009.bin (the other AnimeFace notice is for the cascade built into the EXE).
+    $files['licenses/AnimeFace2009-MIT.txt'] = Join-Path $root 'third-party\AnimeFace2009-MIT.txt'
     foreach ($notice in (Get-ChildItem -LiteralPath (Join-Path $root 'third-party\motion-lite-licenses') -File)) {
         $files['licenses/' + $notice.Name] = $notice.FullName
     }

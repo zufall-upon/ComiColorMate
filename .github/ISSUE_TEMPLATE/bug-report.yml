@@ -1,0 +1,53 @@
+name: 不具合 / Bug report / 问题反馈
+description: うまく動かないとき / Something does not work / 无法正常运行时
+title: "[Bug] "
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: 何が起きたか、その前に何をしたか / What happened, and what you did before it / 发生了什么，以及之前的操作
+      description: 日本語・英語・中国語のどれでもかまいません。市販の漫画の画像は貼らないでください。 / Japanese, English or Chinese is fine. Please do not attach pages of commercial manga. / 日语、英语、中文均可。请勿粘贴商业漫画的图片。
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: ComiColorMateの版 / Version / 版本
+      placeholder: "0.7.1"
+    validations:
+      required: true
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU名 / GPU name / GPU 名称
+      description: タスクマネージャーの「パフォーマンス」→「GPU」の右上に出ます。 / Task Manager → Performance → GPU, top right. / 任务管理器 → 性能 → GPU 右上角。
+      placeholder: "例 / e.g. GeForce RTX 3060"
+    validations:
+      required: false
+  - type: input
+    id: vram
+    attributes:
+      label: 専用VRAM（専用GPUメモリ） / Dedicated GPU memory / 专用 GPU 内存
+      description: 同じ画面の「専用GPUメモリ」の、右側の数字です。 / The number on the right of "Dedicated GPU memory" on the same screen. / 同一界面中"专用 GPU 内存"右侧的数字。
+      placeholder: "12 GB"
+    validations:
+      required: false
+  - type: input
+    id: os
+    attributes:
+      label: Windowsの版とGPUドライバーの版 / Windows and GPU driver version / Windows 与 GPU 驱动版本
+      placeholder: "Windows 11 25H2 / 32.0.15.0000"
+  - type: input
+    id: viewer
+    attributes:
+      label: ビューアとその版 / Viewer and its version / 阅读器及版本
+      placeholder: "NeeView 46.3 / Chrome / Edge / Firefox"
+  - type: textarea
+    id: log
+    attributes:
+      label: ログ / Log / 日志
+      description: |
+        `ComiColorMate-data\ComiColorMate.log` の終わりのほうを貼ってください。AI生成補完のことなら、exeの隣の `ai-loop-log.jsonl` の最後の数行もお願いします。**だれでも読めるので、本の名前や個人的なフォルダー名が入っていたら消してから貼ってください。**
+        Paste the end of `ComiColorMate-data\ComiColorMate.log`. For AI generation, also the last lines of `ai-loop-log.jsonl` next to the EXE. **Anyone can read this: remove book titles and personal folder names first.**
+        请粘贴 `ComiColorMate-data\ComiColorMate.log` 的末尾部分。如与 AI 生成有关，也请粘贴 exe 旁边 `ai-loop-log.jsonl` 的最后几行。**任何人都能看到，请先删除书名和个人文件夹名。**
+      render: text

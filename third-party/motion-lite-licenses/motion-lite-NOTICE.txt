@@ -1,4 +1,4 @@
-﻿軽量アニメ用モデル（motion-lite フォルダー）の出典とライセンス
+軽量アニメ用モデル（motion-lite フォルダー）の出典とライセンス
 Light animation models (motion-lite folder): sources and licenses
 
 - motion-lite/rtdetr-1280-int8.onnx
@@ -18,5 +18,10 @@ Light animation models (motion-lite folder): sources and licenses
   Source: Koharu Layout HighRes by Mayo Takanashi (Apache-2.0), fine-tuned from RF-DETR (Roboflow, Apache-2.0).
   Modified: re-exported for 768 px input with RF-DETR 1.7.0, mask output removed, detector quantized to INT8 with ONNX Runtime.
 
-これらのモデルは ComiColorMate.exe に組み込んだ解析処理（MIT）から、exeに同梱の ONNX Runtime で CPU 実行します。
-These models run on the CPU through the ONNX Runtime bundled in ComiColorMate.exe.
+- motion-lite/animeface-2009.bin
+  元: animeface-2009（nagadomi、github.com/nagadomi/animeface-2009、MIT、licenses/AnimeFace2009-MIT.txt）。
+  改変: 元の重みの値はそのままに、1つのファイルへ書き出しました。計算の処理はRustに移植しています。
+  Source: animeface-2009 by nagadomi (MIT). Modified: the original weight values written out to one file; the code is ported to Rust.
+
+ONNXのモデルは ComiColorMate.exe に組み込んだ解析処理（MIT）から、exeに同梱の ONNX Runtime で CPU 実行します。
+The ONNX models run on the CPU through the ONNX Runtime bundled in ComiColorMate.exe.
