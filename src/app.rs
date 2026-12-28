@@ -256,6 +256,7 @@ fn apply_profile_to(
     qwen.set_bob_options(head, shaft, hip);
     qwen.set_lite_options(profile.lite_options());
     qwen.configure(platform.motion_enabled(), &platform.device().key, platform.motion_lite());
+    crate::rife::set_device(&platform.device().key);
 }
 /// A page that plays by itself (an animated GIF opened in the reader). Each of its
 /// pictures looked like a new page: the whole view was read, analysed, covered and
@@ -4781,6 +4782,8 @@ impl Reader {
                     }
                 }
                 let drawn = Instant::now();
+                let large = self.view.as_ref().is_some_and(|v| big_view(v.width, v.height));
+                self.platform.set_cpu_patch_pace(Duration::from_millis(motion_period(self.motion_profile.fps60, large)));
                 self.platform.draw_motion(&play.cues, elapsed, 1.);
                 for line in self.platform.take_gpu_motion_notes() {
                     crate::record(&self.log, &line);
@@ -5570,6 +5573,7 @@ impl Reader {
                             let profile = self.motion_profile;
                             self.apply_motion_profile(profile, true);
                             self.qwen.configure(self.platform.motion_enabled(), &choice.key, self.platform.motion_lite());
+                            crate::rife::set_device(&choice.key);
                             self.invalidate("device");
                             self.platform.suspend_capture();
                             self.next_capture = Instant::now();

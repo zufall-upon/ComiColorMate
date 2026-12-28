@@ -28,7 +28,8 @@ const HLSL: &str = include_str!("window_gpu.hlsl");
 const PUPPETS: usize = 8;
 const STICKS: usize = 4;
 const DECALS: usize = 4;
-/// The CPU's own patches are drawn at most this often (the GPU frames between reuse them).
+/// The CPU's own patches are drawn this often (the GPU frames between reuse them)
+/// until the app gives the pace of the CPU's own motion (set_cpu_patch_pace).
 const CPU_PATCH_EVERY: Duration = Duration::from_millis(15);
 
 #[link(name = "user32")]
@@ -77,6 +78,8 @@ pub(in crate::window) struct Slot {
     notes: Vec<String>,
     /// CPU time of the last frame, without the wait for the screen.
     pub cpu: Duration,
+    /// The time between two drawings of the CPU's own patches (set_cpu_patch_pace).
+    cpu_every: Option<Duration>,
     /// Why the CPU drew the last frame (empty: the GPU did).
     pub why: &'static str,
     /// Parts the CPU drew into the GPU's frame (AI parts and others the shader lacks).
@@ -114,6 +117,11 @@ impl Slot {
 impl Platform {
     pub fn gpu_motion_active(&self) -> bool {
         self.gpu.active
+    }
+    /// How often the CPU draws its own patches: as often as without the GPU. At every
+    /// GPU frame a large held bar or AI part took half as much CPU again as in v0.7.1.
+    pub fn set_cpu_patch_pace(&mut self, every: Duration) {
+        self.gpu.cpu_every = Some(every);
     }
     pub fn take_gpu_motion_notes(&mut self) -> Vec<String> {
         self.gpu.take_notes()
@@ -218,6 +226,7 @@ impl Platform {
         let mut overlay_rect = Rect::default();
         unsafe { GetWindowRect(self.overlay, &mut overlay_rect) };
         let renderer = self.gpu.renderer.as_mut().unwrap();
+        renderer.cpu_every = self.gpu.cpu_every.unwrap_or(CPU_PATCH_EVERY);
         let waited = renderer.wait();
         let elapsed = elapsed + entered.elapsed();
         let busy = Instant::now();
@@ -334,7 +343,8 @@ struct Renderer {
     height: u32,
     page: Option<(u64, Texture)>,
     patches: Vec<Kept>,
-    cpu_drawn: Option<Instant>,
+    cpu_next: Option<Instant>,
+    cpu_every: Duration,
     shown: bool,
     /// Present every n-th refresh: 2 above about 140 Hz (120 fps is plenty).
     interval: u32,
@@ -359,12 +369,24 @@ type Compile = unsafe extern "system" fn(*const c_void, usize, *const u8, *const
 /// Compiled once per run: the device comes back after each lend to the AI tool.
 fn compile(entry: &str, target: &str) -> Result<Vec<u8>, String> {
     static DONE: std::sync::Mutex<Vec<(String, Vec<u8>)>> = std::sync::Mutex::new(Vec::new());
-    if let Some((_, code)) = DONE.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(e, _)| e == entry) {
+    // Held while compiling: a frame that comes during `prepare` waits for it instead of compiling again.
+    let mut done = DONE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, code)) = done.iter().find(|(e, _)| e == entry) {
         return Ok(code.clone());
     }
     let code = compile_now(entry, target)?;
-    DONE.lock().unwrap_or_else(|e| e.into_inner()).push((entry.to_owned(), code.clone()));
+    done.push((entry.to_owned(), code.clone()));
     Ok(code)
+}
+
+const SHADERS: [(&str, &str); 4] = [("vs_main", "vs_4_0"), ("ps_copy", "ps_4_0"), ("ps_fill", "ps_4_0"), ("ps_scene", "ps_4_0")];
+
+/// Compiles the shaders ahead of the first motion, on a thread of its own: done on
+/// that frame it held the motion for about 0.25 s. No device, so no VRAM.
+pub(in crate::window) fn prepare() {
+    if wanted() {
+        std::thread::spawn(|| SHADERS.iter().try_for_each(|(entry, target)| compile(entry, target).map(drop)));
+    }
 }
 
 fn compile_now(entry: &str, target: &str) -> Result<Vec<u8>, String> {
@@ -487,7 +509,8 @@ impl Renderer {
             height: 0,
             page: None,
             patches: Vec::new(),
-            cpu_drawn: None,
+            cpu_next: None,
+            cpu_every: CPU_PATCH_EVERY,
             shown: false,
             interval: 1,
             waits: Vec::new(),
@@ -732,15 +755,19 @@ impl Renderer {
                 let kept = self.keep(p)?;
                 if !kept.ready {
                     // Its pixels may be from before: the CPU draws it on this frame.
-                    self.cpu_drawn = None;
+                    self.cpu_next = None;
                 }
                 if i < self.patches.len() { self.patches[i] = kept } else { self.patches.push(kept) }
             }
         }
-        // The CPU's patches, at most every CPU_PATCH_EVERY.
-        let cpu_due = self.cpu_drawn.is_none_or(|t| t.elapsed() >= CPU_PATCH_EVERY);
+        // The CPU's patches, every `cpu_every` on average (the screen's frames do not divide it evenly).
+        let now = Instant::now();
+        let cpu_due = self.cpu_next.is_none_or(|t| now >= t);
         if cpu_due && self.patches.iter().any(|k| !k.ready) {
-            self.cpu_drawn = Some(Instant::now());
+            self.cpu_next = Some(match self.cpu_next {
+                Some(t) if now < t + self.cpu_every => t + self.cpu_every,
+                _ => now + self.cpu_every,
+            });
             for ((p, c), k) in regions.iter_mut().zip(cues).zip(&self.patches) {
                 if k.ready {
                     continue;

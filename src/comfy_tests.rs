@@ -581,3 +581,38 @@ fn chunked_replies_are_read() {
     assert_eq!(read_reply(&reply[..]).unwrap(), (200, b"abcde".to_vec()));
     assert!(read_reply(&b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nshort"[..]).is_err());
 }
+
+/// The ways of handing a part to ComfyUI with `comfy_fast` off and on: the same key
+/// pictures, and the time of each step. Saved frames of a part (PNGs) in RIFE_FRAMES.
+#[test]
+#[ignore = "needs RIFE_FRAMES; writes ccm-test.txt next to the test"]
+fn the_fast_way_hands_over_the_same_pictures() {
+    let Some(dir) = std::env::var_os("RIFE_FRAMES").map(PathBuf::from) else { return };
+    let mut files: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "png")).collect();
+    files.sort();
+    let frames: Vec<_> = files.iter().map(|p| image::open(p).unwrap().to_rgb8()).collect();
+    let (width, height) = (frames[0].width() as usize, frames[0].height() as usize);
+    let clip = crate::gif_record::Clip { width, height, frames: frames.iter().map(|f| f.as_raw().clone()).collect() };
+    let parts = Parts::new("fast");
+    let png = parts.0.join("clean.png");
+    frames[0].save(&png).unwrap();
+    let switch = std::env::current_exe().unwrap().with_file_name("ccm-test.txt");
+    let mut made = Vec::new();
+    for fast in [false, true, false, true] {
+        std::fs::write(&switch, if fast { "comfy_fast = on" } else { "comfy_fast = off" }).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+        assert_eq!(crate::test_switches::get().comfy_fast, fast);
+        let t = std::time::Instant::now();
+        let bytes = if fast { crate::gif_record::encode_indexed(&clip) } else { crate::gif_record::encode(&clip) }.unwrap();
+        let (draft, size) = (parts.0.join("draft"), bytes.len());
+        std::fs::write(&draft, bytes).unwrap();
+        let written = t.elapsed();
+        let t = std::time::Instant::now();
+        let (keys, ..) = key_pictures(&draft, &png, false, 5, None).unwrap();
+        eprintln!("fast={fast}: {} frames {width}x{height}, draft {:.3} s ({} KB), key pictures {:.3} s", clip.frames.len(),
+            written.as_secs_f32(), size / 1000, t.elapsed().as_secs_f32());
+        made.push(keys);
+    }
+    let _ = std::fs::remove_file(&switch);
+    assert!(made.windows(2).all(|m| m[0] == m[1]));
+}

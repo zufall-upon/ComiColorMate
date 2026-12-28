@@ -23,6 +23,7 @@ const CELL: usize = 4;
 
 static RUNTIME: Mutex<Option<PathBuf>> = Mutex::new(None);
 static SESSION: Mutex<Option<Rife>> = Mutex::new(None);
+static DEVICE: Mutex<Device> = Mutex::new(Device::Dml(0));
 
 struct Rife {
     session: Owned,
@@ -40,6 +41,11 @@ pub fn set_runtime(runtime: &Path) {
     *RUNTIME.lock().unwrap_or_else(|e| e.into_inner()) = Some(runtime.to_path_buf());
 }
 
+/// The GPU chosen in the settings ("cpu" and a GPU that is not there: the CPU).
+pub fn set_device(key: &str) {
+    *DEVICE.lock().unwrap_or_else(|e| e.into_inner()) = crate::gpu::inference_adapter(key).map_or(Device::Cpu, |(index, _)| Device::Dml(index));
+}
+
 fn model() -> Option<PathBuf> {
     let path = std::env::current_exe().ok()?.parent()?.join("rife").join("rife-flow.onnx");
     path.is_file().then_some(path)
@@ -49,13 +55,13 @@ pub fn installed() -> bool {
     model().is_some()
 }
 
-/// Before the GPU is lent: a DirectML session goes now (one in use goes after its pair).
 static LAST_ON_CPU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Whether the last part's RIFE ran on the CPU (the GPU lent, or no DirectML).
 pub fn last_on_cpu() -> bool {
     LAST_ON_CPU.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Before the GPU is lent: a DirectML session goes now (one in use goes after its pair).
 pub fn release_gpu() {
     if let Ok(mut slot) = SESSION.try_lock() {
         if slot.as_ref().is_some_and(|r| r.device != Device::Cpu) {
@@ -112,6 +118,7 @@ pub fn flows(frames: &[Vec<u8>], w: usize, h: usize, say: &dyn Fn(String)) -> Op
         return None;
     }
     let started = std::time::Instant::now();
+    let chosen = *DEVICE.lock().unwrap_or_else(|e| e.into_inner());
     let k = (SIDE as f32 / w.max(h) as f32).min(1.);
     // RIFE's smallest grid is 32 px.
     let up = |v: usize| (((v as f32 * k) / 32.).round() as usize * 32).max(64);
@@ -125,7 +132,7 @@ pub fn flows(frames: &[Vec<u8>], w: usize, h: usize, say: &dyn Fn(String)) -> Op
     let (shape4, shape1) = ([1i64, 4, th as i64, tw as i64], [1i64, 1, th as i64, tw as i64]);
     for i in 0..n {
         // The GPU lent meanwhile: off DirectML before the next pair.
-        let want = if crate::gpu::lent() { Device::Cpu } else { Device::Dml(0) };
+        let want = if crate::gpu::lent() { Device::Cpu } else { chosen };
         if slot.as_ref().is_none_or(|r| r.device != want) {
             *slot = None;
             *slot = match open(want).or_else(|e| if want == Device::Cpu { Err(e) } else { open(Device::Cpu) }) {
@@ -176,4 +183,80 @@ pub fn flows(frames: &[Vec<u8>], w: usize, h: usize, say: &dyn Fn(String)) -> Op
     say(format!("AIループ: RIFEの中割り {}組 {:.2}秒（{}、{}x{}）", n, started.elapsed().as_secs_f32(),
         if device == Some(Device::Cpu) { "CPU" } else { "DirectML" }, tw, th));
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Half of the saved frames of a real loop (RIFE_FRAMES: a folder of PNGs, an even
+    /// number of them) hidden and made again from their neighbours, as the playback mixes
+    /// them (window_motion::blend_ai): time and distance from the hidden frames, for the
+    /// cross-fade, the block matching and RIFE. Needs rife/ next to the test exe and the
+    /// app's runtime in RIFE_RUNTIME.
+    #[test]
+    #[ignore = "needs RIFE_FRAMES, RIFE_RUNTIME and rife/rife-flow.onnx next to the test"]
+    fn hidden_frames_come_back() {
+        let Some(dir) = std::env::var_os("RIFE_FRAMES").map(PathBuf::from) else { return };
+        set_runtime(Path::new(&std::env::var_os("RIFE_RUNTIME").expect("RIFE_RUNTIME")));
+        set_device(crate::gpu::AUTO);
+        assert!(installed());
+        let mut files: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "png")).collect();
+        files.sort();
+        let (mut w, mut h) = (0, 0);
+        let all: Vec<Vec<u8>> = files.iter().map(|p| {
+            let i = image::open(p).unwrap().to_rgb8();
+            (w, h) = (i.width() as usize, i.height() as usize);
+            i.pixels().flat_map(|p| [p[2], p[1], p[0], 255]).collect()
+        }).collect();
+        let shown: Vec<Vec<u8>> = all.iter().step_by(2).cloned().collect();
+        let say = |line: String| eprintln!("{line}");
+        let away = |flows: Option<&[crate::interp::Flow]>| -> (f64, f64) {
+            let (mut sum, mut worst) = (0f64, 0f64);
+            for (i, a) in shown.iter().enumerate() {
+                let (b, truth) = (&shown[(i + 1) % shown.len()], &all[2 * i + 1]);
+                let mut square = 0f64;
+                for y in 0..h {
+                    for x in 0..w {
+                        let v = flows.map_or([0., 0.], |f| f[i].at(x as f32 + 0.5, y as f32 + 0.5));
+                        let at = |s: f32| {
+                            let sx = ((x as f32 + s * v[0]).round().max(0.) as usize).min(w - 1);
+                            let sy = ((y as f32 + s * v[1]).round().max(0.) as usize).min(h - 1);
+                            (sy * w + sx) * 4
+                        };
+                        let (p, q, r) = (at(-0.5), at(0.5), (y * w + x) * 4);
+                        for c in 0..3 {
+                            let mixed = (f64::from(a[p + c]) + f64::from(b[q + c])) / 2.;
+                            square += (mixed - f64::from(truth[r + c])).powi(2);
+                        }
+                    }
+                }
+                let mean = square / (w * h * 3) as f64;
+                sum += mean;
+                worst = worst.max(mean);
+            }
+            let db = |m: f64| 10. * (255. * 255. / m.max(1e-9)).log10();
+            (db(sum / shown.len() as f64), db(worst))
+        };
+        let report = |name: &str, flows: Option<&[crate::interp::Flow]>| {
+            let (mean, worst) = away(flows);
+            eprintln!("{name}: {mean:.2} dB, worst frame {worst:.2} dB");
+        };
+        eprintln!("{} frames {w}x{h}, half of them hidden", all.len());
+        report("cross-fade", None);
+        let t = std::time::Instant::now();
+        let blocks = crate::interp::flows(&shown, w, h);
+        eprintln!("block matching: {:.2} s", t.elapsed().as_secs_f32());
+        report("block matching", Some(&blocks));
+        for _ in 0..2 {
+            let flows = flows(&shown, w, h, &say).unwrap();
+            assert!(!last_on_cpu());
+            report("RIFE, DirectML", Some(&flows));
+        }
+        let lease = crate::gpu::lend();
+        let flows = flows(&shown, w, h, &say).unwrap();
+        assert!(last_on_cpu());
+        report("RIFE, CPU", Some(&flows));
+        drop(lease);
+    }
 }

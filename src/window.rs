@@ -1213,6 +1213,7 @@ impl Platform {
                 return Err(error);
             }
         };
+        animation::gpu::prepare();
         let devices = crate::gpu::choices();
         let selected = devices.iter().position(|d| d.key == saved).unwrap_or(0);
         let mut platform = Self {
