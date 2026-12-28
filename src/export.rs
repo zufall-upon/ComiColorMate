@@ -1237,7 +1237,7 @@ pub mod tests {
         /// A plain green part below the face.
         pub fn part(cue: &Cue) -> Part {
             let frames = vec![[0u8, 255, 0, 255].repeat(80 * 50); 8];
-            Part { cue: 0, area: cue.effect.area(), rect: (20, 120, 80, 50), frame_ms: 80, frames: frames.into(), shown: std::time::Instant::now(), eyes: Vec::new(), flows: Vec::new().into(), times: Vec::new().into(), pinned: false }
+            Part { cue: 0, area: cue.effect.area(), rect: (20, 120, 80, 50), frame_ms: 80, frames: frames.into(), shown: std::time::Instant::now(), eyes: Vec::new(), flows: Vec::new().into(), times: Vec::new().into(), next: None, last_phase: 0., pinned: false }
         }
         /// Gives `given` of `planned` parts for every page and counts the pages asked for.
         pub struct Stand {

@@ -914,6 +914,11 @@ pub struct Part {
     /// When each frame plays, as n + 1 bounds of the loop from 0 to 1 (interp::retime,
     /// from RIFE's motion); empty: evenly, as before.
     pub times: Arc<[f32]>,
+    /// RIFE's flows and times that came after the part went on screen: taken at the
+    /// loop's next start (blend_ai), so the motion does not jump.
+    pub next: Option<(Arc<[crate::interp::Flow]>, Arc<[f32]>)>,
+    /// The loop's phase at the last frame drawn (to see it start again).
+    pub last_phase: f32,
     /// Made in ComfyUI: the motion around it keeps inside the panel
     /// as its drafts did.
     pub pinned: bool,
@@ -923,6 +928,17 @@ impl Part {
     /// The frame and the way to the next (0..1) at `phase` of the loop.
     pub fn at(&self, phase: f32) -> (usize, f32) {
         crate::interp::locate(&self.times, self.frames.len(), phase)
+    }
+    /// RIFE's motion for this part's frames, from Event::Motion: now if it is not
+    /// on screen yet (`shown`: false), else at its loop's next start.
+    pub fn take_motion(&mut self, flows: Arc<[crate::interp::Flow]>, times: Arc<[f32]>, shown: bool) {
+        if shown {
+            self.next = Some((flows, times));
+        } else {
+            self.flows = flows;
+            self.times = times;
+            self.next = None;
+        }
     }
     pub fn resident_bytes(&self) -> usize {
         self.frames.iter().map(|frame| frame.capacity() + std::mem::size_of::<Vec<u8>>()).sum::<usize>()
@@ -946,6 +962,115 @@ pub enum Event {
     Finished,
     /// A line for the log (Japanese, like the rest of it).
     Log(String),
+    /// RIFE's motion for a part already sent (the one with these very frames):
+    /// it takes them at its loop's next start, so the motion does not jump.
+    Motion { frames: Arc<[Vec<u8>]>, flows: Arc<[crate::interp::Flow]>, times: Arc<[f32]> },
+}
+
+/// RIFE's fields for frames shown earlier in this run of the app, so a saved part
+/// shown again has them at once: a fingerprint of the frames, the fields and
+/// the motion of each step (the times follow the switches when used).
+static RIFE_SEEN: std::sync::Mutex<Vec<(u64, Arc<[crate::interp::Flow]>, Vec<f32>)>> = std::sync::Mutex::new(Vec::new());
+const RIFE_SEEN_MAX: usize = 12;
+
+/// The frames' fingerprint: their size and count and every 509th byte of each.
+fn frames_fingerprint(frames: &[Vec<u8>], w: usize, h: usize) -> u64 {
+    let mut x: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut eat = |v: u64| {
+        x ^= v;
+        x = x.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    for v in [w, h, frames.len()] {
+        eat(v as u64);
+    }
+    for f in frames {
+        eat(f.len() as u64);
+        for b in f.iter().step_by(509) {
+            eat(u64::from(*b));
+        }
+    }
+    x
+}
+
+fn rife_seen(print: u64) -> Option<(Arc<[crate::interp::Flow]>, Vec<f32>)> {
+    let seen = RIFE_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    seen.iter().find(|(p, _, _)| *p == print).map(|(_, f, m)| (f.clone(), m.clone()))
+}
+
+fn rife_keep(print: u64, flows: Arc<[crate::interp::Flow]>, motion: Vec<f32>) {
+    let mut seen = RIFE_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    seen.retain(|(p, _, _)| *p != print);
+    if seen.len() >= RIFE_SEEN_MAX {
+        seen.remove(0);
+    }
+    seen.push((print, flows, motion));
+}
+
+/// The frames' times from RIFE's motion, unless `rife_timing = off` (even times).
+fn rife_times(motion: &[f32]) -> Vec<f32> {
+    if crate::test_switches::get().rife_timing { crate::interp::retime(motion) } else { Vec::new() }
+}
+
+fn rife_mode(timed: bool) -> &'static str {
+    match (crate::rife::last_on_cpu(), timed) {
+        (true, true) => "RIFE (CPU), times from motion",
+        (false, true) => "RIFE (DirectML), times from motion",
+        (true, false) => "RIFE (CPU), even times",
+        (false, false) => "RIFE (DirectML), even times",
+    }
+}
+
+/// RIFE after the part is on screen (it used to wait for it: 3.2 s on the CPU
+/// just after AniSora): one thread works through the run's parts in order and
+/// sends Event::Motion for each. While the GPU is lent it waits up to 10 s for
+/// it back, so DirectML does the work rather than the CPU.
+struct RifeLater {
+    jobs: std::sync::Mutex<Option<mpsc::Sender<(Arc<[Vec<u8>]>, usize, usize, u64, usize)>>>,
+    worker: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl RifeLater {
+    fn start(tx: mpsc::Sender<Event>, stop: Arc<AtomicBool>) -> Self {
+        let (jobs, todo) = mpsc::channel::<(Arc<[Vec<u8>]>, usize, usize, u64, usize)>();
+        let worker = std::thread::spawn(move || {
+            for (frames, w, h, print, n) in todo {
+                if stop.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let waited = std::time::Instant::now();
+                while crate::rife::held() && waited.elapsed() < Duration::from_secs(10) && !stop.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                let say = |line: String| {
+                    let _ = tx.send(Event::Log(line));
+                };
+                let Some(flows) = crate::rife::flows(&frames, w, h, &say, &|| stop.load(Ordering::Relaxed)) else { continue };
+                let motion = crate::interp::motion(&flows);
+                let flows: Arc<[crate::interp::Flow]> = flows.into();
+                rife_keep(print, flows.clone(), motion.clone());
+                let times = rife_times(&motion);
+                let mode = rife_mode(!times.is_empty());
+                set_in_between(mode);
+                say(format!("AIループ: パーツ{n} 中割りを{mode}に差し替え（待ち {:.2}秒）", waited.elapsed().as_secs_f32()));
+                if tx.send(Event::Motion { frames, flows, times: times.into() }).is_err() {
+                    break;
+                }
+            }
+        });
+        Self { jobs: std::sync::Mutex::new(Some(jobs)), worker: std::sync::Mutex::new(Some(worker)) }
+    }
+    fn push(&self, frames: Arc<[Vec<u8>]>, w: usize, h: usize, print: u64, n: usize) {
+        if let Some(jobs) = self.jobs.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            let _ = jobs.send((frames, w, h, print, n));
+        }
+    }
+    /// The parts' motion is all sent (before Finished).
+    fn finish(&self) {
+        self.jobs.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(worker) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = worker.join();
+        }
+    }
 }
 
 /// What the drafting thread hands over: the part count, then one part at a
@@ -2188,7 +2313,7 @@ fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util:
                 say(format!("AIループ: パーツ{n} まばたき（目{}個） 口{}個", d.eyes, d.mouths));
             }
             if !hidden && !fresh && exe.is_none() {
-                let part = Part { cue: d.cue, area: d.area, rect: d.rect, frame_ms: FRAME_MS, frames: preview(&d, true).into(), shown: std::time::Instant::now(), eyes: d.eye_rects.clone(), flows: Vec::new().into(), times: Vec::new().into(), pinned: is_remote };
+                let part = Part { cue: d.cue, area: d.area, rect: d.rect, frame_ms: FRAME_MS, frames: preview(&d, true).into(), shown: std::time::Instant::now(), eyes: d.eye_rects.clone(), flows: Vec::new().into(), times: Vec::new().into(), next: None, last_phase: 0., pinned: is_remote };
                 if tx.send(Event::Part(part)).is_err() {
                     return;
                 }
@@ -2205,6 +2330,7 @@ fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util:
         };
         // Saved parts go on screen at once; the others go to the tool as one
         // batch (CLIP, the encoder, the stack and the decoder load once for all).
+        let later = RifeLater::start(tx.clone(), stop.clone());
         let show = |n: usize, d: &Draft, raw: &[u8], cached: bool| -> bool {
             if hidden {
                 return true;
@@ -2214,33 +2340,33 @@ fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util:
                 return true;
             };
             let t = std::time::Instant::now();
-            let frames = finish(&frames, w, h, d, true);
-            // Every part's in-between motion from RIFE where it is installed; the
-            // block matching (faces, or the faster pack) without it.
-            // `rife = off` in ccm-test.txt: as in v0.7.1.
-            let rife = if crate::test_switches::get().rife { crate::rife::flows(&frames, d.rect.2, d.rect.3, &|line| say(line)) } else { None };
-            let switches = crate::test_switches::get();
-            let from_rife = rife.is_some();
-            let (flows, mode) = match rife {
-                Some(flows) => (flows, match (crate::rife::last_on_cpu(), switches.rife_timing) {
-                    (true, true) => "RIFE (CPU), times from motion",
-                    (false, true) => "RIFE (DirectML), times from motion",
-                    (true, false) => "RIFE (CPU), even times",
-                    (false, false) => "RIFE (DirectML), even times",
-                }),
-                None if faces || fast17 => (crate::interp::flows(&frames, d.rect.2, d.rect.3), "block matching (v0.7.1)"),
-                None => (Vec::new(), "none (v0.7.1)"),
+            let frames: Arc<[Vec<u8>]> = finish(&frames, w, h, d, true).into();
+            // Every part's in-between motion from RIFE where it is installed, with the
+            // frames' times from its motion (interp::retime). The part goes on screen
+            // first with v0.7.1's (the block matching for faces or the faster pack,
+            // else none); RIFE's follows (RifeLater), at once if these frames had it
+            // earlier in this run. `rife = off` in ccm-test.txt: v0.7.1's only.
+            let rife = crate::test_switches::get().rife && crate::rife::installed();
+            let print = frames_fingerprint(&frames, d.rect.2, d.rect.3);
+            let (flows, times, mode, later_too): (Arc<[crate::interp::Flow]>, Vec<f32>, &str, bool) = match rife.then(|| rife_seen(print)).flatten() {
+                Some((flows, motion)) => {
+                    let times = rife_times(&motion);
+                    (flows, times.clone(), if times.is_empty() { "RIFE (shown before), even times" } else { "RIFE (shown before), times from motion" }, false)
+                }
+                None if faces || fast17 => (crate::interp::flows(&frames, d.rect.2, d.rect.3).into(), Vec::new(), "block matching (v0.7.1)", rife),
+                None => (Vec::new().into(), Vec::new(), "none (v0.7.1)", rife),
             };
-            // `rife_timing = off` in ccm-test.txt: even times, as before. The block
-            // matching keeps even times (v0.7.1).
-            let times = if from_rife && switches.rife_timing { crate::interp::retime(&crate::interp::motion(&flows)) } else { Vec::new() };
             set_in_between(mode);
             say(format!("AIループ: パーツ{n} 仕上げ {:.2}秒 {}x{}→{}x{} 中割り {mode} [{}]", t.elapsed().as_secs_f32(), w, h, d.rect.2, d.rect.3, crate::test_switches::get().line()));
             if stop.load(Ordering::Relaxed) {
                 return false;
             }
-            let part = Part { cue: d.cue, area: d.area, rect: d.rect, frame_ms, frames: frames.into(), shown: std::time::Instant::now(), eyes: d.eye_rects.clone(), flows: flows.into(), times: times.into(), pinned: is_remote };
-            tx.send(if cached { Event::CachedPart(part) } else { Event::Part(part) }).is_ok()
+            let part = Part { cue: d.cue, area: d.area, rect: d.rect, frame_ms, frames: frames.clone(), shown: std::time::Instant::now(), eyes: d.eye_rects.clone(), flows, times: times.into(), next: None, last_phase: 0., pinned: is_remote };
+            let sent = tx.send(if cached { Event::CachedPart(part) } else { Event::Part(part) }).is_ok();
+            if sent && later_too {
+                later.push(frames, d.rect.2, d.rect.3, print, n);
+            }
+            sent
         };
         // Where the screen's pages are (NeeView's page files drawn again): parts
         // are filed by page and found by page, whatever the capture's pixels.
@@ -2377,6 +2503,7 @@ fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util:
         }
         drop(hits);
         if ahead {
+            later.finish();
             let _ = tx.send(Event::Finished);
             return;
         }
@@ -2385,7 +2512,7 @@ fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util:
                 if stop.load(Ordering::Relaxed) {
                     return;
                 }
-                let part = Part { cue: d.cue, area: d.area, rect: d.rect, frame_ms: FRAME_MS, frames: preview(d, true).into(), shown: std::time::Instant::now(), eyes: d.eye_rects.clone(), flows: Vec::new().into(), times: Vec::new().into(), pinned: is_remote };
+                let part = Part { cue: d.cue, area: d.area, rect: d.rect, frame_ms: FRAME_MS, frames: preview(d, true).into(), shown: std::time::Instant::now(), eyes: d.eye_rects.clone(), flows: Vec::new().into(), times: Vec::new().into(), next: None, last_phase: 0., pinned: is_remote };
                 if tx.send(Event::Preview(part)).is_err() {
                     return;
                 }
@@ -2523,6 +2650,7 @@ fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util:
                 let _ = tx.send(Event::Saveable(Box::new(PreviewSave { _scratch: scratch, base: base_variant, parts: staged_preview })));
             }
         }
+        later.finish();
         let _ = tx.send(Event::Finished);
     });
     Job { model, progress, cancel, gpu_free, want, leases, events, gpu_error, remote: is_remote, making, problem }

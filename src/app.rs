@@ -1225,12 +1225,11 @@ impl Reader {
                 job.set_gpu_free(gpu_free);
                 // AniSora needs about 11 GB: with the app's models resident the
                 // 16 GB card ran over and the driver reset (NOTES 2026-12-18 15:23).
-                if run.lending.is_none() && job.wants_gpu() && gpu_free && !crate::gpu::lent() {
+                if run.lending.is_none() && job.wants_gpu() && gpu_free && !crate::gpu::lent() && crate::rife::release_gpu() {
                     crate::record(&self.log, &format!("AIループ: 着色と動き解析のモデルをGPUから外して{}に渡します", job.model.name()));
                     // The GPU motion's pictures leave the VRAM first (the AI tool counts what is free).
                     self.platform.release_gpu_motion();
                     record_gpu_motion_notes(&mut self.platform, &self.log);
-                    crate::rife::release_gpu();
                     run.lending = Some((crate::gpu::lend(), self.worker.release_gpu(), self.qwen.release_gpu()));
                 }
                 let done = |r: &std::sync::mpsc::Receiver<()>| !matches!(r.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
@@ -1256,6 +1255,16 @@ impl Reader {
                     crate::ai_loop::Event::Part(part) if run.fresh => {
                         run.replacements.push(part);
                         run.done = run.replacements.len();
+                    }
+                    crate::ai_loop::Event::Motion { frames, flows, times } => {
+                        // RIFE's motion after the part: on screen at its loop's next
+                        // start; the copies kept for replay and replacement at once.
+                        self.platform.ai_motion(&frames, &flows, &times);
+                        for p in run.replay_parts.iter_mut().chain(run.replacements.iter_mut()) {
+                            if std::sync::Arc::ptr_eq(&p.frames, &frames) {
+                                p.take_motion(flows.clone(), times.clone(), false);
+                            }
+                        }
                     }
                     event @ (crate::ai_loop::Event::Part(_) | crate::ai_loop::Event::CachedPart(_)) => {
                         let (part, instant) = match event {
@@ -1417,6 +1426,11 @@ impl Reader {
                 match event {
                     crate::ai_loop::Event::Planned(n) => ahead.planned = Some(n),
                     crate::ai_loop::Event::CachedPart(part) => ahead.parts.push(part),
+                    crate::ai_loop::Event::Motion { frames, flows, times } => {
+                        for p in ahead.parts.iter_mut().filter(|p| std::sync::Arc::ptr_eq(&p.frames, &frames)) {
+                            p.take_motion(flows.clone(), times.clone(), false);
+                        }
+                    }
                     crate::ai_loop::Event::Finished => {
                         ahead.finished = true;
                         ahead.job = None;
@@ -1749,12 +1763,11 @@ impl Reader {
             self.export_lending = None;
             return;
         }
-        if self.export_lending.is_none() && free && self.worker.idle() && self.qwen.idle() && !crate::gpu::lent() {
+        if self.export_lending.is_none() && free && self.worker.idle() && self.qwen.idle() && !crate::gpu::lent() && crate::rife::release_gpu() {
             crate::record(&self.log, "書き出し AI: 着色と動き解析のモデルをGPUから外してAniSoraに渡します");
             // The GPU motion's pictures leave the VRAM first (the AI tool counts what is free).
             self.platform.release_gpu_motion();
             record_gpu_motion_notes(&mut self.platform, &self.log);
-            crate::rife::release_gpu();
             self.export_lending = Some((crate::gpu::lend(), self.worker.release_gpu(), self.qwen.release_gpu()));
         }
         let done = |r: &std::sync::mpsc::Receiver<()>| !matches!(r.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
@@ -2804,12 +2817,11 @@ impl Reader {
         let gpu_free = self.worker.idle() && self.qwen.idle();
         if let Some(run) = &mut self.prebuild {
             run.job.set_gpu_free(gpu_free);
-            if run.lending.is_none() && run.job.wants_gpu() && gpu_free && !crate::gpu::lent() {
+            if run.lending.is_none() && run.job.wants_gpu() && gpu_free && !crate::gpu::lent() && crate::rife::release_gpu() {
                 crate::record(&self.log, &format!("AI作り置き: 着色と動き解析のモデルをGPUから外して{}に渡します", run.job.model.name()));
                 // The GPU motion's pictures leave the VRAM first (the AI tool counts what is free).
                 self.platform.release_gpu_motion();
                 record_gpu_motion_notes(&mut self.platform, &self.log);
-                crate::rife::release_gpu();
                 run.lending = Some((crate::gpu::lend(), self.worker.release_gpu(), self.qwen.release_gpu()));
             }
             let done = |r: &std::sync::mpsc::Receiver<()>| !matches!(r.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
@@ -6349,7 +6361,7 @@ mod scheduling_tests {
         let part = crate::ai_loop::Part {
             cue: 0, area, rect: (0, 0, 8, 8), frame_ms: 80,
             frames: vec![vec![33; 8 * 8 * 4]].into(), shown: std::time::Instant::now(),
-            eyes: Vec::new(), flows: Vec::new().into(), times: Vec::new().into(), pinned: false,
+            eyes: Vec::new(), flows: Vec::new().into(), times: Vec::new().into(), next: None, last_phase: 0., pinned: false,
         };
         let mut cache = ReplayCache::default();
         cache.remember(ReplayScreen { key: key(), base: 12, cues: Vec::new(), parts: vec![part.clone()], bytes: 0 });

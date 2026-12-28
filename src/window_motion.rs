@@ -1294,7 +1294,17 @@ impl Patch {
         let blend = f32::from(crate::panel_motion::Tuning::current().ai_blend) * 0.01;
         let width = self.area.w as usize;
         let mut union: Option<(usize, usize, usize, usize)> = None;
-        for part in &self.ai {
+        for part in &mut self.ai {
+            // RIFE's motion that came after the part went on screen: at the loop's
+            // start again (or while the loop holds still), so nothing jumps.
+            if part.next.is_some() && (phase < part.last_phase - 1e-4 || (phase - part.last_phase).abs() < 1e-6) {
+                if let Some((flows, times)) = part.next.take() {
+                    part.flows = flows;
+                    part.times = times;
+                }
+            }
+            part.last_phase = phase;
+            let part = &*part;
             let (x, y, w, h) = part.rect;
             union = Some(match union {
                 None => (x, y, x + w, y + h),
@@ -1442,6 +1452,18 @@ impl Surface {
             }
             _ => false,
         }
+    }
+
+    /// RIFE's motion for the part on screen with these frames (Event::Motion).
+    fn ai_motion(&mut self, frames: &std::sync::Arc<[Vec<u8>]>, flows: &std::sync::Arc<[crate::interp::Flow]>, times: &std::sync::Arc<[f32]>) -> bool {
+        let mut found = false;
+        for p in &mut self.motion.regions {
+            for part in p.ai.iter_mut().filter(|part| std::sync::Arc::ptr_eq(&part.frames, frames)) {
+                part.take_motion(flows.clone(), times.clone(), true);
+                found = true;
+            }
+        }
+        found
     }
 
     /// Validate every destination before changing any of the live parts.
@@ -2140,6 +2162,11 @@ impl Platform {
         self.surface.replace_ai_parts(parts, planned, false)
     }
 
+    /// RIFE's motion for a part on screen (it takes it at its loop's next start).
+    pub fn ai_motion(&mut self, frames: &std::sync::Arc<[Vec<u8>]>, flows: &std::sync::Arc<[crate::interp::Flow]>, times: &std::sync::Arc<[f32]>) -> bool {
+        self.surface.ai_motion(frames, flows, times)
+    }
+
     pub fn replay_ai_parts(&mut self, parts: Vec<crate::ai_loop::Part>) -> bool {
         let planned = Some(parts.len());
         self.surface.replace_ai_parts(parts, planned, true)
@@ -2190,7 +2217,7 @@ mod tests {
         let part = crate::ai_loop::Part {
             cue: 0, area, rect, frame_ms: 80,
             frames: vec![vec![230; 32 * 24 * 4]].into(), shown: std::time::Instant::now(),
-            eyes: Vec::new(), flows: Vec::new().into(), times: Vec::new().into(), pinned: false,
+            eyes: Vec::new(), flows: Vec::new().into(), times: Vec::new().into(), next: None, last_phase: 0., pinned: false,
         };
         assert!(warm.replace_ai_parts(vec![part], Some(1), true));
         assert!(warm.motion.regions[0].draw(&cue, Duration::ZERO).is_some());
@@ -2265,7 +2292,7 @@ mod tests {
         assert_eq!(flows.is_empty(), !moving);
         let part = crate::ai_loop::Part {
             cue: 0, area, rect, frame_ms: 80, frames: frames.into(), shown: std::time::Instant::now(),
-            eyes: Vec::new(), flows: flows.into(), times: Vec::new().into(), pinned: false,
+            eyes: Vec::new(), flows: flows.into(), times: Vec::new().into(), next: None, last_phase: 0., pinned: false,
         };
         assert!(surface.replace_ai_parts(vec![part], Some(1), true));
         (surface.motion.regions.remove(0), cue)
@@ -2372,7 +2399,7 @@ mod tests {
         let part = |x, v| crate::ai_loop::Part {
             cue: 0, area, rect: (x, 0, 8, 8), frame_ms: 80,
             frames: vec![vec![v; 8 * 8 * 4]].into(), shown: std::time::Instant::now(),
-            eyes: Vec::new(), flows: Vec::new().into(), times: Vec::new().into(), pinned: false,
+            eyes: Vec::new(), flows: Vec::new().into(), times: Vec::new().into(), next: None, last_phase: 0., pinned: false,
         };
         assert!(surface.add_ai_part(part(0, 90), true));
         assert!(surface.add_ai_part(part(8, 91), true));

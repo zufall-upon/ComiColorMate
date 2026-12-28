@@ -61,13 +61,33 @@ pub fn last_on_cpu() -> bool {
     LAST_ON_CPU.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Before the GPU is lent: a DirectML session goes now (one in use goes after its pair).
-pub fn release_gpu() {
+use std::sync::atomic::{AtomicBool, Ordering};
+/// A DirectML session is open (or opening): the GPU is not to be lent yet.
+static ON_GPU: AtomicBool = AtomicBool::new(false);
+/// When a lend last asked for the GPU (release_gpu): RIFE stays off it for 2 s,
+/// until the lend has begun (crate::gpu::lent covers it from then on).
+static HELD: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+/// Whether RIFE has to keep off the GPU now (lent, or a lend asking for it).
+pub fn held() -> bool {
+    crate::gpu::lent() || HELD.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(2))
+}
+
+/// Before the GPU is lent: asks RIFE off it, and whether it is off now (an idle
+/// DirectML session goes at once; one in use goes after its pair, within tens of
+/// milliseconds). Called again on the next tick until true, so the AI tool never
+/// starts while RIFE still holds VRAM.
+pub fn release_gpu() -> bool {
+    *HELD.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
     if let Ok(mut slot) = SESSION.try_lock() {
         if slot.as_ref().is_some_and(|r| r.device != Device::Cpu) {
             *slot = None;
         }
+        if slot.is_none() || slot.as_ref().is_some_and(|r| r.device == Device::Cpu) {
+            ON_GPU.store(false, Ordering::Relaxed);
+        }
     }
+    !ON_GPU.load(Ordering::Relaxed)
 }
 
 fn open(device: Device) -> Result<Rife, String> {
@@ -112,7 +132,8 @@ fn planar(bgra: &[u8], w: usize, h: usize, tw: usize, th: usize) -> Vec<f32> {
 /// The motion fields of a looping part (frame i to i + 1, the last to the first),
 /// as interp::flows gives them; None without the model or when RIFE fails.
 /// `say`: a line for the log.
-pub fn flows(frames: &[Vec<u8>], w: usize, h: usize, say: &dyn Fn(String)) -> Option<Vec<crate::interp::Flow>> {
+/// `stop`: looked at before each pair (the page turned: no more work for this part).
+pub fn flows(frames: &[Vec<u8>], w: usize, h: usize, say: &dyn Fn(String), stop: &dyn Fn() -> bool) -> Option<Vec<crate::interp::Flow>> {
     let n = frames.len();
     if n < 2 || w < 32 || h < 32 || frames.iter().any(|f| f.len() != w * h * 4) || !installed() {
         return None;
@@ -131,13 +152,25 @@ pub fn flows(frames: &[Vec<u8>], w: usize, h: usize, say: &dyn Fn(String)) -> Op
     let shape = [1i64, 3, th as i64, tw as i64];
     let (shape4, shape1) = ([1i64, 4, th as i64, tw as i64], [1i64, 1, th as i64, tw as i64]);
     for i in 0..n {
-        // The GPU lent meanwhile: off DirectML before the next pair.
-        let want = if crate::gpu::lent() { Device::Cpu } else { chosen };
+        if stop() {
+            if slot.as_ref().is_some_and(|r| r.device != Device::Cpu) {
+                *slot = None;
+            }
+            ON_GPU.store(false, Ordering::Relaxed);
+            return None;
+        }
+        // The GPU lent meanwhile, or about to be: off DirectML before the next pair.
+        let want = if held() { Device::Cpu } else { chosen };
         if slot.as_ref().is_none_or(|r| r.device != want) {
             *slot = None;
+            ON_GPU.store(want != Device::Cpu, Ordering::Relaxed);
             *slot = match open(want).or_else(|e| if want == Device::Cpu { Err(e) } else { open(Device::Cpu) }) {
-                Ok(r) => Some(r),
+                Ok(r) => {
+                    ON_GPU.store(r.device != Device::Cpu, Ordering::Relaxed);
+                    Some(r)
+                }
                 Err(e) => {
+                    ON_GPU.store(false, Ordering::Relaxed);
                     say(format!("AIループ: RIFEを使えません（{e}）。前の中割りにします"));
                     return None;
                 }
@@ -150,6 +183,7 @@ pub fn flows(frames: &[Vec<u8>], w: usize, h: usize, say: &dyn Fn(String)) -> Op
         if let Err(e) = ran {
             say(format!("AIループ: RIFEが失敗しました（{e}）。前の中割りにします"));
             *slot = None;
+            ON_GPU.store(false, Ordering::Relaxed);
             return None;
         }
         // The whole move between the frames: (middle to the next) - (middle to this one),
@@ -180,6 +214,7 @@ pub fn flows(frames: &[Vec<u8>], w: usize, h: usize, say: &dyn Fn(String)) -> Op
     if device != Some(Device::Cpu) {
         *slot = None;
     }
+    ON_GPU.store(false, Ordering::Relaxed);
     say(format!("AIループ: RIFEの中割り {}組 {:.2}秒（{}、{}x{}）", n, started.elapsed().as_secs_f32(),
         if device == Some(Device::Cpu) { "CPU" } else { "DirectML" }, tw, th));
     Some(out)
@@ -249,12 +284,12 @@ mod tests {
         eprintln!("block matching: {:.2} s", t.elapsed().as_secs_f32());
         report("block matching", Some(&blocks));
         for _ in 0..2 {
-            let flows = flows(&shown, w, h, &say).unwrap();
+            let flows = flows(&shown, w, h, &say, &|| false).unwrap();
             assert!(!last_on_cpu());
             report("RIFE, DirectML", Some(&flows));
         }
         let lease = crate::gpu::lend();
-        let flows = flows(&shown, w, h, &say).unwrap();
+        let flows = flows(&shown, w, h, &say, &|| false).unwrap();
         assert!(last_on_cpu());
         report("RIFE, CPU", Some(&flows));
         drop(lease);
