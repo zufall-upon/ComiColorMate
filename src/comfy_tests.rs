@@ -12,6 +12,8 @@ enum Mode {
     Done,
     /// The job stays running for good.
     Running,
+    /// Done at the tenth look.
+    Late,
     Fails,
     /// The workflow is refused: an interpolation model is not there.
     Lacks,
@@ -53,7 +55,11 @@ impl Fake {
                 reader.read_exact(&mut body).unwrap();
                 let request = first.rsplit_once(' ').unwrap().0.to_owned();
                 log.lock().unwrap().push((request.clone(), body));
-                let reply = if mode == Mode::Slow { Self::slow(&log.lock().unwrap()) } else { None }.unwrap_or_else(|| Self::reply(&request, mode));
+                let reply = match mode {
+                    Mode::Slow => Self::slow(&log.lock().unwrap()),
+                    Mode::Late if request == "GET /history/job-1" && log.lock().unwrap().iter().filter(|r| r.0 == request).count() < 10 => Some(b"{}".to_vec()),
+                    _ => None,
+                }.unwrap_or_else(|| Self::reply(&request, mode));
                 let status = if mode == Mode::Lacks && request == "POST /prompt" { "400 Bad Request" } else { "200 OK" };
                 let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n", reply.len());
                 stream.write_all(head.as_bytes()).unwrap();
@@ -88,7 +94,7 @@ impl Fake {
             "GET /history/job-1" => match mode {
                 Mode::Running | Mode::Lacks | Mode::Slow => text("{}"),
                 Mode::Fails => text(r#"{"job-1":{"outputs":{},"status":{"status_str":"error","completed":false,"messages":[["execution_start",{}],["execution_error",{"exception_message":"out of memory\n"}]]}}}"#),
-                Mode::Done => {
+                Mode::Done | Mode::Late => {
                     // An input picture listed by another node must not be taken for a frame.
                     let frames: Vec<String> = (0..9).map(|i| format!(r#"{{"filename":"f {i}.png","subfolder":"","type":"temp"}}"#)).collect();
                     text(&format!(r#"{{"job-1":{{"outputs":{{"1":{{"images":[{{"filename":"in.png","subfolder":"","type":"input"}}]}},"17":{{"images":[{}]}}}},"status":{{"status_str":"success","completed":true,"messages":[]}}}}}}"#, frames.join(",")))
@@ -656,6 +662,40 @@ fn the_stop_file_takes_the_job_back_from_comfyui() {
     assert_eq!(requests.iter().filter(|r| *r == "POST /prompt").count(), 2);
     let deleted = fake.seen.lock().unwrap().iter().find(|r| r.0 == "POST /queue").map(|r| r.1.clone()).unwrap();
     assert_eq!(std::str::from_utf8(&deleted).unwrap(), r#"{"delete":["job-1","job-1"]}"#);
+}
+
+/// The page changed while a part was made ahead: nearly done it is kept, else not, and
+/// the parts behind it go either way.
+#[test]
+fn a_part_nearly_done_is_finished_before_leaving() {
+    for (pace, kept) in [("1.0,-", true), ("100.0,1.0", false), ("-,1.0", false)] {
+        let fake = Fake::start(Mode::Late);
+        let parts = Parts::new("nearly");
+        let stop = parts.0.join("stop");
+        let (seen, ask) = (fake.seen.clone(), stop.clone());
+        std::thread::spawn(move || {
+            while !seen.lock().unwrap().iter().any(|r| r.0.starts_with("GET /history")) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            std::fs::write(ask.with_extension("new"), NEARLY).unwrap();
+            std::fs::rename(ask.with_extension("new"), ask).unwrap();
+        });
+        let out = bridge(&[&fake.address, "--stop-file", stop.to_str().unwrap(), PACE, pace], parts.batch(2));
+        let made = if kept { "PART 0 ok\nPROGRESS 1 2\n" } else { "" };
+        assert_eq!(out, format!("{made}JOB error {STOPPED}\n"), "{pace}");
+        assert_eq!(parts.0.join("part0-ai.rgb").exists(), kept);
+        let deleted = fake.seen.lock().unwrap().iter().find(|r| r.0 == "POST /queue").map(|r| r.1.clone()).unwrap();
+        assert_eq!(std::str::from_utf8(&deleted).unwrap(), r#"{"delete":["job-1"]}"#, "the one behind it first");
+    }
+    assert_eq!((stay(10., Some(14.)), stay(8., Some(14.)), stay(10., None)), (17., 0., 0.));
+}
+
+#[test]
+fn a_parts_time_comes_from_comfyuis_history() {
+    let entry = Json::parse(r#"{"status":{"messages":[["execution_start",{"prompt_id":"a","timestamp":1798460000000}],["execution_cached",{"nodes":[],"timestamp":1798460000100}],["execution_success",{"timestamp":1798460014250}]]}}"#).unwrap();
+    assert_eq!(took(&entry), Some(14.25));
+    assert_eq!(took(&Json::parse(r#"{"status":{"messages":[]}}"#).unwrap()), None);
+    assert_eq!(parse_pace(&pace_text(&[Some(14.25), None])), Some([Some(14.2), None]));
 }
 
 /// On this PC's GPU the app loads its own models as soon as the bridge answers,

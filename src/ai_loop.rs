@@ -1502,7 +1502,11 @@ fn finish_with(ai: &[Vec<u8>], w: usize, h: usize, d: &Draft, detail: bool, dire
     let rows_per = rh.div_ceil(threads).max(1);
     let frame = |i: usize| -> &[u8] { d.frames.get(i).or(d.frames.last()).unwrap_or(&d.clean) };
     // AniSora's frames onto the draft's pose first: of a quick sway it sees too little.
-    let lows: Vec<Vec<u8>> = if direct { (0..ai.len()).map(|o| shrink(frame(direct_frame(o, ai.len(), d.frames.len())), rw, rh, w, h)).collect() } else { Vec::new() };
+    // One picture behind them all (`still`): made small once.
+    let single = d.frames.len() <= 1;
+    let lows: Vec<Vec<u8>> = if !direct { Vec::new() }
+        else if single { vec![shrink(frame(0), rw, rh, w, h); ai.len()] }
+        else { (0..ai.len()).map(|o| shrink(frame(direct_frame(o, ai.len(), d.frames.len())), rw, rh, w, h)).collect() };
     // Where faces are, in the AI's pixels.
     let free: Vec<[f64; 4]> = d.lively.iter().map(|b| {
         let (sx, sy) = (w as f64 / rw as f64, h as f64 / rh as f64);
@@ -1518,11 +1522,19 @@ fn finish_with(ai: &[Vec<u8>], w: usize, h: usize, d: &Draft, detail: bool, dire
     // `comfy_fast = off` in ccm-test.txt: made twice, as in v0.7.1 (same frames).
     let once = crate::test_switches::get().comfy_fast;
     let (toned_all, pairs): (Vec<Vec<u8>>, Vec<(Vec<f32>, Vec<f32>)>) = if direct {
-        ai.iter().zip(&lows).map(|(a, low)| {
-            let toned = match_tone(a, low);
-            let pair = (soft(&toned), soft(low));
-            (toned, pair)
-        }).unzip()
+        let same = lows.first().filter(|_| single).map(|low| soft(low));
+        let jobs: Vec<_> = ai.iter().zip(&lows).collect();
+        std::thread::scope(|s| {
+            let jobs: Vec<_> = jobs.chunks(jobs.len().div_ceil(threads).max(1)).map(|few| {
+                let (soft, same) = (&soft, &same);
+                s.spawn(move || few.iter().map(|(a, low)| {
+                    let toned = match_tone(a, low);
+                    let pair = (soft(&toned), same.clone().unwrap_or_else(|| soft(low)));
+                    (toned, pair)
+                }).collect::<Vec<_>>())
+            }).collect();
+            jobs.into_iter().flat_map(|j| j.join().unwrap()).unzip()
+        })
     } else {
         (Vec::new(), Vec::new())
     };
@@ -2696,7 +2708,7 @@ fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util:
             let count = left.min(BATCH);
             let mut handled = Vec::new();
             let mut gone = false;
-            let r = run_batch(&mut server.as_mut().unwrap().0, &dir, &ckpt_dir, &todo[..count], &stop, gpu_free, &stop_file, &why, &|fraction| {
+            let r = run_batch(&mut server.as_mut().unwrap().0, &dir, &ckpt_dir, &todo[..count], &stop, gpu_free, &stop_file, own_gpu && hidden, &why, &|fraction| {
                 // Retries have fewer parts and can start from a checkpoint.
                 let p = (total.saturating_sub(left) as f32 + count as f32 * fraction) / total.max(1) as f32;
                 meter.fetch_max((p * 1000.) as u32, Ordering::Relaxed);
@@ -2715,6 +2727,10 @@ fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util:
                         // On screen first: saving encodes an AVI and writes it.
                         gone = !show(*n, d, &raw, false);
                         save(key, &raw, d, spots[*n].as_ref());
+                        if hidden && stop.load(Ordering::Relaxed) {
+                            // Nobody takes this run's messages any more.
+                            crate::record(&data.join("ComiColorMate.log"), &format!("AI作り置き: 中断の前にできあがりが近かったパーツ{n}を保存しました"));
+                        }
                         if fresh {
                             let path = dir.join(format!("save-part-{n}.rgb"));
                             if raw_layout(&raw).is_some() && std::fs::write(&path, &raw).is_ok() {
@@ -3139,6 +3155,9 @@ fn park_warm_worker(key: WarmKey, mut turn: WorkerTurn, ttl: Duration) {
     }
 }
 
+/// How long ComfyUI's last parts took (`crate::comfy::Pace`), for the next bridge.
+static PACE: std::sync::Mutex<crate::comfy::Pace> = std::sync::Mutex::new([None; 2]);
+
 /// The tool running resident (--serve) for a page's parts: one job line per
 /// part, "JOB ok" / "JOB error ..." back. Dropping it closes its input (it
 /// ends by itself), or kills it after 3 s (`leave_limit` for a ComfyUI on this
@@ -3199,6 +3218,7 @@ impl Server {
             if let Some(words) = prompt { command.arg(crate::comfy::WORDS).arg(&words.path); }
             if expression > 0 { command.arg("--expression").arg(expression.to_string()); }
             if let Some(seed) = seed.or(remote.seed) { command.arg("--seed").arg(seed.to_string()); }
+            command.arg(crate::comfy::PACE).arg(crate::comfy::pace_text(&PACE.lock().unwrap_or_else(|e| e.into_inner())));
         } else {
             if let Some(prompt) = prompt { command.arg("--ani-custom-text").arg(&prompt.path); }
             if let Some(seed) = seed { command.arg("--seed").arg(seed.to_string()); }
@@ -3299,9 +3319,9 @@ fn job_line(paths: [&Path; 4], noface: bool, faces: usize, motions: &[String]) -
 
 /// Sends the parts to the tool as one batch and hands each over as the tool
 /// reports it: `part(index in todo, raw frames or its error)`; false stops.
+/// `nearly`: when the page changed, a part ComfyUI has nearly done is still finished.
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
-fn run_batch(server: &mut Server, dir: &Path, ckpt_dir: &Path, todo: &[(usize, Draft, String)], stop: &AtomicBool, gpu_free: &AtomicBool, stop_file: &Path, problem: &std::sync::Mutex<Option<String>>, progress: &dyn Fn(f32), part: &mut dyn FnMut(usize, Result<Vec<u8>, String>) -> bool) -> Result<(), String> {
+fn run_batch(server: &mut Server, dir: &Path, ckpt_dir: &Path, todo: &[(usize, Draft, String)], stop: &AtomicBool, gpu_free: &AtomicBool, stop_file: &Path, nearly: bool, problem: &std::sync::Mutex<Option<String>>, progress: &dyn Fn(f32), part: &mut dyn FnMut(usize, Result<Vec<u8>, String>) -> bool) -> Result<(), String> {
     use std::io::Write;
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     server.weights_cached = false;
@@ -3346,7 +3366,12 @@ fn run_batch(server: &mut Server, dir: &Path, ckpt_dir: &Path, todo: &[(usize, D
     let why = || if stop.load(Ordering::Relaxed) { "ページが変わったので中止".to_string() } else { YIELDED.to_string() };
     loop {
         if asked.is_none() && (stop.load(Ordering::Relaxed) || !gpu_free.load(Ordering::Relaxed)) {
-            let _ = std::fs::write(stop_file, b"");
+            // Put in place whole: the bridge takes an empty one as "at once".
+            let new = stop_file.with_extension("new");
+            let kind = if nearly { crate::comfy::NEARLY } else { b"" };
+            if std::fs::write(&new, kind).and_then(|()| std::fs::rename(&new, stop_file)).is_err() {
+                let _ = std::fs::write(stop_file, b"");
+            }
             asked = Some(std::time::Instant::now());
         }
         if asked.is_some_and(|t| t.elapsed() > leave) {
@@ -3357,6 +3382,11 @@ fn run_batch(server: &mut Server, dir: &Path, ckpt_dir: &Path, todo: &[(usize, D
         }
         match server.lines.recv_timeout(Duration::from_millis(100)) {
             Ok(line) if line == "FFN cached" => server.weights_cached = true,
+            Ok(line) if line.starts_with(crate::comfy::TOOK) => {
+                if let Some(pace) = crate::comfy::parse_pace(&line[crate::comfy::TOOK.len()..]) {
+                    *PACE.lock().unwrap_or_else(|e| e.into_inner()) = pace;
+                }
+            }
             Ok(line) if line.starts_with("PROGRESS ") => {
                 if let Some(f) = worker_progress(&line) {
                     progress(f);
@@ -4152,6 +4182,56 @@ mod tests {
         let (w, h, ms, frames) = decode(&raw).unwrap();
         assert_eq!((w, h, ms, frames.len()), (2, 1, 83, 2));
         assert!(decode(&raw[..raw.len() - 1]).is_none());
+    }
+
+    #[test]
+    fn a_page_change_lets_comfyui_finish_a_part_nearly_done() {
+        use std::os::windows::process::CommandExt;
+        for (nearly, asked) in [(true, crate::comfy::NEARLY), (false, &b""[..])] {
+            let dir = std::env::temp_dir().join(format!("ccm-nearly-{nearly}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut child = std::process::Command::new("cmd.exe").args(["/d", "/c", "findstr x"]).creation_flags(0x0800_0000)
+                .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).spawn().unwrap();
+            let (tx, lines) = mpsc::channel();
+            let stdin = child.stdin.take();
+            let mut server = Server { weights_cached: false, child, stdin, lines, pack: PathBuf::new(), remote: true, part_limit: PART_TIMEOUT, leave_limit: None };
+            let page = crate::window::Frame { width: 64, height: 64, rgb: vec![90; 64 * 64 * 3] };
+            let todo = [(0, still(&draft_at(&page, (0, 0, 64, 64))), "key".to_owned())];
+            let stop_file = dir.join("stop");
+            // The bridge: once asked, the part comes and it leaves.
+            let (told, out) = (stop_file.clone(), dir.join("part0-ai.rgb"));
+            let bridge = std::thread::spawn(move || {
+                while !told.exists() {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let kind = std::fs::read(&told).unwrap();
+                std::fs::write(out, b"frames").unwrap();
+                for line in ["PART 0 ok", "JOB error stopped"] {
+                    tx.send(line.to_owned()).unwrap();
+                }
+                kind
+            });
+            let mut got = Vec::new();
+            let r = run_batch(&mut server, &dir, &dir, &todo, &AtomicBool::new(true), &AtomicBool::new(true), &stop_file, nearly, &Default::default(), &|_| {}, &mut |j, raw| {
+                got.push((j, raw));
+                true
+            });
+            assert_eq!(bridge.join().unwrap(), asked);
+            assert_eq!((got, r.is_err()), (vec![(0, Ok(b"frames".to_vec()))], true));
+            drop(server);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn one_still_picture_behind_the_ai_is_as_good_as_its_copies() {
+        let (rw, rh, w, h) = (160, 120, 80, 64);
+        let noise = |seed: usize, n: usize| -> Vec<u8> { (0..n).map(|i| ((i * 7 + seed * 31) ^ (i / 13 * (seed + 3))) as u8).collect() };
+        let ai: Vec<Vec<u8>> = (0..9).map(|k| noise(k, w * h * 3)).collect();
+        let page = crate::window::Frame { width: rw as u32, height: rh as u32, rgb: noise(5, rw * rh * 3) };
+        let one = still(&draft_at(&page, (0, 0, rw, rh)));
+        let copies = Draft { frames: vec![one.clean.clone(); ai.len()], ..still(&one) };
+        assert!(finish_with(&ai, w, h, &one, true, true, false) == finish_with(&ai, w, h, &copies, true, true, false));
     }
 
     #[test]

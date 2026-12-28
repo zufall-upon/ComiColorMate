@@ -61,6 +61,11 @@ pub const FREE: &str = "--free";
 /// Starts the line naming what the server lacks: "MISSING node NAME" or
 /// "MISSING model NAME".
 pub const MISSING: &str = "MISSING ";
+/// The last parts' times (`Pace`), and the line the bridge reports them with.
+pub const PACE: &str = "--pace";
+pub const TOOK: &str = "TOOK ";
+/// In the stop file: a part nearly done is finished before leaving, the others are not made.
+pub const NEARLY: &[u8] = b"nearly";
 pub const DEFAULT_ADDRESS: &str = "127.0.0.1:8188";
 const WORKFLOW: &str = include_str!("../docs/comfyui/workflow.json");
 const WORKFLOW_HQ: &str = include_str!("../docs/comfyui/workflow_hq.json");
@@ -154,6 +159,21 @@ struct Options {
     free: bool,
     /// `ACT`: the app's data folder.
     act: Option<PathBuf>,
+    /// `PACE`: how long the last part took in ComfyUI, with words it had read before and
+    /// with new ones. Kept up to date with every part.
+    pace: std::sync::Mutex<Pace>,
+}
+
+/// Seconds of a part whose words ComfyUI knew, and of one with new words.
+pub type Pace = [Option<f64>; 2];
+
+pub fn pace_text(pace: &Pace) -> String {
+    pace.map(|s| s.map_or("-".to_owned(), |s| format!("{s:.1}"))).join(",")
+}
+
+pub fn parse_pace(text: &str) -> Option<Pace> {
+    let (known, new) = text.split_once(',')?;
+    Some([known.parse().ok(), new.parse().ok()])
 }
 
 impl Options {
@@ -161,7 +181,7 @@ impl Options {
     fn parse(args: &[String]) -> Result<Self, String> {
         let mut args = args.iter();
         let address = args.next().and_then(|a| parse_address(a)).ok_or("bad ComfyUI address")?;
-        let mut o = Self { address, stop_file: None, workflow: None, expression: 0, seed: None, words: Words::default(), face: false, hq: false, free: false, act: None };
+        let mut o = Self { address, stop_file: None, workflow: None, expression: 0, seed: None, words: Words::default(), face: false, hq: false, free: false, act: None, pace: Default::default() };
         while let Some(arg) = args.next() {
             if arg == FREE {
                 o.free = true;
@@ -179,6 +199,7 @@ impl Options {
             match arg.as_str() {
                 "--stop-file" => o.stop_file = Some(value.into()),
                 ACT => o.act = Some(value.into()),
+                PACE => o.pace = parse_pace(value).ok_or("bad --pace")?.into(),
                 "--workflow" => o.workflow = Some(value.into()),
                 "--expression" => o.expression = value.parse().map_err(|_| "bad --expression")?,
                 "--seed" => o.seed = Some(value.parse().map_err(|_| "bad --seed")?),
@@ -269,13 +290,15 @@ fn batch(o: &Options, jobs: &[String], closed: &AtomicBool, out: &mut impl Write
         return Err(format!("ワークフローを使えません: {}", flaw.code()));
     }
     let workflow = parse_workflow(text).ok_or("ワークフローが JSON ではありません")?;
-    let stopped = || closed.load(Ordering::Relaxed) || o.stop_file.as_ref().is_some_and(|f| f.exists());
+    let asked = || o.stop_file.as_ref().filter(|f| f.exists()).map(|f| std::fs::read(f).unwrap_or_default());
+    let stopped = || closed.load(Ordering::Relaxed) || asked().is_some_and(|text| text != NEARLY);
+    let leaving = || asked().is_some();
     // Every part is queued before the first result is waited for: ComfyUI makes
     // the next one while the last one's frames come over the network.
     let mut sent: Vec<Result<Sent, String>> = Vec::with_capacity(jobs.len());
     let mut seer = Seer::default();
     for (i, job) in jobs.iter().enumerate() {
-        if stopped() {
+        if stopped() || leaving() {
             cancel(o, &sent);
             return Err(STOPPED.to_owned());
         }
@@ -317,10 +340,43 @@ fn batch(o: &Options, jobs: &[String], closed: &AtomicBool, out: &mut impl Write
             }
         }
     }
+    // When ComfyUI was done with the part before.
+    let mut before: Option<Instant> = None;
     for (i, part) in sent.iter().enumerate() {
         let result = match part {
-            _ if stopped() => Err(Fail::Stop),
-            Ok(part) => collect(o, part, &stopped),
+            _ if stopped() || i > 0 && leaving() => Err(Fail::Stop),
+            Ok(part) => {
+                let begun = before.map_or(part.at, |b| b.max(part.at));
+                // Asked to leave (`NEARLY`): the parts behind this one go at once, this one
+                // stays when it is nearly done.
+                let until = std::cell::Cell::new(None::<f64>);
+                let give_up = || {
+                    if stopped() {
+                        return true;
+                    }
+                    if !leaving() {
+                        return false;
+                    }
+                    let spent = begun.elapsed().as_secs_f64();
+                    let limit = until.get().unwrap_or_else(|| {
+                        cancel(o, &sent[i + 1..]);
+                        let pace = o.pace.lock().unwrap_or_else(|e| e.into_inner())[usize::from(!part.known)];
+                        let limit = stay(spent, pace);
+                        until.set(Some(limit));
+                        limit
+                    });
+                    spent > limit
+                };
+                wait(o, &part.id, &give_up).and_then(|history| {
+                    before = Some(Instant::now());
+                    if let Some(s) = took(&history) {
+                        o.pace.lock().unwrap_or_else(|e| e.into_inner())[usize::from(!part.known)] = Some(s);
+                        let pace = pace_text(&o.pace.lock().unwrap_or_else(|e| e.into_inner()));
+                        say(out, &format!("{TOOK}{pace}"));
+                    }
+                    collect(o, part, &history, &stopped)
+                })
+            }
             Err(e) => Err(Fail::Part(e.clone())),
         };
         match result {
@@ -416,10 +472,13 @@ fn recent_path(data: &Path) -> PathBuf {
     data.join("comfyui").join("recent-words.json")
 }
 
-fn keep_recent(workflow: &mut Json, path: &Path, text: &str) {
+/// Whether the text was among them.
+fn keep_recent(workflow: &mut Json, path: &Path, text: &str) -> bool {
     let mut texts: Vec<String> = std::fs::read_to_string(path).ok().and_then(|t| Json::parse(&t))
         .and_then(|j| Some(j.list()?.iter().filter_map(Json::text).map(str::to_owned).collect())).unwrap_or_default();
+    let count = texts.len();
     texts.retain(|t| t != text);
+    let known = texts.len() < count;
     texts.truncate(RECENT - 1);
     if let Some((_, plain)) = titled(workflow, "CCM prompt").cloned() {
         if let (Some((name, _)), Json::Map(nodes)) = (words_input(&plain), workflow) {
@@ -434,12 +493,41 @@ fn keep_recent(workflow: &mut Json, path: &Path, text: &str) {
     }
     texts.insert(0, text.to_owned());
     let _ = path.parent().map(std::fs::create_dir_all);
-    let _ = std::fs::write(path, Json::List(texts.into_iter().map(Json::Text).collect()).to_string());
+    // Written beside it and put in its place: two bridges can run at once, and one ended
+    // while writing left the file empty.
+    let new = path.with_extension(format!("{}.tmp", std::process::id()));
+    if std::fs::write(&new, Json::List(texts.into_iter().map(Json::Text).collect()).to_string()).and_then(|()| std::fs::rename(&new, path)).is_err() {
+        let _ = std::fs::remove_file(&new);
+    }
+    known
+}
+
+/// Until when (seconds since it was begun) a part is waited for once the app asked to
+/// leave: only a part that needs no more than `REST` is, and not much longer than that.
+fn stay(spent: f64, pace: Option<f64>) -> f64 {
+    const REST: f64 = 5.;
+    const LATE: f64 = 3.;
+    pace.filter(|pace| spent + REST >= *pace).map_or(0., |pace| pace + LATE)
+}
+
+/// How long ComfyUI worked on a prompt, from its history entry.
+fn took(history: &Json) -> Option<f64> {
+    let messages = history.get("status")?.get("messages")?.list()?;
+    let at = |name: &str| messages.iter().filter_map(Json::list).find(|m| m.first().and_then(Json::text) == Some(name))
+        .and_then(|m| match m.get(1)?.get("timestamp")? {
+            Json::Number(ms) => ms.parse::<f64>().ok(),
+            _ => None,
+        });
+    Some((at("execution_success")? - at("execution_start")?) / 1000.).filter(|s| *s > 0.)
 }
 
 /// A part waiting in ComfyUI's queue.
 struct Sent {
     id: String,
+    /// When it was queued.
+    at: Instant,
+    /// Its words were sent before (`keep_recent`).
+    known: bool,
     output: String,
     base: PathBuf,
     loop_s: f64,
@@ -881,12 +969,13 @@ fn submit(o: &Options, workflow: &Json, index: usize, gif: &Path, png: &Path, ba
     let names = names.into_iter().collect::<Result<Vec<_>, _>>().map_err(Fail::Server)?;
     let mut workflow = workflow.clone();
     let output = fill(&mut workflow, &names, size, o.seed).map_err(Fail::Server)?;
+    let mut known = true;
     match seen {
         // Its own words blink and talk where it suits the picture.
         Some((words, _)) => {
             fill_prompts(&mut workflow, false, words, 0, face);
             if let Some(data) = &o.act {
-                keep_recent(&mut workflow, &recent_path(data), if face { &words.face } else { &words.no_face });
+                known = keep_recent(&mut workflow, &recent_path(data), if face { &words.face } else { &words.no_face });
             }
         }
         None => fill_prompts(&mut workflow, o.workflow.is_some(), &o.words, o.expression, face),
@@ -901,12 +990,11 @@ fn submit(o: &Options, workflow: &Json, index: usize, gif: &Path, png: &Path, ba
         }
         return Err(Fail::Refused(refusal(&reply).unwrap_or_else(|| format!("HTTP {status}: {}", reply.chars().take(300).collect::<String>()))));
     };
-    Ok(Sent { id, output, base: base.to_path_buf(), loop_s, kept })
+    Ok(Sent { id, at: Instant::now(), known, output, base: base.to_path_buf(), loop_s, kept })
 }
 
-/// Waits for a queued part, fetches its frames and writes them as the tool does.
-fn collect(o: &Options, part: &Sent, stopped: &dyn Fn() -> bool) -> Result<(), Fail> {
-    let history = wait(o, &part.id, stopped)?;
+/// Fetches a finished part's frames and writes them as the tool does.
+fn collect(o: &Options, part: &Sent, history: &Json, stopped: &dyn Fn() -> bool) -> Result<(), Fail> {
     let images = history.get("outputs").and_then(|all| all.get(&part.output)).and_then(|n| n.get("images")).and_then(Json::list)
         .ok_or_else(|| Fail::Part("結果に画像がありません".to_owned()))?;
     // The closing frame is the first again.
