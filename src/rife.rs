@@ -1,0 +1,172 @@
+//! The in-between motion of the AI parts from RIFE (Practical-RIFE, MIT; the
+//! weights of 4.22 lite, exported with tools/rife/export.py to give the motion
+//! field at the middle time instead of the picture). For each pair of
+//! neighbouring frames it gives the motion that interp::Flow carries, finer and
+//! truer than the block matching (which missed a head that changed as it moved,
+//! and the playback then laid two faces over each other).
+//!
+//! The model is `rife/rife-flow.onnx` next to the exe; without it the block
+//! matching stays. DirectML while the GPU is the app's own; while it is lent to
+//! the AI tool (AniSora generating, or its worker kept warm) the CPU does it, so
+//! nothing is added to the VRAM the 12 GB cards are short of.
+use std::ffi::CStr;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use ccm_motion_ort::ort::{Api, Owned};
+use ccm_motion_ort::Device;
+
+/// The longest side the frames are given to RIFE at (the motion is kept on a
+/// grid 4 times coarser, like the block matching's).
+const SIDE: usize = 384;
+const CELL: usize = 4;
+
+static RUNTIME: Mutex<Option<PathBuf>> = Mutex::new(None);
+static SESSION: Mutex<Option<Rife>> = Mutex::new(None);
+
+struct Rife {
+    session: Owned,
+    memory: Owned,
+    _env: Owned,
+    api: Api,
+    device: Device,
+}
+
+// The session is used under the mutex only.
+unsafe impl Send for Rife {}
+
+/// Where the app's ONNX Runtime and DirectML are (app::run).
+pub fn set_runtime(runtime: &Path) {
+    *RUNTIME.lock().unwrap_or_else(|e| e.into_inner()) = Some(runtime.to_path_buf());
+}
+
+fn model() -> Option<PathBuf> {
+    let path = std::env::current_exe().ok()?.parent()?.join("rife").join("rife-flow.onnx");
+    path.is_file().then_some(path)
+}
+
+pub fn installed() -> bool {
+    model().is_some()
+}
+
+/// Before the GPU is lent: a DirectML session goes now (one in use goes after its pair).
+pub fn release_gpu() {
+    if let Ok(mut slot) = SESSION.try_lock() {
+        if slot.as_ref().is_some_and(|r| r.device != Device::Cpu) {
+            *slot = None;
+        }
+    }
+}
+
+fn open(device: Device) -> Result<Rife, String> {
+    let runtime = RUNTIME.lock().unwrap_or_else(|e| e.into_inner()).clone().ok_or("no runtime")?;
+    let model = model().ok_or("no model")?;
+    #[cfg(windows)]
+    if device != Device::Cpu {
+        crate::engine::pin_directml(&runtime)?;
+    }
+    let api = Api::load(&runtime.join("onnxruntime.dll").to_string_lossy())?;
+    let env = api.env()?;
+    let memory = api.memory()?;
+    let threads = std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(1, 8)) as i32;
+    let session = api.session_on(&env, &model, threads, true, device, false, &[])?;
+    Ok(Rife { session, memory, _env: env, api, device })
+}
+
+/// BGRA (w x h) to planar RGB 0..1 at (tw x th), bilinear.
+fn planar(bgra: &[u8], w: usize, h: usize, tw: usize, th: usize) -> Vec<f32> {
+    let mut out = vec![0f32; 3 * tw * th];
+    let (sx, sy) = (w as f32 / tw as f32, h as f32 / th as f32);
+    for y in 0..th {
+        let fy = ((y as f32 + 0.5) * sy - 0.5).clamp(0., (h - 1) as f32);
+        let (y0, ty) = (fy as usize, fy.fract());
+        let y1 = (y0 + 1).min(h - 1);
+        for x in 0..tw {
+            let fx = ((x as f32 + 0.5) * sx - 0.5).clamp(0., (w - 1) as f32);
+            let (x0, tx) = (fx as usize, fx.fract());
+            let x1 = (x0 + 1).min(w - 1);
+            for c in 0..3 {
+                // BGRA: R is byte 2.
+                let p = |xx: usize, yy: usize| f32::from(bgra[(yy * w + xx) * 4 + 2 - c]);
+                let top = p(x0, y0) + tx * (p(x1, y0) - p(x0, y0));
+                let bottom = p(x0, y1) + tx * (p(x1, y1) - p(x0, y1));
+                out[c * tw * th + y * tw + x] = (top + ty * (bottom - top)) / 255.;
+            }
+        }
+    }
+    out
+}
+
+/// The motion fields of a looping part (frame i to i + 1, the last to the first),
+/// as interp::flows gives them; None without the model or when RIFE fails.
+/// `say`: a line for the log.
+pub fn flows(frames: &[Vec<u8>], w: usize, h: usize, say: &dyn Fn(String)) -> Option<Vec<crate::interp::Flow>> {
+    let n = frames.len();
+    if n < 2 || w < 32 || h < 32 || frames.iter().any(|f| f.len() != w * h * 4) || !installed() {
+        return None;
+    }
+    let started = std::time::Instant::now();
+    let k = (SIDE as f32 / w.max(h) as f32).min(1.);
+    // RIFE's smallest grid is 32 px.
+    let up = |v: usize| (((v as f32 * k) / 32.).round() as usize * 32).max(64);
+    let (tw, th) = (up(w), up(h));
+    let inputs: Vec<Vec<f32>> = frames.iter().map(|f| planar(f, w, h, tw, th)).collect();
+    let mut slot = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let mut out = Vec::with_capacity(n);
+    let mut flow = vec![0f32; 4 * tw * th];
+    let mut mask = vec![0f32; tw * th];
+    let shape = [1i64, 3, th as i64, tw as i64];
+    let (shape4, shape1) = ([1i64, 4, th as i64, tw as i64], [1i64, 1, th as i64, tw as i64]);
+    for i in 0..n {
+        // The GPU lent meanwhile: off DirectML before the next pair.
+        let want = if crate::gpu::lent() { Device::Cpu } else { Device::Dml(0) };
+        if slot.as_ref().is_none_or(|r| r.device != want) {
+            *slot = None;
+            *slot = match open(want).or_else(|e| if want == Device::Cpu { Err(e) } else { open(Device::Cpu) }) {
+                Ok(r) => Some(r),
+                Err(e) => {
+                    say(format!("AIループ: RIFEを使えません（{e}）。前の中割りにします"));
+                    return None;
+                }
+            };
+        }
+        let r = slot.as_ref().unwrap();
+        let ran = r.api.run(&r.session, &r.memory,
+            &[(c"img0" as &CStr, &shape[..], &inputs[i][..]), (c"img1", &shape[..], &inputs[(i + 1) % n][..])],
+            &mut [(c"flow", &shape4[..], &mut flow[..]), (c"mask", &shape1[..], &mut mask[..])]);
+        if let Err(e) = ran {
+            say(format!("AIループ: RIFEが失敗しました（{e}）。前の中割りにします"));
+            *slot = None;
+            return None;
+        }
+        // The whole move between the frames: (middle to the next) - (middle to this one),
+        // averaged over cells of CELL x CELL, in the part's pixels.
+        let (gw, gh) = (tw / CELL, th / CELL);
+        let (fx, fy) = (w as f32 / tw as f32, h as f32 / th as f32);
+        let plane = tw * th;
+        let mut v = vec![[0f32; 2]; gw * gh];
+        for gy in 0..gh {
+            for gx in 0..gw {
+                let (mut sx, mut sy) = (0f32, 0f32);
+                for y in gy * CELL..(gy + 1) * CELL {
+                    for x in gx * CELL..(gx + 1) * CELL {
+                        let j = y * tw + x;
+                        sx += flow[2 * plane + j] - flow[j];
+                        sy += flow[3 * plane + j] - flow[plane + j];
+                    }
+                }
+                let cells = (CELL * CELL) as f32;
+                v[gy * gw + gx] = [sx / cells * fx, sy / cells * fy];
+            }
+        }
+        out.push(crate::interp::Flow::grid(gw, gh, (w as f32 / gw as f32, h as f32 / gh as f32), v));
+    }
+    let device = slot.as_ref().map(|r| r.device);
+    // A DirectML session is not kept for later: the VRAM is the AI tool's to take.
+    if device != Some(Device::Cpu) {
+        *slot = None;
+    }
+    say(format!("AIループ: RIFEの中割り {}組 {:.2}秒（{}、{}x{}）", n, started.elapsed().as_secs_f32(),
+        if device == Some(Device::Cpu) { "CPU" } else { "DirectML" }, tw, th));
+    Some(out)
+}

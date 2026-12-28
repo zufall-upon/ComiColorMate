@@ -11,10 +11,17 @@ pub struct Flow {
     gw: usize,
     gh: usize,
     cell: f32,
+    /// The cells' height when it differs from their width (RIFE's grid).
+    cell_y: f32,
     v: Vec<[f32; 2]>,
 }
 
 impl Flow {
+    /// A field of gw x gh cells of (width, height) part pixels, row by row (rife.rs).
+    pub fn grid(gw: usize, gh: usize, cell: (f32, f32), v: Vec<[f32; 2]>) -> Self {
+        Self { gw, gh, cell: cell.0, cell_y: cell.1, v }
+    }
+
     pub fn resident_bytes(&self) -> usize {
         std::mem::size_of::<Self>() + self.v.capacity() * std::mem::size_of::<[f32; 2]>()
     }
@@ -22,7 +29,7 @@ impl Flow {
     /// The motion at (x, y) in the part's pixels (bilinear between cell centres).
     pub fn at(&self, x: f32, y: f32) -> [f32; 2] {
         let gx = (x / self.cell - 0.5).clamp(0., (self.gw - 1) as f32);
-        let gy = (y / self.cell - 0.5).clamp(0., (self.gh - 1) as f32);
+        let gy = (y / self.cell_y - 0.5).clamp(0., (self.gh - 1) as f32);
         let (x0, y0) = (gx as usize, gy as usize);
         let (x1, y1) = ((x0 + 1).min(self.gw - 1), (y0 + 1).min(self.gh - 1));
         let (tx, ty) = (gx - x0 as f32, gy - y0 as f32);
@@ -73,7 +80,8 @@ pub fn flows(frames: &[Vec<u8>], w: usize, h: usize) -> Vec<Flow> {
 
 /// A field without motion (plain cross-fade).
 fn still(w: usize, h: usize) -> Flow {
-    Flow { gw: 1, gh: 1, cell: w.max(h) as f32, v: vec![[0., 0.]] }
+    let cell = w.max(h) as f32;
+    Flow { gw: 1, gh: 1, cell, cell_y: cell, v: vec![[0., 0.]] }
 }
 
 /// The motion from `a` to `b` (both sw x sh), in pixels `s` times larger.
@@ -145,7 +153,8 @@ fn between(a: &[u8], b: &[u8], sw: usize, sh: usize, s: usize) -> Flow {
     };
     let scale = s as f32;
     let smooth: Vec<[f32; 2]> = (0..gw * gh).map(|i| [median(i % gw, i / gw, 0) * scale, median(i % gw, i / gw, 1) * scale]).collect();
-    Flow { gw, gh, cell: (CELL * s) as f32, v: smooth }
+    let cell = (CELL * s) as f32;
+    Flow { gw, gh, cell, cell_y: cell, v: smooth }
 }
 
 #[cfg(test)]

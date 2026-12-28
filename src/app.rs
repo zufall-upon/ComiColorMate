@@ -1213,6 +1213,7 @@ impl Reader {
                     crate::record(&self.log, &format!("AIループ: 着色と動き解析のモデルをGPUから外して{}に渡します", job.model.name()));
                     // The GPU motion's pictures leave the VRAM first (the AI tool counts what is free).
                     self.platform.release_gpu_motion();
+                    crate::rife::release_gpu();
                     run.lending = Some((crate::gpu::lend(), self.worker.release_gpu(), self.qwen.release_gpu()));
                 }
                 let done = |r: &std::sync::mpsc::Receiver<()>| !matches!(r.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
@@ -1735,6 +1736,7 @@ impl Reader {
             crate::record(&self.log, "書き出し AI: 着色と動き解析のモデルをGPUから外してAniSoraに渡します");
             // The GPU motion's pictures leave the VRAM first (the AI tool counts what is free).
             self.platform.release_gpu_motion();
+            crate::rife::release_gpu();
             self.export_lending = Some((crate::gpu::lend(), self.worker.release_gpu(), self.qwen.release_gpu()));
         }
         let done = |r: &std::sync::mpsc::Receiver<()>| !matches!(r.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
@@ -2788,6 +2790,7 @@ impl Reader {
                 crate::record(&self.log, &format!("AI作り置き: 着色と動き解析のモデルをGPUから外して{}に渡します", run.job.model.name()));
                 // The GPU motion's pictures leave the VRAM first (the AI tool counts what is free).
                 self.platform.release_gpu_motion();
+                crate::rife::release_gpu();
                 run.lending = Some((crate::gpu::lend(), self.worker.release_gpu(), self.qwen.release_gpu()));
             }
             let done = |r: &std::sync::mpsc::Receiver<()>| !matches!(r.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
@@ -5861,6 +5864,7 @@ impl Reader {
     }
 }
 pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
+    crate::rife::set_runtime(&runtime);
     let compare_display = std::env::args().any(|a| a == "--verify-display");
     let fresh = !data.join("ComiColorMate.sqlite3").exists();
     let settings = crate::store::Store::open(&data.join("ComiColorMate.sqlite3"))?;

@@ -2205,7 +2205,13 @@ fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util:
             };
             let t = std::time::Instant::now();
             let frames = finish(&frames, w, h, d, true);
-            let flows = if faces || fast17 { crate::interp::flows(&frames, d.rect.2, d.rect.3) } else { Vec::new() };
+            // Every part's in-between motion from RIFE where it is installed; the
+            // block matching (faces, or the faster pack) without it.
+            let flows = match crate::rife::flows(&frames, d.rect.2, d.rect.3, &|line| say(line)) {
+                Some(flows) => flows,
+                None if faces || fast17 => crate::interp::flows(&frames, d.rect.2, d.rect.3),
+                None => Vec::new(),
+            };
             say(format!("AIループ: パーツ{n} 仕上げ {:.2}秒 {}x{}→{}x{}", t.elapsed().as_secs_f32(), w, h, d.rect.2, d.rect.3));
             if stop.load(Ordering::Relaxed) {
                 return false;

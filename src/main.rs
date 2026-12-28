@@ -43,6 +43,8 @@ mod judge;
 #[cfg(windows)]
 mod illustration;
 mod interp;
+#[cfg(windows)]
+mod rife;
 #[allow(dead_code)]
 mod install_progress;
 #[allow(dead_code)]
