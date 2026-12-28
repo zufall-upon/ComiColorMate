@@ -6349,7 +6349,7 @@ mod scheduling_tests {
         let part = crate::ai_loop::Part {
             cue: 0, area, rect: (0, 0, 8, 8), frame_ms: 80,
             frames: vec![vec![33; 8 * 8 * 4]].into(), shown: std::time::Instant::now(),
-            eyes: Vec::new(), flows: Vec::new().into(), pinned: false,
+            eyes: Vec::new(), flows: Vec::new().into(), times: Vec::new().into(), pinned: false,
         };
         let mut cache = ReplayCache::default();
         cache.remember(ReplayScreen { key: key(), base: 12, cues: Vec::new(), parts: vec![part.clone()], bytes: 0 });

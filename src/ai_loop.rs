@@ -911,12 +911,19 @@ pub struct Part {
     /// of a face crop (faces only: the AI moves the head far between its frames);
     /// empty: a plain cross-fade.
     pub flows: Arc<[crate::interp::Flow]>,
+    /// When each frame plays, as n + 1 bounds of the loop from 0 to 1 (interp::retime,
+    /// from RIFE's motion); empty: evenly, as before.
+    pub times: Arc<[f32]>,
     /// Made in ComfyUI: the motion around it keeps inside the panel
     /// as its drafts did.
     pub pinned: bool,
 }
 
 impl Part {
+    /// The frame and the way to the next (0..1) at `phase` of the loop.
+    pub fn at(&self, phase: f32) -> (usize, f32) {
+        crate::interp::locate(&self.times, self.frames.len(), phase)
+    }
     pub fn resident_bytes(&self) -> usize {
         self.frames.iter().map(|frame| frame.capacity() + std::mem::size_of::<Vec<u8>>()).sum::<usize>()
             + self.flows.iter().map(crate::interp::Flow::resident_bytes).sum::<usize>()
@@ -2181,7 +2188,7 @@ fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util:
                 say(format!("AIループ: パーツ{n} まばたき（目{}個） 口{}個", d.eyes, d.mouths));
             }
             if !hidden && !fresh && exe.is_none() {
-                let part = Part { cue: d.cue, area: d.area, rect: d.rect, frame_ms: FRAME_MS, frames: preview(&d, true).into(), shown: std::time::Instant::now(), eyes: d.eye_rects.clone(), flows: Vec::new().into(), pinned: is_remote };
+                let part = Part { cue: d.cue, area: d.area, rect: d.rect, frame_ms: FRAME_MS, frames: preview(&d, true).into(), shown: std::time::Instant::now(), eyes: d.eye_rects.clone(), flows: Vec::new().into(), times: Vec::new().into(), pinned: is_remote };
                 if tx.send(Event::Part(part)).is_err() {
                     return;
                 }
@@ -2212,17 +2219,27 @@ fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util:
             // block matching (faces, or the faster pack) without it.
             // `rife = off` in ccm-test.txt: as in v0.7.1.
             let rife = if crate::test_switches::get().rife { crate::rife::flows(&frames, d.rect.2, d.rect.3, &|line| say(line)) } else { None };
+            let switches = crate::test_switches::get();
+            let from_rife = rife.is_some();
             let (flows, mode) = match rife {
-                Some(flows) => (flows, if crate::rife::last_on_cpu() { "RIFE (CPU)" } else { "RIFE (DirectML)" }),
+                Some(flows) => (flows, match (crate::rife::last_on_cpu(), switches.rife_timing) {
+                    (true, true) => "RIFE (CPU), times from motion",
+                    (false, true) => "RIFE (DirectML), times from motion",
+                    (true, false) => "RIFE (CPU), even times",
+                    (false, false) => "RIFE (DirectML), even times",
+                }),
                 None if faces || fast17 => (crate::interp::flows(&frames, d.rect.2, d.rect.3), "block matching (v0.7.1)"),
                 None => (Vec::new(), "none (v0.7.1)"),
             };
+            // `rife_timing = off` in ccm-test.txt: even times, as before. The block
+            // matching keeps even times (v0.7.1).
+            let times = if from_rife && switches.rife_timing { crate::interp::retime(&crate::interp::motion(&flows)) } else { Vec::new() };
             set_in_between(mode);
             say(format!("AIループ: パーツ{n} 仕上げ {:.2}秒 {}x{}→{}x{} 中割り {mode} [{}]", t.elapsed().as_secs_f32(), w, h, d.rect.2, d.rect.3, crate::test_switches::get().line()));
             if stop.load(Ordering::Relaxed) {
                 return false;
             }
-            let part = Part { cue: d.cue, area: d.area, rect: d.rect, frame_ms, frames: frames.into(), shown: std::time::Instant::now(), eyes: d.eye_rects.clone(), flows: flows.into(), pinned: is_remote };
+            let part = Part { cue: d.cue, area: d.area, rect: d.rect, frame_ms, frames: frames.into(), shown: std::time::Instant::now(), eyes: d.eye_rects.clone(), flows: flows.into(), times: times.into(), pinned: is_remote };
             tx.send(if cached { Event::CachedPart(part) } else { Event::Part(part) }).is_ok()
         };
         // Where the screen's pages are (NeeView's page files drawn again): parts
@@ -2368,7 +2385,7 @@ fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util:
                 if stop.load(Ordering::Relaxed) {
                     return;
                 }
-                let part = Part { cue: d.cue, area: d.area, rect: d.rect, frame_ms: FRAME_MS, frames: preview(d, true).into(), shown: std::time::Instant::now(), eyes: d.eye_rects.clone(), flows: Vec::new().into(), pinned: is_remote };
+                let part = Part { cue: d.cue, area: d.area, rect: d.rect, frame_ms: FRAME_MS, frames: preview(d, true).into(), shown: std::time::Instant::now(), eyes: d.eye_rects.clone(), flows: Vec::new().into(), times: Vec::new().into(), pinned: is_remote };
                 if tx.send(Event::Preview(part)).is_err() {
                     return;
                 }

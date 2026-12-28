@@ -1305,9 +1305,8 @@ impl Patch {
             if n == 0 || env <= 0. {
                 continue;
             }
-            let pos = phase * n as f32;
-            let i0 = pos as usize % n;
-            let t = pos.fract();
+            // The frames' times follow their motion when RIFE gave them (interp::retime).
+            let (i0, t) = part.at(phase);
             let (f0, f1) = (&part.frames[i0], &part.frames[(i0 + 1) % n]);
             // A face crop: both frames moved along the motion between them (interp), so
             // the head goes between them instead of two heads cross-fading (GIF
@@ -2191,7 +2190,7 @@ mod tests {
         let part = crate::ai_loop::Part {
             cue: 0, area, rect, frame_ms: 80,
             frames: vec![vec![230; 32 * 24 * 4]].into(), shown: std::time::Instant::now(),
-            eyes: Vec::new(), flows: Vec::new().into(), pinned: false,
+            eyes: Vec::new(), flows: Vec::new().into(), times: Vec::new().into(), pinned: false,
         };
         assert!(warm.replace_ai_parts(vec![part], Some(1), true));
         assert!(warm.motion.regions[0].draw(&cue, Duration::ZERO).is_some());
@@ -2204,8 +2203,7 @@ mod tests {
     fn blend_plain(pixels: &mut [u8], width: usize, part: &crate::ai_loop::Part, phase: f32) {
         let (x, y, w, h) = part.rect;
         let n = part.frames.len();
-        let pos = phase * n as f32;
-        let (i0, t) = (pos as usize % n, pos.fract());
+        let (i0, t) = part.at(phase);
         let (f0, f1) = (&part.frames[i0], &part.frames[(i0 + 1) % n]);
         let flow = part.flows.get(i0 % n).filter(|_| part.flows.len() == n);
         let feather = (w.min(h) / 8).max(4) as f32;
@@ -2267,7 +2265,7 @@ mod tests {
         assert_eq!(flows.is_empty(), !moving);
         let part = crate::ai_loop::Part {
             cue: 0, area, rect, frame_ms: 80, frames: frames.into(), shown: std::time::Instant::now(),
-            eyes: Vec::new(), flows: flows.into(), pinned: false,
+            eyes: Vec::new(), flows: flows.into(), times: Vec::new().into(), pinned: false,
         };
         assert!(surface.replace_ai_parts(vec![part], Some(1), true));
         (surface.motion.regions.remove(0), cue)
@@ -2374,7 +2372,7 @@ mod tests {
         let part = |x, v| crate::ai_loop::Part {
             cue: 0, area, rect: (x, 0, 8, 8), frame_ms: 80,
             frames: vec![vec![v; 8 * 8 * 4]].into(), shown: std::time::Instant::now(),
-            eyes: Vec::new(), flows: Vec::new().into(), pinned: false,
+            eyes: Vec::new(), flows: Vec::new().into(), times: Vec::new().into(), pinned: false,
         };
         assert!(surface.add_ai_part(part(0, 90), true));
         assert!(surface.add_ai_part(part(8, 91), true));

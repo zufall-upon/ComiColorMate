@@ -6,6 +6,8 @@
 //! - `gpu_motion`: the page motion drawn by Direct3D 11 (off: the CPU, as in v0.7.1).
 //!   `gpu-motion-off.txt` next to the exe or CCM_GPU_MOTION=0 also turn it off.
 //! - `rife`: AI parts' in-between motion from RIFE (off: as in v0.7.1).
+//! - `rife_timing`: with RIFE, the AI frames' times from their motion
+//!   (interp::retime; off: even times).
 //! - `comfy_fast`: the ComfyUI speed-ups (drafts handed uncompressed, key pictures
 //!   and uploads in parallel, the finish's tone match made once; off: as in v0.7.1).
 use std::path::PathBuf;
@@ -17,19 +19,20 @@ pub struct Switches {
     pub gpu_motion: bool,
     pub rife: bool,
     pub comfy_fast: bool,
+    pub rife_timing: bool,
 }
 
 impl Default for Switches {
     fn default() -> Self {
-        Self { gpu_motion: true, rife: true, comfy_fast: true }
+        Self { gpu_motion: true, rife: true, comfy_fast: true, rife_timing: true }
     }
 }
 
 impl Switches {
-    /// "gpu_motion=on rife=on comfy_fast=off", for the log.
+    /// "gpu_motion=on rife=on rife_timing=on comfy_fast=off", for the log.
     pub fn line(&self) -> String {
         let w = |b: bool| if b { "on" } else { "off" };
-        format!("gpu_motion={} rife={} comfy_fast={}", w(self.gpu_motion), w(self.rife), w(self.comfy_fast))
+        format!("gpu_motion={} rife={} rife_timing={} comfy_fast={}", w(self.gpu_motion), w(self.rife), w(self.rife_timing), w(self.comfy_fast))
     }
 }
 
@@ -59,6 +62,7 @@ pub fn parse(text: &str) -> Switches {
             "gpu_motion" => s.gpu_motion = on,
             "rife" => s.rife = on,
             "comfy_fast" => s.comfy_fast = on,
+            "rife_timing" => s.rife_timing = on,
             _ => {}
         }
     }
@@ -105,7 +109,7 @@ mod tests {
     #[test]
     fn reads_lines() {
         let s = parse("\u{feff}# test\ngpu_motion = off\nRIFE=On # yes\ncomfy_fast: off\nunknown=off\n");
-        assert_eq!(s, Switches { gpu_motion: false, rife: true, comfy_fast: true });
-        assert_eq!(parse("comfy_fast=0").line(), "gpu_motion=on rife=on comfy_fast=off");
+        assert_eq!(s, Switches { gpu_motion: false, rife: true, comfy_fast: true, rife_timing: true });
+        assert_eq!(parse("comfy_fast=0").line(), "gpu_motion=on rife=on rife_timing=on comfy_fast=off");
     }
 }
