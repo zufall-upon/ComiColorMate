@@ -18,6 +18,9 @@ cbuffer Frame : register(b0) {
     float4 sbd[4];  // shaft bounds left, top, right, bottom
     int4 drect[4];  // lettering rect in the patch: x, y, w, h
     float4 dm[4];   // lettering scale, dx, dy, moving (1) or resting (0)
+    int4 airect;    // ps_ai: the AI part's rect in the picture: x, y, w, h
+    float4 aim;     // ps_ai: way to the next frame, strength, feather, motion field (1) or none (0)
+    float4 aif;     // ps_ai: the field's cell width, height, cells across, down
 };
 
 Texture2D<float4> Src : register(t0);
@@ -41,6 +44,9 @@ Texture2D<float> DF0 : register(t17);
 Texture2D<float> DF1 : register(t18);
 Texture2D<float> DF2 : register(t19);
 Texture2D<float> DF3 : register(t20);
+Texture2D<float4> A0 : register(t21);
+Texture2D<float4> A1 : register(t22);
+Texture2D<float2> AF : register(t23);
 
 struct VSOut {
     float4 pos : SV_Position;
@@ -233,4 +239,48 @@ float4 ps_scene(VSOut i) : SV_Target {
     LETTERING(2, DA2, DB2, DF2)
     LETTERING(3, DA3, DB3, DF3)
     return shown((float3)rgb);
+}
+
+// ps_ai follows blend_ai and lay (window_motion.rs): one AI part's two frames,
+// each moved along the motion between them (looked up every 4 pixels of a row),
+// mixed by the way between them, laid over the scene at the strength of the
+// fade-in and the feathered edge. The blend state lays it: out = ai * a + under * (1 - a).
+float smooth01(float s) {
+    s = saturate(s);
+    return s * s * (3.0 - 2.0 * s);
+}
+float ai_edge(int i, int len) {
+    return smooth01(((float)min(i, len - 1 - i) + 0.5) / aim.z);
+}
+int ai_nearest(float v) {
+    int whole = (int)v;
+    return max(0, whole + ((v - (float)whole) >= 0.5 ? 1 : 0));
+}
+float2 ai_field(float x, float y) {
+    int gw = (int)aif.z, gh = (int)aif.w;
+    float gx = clamp(x / aif.x - 0.5, 0.0, (float)(gw - 1));
+    float gy = clamp(y / aif.y - 0.5, 0.0, (float)(gh - 1));
+    int x0 = (int)gx, y0 = (int)gy;
+    int x1 = min(x0 + 1, gw - 1), y1 = min(y0 + 1, gh - 1);
+    float tx = gx - (float)x0, ty = gy - (float)y0;
+    float2 a = AF.Load(int3(x0, y0, 0)), b = AF.Load(int3(x1, y0, 0));
+    float2 c = AF.Load(int3(x0, y1, 0)), d = AF.Load(int3(x1, y1, 0));
+    float2 top = a + (b - a) * tx, bottom = c + (d - c) * tx;
+    return top + (bottom - top) * ty;
+}
+float4 ps_ai(VSOut i) : SV_Target {
+    int2 p = int2(i.pos.xy) - airect.xy;
+    int w = airect.z, h = airect.w;
+    float t = aim.x;
+    float a = aim.y * ai_edge(p.y, h) * ai_edge(p.x, w);
+    int2 k0 = p, k1 = p;
+    if (aim.w > 0.5) {
+        float2 v = ai_field((float)((p.x / 4) * 4) + 2.0, (float)p.y + 0.5);
+        k0 = int2(min(ai_nearest((float)p.x + -t * v.x), w - 1), min(ai_nearest((float)p.y + -t * v.y), h - 1));
+        k1 = int2(min(ai_nearest((float)p.x + (1.0 - t) * v.x), w - 1), min(ai_nearest((float)p.y + (1.0 - t) * v.y), h - 1));
+    }
+    float3 c0 = floor(A0.Load(int3(k0, 0)).rgb * 255.0 + 0.5);
+    float3 c1 = floor(A1.Load(int3(k1, 0)).rgb * 255.0 + 0.5);
+    float3 ai = c0 * (1.0 - t) + c1 * t;
+    return float4(ai / 255.0 * misc.x, a);
 }

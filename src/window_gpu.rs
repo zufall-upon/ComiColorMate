@@ -6,10 +6,11 @@
 //! to the AI tool, a scrolled page, the motion-only page, the reference border.
 //!
 //! What moves on the GPU: the characters' rigs of a scene (head and body), the
-//! shafts that stay put while a face moves along them, and the lettering. The
-//! rest (held bars, the AI parts with their tears and sweat, the simpler
-//! motions of a panel without a scene) is drawn by the CPU as before and only
-//! copied to the GPU, at most about every 16 ms.
+//! shafts that stay put while a face moves along them, the lettering, and the
+//! AI parts laid over them (ps_ai: two frames at a time on the GPU, not the whole
+//! loop). The rest (held bars, a patch with tears or sweat over its AI parts, the
+//! simpler motions of a panel without a scene) is drawn by the CPU as before and
+//! only copied to the GPU, at most about every 16 ms.
 use super::*;
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -28,6 +29,8 @@ const HLSL: &str = include_str!("window_gpu.hlsl");
 const PUPPETS: usize = 8;
 const STICKS: usize = 4;
 const DECALS: usize = 4;
+/// AI parts of a patch the GPU lays (more: the CPU draws the patch).
+const AI_PARTS: usize = 4;
 /// The CPU's own patches are drawn this often (the GPU frames between reuse them)
 /// until the app gives the pace of the CPU's own motion (set_cpu_patch_pace).
 const CPU_PATCH_EVERY: Duration = Duration::from_millis(15);
@@ -275,7 +278,9 @@ impl Patch {
     /// Whether the GPU can draw this patch on its own (see the module notes).
     pub(super) fn gpu_ready(&self) -> bool {
         let Some(scene) = &self.scene else { return false };
-        self.ai.is_empty()
+        // AI parts by ps_ai, unless tears or sweat lie over them (a CPU effect drawn
+        // into the pixels) or `ai_gpu = off` in ccm-test.txt.
+        (self.ai.is_empty() || (self.fx.is_empty() && self.ai.len() <= AI_PARTS && crate::test_switches::get().ai_gpu))
             && scene.puppets.len() <= PUPPETS
             && scene.sticks.len() <= STICKS
             && scene.decals.len() <= DECALS
@@ -299,6 +304,19 @@ struct Consts {
     sbd: [[f32; 4]; STICKS],
     drect: [[i32; 4]; DECALS],
     dm: [[f32; 4]; DECALS],
+    airect: [i32; 4],
+    aim: [f32; 4],
+    aif: [f32; 4],
+}
+
+/// The GPU's copies of one AI part: two of its frames (the pair being mixed; the
+/// next frame goes into the slot of the one left behind) and the motion field of
+/// that step. Dropped once the part is no longer drawn.
+struct AiTex {
+    key: usize,
+    slots: [(Option<usize>, Texture); 2],
+    field: Option<(usize, usize, Texture)>,
+    used: bool,
 }
 
 fn usize4(r: (usize, usize, usize, usize)) -> [i32; 4] {
@@ -343,6 +361,10 @@ struct Renderer {
     ps_copy: ID3D11PixelShader,
     ps_fill: ID3D11PixelShader,
     ps_scene: ID3D11PixelShader,
+    ps_ai: ID3D11PixelShader,
+    /// ps_ai's: out = ai * a + under * (1 - a), the picture's alpha kept.
+    lay: ID3D11BlendState,
+    ai: Vec<AiTex>,
     raster: ID3D11RasterizerState,
     consts: ID3D11Buffer,
     swap: Option<(IDXGISwapChain2, ID3D11RenderTargetView, isize)>,
@@ -415,7 +437,7 @@ pub(in crate::window) fn hide_window() {
     }
 }
 
-const SHADERS: [(&str, &str); 4] = [("vs_main", "vs_4_0"), ("ps_copy", "ps_4_0"), ("ps_fill", "ps_4_0"), ("ps_scene", "ps_4_0")];
+const SHADERS: [(&str, &str); 5] = [("vs_main", "vs_4_0"), ("ps_copy", "ps_4_0"), ("ps_fill", "ps_4_0"), ("ps_scene", "ps_4_0"), ("ps_ai", "ps_4_0")];
 
 /// Compiles the shaders ahead of the first motion, on a thread of its own: done on
 /// that frame it held the motion for about 0.25 s. No device, so no VRAM.
@@ -517,7 +539,17 @@ impl Renderer {
         };
         let mut vs = None;
         unsafe { device.CreateVertexShader(&vs_code, None, Some(&mut vs)) }.map_err(err)?;
-        let (ps_copy, ps_fill, ps_scene) = (shader("ps_copy")?, shader("ps_fill")?, shader("ps_scene")?);
+        let (ps_copy, ps_fill, ps_scene, ps_ai) = (shader("ps_copy")?, shader("ps_fill")?, shader("ps_scene")?, shader("ps_ai")?);
+        let mut targets = [D3D11_RENDER_TARGET_BLEND_DESC::default(); 8];
+        targets[0] = D3D11_RENDER_TARGET_BLEND_DESC {
+            BlendEnable: BOOL(1),
+            SrcBlend: D3D11_BLEND_SRC_ALPHA, DestBlend: D3D11_BLEND_INV_SRC_ALPHA, BlendOp: D3D11_BLEND_OP_ADD,
+            SrcBlendAlpha: D3D11_BLEND_ZERO, DestBlendAlpha: D3D11_BLEND_ONE, BlendOpAlpha: D3D11_BLEND_OP_ADD,
+            RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+        };
+        let desc = D3D11_BLEND_DESC { AlphaToCoverageEnable: BOOL(0), IndependentBlendEnable: BOOL(0), RenderTarget: targets };
+        let mut lay = None;
+        unsafe { device.CreateBlendState(&desc, Some(&mut lay)) }.map_err(err)?;
         let mut raster = None;
         let desc = D3D11_RASTERIZER_DESC {
             FillMode: D3D11_FILL_SOLID, CullMode: D3D11_CULL_NONE, DepthClipEnable: BOOL(1), ScissorEnable: BOOL(1),
@@ -541,6 +573,9 @@ impl Renderer {
             ps_copy,
             ps_fill,
             ps_scene,
+            ps_ai,
+            lay: lay.ok_or("no blend state")?,
+            ai: Vec::new(),
             raster: raster.ok_or("no rasterizer")?,
             consts: consts.ok_or("no buffer")?,
             swap: None,
@@ -561,7 +596,8 @@ impl Renderer {
     /// VRAM held, roughly: pictures and the two screen buffers.
     fn bytes(&self) -> usize {
         let swap = if self.swap.is_some() { 2 * 4 * self.width as usize * self.height as usize } else { 0 };
-        let page = self.page.as_ref().map_or(0, |(_, t)| t.bytes);
+        let page = self.page.as_ref().map_or(0, |(_, t)| t.bytes)
+            + self.ai.iter().map(|a| a.slots.iter().map(|s| s.1.bytes).sum::<usize>() + a.field.as_ref().map_or(0, |f| f.2.bytes)).sum::<usize>();
         let patches: usize = self.patches.iter().map(|k| match &k.gpu {
             PatchGpu::Scene { weights, decals, .. } => weights.iter().map(|t| t.bytes).sum::<usize>()
                 + decals.iter().map(|(a, b, c)| a.bytes + b.bytes + c.bytes).sum::<usize>(),
@@ -667,6 +703,7 @@ impl Renderer {
         // Pictures go with the motion; the device and window stay for the next page.
         self.page = None;
         self.patches.clear();
+        self.ai.clear();
         if let Some((_, _, waitable)) = self.swap.take() {
             unsafe { CloseHandle(waitable) };
             if let Some(out) = &self.out {
@@ -780,6 +817,60 @@ impl Renderer {
         Ok(Kept { id: p.id, ready, gpu })
     }
 
+    /// One AI part's frame `i0` and the next on the GPU, and the motion field of
+    /// that step: (frame, next frame, field, its cell width, height, cells across, down).
+    /// A frame is copied up when the pair first needs it (about 8 times a second).
+    fn ai_views(&mut self, part: &crate::ai_loop::Part, i0: usize)
+        -> Result<(ID3D11ShaderResourceView, ID3D11ShaderResourceView, Option<ID3D11ShaderResourceView>, [f32; 4]), String>
+    {
+        let (_, _, w, h) = part.rect;
+        let n = part.frames.len();
+        let key = Arc::as_ptr(&part.frames) as *const Vec<u8> as usize;
+        if !self.ai.iter().any(|a| a.key == key) {
+            let slot = || self.texture(w as u32, h as u32, DXGI_FORMAT_B8G8R8A8_UNORM, 4, None, true).map(|t| (None, t));
+            let slots = [slot()?, slot()?];
+            self.ai.push(AiTex { key, slots, field: None, used: false });
+        }
+        let at = self.ai.iter().position(|a| a.key == key).unwrap();
+        let i1 = (i0 + 1) % n;
+        for want in [i0, i1] {
+            let a = &self.ai[at];
+            if a.slots.iter().any(|s| s.0 == Some(want)) {
+                continue;
+            }
+            let free = a.slots.iter().position(|s| s.0 != Some(i0) && s.0 != Some(i1)).unwrap_or(0);
+            let frame = &part.frames[want];
+            if frame.len() != w * h * 4 {
+                return Err("an AI frame of the wrong size".into());
+            }
+            unsafe {
+                self.context.UpdateSubresource(&a.slots[free].1._texture, 0, None, frame.as_ptr().cast(), (w * 4) as u32, 0);
+            }
+            self.ai[at].slots[free].0 = Some(want);
+        }
+        let flows = part.flows.get(i0).filter(|_| part.flows.len() == n);
+        let mut grid = [1f32, 1., 1., 1.];
+        let field = match flows {
+            Some(flow) => {
+                let (gw, gh, cell, cell_y, v) = flow.raw();
+                grid = [cell, cell_y, gw as f32, gh as f32];
+                let fkey = Arc::as_ptr(&part.flows) as *const crate::interp::Flow as usize;
+                let fresh = self.ai[at].field.as_ref().is_none_or(|(k, s, _)| *k != fkey || *s != i0);
+                if fresh {
+                    let bytes = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 8) };
+                    let t = self.texture(gw as u32, gh as u32, DXGI_FORMAT_R32G32_FLOAT, 8, Some(bytes), false)?;
+                    self.ai[at].field = Some((fkey, i0, t));
+                }
+                self.ai[at].field.as_ref().map(|f| f.2.view.clone())
+            }
+            None => None,
+        };
+        let a = &mut self.ai[at];
+        a.used = true;
+        let view = |i: usize| a.slots.iter().find(|s| s.0 == Some(i)).map(|s| s.1.view.clone()).unwrap();
+        Ok((view(i0), view(i1), field, grid))
+    }
+
     fn frame(&mut self, surface: &mut Surface, cues: &[Cue], elapsed: Duration, strength: f32, opacity: u8) -> Result<(), String> {
         let (width, height) = (surface.info.width as u32, surface.info.height.unsigned_abs());
         self.ensure_swap(width, height)?;
@@ -857,47 +948,16 @@ impl Renderer {
         let page = self.page.as_ref().unwrap().1.view.clone();
         let mut c = Consts { area: [0, 0, width as i32, height as i32], misc: [o, 0., 0., 0.], ..Default::default() };
         self.draw(&self.ps_copy, &c, full, &[Some(page.clone())])?;
-        for ((p, cue), k) in regions.iter().zip(cues).zip(&self.patches) {
+        for a in &mut self.ai {
+            a.used = false;
+        }
+        for (i, (p, cue)) in regions.iter_mut().zip(cues).enumerate() {
             let area = [p.area.x as i32, p.area.y as i32, p.area.w as i32, p.area.h as i32];
             let scissor = RECT { left: area[0], top: area[1], right: area[0] + area[2], bottom: area[1] + area[3] };
-            match &k.gpu {
-                PatchGpu::Cpu { view, .. } => {
-                    if !p.animated {
-                        continue;
-                    }
-                    c = Consts { area, misc: [o, 0., 0., 0.], ..Default::default() };
-                    self.draw(&self.ps_copy, &c, scissor, &[Some(view.clone())])?;
-                }
+            // The patch's copies, taken out so the AI parts' can be made below.
+            let (cpu_view, scene_views, fixed) = match &self.patches[i].gpu {
+                PatchGpu::Cpu { view, .. } => (Some(view.clone()), Vec::new(), None),
                 PatchGpu::Scene { weights, decals, fixed } => {
-                    let (_, ramp, time) = cue_timing(cue, elapsed);
-                    let Some(time) = time else { continue };
-                    let scene = p.scene.as_ref().unwrap();
-                    let seconds = time.as_secs_f32();
-                    let ramp = ramp * strength;
-                    c = *fixed;
-                    c.area = area;
-                    c.misc[0] = o;
-                    c.misc[1] = if p.pinned { 1. } else { 0. };
-                    let mut moving = false;
-                    for (i, puppet) in scene.puppets.iter().enumerate() {
-                        if let Some(f) = puppet.frame(seconds, ramp) {
-                            c.pa[i] = [f.sin, f.cos, f.mx, f.my];
-                            c.pb[i] = [f.chin_drop, f.head_x, f.head_y, 1.];
-                            moving = true;
-                        }
-                    }
-                    for (k, d) in scene.decals.iter().enumerate() {
-                        let length = d.kind.length().as_secs_f32();
-                        let local = seconds - d.delay;
-                        if (0. ..length).contains(&local) {
-                            let (s, dx, dy) = sticker_motion(d.kind, local / length, d.unit, d.rect.2, d.rect.3);
-                            c.dm[k] = [s, dx, dy, 1.];
-                            moving = true;
-                        }
-                    }
-                    if !moving {
-                        continue;
-                    }
                     let mut views: Vec<Option<ID3D11ShaderResourceView>> = vec![None; 21];
                     views[0] = Some(page.clone());
                     for (i, w) in weights.iter().enumerate() {
@@ -908,10 +968,75 @@ impl Renderer {
                         views[13 + i] = Some(b.view.clone());
                         views[17 + i] = Some(f.view.clone());
                     }
-                    self.draw(&self.ps_scene, &c, scissor, &views)?;
+                    (None, views, Some(*fixed))
+                }
+            };
+            if let Some(view) = cpu_view {
+                if !p.animated {
+                    continue;
+                }
+                c = Consts { area, misc: [o, 0., 0., 0.], ..Default::default() };
+                self.draw(&self.ps_copy, &c, scissor, &[Some(view)])?;
+                continue;
+            }
+            let Some(fixed) = fixed else { continue };
+            let (since, ramp, time) = cue_timing(cue, elapsed);
+            if let Some(time) = time {
+                let scene = p.scene.as_ref().unwrap();
+                let seconds = time.as_secs_f32();
+                let ramp = ramp * strength;
+                c = fixed;
+                c.area = area;
+                c.misc[0] = o;
+                c.misc[1] = if p.pinned || p.ai.iter().any(|a| a.pinned) { 1. } else { 0. };
+                let mut moving = false;
+                for (i, puppet) in scene.puppets.iter().enumerate() {
+                    if let Some(f) = puppet.frame(seconds, ramp) {
+                        c.pa[i] = [f.sin, f.cos, f.mx, f.my];
+                        c.pb[i] = [f.chin_drop, f.head_x, f.head_y, 1.];
+                        moving = true;
+                    }
+                }
+                for (k, d) in scene.decals.iter().enumerate() {
+                    let length = d.kind.length().as_secs_f32();
+                    let local = seconds - d.delay;
+                    if (0. ..length).contains(&local) {
+                        let (s, dx, dy) = sticker_motion(d.kind, local / length, d.unit, d.rect.2, d.rect.3);
+                        c.dm[k] = [s, dx, dy, 1.];
+                        moving = true;
+                    }
+                }
+                if moving {
+                    self.draw(&self.ps_scene, &c, scissor, &scene_views)?;
                 }
             }
+            if p.ai.is_empty() {
+                continue;
+            }
+            // The AI parts over the scene (or the page while it rests), as blend_ai lays them.
+            let plan = p.ai_plan(ai_phase(cue, since));
+            for (k, i0, t, env) in plan {
+                let part = &p.ai[k];
+                let (x, y, w, h) = part.rect;
+                let views = self.ai_views(part, i0)?;
+                let mut a = Consts { area, misc: [o, 0., 0., 0.], ..Default::default() };
+                a.airect = [area[0] + x as i32, area[1] + y as i32, w as i32, h as i32];
+                let feather = (w.min(h) / 8).max(4) as f32;
+                a.aim = [t, env, feather, if views.2.is_some() { 1. } else { 0. }];
+                a.aif = views.3;
+                let rect = RECT { left: a.airect[0], top: a.airect[1], right: a.airect[0] + w as i32, bottom: a.airect[1] + h as i32 };
+                let mut list: Vec<Option<ID3D11ShaderResourceView>> = vec![None; 24];
+                list[21] = Some(views.0);
+                list[22] = Some(views.1);
+                list[23] = views.2;
+                unsafe { self.context.OMSetBlendState(&self.lay, None, 0xffff_ffff) };
+                let drawn = self.draw(&self.ps_ai, &a, rect, &list);
+                unsafe { self.context.OMSetBlendState(None, None, 0xffff_ffff) };
+                drawn?;
+            }
         }
+        // A part no longer drawn gives its pictures back.
+        self.ai.retain(|a| a.used);
         if let Some(fraction) = surface.gauge {
             c = Consts { misc: [o, 0., 0., 0.], misc2: [0., 130. / 255., 130. / 255., 130. / 255.], ..Default::default() };
             for r in gauge_rects(surface.info.width, surface.info.height.abs(), fraction) {
@@ -921,7 +1046,7 @@ impl Renderer {
         }
         unsafe {
             // Leave no picture bound: the next frame may replace it.
-            self.context.PSSetShaderResources(0, Some(&vec![None; 21]));
+            self.context.PSSetShaderResources(0, Some(&vec![None; 24]));
         }
         Ok(())
     }
@@ -977,13 +1102,40 @@ pub(in crate::window) fn self_check() -> String {
     };
     let area = Area { x: 30, y: 30, w: 140, h: 110 };
     let scenes = [
-        ("head and body", rig("angry", 10, 8, 60, 70, 30, 50, 0), false),
-        ("two characters, pinned", format!("{} | {}", rig("laugh", 4, 4, 70, 90, 35, 60, 0), rig("shy", 60, 10, 70, 90, 30, 70, 200)), true),
-        ("held straw", format!("P straw 0 0 140 110 4 4 {} {} 50 60 200 0 30 30 100 90 7", "ff".repeat(12) + "00000000", "ff".repeat(16)), false),
+        ("head and body", rig("angry", 10, 8, 60, 70, 30, 50, 0), false, false),
+        ("two characters, pinned", format!("{} | {}", rig("laugh", 4, 4, 70, 90, 35, 60, 0), rig("shy", 60, 10, 70, 90, 30, 70, 200)), true, false),
+        ("held straw", format!("P straw 0 0 140 110 4 4 {} {} 50 60 200 0 30 30 100 90 7", "ff".repeat(12) + "00000000", "ff".repeat(16)), false, false),
         ("lettering", format!("{} | S hop 70 20 40 24 8 4 00030300 0 | S pop 20 70 30 20 8 4 0ff00ff0 300 | S shake 90 70 40 30 8 4 ffff0000 100",
-            rig("calm", 0, 0, 140, 110, 70, 80, 0)), false),
-        ("hips and a sway", format!("{} | P ice_bar 70 10 60 90 4 4 {} {} 30 60 200 0", rig("hip_bob", 0, 20, 70, 90, 35, 45, 0), "ff".repeat(16), "00".repeat(16)), false),
+            rig("calm", 0, 0, 140, 110, 70, 80, 0)), false, false),
+        ("hips and a sway", format!("{} | P ice_bar 70 10 60 90 4 4 {} {} 30 60 200 0", rig("hip_bob", 0, 20, 70, 90, 35, 45, 0), "ff".repeat(16), "00".repeat(16)), false, false),
+        ("AI part with RIFE motion and times", rig("angry", 10, 8, 60, 70, 30, 50, 0), false, true),
     ];
+    // The AI part: 6 frames of a striped picture moving right and down in pairs,
+    // with the motion field and the times RIFE's motion gives them.
+    let ai_part = || {
+        let (pw, ph) = (80usize, 60usize);
+        let shift = [0f32, 3., 3., 6., 6., 2.];
+        let frames: Vec<Vec<u8>> = shift.iter().map(|&s| {
+            (0..pw * ph).flat_map(|i| {
+                let (x, y) = ((i % pw) as f32 - s, (i / pw) as f32 - s * 0.5);
+                let v = ((x * 0.35).sin() * 90. + (y * 0.21).cos() * 60. + 128.).clamp(0., 255.) as u8;
+                [v, 255 - v, (x as i32 * 3 & 0xff) as u8, 255]
+            }).collect()
+        }).collect();
+        let (gw, gh) = (20, 15);
+        let flows: Vec<crate::interp::Flow> = (0..6).map(|i| {
+            let d = shift[(i + 1) % 6] - shift[i];
+            let v = (0..gw * gh).map(|c| [d + (c % gw) as f32 * 0.05, d * 0.5 - (c / gw) as f32 * 0.03]).collect();
+            crate::interp::Flow::grid(gw, gh, (pw as f32 / gw as f32, ph as f32 / gh as f32), v)
+        }).collect();
+        let times = crate::interp::retime(&crate::interp::motion(&flows));
+        let now = std::time::Instant::now();
+        crate::ai_loop::Part {
+            cue: 0, area, rect: (20, 15, pw, ph), frame_ms: 80, frames: frames.into(),
+            shown: now.checked_sub(Duration::from_secs(1)).unwrap_or(now), eyes: Vec::new(),
+            flows: flows.into(), times: times.into(), next: None, last_phase: 0., pinned: false,
+        }
+    };
     let desc = D3D11_TEXTURE2D_DESC {
         Width: w as u32, Height: h as u32, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM,
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_DEFAULT,
@@ -1021,15 +1173,20 @@ pub(in crate::window) fn self_check() -> String {
     };
     let mut worst = 0u8;
     let mut all_ok = true;
-    for (name, spec, pinned) in &scenes {
+    for (name, spec, pinned, with_ai) in &scenes {
         let Some(scene) = Scene::parse(spec, area.w, area.h).map(Arc::new) else {
             report += &format!("{name}: the test scene did not parse\n");
             all_ok = false;
             continue;
         };
         let Some(cue) = Cue::grounded(area, area, "scene").map(|c| c.with_scene(Some(scene))) else { continue };
+        let part = with_ai.then(ai_part);
         let make = || Patch::from_surface(&surface, area).and_then(|p| p.with_scene(cue.effect.scene.as_deref()))
-            .map(|mut p| { p.pinned = *pinned; p });
+            .map(|mut p| {
+                p.pinned = *pinned;
+                p.ai.extend(part.clone());
+                p
+            });
         let (Some(mut cpu), Some(gpu)) = (make(), make()) else {
             report += &format!("{name}: no patch\n");
             all_ok = false;
@@ -1037,7 +1194,7 @@ pub(in crate::window) fn self_check() -> String {
         };
         let on_gpu = gpu.gpu_ready();
         surface.motion.regions = vec![gpu];
-        let (mut frames, mut differing, mut moved, mut max) = (0, 0usize, 0usize, 0u8);
+        let (mut frames, mut differing, mut moved, mut max, mut far) = (0, 0usize, 0usize, 0u8, 0usize);
         for step in 1..=24u32 {
             let at = cue.end() * step / 25;
             cpu.draw(&cue, at);
@@ -1069,11 +1226,18 @@ pub(in crate::window) fn self_check() -> String {
                     differing += 1;
                     max = max.max(d);
                 }
+                if d > 2 {
+                    far += 1;
+                }
             }
         }
-        worst = worst.max(max);
-        // Float rounding may differ by one step at a few pixels; more is a fault.
-        let ok = max <= 2 && differing * 200 <= moved.max(1);
+        // Float rounding may differ by one step at a few pixels; more is a fault. An AI
+        // part's frames are looked up at the nearest pixel along the motion, which the
+        // GPU's float rounding may move by one at a few pixels.
+        let ok = if *with_ai { far * 500 <= moved.max(1) && differing * 50 <= moved.max(1) } else { max <= 2 && differing * 200 <= moved.max(1) };
+        if !*with_ai {
+            worst = worst.max(max);
+        }
         all_ok &= ok;
         report += &format!("{name}: {} on the {}, {frames} frames, {moved} moved pixels, {differing} differ (largest by {max})\n",
             if ok { "OK" } else { "DIFFERENT" }, if on_gpu { "GPU" } else { "CPU (copied)" });
@@ -1122,6 +1286,58 @@ pub(in crate::window) fn self_check() -> String {
             r.bytes() / 1_000_000))
     })();
     report += &speed.unwrap_or_else(|e| format!("speed: not measured ({e})\n"));
+    // Speed with an AI part of 1400x1000 over the characters: the GPU's frame, and
+    // the CPU's blend of the same part for comparison.
+    let speed_ai = (|| -> Result<String, String> {
+        let scene = Arc::new(Scene::parse(&spec, barea.w, barea.h).ok_or("no scene")?);
+        let cue = Cue::grounded(barea, barea, "scene").ok_or("no cue")?.with_scene(Some(scene));
+        let (pw, ph) = (1400usize, 1000usize);
+        let frames: Vec<Vec<u8>> = (0..28).map(|k| (0..pw * ph).flat_map(|i| [((i + k * 7) % 253) as u8, (i % 247) as u8, ((i / pw + k) % 239) as u8, 255]).collect()).collect();
+        let (gw, gh) = (96, 69);
+        let flows: Vec<crate::interp::Flow> = (0..28).map(|k| crate::interp::Flow::grid(gw, gh, (pw as f32 / gw as f32, ph as f32 / gh as f32),
+            vec![[if k % 2 == 0 { 3. } else { 0.1 }, 1.]; gw * gh])).collect();
+        let times = crate::interp::retime(&crate::interp::motion(&flows));
+        let now = Instant::now();
+        let part = crate::ai_loop::Part {
+            cue: 0, area: barea, rect: (50, 300, pw, ph), frame_ms: 80, frames: frames.into(),
+            shown: now.checked_sub(Duration::from_secs(1)).unwrap_or(now), eyes: Vec::new(),
+            flows: flows.into(), times: times.into(), next: None, last_phase: 0., pinned: false,
+        };
+        let make = || Patch::from_surface(&big, barea).and_then(|p| p.with_scene(cue.effect.scene.as_deref())).map(|mut p| {
+            p.ai.push(part.clone());
+            p
+        });
+        let first = make().ok_or("no patch")?;
+        let mut cpu = make().ok_or("no patch")?;
+        big.motion.regions = vec![first];
+        let desc = D3D11_TEXTURE2D_DESC { Width: bw as u32, Height: bh as u32, ..desc };
+        let (mut tex, mut v) = (None, None);
+        unsafe {
+            r.device.CreateTexture2D(&desc, None, Some(&mut tex)).map_err(err)?;
+            r.device.CreateRenderTargetView(tex.as_ref().unwrap(), None, Some(&mut v)).map_err(err)?;
+        }
+        let v = v.unwrap();
+        let cues = [cue.clone()];
+        r.render(&mut big, &cues, cue.end() / 3, 1., 255, &v, bw as u32, bh as u32)?;
+        let start = Instant::now();
+        let mut cpu_ms = 0f64;
+        for i in 0..120u32 {
+            let at = cue.end() / 3 + Duration::from_millis(u64::from(i) * 8);
+            let busy = Instant::now();
+            r.render(&mut big, &cues, at, 1., 255, &v, bw as u32, bh as u32)?;
+            cpu_ms += busy.elapsed().as_secs_f64() * 1000.;
+        }
+        unsafe { r.context.Flush() };
+        let gpu_total = start.elapsed().as_secs_f64() * 1000. / 120.;
+        let start = Instant::now();
+        for i in 0..30u32 {
+            cpu.draw(&cue, cue.end() / 3 + Duration::from_millis(u64::from(i) * 8));
+        }
+        let cpu_draw = start.elapsed().as_secs_f64() * 1000. / 30.;
+        Ok(format!("speed with an AI part 1400x1000: GPU {gpu_total:.2} ms per frame ({:.2} ms of it on the CPU, {} MB on the GPU); the CPU's own drawing {cpu_draw:.2} ms per frame\n",
+            cpu_ms / 120., r.bytes() / 1_000_000))
+    })();
+    report += &speed_ai.unwrap_or_else(|e| format!("speed with an AI part: not measured ({e})\n"));
     let verdict = if all_ok { "PASS" } else { "FAIL" };
     format!("{verdict} (largest difference {worst})\n{report}")
 }

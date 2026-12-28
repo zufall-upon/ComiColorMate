@@ -17,6 +17,11 @@ pub struct Flow {
 }
 
 impl Flow {
+    /// The grid for the GPU: (cells across, down, cell width, height, the motion row by row).
+    pub fn raw(&self) -> (usize, usize, f32, f32, &[[f32; 2]]) {
+        (self.gw, self.gh, self.cell, self.cell_y, &self.v)
+    }
+
     /// How far each cell moves (part pixels), row by row.
     pub fn lengths(&self) -> Vec<f32> {
         self.v.iter().map(|v| v[0].hypot(v[1])).collect()

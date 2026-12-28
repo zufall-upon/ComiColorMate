@@ -1283,20 +1283,21 @@ impl Patch {
     /// frames are blended for smooth playback at any frame rate, each part fades
     /// in once when it arrives and toward its edges. Returns the parts' union
     /// (x0, y0, x1, y1), patch-local.
-    fn blend_ai(&mut self, phase: f32) -> Option<(usize, usize, usize, usize)> {
-        // A part replaced by a later one on the same rect goes once that one
-        // has faded in.
+    /// The AI parts to lay at `phase` (0..1 of the cue's loop), in order: the
+    /// part's index, its frame, the way to the next frame and its strength (the
+    /// fade-in). Drops a part replaced by a later one on the same rect once that one
+    /// has faded in, and gives a part RIFE's motion that came after it went on
+    /// screen at its loop's start again (or while the loop holds still), so nothing
+    /// jumps. blend_ai and the GPU (window_gpu) draw from it alike.
+    pub(super) fn ai_plan(&mut self, phase: f32) -> Vec<(usize, usize, f32, f32)> {
         let gone: Vec<bool> = (0..self.ai.len())
             .map(|i| self.ai[i + 1..].iter().any(|q| q.rect == self.ai[i].rect && q.shown.elapsed().as_secs_f32() >= 0.3))
             .collect();
         let mut gone = gone.into_iter();
         self.ai.retain(|_| !gone.next().unwrap_or(false));
         let blend = f32::from(crate::panel_motion::Tuning::current().ai_blend) * 0.01;
-        let width = self.area.w as usize;
-        let mut union: Option<(usize, usize, usize, usize)> = None;
-        for part in &mut self.ai {
-            // RIFE's motion that came after the part went on screen: at the loop's
-            // start again (or while the loop holds still), so nothing jumps.
+        let mut plan = Vec::with_capacity(self.ai.len());
+        for (k, part) in self.ai.iter_mut().enumerate() {
             if part.next.is_some() && (phase < part.last_phase - 1e-4 || (phase - part.last_phase).abs() < 1e-6) {
                 if let Some((flows, times)) = part.next.take() {
                     part.flows = flows;
@@ -1304,19 +1305,32 @@ impl Patch {
                 }
             }
             part.last_phase = phase;
-            let part = &*part;
+            let env = blend * smooth(part.shown.elapsed().as_secs_f32() / 0.3);
+            if part.frames.is_empty() || env <= 0. {
+                continue;
+            }
+            // The frames' times follow their motion when RIFE gave them (interp::retime).
+            let (i0, t) = part.at(phase);
+            plan.push((k, i0, t, env));
+        }
+        plan
+    }
+
+    fn blend_ai(&mut self, phase: f32) -> Option<(usize, usize, usize, usize)> {
+        let plan = self.ai_plan(phase);
+        let width = self.area.w as usize;
+        let mut union: Option<(usize, usize, usize, usize)> = None;
+        for part in &self.ai {
             let (x, y, w, h) = part.rect;
             union = Some(match union {
                 None => (x, y, x + w, y + h),
                 Some((a, b, c, e)) => (a.min(x), b.min(y), c.max(x + w), e.max(y + h)),
             });
-            let env = blend * smooth(part.shown.elapsed().as_secs_f32() / 0.3);
+        }
+        for (k, i0, t, env) in plan {
+            let part = &self.ai[k];
+            let (x, y, w, h) = part.rect;
             let n = part.frames.len();
-            if n == 0 || env <= 0. {
-                continue;
-            }
-            // The frames' times follow their motion when RIFE gave them (interp::retime).
-            let (i0, t) = part.at(phase);
             let (f0, f1) = (&part.frames[i0], &part.frames[(i0 + 1) % n]);
             // A face crop: both frames moved along the motion between them (interp), so
             // the head goes between them instead of two heads cross-fading (GIF
