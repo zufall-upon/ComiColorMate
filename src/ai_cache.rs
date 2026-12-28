@@ -121,15 +121,20 @@ impl Cache {
         self.index.put_sign(crate::ai_loop::AI_BOOK, key, look)
     }
 
-    /// The text a part was made with (`words`), beside its entry.
-    pub fn put_words(&self, key: &str, variant: &str, text: &str) -> Result<(), String> {
-        self.index.put_motion(key, &format!("{variant}-words"), text.as_bytes())
+    /// The text a part was made with (`words`), beside its entry. None: not known, and
+    /// that of the part there before is gone too.
+    pub fn put_words(&self, key: &str, variant: &str, text: Option<&str>) -> Result<(), String> {
+        let variant = format!("{variant}-words");
+        if text.is_none() && self.index.peek_motion(key, &variant)?.is_none() {
+            return Ok(());
+        }
+        self.index.put_motion(key, &variant, text.unwrap_or("").as_bytes())
     }
 
     /// The text the part under `key` was made with, or the one it links to; None for
     /// those saved without it.
     pub fn words(&self, key: &str, variant: &str) -> Option<String> {
-        let own = |key: &str| String::from_utf8(self.index.peek_motion(key, &format!("{variant}-words")).ok()??).ok();
+        let own = |key: &str| String::from_utf8(self.index.peek_motion(key, &format!("{variant}-words")).ok()??).ok().filter(|text| !text.is_empty());
         match self.index.peek_motion(key, variant).ok().flatten().as_deref().and_then(Link::parse) {
             Some(Link::Same(from) | Link::Fit(from, ..)) => own(&from),
             None => own(key),
@@ -472,7 +477,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let c = Cache::open(&dir).unwrap();
         c.index.put_motion("a", "v", b"avi").unwrap();
-        c.put_words("a", "v", "she waves").unwrap();
+        c.put_words("a", "v", Some("she waves")).unwrap();
         c.index.put_motion("b", "v", Link::Same("a".into()).text().as_bytes()).unwrap();
         c.index.put_motion("c", "v", Link::Fit("a".into(), [0., 0., 8., 8.], [1., 1., 9., 9.]).text().as_bytes()).unwrap();
         c.index.put_motion("old", "v", b"avi").unwrap();
@@ -481,6 +486,11 @@ mod tests {
         }
         assert_eq!((c.words("old", "v"), c.words("a", "other")), (None, None));
         assert_eq!(c.index.peek_motion("a", "v").unwrap().as_deref(), Some(&b"avi"[..]), "the part's own entry stays");
+        // Made anew with a text not known: the one before is not its own any more.
+        c.put_words("a", "v", None).unwrap();
+        c.put_words("old", "v", None).unwrap();
+        assert_eq!((c.words("a", "v"), c.words("b", "v"), c.words("old", "v")), (None, None, None));
+        assert!(c.index.peek_motion("old", "v-words").unwrap().is_none(), "nothing is filed for a part without one");
         drop(c);
         std::fs::remove_dir_all(&dir).unwrap();
     }

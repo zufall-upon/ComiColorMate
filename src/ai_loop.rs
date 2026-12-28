@@ -2246,14 +2246,16 @@ impl Keep {
     }
 
     /// Files a part made for the page. One made anew also takes the place of what
-    /// was saved there, or the reader would go on showing that.
-    fn save(&self, c: &crate::ai_cache::Cache, d: &Draft, key: &str, variant: &str, raw: &[u8]) -> Result<(), String> {
+    /// was saved there, or the reader would go on showing that. `text`: see `Part::sent`.
+    fn save(&self, c: &crate::ai_cache::Cache, d: &Draft, key: &str, variant: &str, raw: &[u8], text: Option<&str>) -> Result<(), String> {
         let at = self.at(d);
         c.put(key, variant, raw, &look(d))?;
+        c.put_words(key, variant, text)?;
         if self.redo.is_some() {
             for (rect, old) in c.page_parts(&self.page, variant) {
                 if old != key && overlap(&rect, &at) >= PAGE_OVERLAP {
                     c.replace(&old, variant, &fit_raw(raw, at, rect).ok_or("AI part unreadable")?)?;
+                    c.put_words(&old, variant, text)?;
                 }
             }
         }
@@ -2363,15 +2365,16 @@ fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util:
                 None
             }
         }};
-        let save = |key: &str, raw: &[u8], d: &Draft, spot: Option<&Spot>| {
+        // `text`: the one the part was made with (`Part::sent`), filed with it.
+        let save = |key: &str, raw: &[u8], d: &Draft, spot: Option<&Spot>, text: Option<Arc<str>>| {
             if ahead {
                 return;
             }
             if let Some(c) = &cache {
                 let variant = &*draft_variant(variant, d);
                 let filed = match &keep {
-                    Some(k) => k.save(c, d, key, variant, raw),
-                    None => c.put(key, variant, raw, &look(d)).and_then(|()| match spot {
+                    Some(k) => k.save(c, d, key, variant, raw, text.as_deref()),
+                    None => c.put(key, variant, raw, &look(d)).and_then(|()| c.put_words(key, variant, text.as_deref())).and_then(|()| match spot {
                         Some(s) => c.add_page_part(&s.page, variant, s.rect, key),
                         None => Ok(()),
                     }),
@@ -2442,14 +2445,6 @@ fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util:
         let texts = std::sync::Mutex::new(std::collections::HashMap::<usize, Arc<str>>::new());
         let text_of = |n: usize| texts.lock().unwrap_or_else(|e| e.into_inner()).get(&n).cloned();
         let heard = |n: usize, text: String| { texts.lock().unwrap_or_else(|e| e.into_inner()).insert(n, text.into()); };
-        // Filed with the part; not by a run that only looks (`ahead`).
-        let file_text = |n: usize, d: &Draft, key: &str| {
-            if let (Some(c), Some(text)) = (cache.as_ref().filter(|_| !ahead), text_of(n)) {
-                if let Err(e) = c.put_words(key, &draft_variant(variant, d), &text) {
-                    say(format!("AIループ: 文の保存に失敗 {e}"));
-                }
-            }
-        };
         let show = |n: usize, d: &Draft, raw: &[u8], cached: bool| -> bool {
             if hidden {
                 return true;
@@ -2568,8 +2563,7 @@ fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util:
             };
             if from != key || !moved {
                 if linked().is_none() {
-                    save(key, &raw, d, spot);
-                    file_text(n, d, key);
+                    save(key, &raw, d, spot, text_of(n));
                 }
             } else if let (Some(c), Some(s)) = (cache.as_ref().filter(|_| !ahead), spot) {
                 // Found by its own key: filed again where it is on its page now. Parts
@@ -2747,8 +2741,7 @@ fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util:
                         }
                         // On screen first: saving encodes an AVI and writes it.
                         gone = !show(*n, d, &raw, false);
-                        save(key, &raw, d, spots[*n].as_ref());
-                        file_text(*n, d, key);
+                        save(key, &raw, d, spots[*n].as_ref(), text_of(*n));
                         if hidden && stop.load(Ordering::Relaxed) {
                             // Nobody takes this run's messages any more.
                             crate::record(&data.join("ComiColorMate.log"), &format!("AI作り置き: 中断の前にできあがりが近かったパーツ{n}を保存しました"));
@@ -2892,9 +2885,7 @@ impl PreviewSave {
                 }
             } else {
                 cache.put_selected(key, &variant, &raw, look)?;
-                if let Some(text) = text {
-                    cache.put_words(key, &variant, text)?;
-                }
+                cache.put_words(key, &variant, text.as_deref())?;
                 if let Some(spot) = spot {
                     // By page too, for a book export.
                     cache.add_page_part(&spot.page, &variant, spot.rect, key)?;
@@ -3832,7 +3823,7 @@ mod tests {
         // What an export made is found again by the next one, under the draft's key
         // and, when the colors came out a little otherwise, by its place on the page.
         let made = draft([160, 60, 200], 2400);
-        Keep::new(&page, &original, false, None).save(&reader, &made, &key(&made), variant, &part([160, 60, 200])).unwrap();
+        Keep::new(&page, &original, false, None).save(&reader, &made, &key(&made), variant, &part([160, 60, 200]), None).unwrap();
         for colour in [[160, 60, 200], [20, 220, 20]] {
             let job = run(vec![draft(colour, 2400)]);
             let (parts, waits) = found(&job);
@@ -3845,9 +3836,16 @@ mod tests {
         // Without the saved ones everything is made anew, and takes their place.
         let again = || draft([60, 160, 200], 800);
         assert_eq!(found(&run_with(vec![again()], true)), (Vec::new(), true));
-        Keep::new(&page, &original, true, None).save(&reader, &again(), &key(&again()), variant, &part([10, 200, 10])).unwrap();
-        let old = decode(&reader.peek("ai-loop/32x32-other", variant).unwrap()).unwrap().3;
-        assert!(old[0][1] > 150 && old[0][0] < 60, "{:?}", &old[0][..3]);
+        // Its text goes with it, for the reader who finds the part by the older key too.
+        reader.put_words("ai-loop/32x32-other", variant, Some("the text before")).unwrap();
+        for text in [Some("she waves"), None] {
+            Keep::new(&page, &original, true, None).save(&reader, &again(), &key(&again()), variant, &part([10, 200, 10]), text).unwrap();
+            let old = decode(&reader.peek("ai-loop/32x32-other", variant).unwrap()).unwrap().3;
+            assert!(old[0][1] > 150 && old[0][0] < 60, "{:?}", &old[0][..3]);
+            for key in ["ai-loop/32x32-other", &key(&again())] {
+                assert_eq!(reader.words(key, variant).as_deref(), text, "{key}");
+            }
+        }
         assert_eq!(reader.page_parts(&reader_page, variant).len(), 3);
         // The motion chosen for the page comes first, also when all else is made anew.
         let chosen = saved_variant(variant, 7);

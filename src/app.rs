@@ -786,6 +786,43 @@ fn sent_note(sent: &[SentText], making: bool) -> String {
     }).collect::<Vec<_>>().join("\n\n")
 }
 
+/// The AI's parts on screen: what they were made as, and the cue and the text sent to
+/// ComfyUI (where known) of each (`Part::sent`). Kept through a rerun until its parts replace them.
+struct AiShown {
+    generation: u64,
+    make: AiMake,
+    sent: Vec<SentText>,
+}
+
+/// The ComfyUI window's text for the picture on screen; None: not one left to the AI.
+/// `making`: what is being made now; `page`: the page's choice, for a screen with neither.
+fn sent_view(shown: Option<(AiMake, &[SentText])>, making: Option<AiMake>, page: AiMake) -> Option<String> {
+    let coming = making.is_some_and(AiMake::act);
+    match shown {
+        Some((make, sent)) if make.act() => Some(sent_note(sent, coming)),
+        Some(_) => coming.then(|| sent_note(&[], true)),
+        None => making.unwrap_or(page).act().then(|| sent_note(&[], coming)),
+    }
+}
+
+#[test]
+fn the_text_sent_goes_by_the_motion_on_screen() {
+    let (act, body) = (AiMake::ComfyAct, AiMake::ComfyBody);
+    let waves = [(0, Some("she waves".into()))];
+    let nothing = [(0, None)];
+    // Tried for this page only: the page's own choice is still another.
+    assert_eq!(sent_view(Some((act, &waves)), None, body).as_deref(), Some("she waves"));
+    assert_eq!(sent_view(Some((body, &nothing)), None, act), None);
+    // While another is made, the one on screen counts; a first one says it is coming.
+    assert_eq!(sent_view(Some((act, &waves)), Some(body), act).as_deref(), Some("she waves"));
+    assert_eq!(sent_view(Some((act, &waves)), Some(act), body).as_deref(), Some("she waves"));
+    assert_eq!(sent_view(Some((body, &nothing)), Some(act), body), Some(sent_note(&[], true)));
+    // Nothing on screen yet.
+    assert_eq!(sent_view(None, Some(act), act), Some(sent_note(&[], true)));
+    assert_eq!(sent_view(None, None, act), Some(sent_note(&[], false)));
+    assert_eq!(sent_view(None, None, body), None);
+}
+
 struct AiLoopRun {
     generation: u64,
     cues: usize,
@@ -804,8 +841,6 @@ struct AiLoopRun {
     replay_base: Option<u64>,
     replay_parts: Vec<AiPart>,
     replayed: bool,
-    /// The cue and the text sent to ComfyUI (where known) of every part shown (`Part::sent`).
-    sent: Vec<SentText>,
     /// Drafts only (no AI): the setting it was started with.
     draft_only: bool,
     /// What it makes and where: the choice it was started with.
@@ -818,7 +853,7 @@ struct AiLoopRun {
 impl AiLoopRun {
     /// A page the AI loop does not run on (or has not started on yet).
     fn idle(generation: u64, cues: usize) -> Self {
-        Self { generation, cues, job: None, planned: None, done: 0, finished: false, settled: false, fresh: false, preview_save: None, preview_choice: None, replacements: Vec::new(), replay_base: None, replay_parts: Vec::new(), replayed: false, sent: Vec::new(), draft_only: false, make: AiMake::LocalBody, lending: None }
+        Self { generation, cues, job: None, planned: None, done: 0, finished: false, settled: false, fresh: false, preview_save: None, preview_choice: None, replacements: Vec::new(), replay_base: None, replay_parts: Vec::new(), replayed: false, draft_only: false, make: AiMake::LocalBody, lending: None }
     }
 }
 
@@ -956,6 +991,7 @@ struct Reader {
     ai_loop: Option<AiLoopRun>,
     replay_cache: ReplayCache,
     ai_rerun: Option<u64>,
+    ai_shown: Option<AiShown>,
     ai_rerun_expression: u8,
     /// The last preview's page and choices.
     ai_last_rerun: Option<(u64, (AiMake, u8, Option<u64>, String))>,
@@ -1237,7 +1273,8 @@ impl Reader {
         let start = Instant::now();
         let duration = cues.iter().map(|c| c.end()).max().unwrap_or_default();
         self.platform.draw_motion(&cues, Duration::ZERO, 1.);
-        self.ai_loop = Some(AiLoopRun { planned: Some(planned), done: planned, finished: true, replayed: true, sent,
+        self.ai_shown = Some(AiShown { generation: self.generation, make: self.page_make(), sent });
+        self.ai_loop = Some(AiLoopRun { planned: Some(planned), done: planned, finished: true, replayed: true,
             make: self.page_make(), ..AiLoopRun::idle(self.generation, cues.len()) });
         self.playback = Some(Playback { cues, duration, start, has_played: false, pending: Vec::new() });
         self.ai_hold = None;
@@ -1257,6 +1294,7 @@ impl Reader {
                 || (run.job.is_some() && !run.fresh && run.make != make)
         }) {
             self.ai_loop = None;
+            self.ai_shown = None;
         }
         let gpu_free = self.worker.idle() && self.qwen.idle();
         if let Some(run) = &mut self.ai_loop {
@@ -1315,7 +1353,8 @@ impl Reader {
                         let rect = part.rect;
                         let ready = part.clone();
                         if self.platform.add_ai_part(part, instant) {
-                            run.sent.push((ready.cue, ready.sent.clone()));
+                            self.ai_shown.get_or_insert_with(|| AiShown { generation: run.generation, make: run.make, sent: Vec::new() })
+                                .sent.push((ready.cue, ready.sent.clone()));
                             run.replay_parts.push(ready);
                             run.done += 1;
                             if instant {
@@ -1332,7 +1371,7 @@ impl Reader {
                             let parts = std::mem::take(&mut run.replacements);
                             let sent = sent_texts(&parts);
                             if self.platform.replace_ai_parts(parts, run.planned) {
-                                run.sent = sent;
+                                self.ai_shown = Some(AiShown { generation: run.generation, make: run.make, sent });
                             } else {
                                 run.done = 0;
                                 run.preview_save = None;
@@ -1387,6 +1426,8 @@ impl Reader {
         // Color pictures and manga pages alike (black and white stays so, see ai_loop::finish).
         let data = self.log.parent().unwrap().to_path_buf();
         let fresh = self.ai_rerun == Some(self.generation);
+        // Made anew, the motion before stays on screen until it is replaced.
+        if !fresh { self.ai_shown = None; }
         let make = self.ai_binding_make.filter(|_| fresh).unwrap_or(self.page_make());
         let model = match crate::ai_loop::Model::available(&data, &mut self.ai_card, make)
             .and_then(|m| play.cues.iter().any(|c| c.effect.scene.is_some()).then_some(m).ok_or("動きパーツなし"))
@@ -1460,9 +1501,7 @@ impl Reader {
         };
         let job = Some(crate::ai_loop::start(data.clone(), model, make, exe, self.platform.ai_drafts(&cues, &whole, make, expression, data, screen.clone()), model.gpu_duty(self.motion_profile.ai_gentle), screen, fast17, fresh, expression, prompt.clone(), if fresh { None } else { self.ai_saved_preview }, noise));
         let preview_choice = fresh.then_some((expression, self.ai_prompt_draft));
-        // Made anew, the motion before stays on screen until it is replaced.
-        let sent = self.ai_loop.as_ref().filter(|r| fresh && r.generation == self.generation).map(|r| r.sent.clone()).unwrap_or_default();
-        self.ai_loop = Some(AiLoopRun { job, draft_only, make, fresh, preview_choice, replay_base, sent, ..AiLoopRun::idle(self.generation, play.cues.len()) });
+        self.ai_loop = Some(AiLoopRun { job, draft_only, make, fresh, preview_choice, replay_base, ..AiLoopRun::idle(self.generation, play.cues.len()) });
     }
 
     /// Finishes the next screen's saved AI parts off screen once the page's own AI is done
@@ -1606,7 +1645,8 @@ impl Reader {
         crate::record(&self.log, &format!("AI先読みから表示 gen={} parts={}/{planned} ずれ({dx},{dy}) elapsed={}ms",
             self.generation, planned, self.page_changed.elapsed().as_millis()));
         self.ai_hold = None;
-        self.ai_loop = Some(AiLoopRun { planned: Some(planned), done: shown.len(), finished: true, settled: job.is_none(), job, replay_base: Some(base), sent: sent_texts(&shown), replay_parts: shown, make,
+        self.ai_shown = Some(AiShown { generation: self.generation, make, sent: sent_texts(&shown) });
+        self.ai_loop = Some(AiLoopRun { planned: Some(planned), done: shown.len(), finished: true, settled: job.is_none(), job, replay_base: Some(base), replay_parts: shown, make,
             ..AiLoopRun::idle(self.generation, play.cues.len()) });
         true
     }
@@ -2167,10 +2207,11 @@ impl Reader {
             own: own.map(|own| own.is_some()),
             state,
             status: self.comfy_note.clone(),
-            sent: self.page_make().act().then(|| {
-                let run = self.ai_loop.as_ref().filter(|r| r.generation == self.generation && r.make.act());
-                run.map_or_else(|| sent_note(&[], false), |r| sent_note(&r.sent, r.job.is_some() && !r.finished))
-            }),
+            sent: sent_view(
+                self.ai_shown.as_ref().filter(|s| s.generation == self.generation).map(|s| (s.make, &s.sent[..])),
+                self.ai_loop.as_ref().filter(|r| r.generation == self.generation && r.job.is_some() && !r.finished).map(|r| r.make),
+                self.page_make(),
+            ),
         }
     }
 
@@ -6200,6 +6241,7 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         ai_loop: None,
         replay_cache: ReplayCache::default(),
         ai_rerun: None,
+        ai_shown: None,
         ai_rerun_expression: 0,
         ai_last_rerun: None,
         comfy_note: String::new(),
