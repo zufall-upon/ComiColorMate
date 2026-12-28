@@ -461,8 +461,13 @@ fn parts_come_back_as_the_tools_raw_frames() {
     assert_eq!(frames.iter().map(|f| f[0]).collect::<Vec<_>>(), [0, 20, 40, 60, 80, 100, 120, 140]);
 
     let seen = fake.seen.lock().unwrap();
-    let uploads: Vec<_> = seen.iter().filter(|r| r.0 == "POST /upload/image").collect();
+    let mut uploads: Vec<_> = seen.iter().filter(|r| r.0 == "POST /upload/image").collect();
     assert_eq!(uploads.len(), 10);
+    // Sent at the same time, they arrive in any order: in the order of their names (part, picture).
+    uploads.sort_by_key(|(_, body)| {
+        let head = String::from_utf8_lossy(&body[..body.len().min(600)]).into_owned();
+        head.split("filename=\"").nth(1).and_then(|n| n.split('"').next()).unwrap().to_owned()
+    });
     // The five pictures: the original, the draft every quarter round the loop,
     // the original again.
     let red_green: Vec<[u8; 2]> = uploads[..5].iter().map(|(_, body)| {
