@@ -430,7 +430,11 @@ pub fn refresh(view: &View) {
     }
     // Only a new text: setting it scrolls back to its start. What was typed over the one
     // before is kept for that picture.
-    if old.as_ref().is_none_or(|o| (&o.sent, &o.place) != (&view.sent, &view.place)) {
+    // Or, once the field can be typed in, a text typed before new words made this picture again
+    // (its text may have come a moment earlier, while it was being saved).
+    let carried = view.editable
+        && CARRIED.with(|c| c.borrow().as_ref().is_some_and(|(place, before, _)| *place == view.place && Some(before) != view.sent.as_ref()));
+    if carried || old.as_ref().is_none_or(|o| (&o.sent, &o.place) != (&view.sent, &view.place)) {
         if let Some(old) = &old {
             put_by(old);
         }

@@ -2343,6 +2343,9 @@ mod tests {
             crate::comfy_window::refresh(&note(&made.place, "作っているところです。できあがると、ここに出ます。"));
             assert_eq!(crate::comfy_window::type_over(None), tr("作っているところです。できあがると、ここに出ます。"));
             let done = crate::comfy_window::View { sent: Some(format!("waving. {typed}")), keep: None, words: waving.clone(), ..made.clone() };
+            // Its text comes a moment before it is done, while it is saved.
+            crate::comfy_window::refresh(&crate::comfy_window::View { editable: false, remake: None, ..done.clone() });
+            assert_eq!(crate::comfy_window::type_over(None), format!("waving. {typed}"));
             crate::comfy_window::refresh(&done);
             assert_eq!(crate::comfy_window::type_over(None), over, "what was typed is there once the picture is made");
             crate::comfy_window::refresh(&made);
