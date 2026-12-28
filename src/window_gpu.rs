@@ -1,0 +1,1023 @@
+//! Test build: the page motion drawn on the GPU (Direct3D 11) and shown in a
+//! window of its own through DirectComposition, at the screen's refresh rate.
+//! Any GPU with Direct3D 11 does it (NVIDIA, Intel, AMD), and the window stays a
+//! window (no full screen). The ordinary overlay stays underneath, invisible,
+//! and takes over again whenever this one cannot draw: a GPU error, the GPU lent
+//! to the AI tool, a scrolled page, the motion-only page, the reference border.
+//!
+//! What moves on the GPU: the characters' rigs of a scene (head and body), the
+//! shafts that stay put while a face moves along them, and the lettering. The
+//! rest (held bars, the AI parts with their tears and sweat, the simpler
+//! motions of a panel without a scene) is drawn by the CPU as before and only
+//! copied to the GPU, at most about every 16 ms.
+use super::*;
+use std::ffi::c_void;
+use std::sync::Arc;
+use std::time::Instant;
+use windows::core::Interface;
+use windows::Win32::Foundation::{BOOL, HANDLE, HMODULE, HWND, RECT};
+use windows::Win32::Graphics::Direct3D::{ID3DBlob, D3D_DRIVER_TYPE_HARDWARE, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST};
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::DirectComposition::{
+    DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
+};
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Dxgi::*;
+
+const HLSL: &str = include_str!("window_gpu.hlsl");
+const PUPPETS: usize = 8;
+const STICKS: usize = 4;
+const DECALS: usize = 4;
+/// The CPU's own patches are drawn at most this often (the GPU frames between reuse them).
+const CPU_PATCH_EVERY: Duration = Duration::from_millis(15);
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn GetWindowRect(hwnd: Handle, rect: *mut Rect) -> Bool;
+    fn GetWindow(hwnd: Handle, cmd: u32) -> Handle;
+    fn GetWindowLongPtrW(hwnd: Handle, index: i32) -> isize;
+}
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn LoadLibraryW(name: *const u16) -> isize;
+    fn GetProcAddress(module: isize, name: *const std::ffi::c_char) -> *const c_void;
+    fn WaitForSingleObjectEx(handle: isize, ms: u32, alertable: Bool) -> u32;
+    fn CloseHandle(handle: isize) -> Bool;
+}
+#[link(name = "dwmapi")]
+unsafe extern "system" {
+    fn DwmFlush() -> i32;
+}
+
+/// On unless CCM_GPU_MOTION=0 or a file `gpu-motion-off.txt` lies next to the exe.
+/// CCM_GPU_MOTION=nolayered tries the window without the layered style.
+pub(in crate::window) fn wanted() -> bool {
+    static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WANTED.get_or_init(|| match std::env::var("CCM_GPU_MOTION").as_deref() {
+        Ok("0") => false,
+        Ok(_) => true,
+        Err(_) => !std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|d| d.join("gpu-motion-off.txt")))
+            .is_some_and(|f| f.is_file()),
+    })
+}
+fn layered() -> bool {
+    std::env::var("CCM_GPU_MOTION").as_deref() != Ok("nolayered")
+}
+
+/// The GPU motion of the Platform: off until a frame is drawn on it.
+#[derive(Default)]
+pub(in crate::window) struct Slot {
+    renderer: Option<Renderer>,
+    /// A GPU error: the CPU draws for the rest of the run.
+    failed: bool,
+    /// The GPU window shows the picture; the overlay underneath is at opacity 0.
+    pub active: bool,
+    /// The opacity the overlay would have (set_opacity while active).
+    pub opacity: std::cell::Cell<u8>,
+    /// Hidden from screen capture (as the overlay), unless a GIF is recorded.
+    pub exclude: bool,
+    /// The last frame drawn: (cues, elapsed, strength), to hand the pose back to the CPU.
+    last: Option<(Vec<Cue>, Duration, f32)>,
+    /// Lines for the app's log.
+    notes: Vec<String>,
+    /// CPU time of the last frame, without the wait for the screen.
+    pub cpu: Duration,
+}
+
+impl Slot {
+    pub fn new(exclude: bool) -> Self {
+        Self { exclude, ..Default::default() }
+    }
+    pub fn take_notes(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.notes)
+    }
+    fn note(&mut self, text: String) {
+        if self.notes.len() < 64 {
+            self.notes.push(text);
+        }
+    }
+    pub fn set_exclude(&mut self, on: bool) {
+        self.exclude = on;
+        if let Some(r) = &self.renderer {
+            if let Some(out) = &r.out {
+                unsafe { SetWindowDisplayAffinity(out.window, if on { 0x11 } else { 0 }) };
+            }
+        }
+    }
+    /// Frees every GPU resource now (the AI tool counts this process's VRAM).
+    pub fn release(&mut self) {
+        if self.renderer.take().is_some() {
+            self.note("GPU motion: GPU resources released".into());
+        }
+    }
+}
+
+impl Platform {
+    pub fn gpu_motion_active(&self) -> bool {
+        self.gpu.active
+    }
+    pub fn take_gpu_motion_notes(&mut self) -> Vec<String> {
+        self.gpu.take_notes()
+    }
+    /// CPU time of the last motion frame and whether the GPU drew it.
+    pub fn motion_frame_cost(&self) -> (bool, Duration) {
+        (self.gpu.active, self.gpu.cpu)
+    }
+
+    /// Before the GPU is lent to the AI tool: back to the CPU, all VRAM freed.
+    pub fn release_gpu_motion(&mut self) {
+        self.stop_gpu_motion(true);
+        self.gpu.release();
+    }
+
+    /// Back to the ordinary overlay. `pose`: draw the last GPU frame on the
+    /// CPU first, so a motion frozen here (the AI tool generating) stays put.
+    pub(in crate::window) fn stop_gpu_motion(&mut self, pose: bool) {
+        if !self.gpu.active {
+            return;
+        }
+        self.gpu.active = false;
+        if pose {
+            if let Some((cues, elapsed, strength)) = self.gpu.last.take() {
+                for (p, c) in self.surface.motion.regions.iter_mut().zip(&cues) {
+                    if p.gpu_ready() {
+                        p.draw_scaled(c, elapsed, strength);
+                    }
+                }
+            }
+        }
+        self.gpu.last = None;
+        let shown = self.compare.shown(self.gpu.opacity.get());
+        unsafe {
+            InvalidateRect(self.overlay, null(), 0);
+            UpdateWindow(self.overlay);
+            SetLayeredWindowAttributes(self.overlay, 0, shown, 2);
+            DwmFlush();
+        }
+        if let Some(r) = &mut self.gpu.renderer {
+            r.hide();
+        }
+        self.gpu.note("GPU motion: back to the CPU overlay".into());
+    }
+
+    /// Draws a motion frame on the GPU; false: the CPU draws it.
+    pub(in crate::window) fn gpu_motion_frame(&mut self, cues: &[Cue], elapsed: Duration, strength: f32) -> bool {
+        let entered = Instant::now();
+        if !wanted() || self.gpu.failed {
+            return false;
+        }
+        if crate::gpu::lent() {
+            if self.gpu.active || self.gpu.renderer.is_some() {
+                self.release_gpu_motion();
+            }
+            return false;
+        }
+        if self.surface.original_only || self.surface.reference_border || self.scrolled.is_some()
+            || self.surface.bgra.is_empty() || self.surface.info.width <= 0
+        {
+            self.stop_gpu_motion(false);
+            return false;
+        }
+        if self.gpu.renderer.is_none() {
+            let started = Instant::now();
+            match Renderer::new() {
+                Ok(r) => {
+                    let line = format!("GPU motion: {} ({} ms to start)", r.adapter, started.elapsed().as_millis());
+                    self.gpu.renderer = Some(r);
+                    self.gpu.note(line);
+                }
+                Err(e) => {
+                    self.gpu.failed = true;
+                    self.gpu.note(format!("GPU motion: could not start, the CPU draws ({e})"));
+                    return false;
+                }
+            }
+        }
+        let exclude = self.gpu.exclude;
+        let mut overlay_rect = Rect::default();
+        unsafe { GetWindowRect(self.overlay, &mut overlay_rect) };
+        let renderer = self.gpu.renderer.as_mut().unwrap();
+        let waited = renderer.wait();
+        let elapsed = elapsed + entered.elapsed();
+        let busy = Instant::now();
+        let result = renderer.frame(&mut self.surface, cues, elapsed, strength, self.compare.shown(self.gpu.opacity.get()));
+        let result = result.and_then(|()| renderer.show(self.overlay, &overlay_rect, exclude));
+        match result {
+            Ok(()) => {
+                self.gpu.cpu = busy.elapsed();
+                self.gpu.last = Some((cues.to_vec(), elapsed, strength));
+                if !self.gpu.active {
+                    // The GPU window shows the frame now; the overlay under it goes.
+                    self.gpu.active = true;
+                    unsafe {
+                        DwmFlush();
+                        SetLayeredWindowAttributes(self.overlay, 0, 0, 2);
+                    }
+                    let r = self.gpu.renderer.as_ref().unwrap();
+                    let line = format!("GPU motion: drawing {}x{} (about {} MB on the GPU), waited {:.1} ms",
+                        r.width, r.height, r.bytes() / 1_000_000, waited.as_secs_f32() * 1000.);
+                    self.gpu.note(line);
+                }
+                true
+            }
+            Err(e) => {
+                self.gpu.failed = true;
+                self.gpu.note(format!("GPU motion: error, the CPU draws from now on ({e})"));
+                self.stop_gpu_motion(true);
+                self.gpu.release();
+                false
+            }
+        }
+    }
+}
+
+impl Patch {
+    /// Whether the GPU can draw this patch on its own (see the module notes).
+    pub(super) fn gpu_ready(&self) -> bool {
+        let Some(scene) = &self.scene else { return false };
+        self.ai.is_empty()
+            && scene.puppets.len() <= PUPPETS
+            && scene.sticks.len() <= STICKS
+            && scene.decals.len() <= DECALS
+            && scene.puppets.iter().all(|p| !(matches!(p.kind, Kind::IceBar | Kind::SlideBar) && p.stick.is_some()))
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Consts {
+    area: [i32; 4],
+    misc: [f32; 4],
+    misc2: [f32; 4],
+    prect: [[i32; 4]; PUPPETS],
+    pact: [[i32; 4]; PUPPETS],
+    pa: [[f32; 4]; PUPPETS],
+    pb: [[f32; 4]; PUPPETS],
+    ppiv: [[f32; 4]; PUPPETS],
+    sma: [[f32; 4]; STICKS],
+    slr: [[f32; 4]; STICKS],
+    sbd: [[f32; 4]; STICKS],
+    drect: [[i32; 4]; DECALS],
+    dm: [[f32; 4]; DECALS],
+}
+
+fn usize4(r: (usize, usize, usize, usize)) -> [i32; 4] {
+    [r.0 as i32, r.1 as i32, r.2 as i32, r.3 as i32]
+}
+
+struct Texture {
+    _texture: ID3D11Texture2D,
+    view: ID3D11ShaderResourceView,
+    bytes: usize,
+}
+
+enum PatchGpu {
+    /// Drawn by ps_scene: the rigs' weights and the lettering's pictures.
+    Scene { weights: Vec<Texture>, decals: Vec<(Texture, Texture, Texture)>, fixed: Consts },
+    /// Drawn by the CPU, copied here.
+    Cpu { texture: ID3D11Texture2D, view: ID3D11ShaderResourceView, bytes: usize },
+}
+
+struct Kept {
+    id: u64,
+    ready: bool,
+    gpu: PatchGpu,
+}
+
+/// The window the GPU shows its frames in.
+struct Output {
+    window: Handle,
+    _target: IDCompositionTarget,
+    visual: IDCompositionVisual,
+    dcomp: IDCompositionDevice,
+}
+
+struct Renderer {
+    adapter: String,
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    factory: IDXGIFactory2,
+    /// None for the self check, which draws off screen.
+    out: Option<Output>,
+    vs: ID3D11VertexShader,
+    ps_copy: ID3D11PixelShader,
+    ps_fill: ID3D11PixelShader,
+    ps_scene: ID3D11PixelShader,
+    raster: ID3D11RasterizerState,
+    consts: ID3D11Buffer,
+    swap: Option<(IDXGISwapChain2, ID3D11RenderTargetView, isize)>,
+    width: u32,
+    height: u32,
+    page: Option<(u64, Texture)>,
+    patches: Vec<Kept>,
+    cpu_drawn: Option<Instant>,
+    shown: bool,
+    /// Present every n-th refresh: 2 above about 140 Hz (120 fps is plenty).
+    interval: u32,
+    waits: Vec<f32>,
+    last_wait: Option<Instant>,
+}
+
+unsafe extern "system" fn gpu_window_proc(hwnd: Handle, msg: u32, wp: usize, lp: isize) -> Lresult {
+    unsafe {
+        match msg {
+            0x0084 => -1, // WM_NCHITTEST / HTTRANSPARENT
+            0x0021 => 3,  // WM_MOUSEACTIVATE / MA_NOACTIVATE
+            0x0014 => 1,  // WM_ERASEBKGND
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+}
+
+type Compile = unsafe extern "system" fn(*const c_void, usize, *const u8, *const c_void, *const c_void,
+    *const u8, *const u8, u32, u32, *mut *mut c_void, *mut *mut c_void) -> i32;
+
+/// Compiled once per run: the device comes back after each lend to the AI tool.
+fn compile(entry: &str, target: &str) -> Result<Vec<u8>, String> {
+    static DONE: std::sync::Mutex<Vec<(String, Vec<u8>)>> = std::sync::Mutex::new(Vec::new());
+    if let Some((_, code)) = DONE.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(e, _)| e == entry) {
+        return Ok(code.clone());
+    }
+    let code = compile_now(entry, target)?;
+    DONE.lock().unwrap_or_else(|e| e.into_inner()).push((entry.to_owned(), code.clone()));
+    Ok(code)
+}
+
+fn compile_now(entry: &str, target: &str) -> Result<Vec<u8>, String> {
+    static COMPILER: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let function = *COMPILER.get_or_init(|| unsafe {
+        let module = LoadLibraryW(utf16("d3dcompiler_47.dll").as_ptr());
+        if module == 0 { 0 } else { GetProcAddress(module, c"D3DCompile".as_ptr()) as usize }
+    });
+    if function == 0 {
+        return Err("d3dcompiler_47.dll not found".into());
+    }
+    let compile: Compile = unsafe { std::mem::transmute(function) };
+    let entry_c = format!("{entry}\0");
+    let target_c = format!("{target}\0");
+    let (mut code, mut errors) = (std::ptr::null_mut(), std::ptr::null_mut());
+    // D3DCOMPILE_OPTIMIZATION_LEVEL3
+    let hr = unsafe {
+        compile(HLSL.as_ptr().cast(), HLSL.len(), c"window_gpu.hlsl".as_ptr().cast(), std::ptr::null(), std::ptr::null(),
+            entry_c.as_ptr(), target_c.as_ptr(), 1 << 15, 0, &mut code, &mut errors)
+    };
+    let text = |blob: *mut c_void| -> Option<Vec<u8>> {
+        if blob.is_null() { return None; }
+        let blob = unsafe { ID3DBlob::from_raw(blob) };
+        Some(unsafe { std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize()) }.to_vec())
+    };
+    let errors = text(errors);
+    let code = text(code);
+    match code {
+        Some(code) if hr >= 0 => Ok(code),
+        _ => Err(format!("shader {entry}: {:08x} {}", hr as u32,
+            errors.map(|e| String::from_utf8_lossy(&e).trim().to_owned()).unwrap_or_default())),
+    }
+}
+
+fn err(e: windows::core::Error) -> String {
+    format!("{:08x} {}", e.code().0 as u32, e.message())
+}
+
+impl Renderer {
+    fn new() -> Result<Self, String> {
+        let mut r = Self::offscreen()?;
+        // WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOREDIRECTIONBITMAP (+ WS_EX_LAYERED):
+        // like the overlay, never an input target and clicks go through.
+        let ex = 0x0800_0000 | 0x80 | 0x20 | 0x0020_0000 | if layered() { 0x0008_0000 } else { 0 };
+        let window = class_and_window("ComiColorMate.ColorGpu", gpu_window_proc, 0x8000_0000 | 0x0800_0000, ex)?;
+        let dxgi: IDXGIDevice = r.device.cast().map_err(err)?;
+        let made = (|| -> Result<_, String> {
+            if layered() {
+                unsafe { SetLayeredWindowAttributes(window, 0, 255, 2) };
+            }
+            let dcomp: IDCompositionDevice = unsafe { DCompositionCreateDevice(&dxgi) }.map_err(err)?;
+            let target = unsafe { dcomp.CreateTargetForHwnd(HWND(window as *mut c_void), BOOL(1)) }.map_err(err)?;
+            let visual = unsafe { dcomp.CreateVisual() }.map_err(err)?;
+            unsafe { target.SetRoot(&visual) }.map_err(err)?;
+            Ok(Output { window, _target: target, visual, dcomp })
+        })();
+        match made {
+            Ok(out) => r.out = Some(out),
+            Err(e) => {
+                unsafe { DestroyWindow(window) };
+                return Err(e);
+            }
+        }
+        Ok(r)
+    }
+
+    fn offscreen() -> Result<Self, String> {
+        let mut device = None;
+        let mut context = None;
+        unsafe {
+            D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None, D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut context)).map_err(err)?;
+        }
+        let device: ID3D11Device = device.ok_or("no device")?;
+        let context: ID3D11DeviceContext = context.ok_or("no context")?;
+        let dxgi: IDXGIDevice = device.cast().map_err(err)?;
+        let adapter = unsafe { dxgi.GetAdapter() }.map_err(err)?;
+        let name = unsafe { adapter.GetDesc() }.map(|d| {
+            let end = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
+            String::from_utf16_lossy(&d.Description[..end])
+        }).unwrap_or_default();
+        let factory: IDXGIFactory2 = unsafe { adapter.GetParent() }.map_err(err)?;
+        let vs_code = compile("vs_main", "vs_4_0")?;
+        let shader = |entry: &str| -> Result<ID3D11PixelShader, String> {
+            let code = compile(entry, "ps_4_0")?;
+            let mut ps = None;
+            unsafe { device.CreatePixelShader(&code, None, Some(&mut ps)) }.map_err(err)?;
+            ps.ok_or_else(|| "no pixel shader".to_owned())
+        };
+        let mut vs = None;
+        unsafe { device.CreateVertexShader(&vs_code, None, Some(&mut vs)) }.map_err(err)?;
+        let (ps_copy, ps_fill, ps_scene) = (shader("ps_copy")?, shader("ps_fill")?, shader("ps_scene")?);
+        let mut raster = None;
+        let desc = D3D11_RASTERIZER_DESC {
+            FillMode: D3D11_FILL_SOLID, CullMode: D3D11_CULL_NONE, DepthClipEnable: BOOL(1), ScissorEnable: BOOL(1),
+            ..Default::default()
+        };
+        unsafe { device.CreateRasterizerState(&desc, Some(&mut raster)) }.map_err(err)?;
+        let mut consts = None;
+        let desc = D3D11_BUFFER_DESC {
+            ByteWidth: size_of::<Consts>() as u32, Usage: D3D11_USAGE_DYNAMIC,
+            BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32, CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+            ..Default::default()
+        };
+        unsafe { device.CreateBuffer(&desc, None, Some(&mut consts)) }.map_err(err)?;
+        Ok(Self {
+            adapter: name,
+            device,
+            context,
+            factory,
+            out: None,
+            vs: vs.ok_or("no vertex shader")?,
+            ps_copy,
+            ps_fill,
+            ps_scene,
+            raster: raster.ok_or("no rasterizer")?,
+            consts: consts.ok_or("no buffer")?,
+            swap: None,
+            width: 0,
+            height: 0,
+            page: None,
+            patches: Vec::new(),
+            cpu_drawn: None,
+            shown: false,
+            interval: 1,
+            waits: Vec::new(),
+            last_wait: None,
+        })
+    }
+
+    /// VRAM held, roughly: pictures and the two screen buffers.
+    fn bytes(&self) -> usize {
+        let swap = if self.swap.is_some() { 2 * 4 * self.width as usize * self.height as usize } else { 0 };
+        let page = self.page.as_ref().map_or(0, |(_, t)| t.bytes);
+        let patches: usize = self.patches.iter().map(|k| match &k.gpu {
+            PatchGpu::Scene { weights, decals, .. } => weights.iter().map(|t| t.bytes).sum::<usize>()
+                + decals.iter().map(|(a, b, c)| a.bytes + b.bytes + c.bytes).sum::<usize>(),
+            PatchGpu::Cpu { bytes, .. } => *bytes,
+        }).sum();
+        swap + page + patches
+    }
+
+    fn texture(&self, width: u32, height: u32, format: DXGI_FORMAT, pixel: usize, data: Option<&[u8]>, dynamic: bool)
+        -> Result<Texture, String>
+    {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width, Height: height, MipLevels: 1, ArraySize: 1, Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: if dynamic { D3D11_USAGE_DEFAULT } else { D3D11_USAGE_IMMUTABLE },
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32, CPUAccessFlags: 0, MiscFlags: 0,
+        };
+        let init = data.map(|d| D3D11_SUBRESOURCE_DATA {
+            pSysMem: d.as_ptr().cast(), SysMemPitch: width * pixel as u32, SysMemSlicePitch: 0,
+        });
+        let mut texture = None;
+        unsafe { self.device.CreateTexture2D(&desc, init.as_ref().map(|i| i as *const _), Some(&mut texture)) }.map_err(err)?;
+        let texture = texture.ok_or("no texture")?;
+        let mut view = None;
+        unsafe { self.device.CreateShaderResourceView(&texture, None, Some(&mut view)) }.map_err(err)?;
+        Ok(Texture { _texture: texture, view: view.ok_or("no view")?, bytes: width as usize * height as usize * pixel })
+    }
+
+    fn ensure_swap(&mut self, width: u32, height: u32) -> Result<(), String> {
+        if self.swap.is_some() && (self.width, self.height) == (width, height) {
+            return Ok(());
+        }
+        if let Some((_, _, waitable)) = self.swap.take() {
+            unsafe { CloseHandle(waitable) };
+        }
+        let desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: width, Height: height, Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT, BufferCount: 2,
+            Scaling: DXGI_SCALING_STRETCH, SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+            AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+            Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
+            ..Default::default()
+        };
+        let swap = unsafe { self.factory.CreateSwapChainForComposition(&self.device, &desc, None) }.map_err(err)?;
+        let swap: IDXGISwapChain2 = swap.cast().map_err(err)?;
+        unsafe { swap.SetMaximumFrameLatency(1) }.map_err(err)?;
+        let waitable = unsafe { swap.GetFrameLatencyWaitableObject() }.0 as isize;
+        let buffer: ID3D11Texture2D = unsafe { swap.GetBuffer(0) }.map_err(err)?;
+        let mut rtv = None;
+        unsafe { self.device.CreateRenderTargetView(&buffer, None, Some(&mut rtv)) }.map_err(err)?;
+        let out = self.out.as_ref().ok_or("no window")?;
+        unsafe {
+            out.visual.SetContent(&swap).map_err(err)?;
+            out.dcomp.Commit().map_err(err)?;
+        }
+        self.swap = Some((swap, rtv.ok_or("no render target")?, waitable));
+        (self.width, self.height) = (width, height);
+        Ok(())
+    }
+
+    /// Waits for the screen to take the next frame; the time waited.
+    fn wait(&mut self) -> Duration {
+        let Some((_, _, waitable)) = &self.swap else { return Duration::ZERO };
+        let start = Instant::now();
+        unsafe { WaitForSingleObjectEx(*waitable, 50, 0) };
+        let now = Instant::now();
+        if let Some(last) = self.last_wait.replace(now) {
+            // The first frames tell the refresh rate (one present per refresh).
+            if self.interval == 1 && self.waits.len() < 40 {
+                self.waits.push(now.duration_since(last).as_secs_f32() * 1000.);
+                if self.waits.len() == 40 {
+                    let mut w = self.waits.clone();
+                    w.sort_by(f32::total_cmp);
+                    if w[20] < 7.1 {
+                        self.interval = 2;
+                    }
+                }
+            }
+        }
+        now.duration_since(start)
+    }
+
+    fn hide(&mut self) {
+        if let Some(out) = &self.out {
+            unsafe { ShowWindow(out.window, 0) };
+        }
+        self.shown = false;
+        // Pictures go with the motion; the device and window stay for the next page.
+        self.page = None;
+        self.patches.clear();
+        if let Some((_, _, waitable)) = self.swap.take() {
+            unsafe { CloseHandle(waitable) };
+            if let Some(out) = &self.out {
+                let _ = unsafe { out.visual.SetContent(None) };
+                let _ = unsafe { out.dcomp.Commit() };
+            }
+        }
+        self.waits.clear();
+        self.last_wait = None;
+        self.interval = 1;
+    }
+
+    /// Keeps the GPU window over the overlay, the same size, just above it.
+    fn show(&mut self, overlay: Handle, rect: &Rect, exclude: bool) -> Result<(), String> {
+        let window = self.out.as_ref().ok_or("no window")?.window;
+        unsafe {
+            let mut now = Rect::default();
+            GetWindowRect(window, &mut now);
+            let above = GetWindow(overlay, 3); // GW_HWNDPREV
+            let placed = self.shown && above == window
+                && (now.left, now.top, now.right, now.bottom) == (rect.left, rect.top, rect.right, rect.bottom);
+            if !placed {
+                let topmost = GetWindowLongPtrW(overlay, -20) & 0x8 != 0; // GWL_EXSTYLE, WS_EX_TOPMOST
+                let flags = 0x0010 | 0x0200; // NOACTIVATE | NOOWNERZORDER
+                SetWindowPos(window, if topmost { -1 } else { -2 }, rect.left, rect.top,
+                    rect.right - rect.left, rect.bottom - rect.top, flags);
+                if above != 0 && above != window {
+                    SetWindowPos(window, above, 0, 0, 0, 0, flags | 0x0003);
+                } else if above == 0 {
+                    SetWindowPos(window, 0, 0, 0, 0, 0, flags | 0x0003); // HWND_TOP
+                }
+            }
+            if !self.shown {
+                SetWindowDisplayAffinity(window, if exclude { 0x11 } else { 0 });
+                ShowWindow(window, 4); // SW_SHOWNOACTIVATE
+                self.shown = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn set_consts(&self, c: &Consts) -> Result<(), String> {
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe {
+            self.context.Map(&self.consts, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped)).map_err(err)?;
+            std::ptr::copy_nonoverlapping(c as *const Consts as *const u8, mapped.pData as *mut u8, size_of::<Consts>());
+            self.context.Unmap(&self.consts, 0);
+        }
+        Ok(())
+    }
+
+    fn draw(&self, shader: &ID3D11PixelShader, c: &Consts, scissor: RECT, views: &[Option<ID3D11ShaderResourceView>]) -> Result<(), String> {
+        self.set_consts(c)?;
+        unsafe {
+            self.context.PSSetShader(shader, None);
+            if !views.is_empty() {
+                self.context.PSSetShaderResources(0, Some(views));
+            }
+            self.context.RSSetScissorRects(Some(&[scissor]));
+            self.context.Draw(3, 0);
+        }
+        Ok(())
+    }
+
+    /// Makes the GPU copies of a patch.
+    fn keep(&self, p: &Patch) -> Result<Kept, String> {
+        let ready = p.gpu_ready();
+        let gpu = if ready {
+            let scene = p.scene.as_ref().unwrap();
+            let mut fixed = Consts::default();
+            let mut weights = Vec::new();
+            for (i, puppet) in scene.puppets.iter().enumerate() {
+                let (_, _, w, h) = puppet.rect;
+                let data: Vec<f32> = puppet.head.iter().zip(&puppet.body).flat_map(|(&a, &b)| [a, b]).collect();
+                let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4) };
+                weights.push(self.texture(w as u32, h as u32, DXGI_FORMAT_R32G32_FLOAT, 8, Some(bytes), false)?);
+                fixed.prect[i] = usize4(puppet.rect);
+                fixed.pact[i] = usize4(puppet.active);
+                fixed.ppiv[i] = [puppet.pivot.0, puppet.pivot.1, 0., 0.];
+            }
+            for (k, s) in scene.sticks.iter().enumerate() {
+                fixed.sma[k] = [s.mouth.0, s.mouth.1, s.axis.0, s.axis.1];
+                fixed.slr[k] = [s.length, s.radius, 0., 0.];
+                fixed.sbd[k] = [s.bounds.0, s.bounds.1, s.bounds.2, s.bounds.3];
+            }
+            let mut decals = Vec::new();
+            for (k, d) in scene.decals.iter().enumerate() {
+                let (_, _, w, h) = d.rect;
+                let alpha = &d.sticker.alpha;
+                let alpha = unsafe { std::slice::from_raw_parts(alpha.as_ptr() as *const u8, alpha.len() * 4) };
+                let mut mask = vec![0u8; w * h];
+                for &i in &d.fixed_pixels {
+                    mask[i] = 255;
+                }
+                decals.push((
+                    self.texture(w as u32, h as u32, DXGI_FORMAT_R32_FLOAT, 4, Some(alpha), false)?,
+                    self.texture(w as u32, h as u32, DXGI_FORMAT_B8G8R8A8_UNORM, 4, Some(&d.sticker.base), false)?,
+                    self.texture(w as u32, h as u32, DXGI_FORMAT_R8_UNORM, 1, Some(&mask), false)?,
+                ));
+                fixed.drect[k] = usize4(d.rect);
+            }
+            fixed.misc = [0., if p.pinned { 1. } else { 0. }, scene.puppets.len() as f32, scene.sticks.len() as f32];
+            fixed.misc2 = [scene.decals.len() as f32, 0., 0., 0.];
+            PatchGpu::Scene { weights, decals, fixed }
+        } else {
+            let t = self.texture(p.area.w, p.area.h, DXGI_FORMAT_B8G8R8A8_UNORM, 4, None, true)?;
+            unsafe {
+                self.context.UpdateSubresource(&t._texture, 0, None, p.pixels.as_ptr().cast(), p.area.w * 4, 0);
+            }
+            PatchGpu::Cpu { texture: t._texture, view: t.view, bytes: t.bytes }
+        };
+        Ok(Kept { id: p.id, ready, gpu })
+    }
+
+    fn frame(&mut self, surface: &mut Surface, cues: &[Cue], elapsed: Duration, strength: f32, opacity: u8) -> Result<(), String> {
+        let (width, height) = (surface.info.width as u32, surface.info.height.unsigned_abs());
+        self.ensure_swap(width, height)?;
+        let Some((swap, rtv, _)) = &self.swap else { return Err("no swap chain".into()) };
+        let (swap, rtv) = (swap.clone(), rtv.clone());
+        self.render(surface, cues, elapsed, strength, opacity, &rtv, width, height)?;
+        unsafe { swap.Present(self.interval, DXGI_PRESENT(0)).ok().map_err(err) }
+    }
+
+    /// One frame into `rtv` (width x height, the surface's size).
+    #[allow(clippy::too_many_arguments)]
+    fn render(&mut self, surface: &mut Surface, cues: &[Cue], elapsed: Duration, strength: f32, opacity: u8,
+        rtv: &ID3D11RenderTargetView, width: u32, height: u32) -> Result<(), String>
+    {
+        if self.page.as_ref().is_none_or(|(serial, _)| *serial != surface.serial) {
+            let t = self.texture(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, 4, Some(&surface.bgra), false)?;
+            self.page = Some((surface.serial, t));
+            self.patches.clear();
+        }
+        let regions = &mut surface.motion.regions;
+        // The GPU copies follow the patches (new ones, AI parts arriving).
+        self.patches.truncate(regions.len());
+        for (i, p) in regions.iter().enumerate() {
+            let fresh = self.patches.get(i).is_none_or(|k| k.id != p.id || k.ready != p.gpu_ready());
+            if fresh {
+                let kept = self.keep(p)?;
+                if !kept.ready {
+                    // Its pixels may be from before: the CPU draws it on this frame.
+                    self.cpu_drawn = None;
+                }
+                if i < self.patches.len() { self.patches[i] = kept } else { self.patches.push(kept) }
+            }
+        }
+        // The CPU's patches, at most every CPU_PATCH_EVERY.
+        let cpu_due = self.cpu_drawn.is_none_or(|t| t.elapsed() >= CPU_PATCH_EVERY);
+        if cpu_due && self.patches.iter().any(|k| !k.ready) {
+            self.cpu_drawn = Some(Instant::now());
+            for ((p, c), k) in regions.iter_mut().zip(cues).zip(&self.patches) {
+                if k.ready {
+                    continue;
+                }
+                if let (Some(r), PatchGpu::Cpu { texture, .. }) = (p.draw_scaled(c, elapsed, strength), &k.gpu) {
+                    let x0 = (r.left - p.area.x as i32).max(0) as u32;
+                    let y0 = (r.top - p.area.y as i32).max(0) as u32;
+                    let x1 = ((r.right - p.area.x as i32).max(0) as u32).min(p.area.w);
+                    let y1 = ((r.bottom - p.area.y as i32).max(0) as u32).min(p.area.h);
+                    if x1 > x0 && y1 > y0 {
+                        let b = D3D11_BOX { left: x0, top: y0, front: 0, right: x1, bottom: y1, back: 1 };
+                        let start = 4 * (y0 as usize * p.area.w as usize + x0 as usize);
+                        unsafe {
+                            self.context.UpdateSubresource(texture, 0, Some(&b), p.pixels[start..].as_ptr().cast(), p.area.w * 4, 0);
+                        }
+                    }
+                }
+            }
+        }
+        let o = f32::from(opacity) / 255.;
+        let full = RECT { left: 0, top: 0, right: width as i32, bottom: height as i32 };
+        unsafe {
+            self.context.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+            self.context.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                TopLeftX: 0., TopLeftY: 0., Width: width as f32, Height: height as f32, MinDepth: 0., MaxDepth: 1.,
+            }]));
+            self.context.RSSetState(&self.raster);
+            self.context.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            self.context.IASetInputLayout(None);
+            self.context.VSSetShader(&self.vs, None);
+            self.context.PSSetConstantBuffers(0, Some(&[Some(self.consts.clone())]));
+        }
+        let page = self.page.as_ref().unwrap().1.view.clone();
+        let mut c = Consts { area: [0, 0, width as i32, height as i32], misc: [o, 0., 0., 0.], ..Default::default() };
+        self.draw(&self.ps_copy, &c, full, &[Some(page.clone())])?;
+        for ((p, cue), k) in regions.iter().zip(cues).zip(&self.patches) {
+            let area = [p.area.x as i32, p.area.y as i32, p.area.w as i32, p.area.h as i32];
+            let scissor = RECT { left: area[0], top: area[1], right: area[0] + area[2], bottom: area[1] + area[3] };
+            match &k.gpu {
+                PatchGpu::Cpu { view, .. } => {
+                    if !p.animated {
+                        continue;
+                    }
+                    c = Consts { area, misc: [o, 0., 0., 0.], ..Default::default() };
+                    self.draw(&self.ps_copy, &c, scissor, &[Some(view.clone())])?;
+                }
+                PatchGpu::Scene { weights, decals, fixed } => {
+                    let (_, ramp, time) = cue_timing(cue, elapsed);
+                    let Some(time) = time else { continue };
+                    let scene = p.scene.as_ref().unwrap();
+                    let seconds = time.as_secs_f32();
+                    let ramp = ramp * strength;
+                    c = *fixed;
+                    c.area = area;
+                    c.misc[0] = o;
+                    c.misc[1] = if p.pinned { 1. } else { 0. };
+                    let mut moving = false;
+                    for (i, puppet) in scene.puppets.iter().enumerate() {
+                        if let Some(f) = puppet.frame(seconds, ramp) {
+                            c.pa[i] = [f.sin, f.cos, f.mx, f.my];
+                            c.pb[i] = [f.chin_drop, f.head_x, f.head_y, 1.];
+                            moving = true;
+                        }
+                    }
+                    for (k, d) in scene.decals.iter().enumerate() {
+                        let length = d.kind.length().as_secs_f32();
+                        let local = seconds - d.delay;
+                        if (0. ..length).contains(&local) {
+                            let (s, dx, dy) = sticker_motion(d.kind, local / length, d.unit, d.rect.2, d.rect.3);
+                            c.dm[k] = [s, dx, dy, 1.];
+                            moving = true;
+                        }
+                    }
+                    if !moving {
+                        continue;
+                    }
+                    let mut views: Vec<Option<ID3D11ShaderResourceView>> = vec![None; 21];
+                    views[0] = Some(page.clone());
+                    for (i, w) in weights.iter().enumerate() {
+                        views[1 + i] = Some(w.view.clone());
+                    }
+                    for (i, (a, b, f)) in decals.iter().enumerate() {
+                        views[9 + i] = Some(a.view.clone());
+                        views[13 + i] = Some(b.view.clone());
+                        views[17 + i] = Some(f.view.clone());
+                    }
+                    self.draw(&self.ps_scene, &c, scissor, &views)?;
+                }
+            }
+        }
+        if let Some(fraction) = surface.gauge {
+            c = Consts { misc: [o, 0., 0., 0.], misc2: [0., 130. / 255., 130. / 255., 130. / 255.], ..Default::default() };
+            for r in gauge_rects(surface.info.width, surface.info.height.abs(), fraction) {
+                let scissor = RECT { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
+                self.draw(&self.ps_fill, &c, scissor, &[])?;
+            }
+        }
+        unsafe {
+            // Leave no picture bound: the next frame may replace it.
+            self.context.PSSetShaderResources(0, Some(&vec![None; 21]));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Renderer {
+    fn drop(&mut self) {
+        self.hide();
+        unsafe {
+            self.context.ClearState();
+            self.context.Flush();
+            if let Some(out) = &self.out {
+                DestroyWindow(out.window);
+            }
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn _handle(h: HANDLE) -> isize {
+    h.0 as isize
+}
+
+/// `ComiColorMate.exe --gpu-motion-check`: draws test scenes on this PC's GPU and
+/// on the CPU and compares every pixel, then times a large frame. One report.
+pub(in crate::window) fn self_check() -> String {
+    let mut report = String::new();
+    let mut r = match Renderer::offscreen() {
+        Ok(r) => r,
+        Err(e) => return format!("FAIL: the GPU could not start ({e})\n"),
+    };
+    report += &format!("GPU: {}\n", r.adapter);
+    let (w, h) = (200usize, 150usize);
+    let mut surface = Surface::new();
+    surface.info = BitmapInfo::rgb32(w as u32, h as u32);
+    surface.serial = 1;
+    for y in 0..h {
+        for x in 0..w {
+            // Gradients with dark lines every 7 px, and a red bar for the shaft.
+            let line = x % 7 == 0 || y % 9 == 0;
+            let (rx, ry) = (x as f32 - 60., y as f32 - 60.);
+            let along = (rx * 0.8 + ry * 0.6).clamp(0., 60.);
+            let bar = (rx - 0.8 * along).hypot(ry - 0.6 * along) <= 7.;
+            let v = |a: usize| if line { (a % 40) as u8 } else { a as u8 };
+            surface.bgra.extend_from_slice(&[v(3 * x + y), v(2 * y + x / 2), if bar { 255 } else { v(x * y / 50) }, 255]);
+        }
+    }
+    let rig = |kind: &str, x: u32, y: u32, rw: u32, rh: u32, px: u32, py: u32, delay: u32| {
+        let head: String = (0..16).map(|i| if [5, 6, 9, 10].contains(&i) { "ff" } else { "40" }).collect();
+        let body: String = (0..16).map(|i| if i >= 8 { "ff" } else { "00" }).collect();
+        format!("P {kind} {x} {y} {rw} {rh} 4 4 {head} {body} {px} {py} 200 {delay}")
+    };
+    let area = Area { x: 30, y: 30, w: 140, h: 110 };
+    let scenes = [
+        ("head and body", rig("angry", 10, 8, 60, 70, 30, 50, 0), false),
+        ("two characters, pinned", format!("{} | {}", rig("laugh", 4, 4, 70, 90, 35, 60, 0), rig("shy", 60, 10, 70, 90, 30, 70, 200)), true),
+        ("held straw", format!("P straw 0 0 140 110 4 4 {} {} 50 60 200 0 30 30 100 90 7", "ff".repeat(12) + "00000000", "ff".repeat(16)), false),
+        ("lettering", format!("{} | S hop 70 20 40 24 8 4 00030300 0 | S pop 20 70 30 20 8 4 0ff00ff0 300 | S shake 90 70 40 30 8 4 ffff0000 100",
+            rig("calm", 0, 0, 140, 110, 70, 80, 0)), false),
+        ("hips and a sway", format!("{} | P ice_bar 70 10 60 90 4 4 {} {} 30 60 200 0", rig("hip_bob", 0, 20, 70, 90, 35, 45, 0), "ff".repeat(16), "00".repeat(16)), false),
+    ];
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: w as u32, Height: h as u32, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32, CPUAccessFlags: 0, MiscFlags: 0,
+    };
+    let staging_desc = D3D11_TEXTURE2D_DESC {
+        Usage: D3D11_USAGE_STAGING, BindFlags: 0, CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32, ..desc
+    };
+    let made = (|| -> Result<_, String> {
+        let (mut target, mut staging, mut rtv) = (None, None, None);
+        unsafe {
+            r.device.CreateTexture2D(&desc, None, Some(&mut target)).map_err(err)?;
+            r.device.CreateTexture2D(&staging_desc, None, Some(&mut staging)).map_err(err)?;
+            r.device.CreateRenderTargetView(target.as_ref().unwrap(), None, Some(&mut rtv)).map_err(err)?;
+        }
+        Ok((target.unwrap(), staging.unwrap(), rtv.unwrap()))
+    })();
+    let (target, staging, rtv) = match made {
+        Ok(m) => m,
+        Err(e) => return report + &format!("FAIL: {e}\n"),
+    };
+    let read = |r: &Renderer| -> Result<Vec<u8>, String> {
+        let mut out = vec![0u8; 4 * w * h];
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe {
+            r.context.CopyResource(&staging, &target);
+            r.context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).map_err(err)?;
+            for y in 0..h {
+                let src = (mapped.pData as *const u8).add(y * mapped.RowPitch as usize);
+                std::ptr::copy_nonoverlapping(src, out[4 * y * w..].as_mut_ptr(), 4 * w);
+            }
+            r.context.Unmap(&staging, 0);
+        }
+        Ok(out)
+    };
+    let mut worst = 0u8;
+    let mut all_ok = true;
+    for (name, spec, pinned) in &scenes {
+        let Some(scene) = Scene::parse(spec, area.w, area.h).map(Arc::new) else {
+            report += &format!("{name}: the test scene did not parse\n");
+            all_ok = false;
+            continue;
+        };
+        let Some(cue) = Cue::grounded(area, area, "scene").map(|c| c.with_scene(Some(scene))) else { continue };
+        let make = || Patch::from_surface(&surface, area).and_then(|p| p.with_scene(cue.effect.scene.as_deref()))
+            .map(|mut p| { p.pinned = *pinned; p });
+        let (Some(mut cpu), Some(gpu)) = (make(), make()) else {
+            report += &format!("{name}: no patch\n");
+            all_ok = false;
+            continue;
+        };
+        let on_gpu = gpu.gpu_ready();
+        surface.motion.regions = vec![gpu];
+        let (mut frames, mut differing, mut moved, mut max) = (0, 0usize, 0usize, 0u8);
+        for step in 1..=24u32 {
+            let at = cue.end() * step / 25;
+            cpu.draw(&cue, at);
+            let mut expected = surface.bgra.clone();
+            if cpu.animated {
+                for y in 0..area.h as usize {
+                    let s = 4 * (y * area.w as usize);
+                    let d = 4 * ((area.y as usize + y) * w + area.x as usize);
+                    expected[d..d + 4 * area.w as usize].copy_from_slice(&cpu.pixels[s..s + 4 * area.w as usize]);
+                }
+            }
+            let cues = [cue.clone()];
+            let got = r.render(&mut surface, &cues, at, 1., 255, &rtv, w as u32, h as u32).and_then(|()| read(&r));
+            let got = match got {
+                Ok(g) => g,
+                Err(e) => {
+                    report += &format!("{name}: GPU error {e}\n");
+                    all_ok = false;
+                    break;
+                }
+            };
+            frames += 1;
+            for (i, (a, b)) in got.chunks_exact(4).zip(expected.chunks_exact(4)).enumerate() {
+                if expected[4 * i..4 * i + 3] != surface.bgra[4 * i..4 * i + 3] {
+                    moved += 1;
+                }
+                let d = a[..3].iter().zip(&b[..3]).map(|(x, y)| x.abs_diff(*y)).max().unwrap_or(0);
+                if d > 0 {
+                    differing += 1;
+                    max = max.max(d);
+                }
+            }
+        }
+        worst = worst.max(max);
+        // Float rounding may differ by one step at a few pixels; more is a fault.
+        let ok = max <= 2 && differing * 200 <= moved.max(1);
+        all_ok &= ok;
+        report += &format!("{name}: {} on the {}, {frames} frames, {moved} moved pixels, {differing} differ (largest by {max})\n",
+            if ok { "OK" } else { "DIFFERENT" }, if on_gpu { "GPU" } else { "CPU (copied)" });
+    }
+    // Speed: a 4K-tall page with a large character, 120 frames.
+    let (bw, bh) = (1536usize, 2160usize);
+    let mut big = Surface::new();
+    big.info = BitmapInfo::rgb32(bw as u32, bh as u32);
+    big.serial = 2;
+    big.bgra = (0..bw * bh).flat_map(|i| [(i % 251) as u8, (i % 241) as u8, (i % 239) as u8, 255]).collect();
+    let barea = Area { x: 100, y: 200, w: 1300, h: 1700 };
+    let spec = format!("{} | {}", rig("laugh", 0, 0, 700, 1700, 350, 1000, 0), rig("angry", 600, 0, 700, 1700, 350, 1000, 0));
+    let speed = (|| -> Result<String, String> {
+        let scene = Arc::new(Scene::parse(&spec, barea.w, barea.h).ok_or("no scene")?);
+        let cue = Cue::grounded(barea, barea, "scene").ok_or("no cue")?.with_scene(Some(scene));
+        big.motion.regions = vec![Patch::from_surface(&big, barea).and_then(|p| p.with_scene(cue.effect.scene.as_deref())).ok_or("no patch")?];
+        let desc = D3D11_TEXTURE2D_DESC { Width: bw as u32, Height: bh as u32, ..desc };
+        let (mut t, mut v) = (None, None);
+        unsafe {
+            r.device.CreateTexture2D(&desc, None, Some(&mut t)).map_err(err)?;
+            r.device.CreateRenderTargetView(t.as_ref().unwrap(), None, Some(&mut v)).map_err(err)?;
+        }
+        let v = v.unwrap();
+        let cues = [cue.clone()];
+        r.render(&mut big, &cues, cue.end() / 3, 1., 255, &v, bw as u32, bh as u32)?;
+        unsafe { r.context.Flush() };
+        let start = Instant::now();
+        for i in 0..120u32 {
+            r.render(&mut big, &cues, cue.end() / 3 + Duration::from_millis(u64::from(i) * 8), 1., 255, &v, bw as u32, bh as u32)?;
+        }
+        // Reading one pixel back waits until the GPU has finished them all.
+        let one = D3D11_TEXTURE2D_DESC { Width: 1, Height: 1, Usage: D3D11_USAGE_STAGING, BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32, ..desc };
+        let mut s = None;
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe {
+            r.device.CreateTexture2D(&one, None, Some(&mut s)).map_err(err)?;
+            let s = s.unwrap();
+            let b = D3D11_BOX { left: 0, top: 0, front: 0, right: 1, bottom: 1, back: 1 };
+            r.context.CopySubresourceRegion(&s, 0, 0, 0, 0, t.as_ref().unwrap(), 0, Some(&b));
+            r.context.Map(&s, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).map_err(err)?;
+            r.context.Unmap(&s, 0);
+        }
+        let ms = start.elapsed().as_secs_f64() * 1000. / 120.;
+        Ok(format!("speed: {bw}x{bh} page, two large characters: {ms:.2} ms per frame (CPU and GPU together, {} MB on the GPU)\n",
+            r.bytes() / 1_000_000))
+    })();
+    report += &speed.unwrap_or_else(|e| format!("speed: not measured ({e})\n"));
+    let verdict = if all_ok { "PASS" } else { "FAIL" };
+    format!("{verdict} (largest difference {worst})\n{report}")
+}

@@ -688,10 +688,13 @@ struct Surface {
     precomposed: bool,
     /// Share of the page's motion prepared so far, drawn along the edge.
     gauge: Option<f32>,
+    /// Changes whenever `bgra` gets a new picture (the GPU copy follows it).
+    serial: u64,
 }
 impl Surface {
     fn new() -> Self {
         Self {
+            serial: 0,
             info: BitmapInfo::default(),
             bgra: Vec::new(),
             motion: Default::default(),
@@ -705,6 +708,7 @@ impl Surface {
     fn load_color(&mut self, color: &Frame, paper: Option<&Frame>, alpha: u8) {
         self.info = BitmapInfo::rgb32(color.width, color.height);
         self.motion = Default::default();
+        self.serial += 1;
         self.bgra.clear();
         self.bgra
             .reserve(color.width as usize * color.height as usize * 4);
@@ -736,6 +740,11 @@ impl Surface {
             }
         }
     }
+}
+
+/// `--gpu-motion-check` (window_gpu.rs).
+pub fn gpu_motion_check() -> String {
+    animation::gpu::self_check()
 }
 
 /// Now, in the clock the captured frames are stamped with.
@@ -1167,6 +1176,8 @@ pub struct Platform {
     compare: Compare,
     /// Ctrl+Alt+X was asked for (only with a reader in front).
     compare_key: bool,
+    /// The motion drawn on the GPU (test build, window_gpu.rs).
+    gpu: animation::gpu::Slot,
 }
 impl Platform {
     pub fn new(
@@ -1240,6 +1251,7 @@ impl Platform {
             excluded: !compare_display,
             compare: Compare::default(),
             compare_key: false,
+            gpu: animation::gpu::Slot::new(!compare_display),
             color_owner: 0,
             scrolled: None,
             surface: Box::new(Surface::new()),
@@ -1977,8 +1989,9 @@ impl Platform {
         }
     }
     /// Lets screen capture see the colors and motion while a GIF is recorded.
-    pub fn set_recordable(&self, on: bool) {
+    pub fn set_recordable(&mut self, on: bool) {
         if self.excluded {
+            self.gpu.set_exclude(!on);
             unsafe {
                 SetWindowDisplayAffinity(self.overlay, if on { 0 } else { 0x11 });
             }
@@ -2054,6 +2067,7 @@ impl Platform {
             self.hide();
             return Err(crate::i18n::tr("対象画面が変わりました").into());
         }
+        self.stop_gpu_motion(false);
         self.clear_reference_shape()?;
         let scrolled = self.scrolled.take().is_some();
         // Never show the whole window before its new content is painted: a
@@ -2136,6 +2150,7 @@ impl Platform {
     pub fn show_scrolled(
         &mut self, view: &View, strip: crate::layout::Area, draw: impl FnOnce(&mut Vec<u8>),
     ) -> Result<(), String> {
+        self.stop_gpu_motion(false);
         let place = Some((view.x, view.y, strip));
         let entering = self.scrolled != place;
         if entering {
@@ -2151,6 +2166,7 @@ impl Platform {
         self.surface.motion = Default::default();
         self.surface.gauge = None;
         self.surface.precomposed = true;
+        self.surface.serial += 1;
         draw(&mut self.surface.bgra);
         unsafe {
             if !is_front(view.hwnd) {
@@ -2179,6 +2195,7 @@ impl Platform {
     }
     /// Takes the picture of a scrolled page away until the next show_scrolled.
     pub fn clear_scrolled(&mut self) {
+        self.stop_gpu_motion(false);
         let _ = self.set_opacity(0);
         self.scrolled = None;
         self.surface.motion = Default::default();
@@ -2208,10 +2225,19 @@ impl Platform {
     }
     fn hold_compare(&self, on: bool) {
         if let Some(alpha) = self.compare.hold(on) {
-            unsafe { SetLayeredWindowAttributes(self.overlay, 0, alpha, 2) };
+            // The GPU window takes the comparison from `compare` on its next frame.
+            if !self.gpu.active {
+                unsafe { SetLayeredWindowAttributes(self.overlay, 0, alpha, 2) };
+            }
         }
     }
     pub fn set_opacity(&self, alpha: u8) -> Result<(), String> {
+        self.gpu.opacity.set(alpha);
+        if self.gpu.active {
+            // The GPU window shows the picture; the overlay under it stays at 0.
+            self.compare.shown(alpha);
+            return Ok(());
+        }
         let alpha = self.compare.shown(alpha);
         if unsafe { SetLayeredWindowAttributes(self.overlay, 0, alpha, 2) } == 0 {
             return Err(std::io::Error::last_os_error().to_string());
@@ -2263,6 +2289,7 @@ impl Platform {
         }
     }
     pub fn hide(&mut self) {
+        self.stop_gpu_motion(false);
         unsafe {
             ShowWindow(self.overlay, 0);
         }

@@ -14,6 +14,9 @@ unsafe extern "system" {
     fn SetWindowRgn(hwnd: Handle, region: Handle, redraw: Bool) -> i32;
 }
 
+#[path = "window_gpu.rs"]
+pub(super) mod gpu;
+
 /// Time the last frame spent moving pixels (the rest is painting), for the log.
 pub static LAST_WARP_MS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -23,6 +26,8 @@ pub(super) struct Patches {
 }
 
 struct Patch {
+    /// Unique for the life of the app: the GPU keeps its copies by this.
+    id: u64,
     area: Area,
     info: BitmapInfo,
     clean: Vec<u8>,
@@ -294,6 +299,70 @@ fn soften_head_boundary(head: &mut [f32], width: usize, travel: f32) {
     for i in (0..head.len() - width).rev() { head[i] = head[i].max(head[i + width] - falloff); }
 }
 
+/// Where one character is at a moment of its motion: the head's rotation and
+/// the body's shift. The CPU and the GPU drawing take it from here alike.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct PuppetFrame {
+    pub sin: f32,
+    pub cos: f32,
+    pub mx: f32,
+    pub my: f32,
+    pub chin_drop: f32,
+    pub head_x: f32,
+    pub head_y: f32,
+}
+
+impl PuppetRender {
+    /// None while this rig rests at `seconds` (or is a held bar, drawn on its own).
+    fn frame(&self, seconds: f32, ramp: f32) -> Option<PuppetFrame> {
+        let p = self;
+        let (kind, weight) = match (p.kind, p.also) {
+            (Kind::IceBar | Kind::SlideBar, Some(also)) => (also, 0.5),
+            (Kind::IceBar | Kind::SlideBar, None) if p.stick.is_some() => return None,
+            (kind, _) => (kind, 1.),
+        };
+        let length = kind.length().as_secs_f32();
+        let local = seconds - p.delay;
+        if !(0. ..length).contains(&local) {
+            return None;
+        }
+        let mut scale = p.scale.min(crate::panel_motion::size_limit()) * weight * p.unit;
+        if kind == Kind::HipBob {
+            scale *= crate::panel_motion::mode_size(crate::panel_motion::HIP);
+        }
+        let phase = local / length;
+        // A lower-body rig ("ice_bar" with no shaft) sways on its own.
+        let swaying = matches!(p.kind, Kind::IceBar) && p.stick.is_none();
+        let (angle, mx, my, head_x, head_y) = if let (Kind::Straw, Some(stick)) = (p.kind, p.stick) {
+            let (ax, ay) = stick.axis;
+            let distance = 4. * scale * crate::panel_motion::mode_size(crate::panel_motion::HEAD) * motion_beat(phase, 0., 0.55, 1.);
+            (0., 0., 0., ax * distance * ramp, ay * distance * ramp)
+        } else {
+            let (angle, mx, my) = if swaying {
+                // An unhurried side-to-side sway with a slight bob.
+                let wave = (TAU * phase).sin();
+                let hip = crate::panel_motion::mode_size(crate::panel_motion::HIP);
+                (2.5f32.to_radians() * wave * hip, 3. * scale * hip * wave, -2. * scale * hip * wave * wave)
+            } else {
+                puppet_motion(kind, phase, scale)
+            };
+            if kind == Kind::HipBob {
+                // A lower-body rig carries its mask as head weights: move
+                // that area straight up and down.
+                (0., 0., 0., 0., my * ramp)
+            } else {
+                (angle * weight, mx, my, 0., 0.)
+            }
+        };
+        let (angle, mx, my) = (angle * ramp, mx * ramp, my * ramp);
+        // The head mask also has body weight. Lower the chin relative to the
+        // rising shoulders so a shy shrug does not lift the entire face.
+        let chin_drop = if kind == Kind::Shy { -1.8 * my } else { 0. };
+        let (sin, cos) = angle.sin_cos();
+        Some(PuppetFrame { sin, cos, mx, my, chin_drop, head_x, head_y })
+    }
+}
+
 impl PuppetRender {
     fn draw_ice_bar(&self, bar: StickGuard, dx: &mut [f32], dy: &mut [f32], width: usize, advance: f32) {
         if advance <= 0. { return; }
@@ -496,49 +565,9 @@ impl SceneRender {
             // A held bar moves the head along it below; its expression, if
             // any, plays on top at half size so the lips stay on the bar.
             // A lower-body rig ("ice_bar" with no shaft) sways on its own.
-            let (kind, weight) = match (p.kind, p.also) {
-                (Kind::IceBar | Kind::SlideBar, Some(also)) => (also, 0.5),
-                (Kind::IceBar | Kind::SlideBar, None) if p.stick.is_some() => continue,
-                (kind, _) => (kind, 1.),
-            };
-            let length = kind.length().as_secs_f32();
-            let local = seconds - p.delay;
-            if !(0. ..length).contains(&local) {
+            let Some(PuppetFrame { sin, cos, mx, my, chin_drop, head_x, head_y }) = p.frame(seconds, ramp) else {
                 continue;
-            }
-            let mut scale = p.scale.min(crate::panel_motion::size_limit()) * weight * p.unit;
-            if kind == Kind::HipBob {
-                scale *= crate::panel_motion::mode_size(crate::panel_motion::HIP);
-            }
-            let phase = local / length;
-            // A lower-body rig ("ice_bar" with no shaft) sways on its own.
-            let swaying = matches!(p.kind, Kind::IceBar) && p.stick.is_none();
-            let (angle, mx, my, head_x, head_y) = if let (Kind::Straw, Some(stick)) = (p.kind, p.stick) {
-                let (ax, ay) = stick.axis;
-                let distance = 4. * scale * crate::panel_motion::mode_size(crate::panel_motion::HEAD) * motion_beat(phase, 0., 0.55, 1.);
-                (0., 0., 0., ax * distance * ramp, ay * distance * ramp)
-            } else {
-                let (angle, mx, my) = if swaying {
-                    // An unhurried side-to-side sway with a slight bob.
-                    let wave = (TAU * phase).sin();
-                    let hip = crate::panel_motion::mode_size(crate::panel_motion::HIP);
-                    (2.5f32.to_radians() * wave * hip, 3. * scale * hip * wave, -2. * scale * hip * wave * wave)
-                } else {
-                    puppet_motion(kind, phase, scale)
-                };
-                if kind == Kind::HipBob {
-                    // A lower-body rig carries its mask as head weights: move
-                    // that area straight up and down.
-                    (0., 0., 0., 0., my * ramp)
-                } else {
-                    (angle * weight, mx, my, 0., 0.)
-                }
             };
-            let (angle, mx, my) = (angle * ramp, mx * ramp, my * ramp);
-            // The head mask also has body weight. Lower the chin relative to the
-            // rising shoulders so a shy shrug does not lift the entire face.
-            let chin_drop = if kind == Kind::Shy { -1.8 * my } else { 0. };
-            let (sin, cos) = angle.sin_cos();
             let (x, y, pw, _) = p.rect;
             let (ax, ay, aw, ah) = p.active;
             let (head, body, pivot) = (&p.head, &p.body, p.pivot);
@@ -728,6 +757,22 @@ fn lay(live: &mut [u8], p0: &[u8], p1: &[u8], t: f32, a: f32) {
 
 /// Lettering lifted off the page: the page with the lettering filled in from
 /// its surroundings, and the lettering's coverage per pixel.
+/// The lettering's (scale, dx, dy) at progress `t` of its motion, for a crop
+/// this size; the CPU and the GPU drawing take it from here alike.
+fn sticker_motion(movement: Kind, t: f32, unit: f32, width: usize, height: usize) -> (f32, f32, f32) {
+    let size = width.min(height) as f32;
+    let envelope = (PI * t).sin();
+    match movement {
+        // Grow, overshoot slightly, settle.
+        Kind::Pop => (1. + 0.16 * envelope * (1. + 0.35 * (TAU * t).sin()), 0., 0.),
+        // Two quick hops.
+        Kind::Hop => (1., 0., -(size * 0.10).clamp(3. * unit, 14. * unit) * (TAU * t).sin().abs()),
+        // A tremble that fades in and out (v0.4.0fix1: 2 swings, not 6 in 0.65 s).
+        Kind::Shake => (1., (size * 0.04).clamp(2. * unit, 5. * unit) * (TAU * 2. * t).sin() * envelope, 0.),
+        _ => (1., 0., 0.),
+    }
+}
+
 struct Sticker {
     base: Vec<u8>,
     alpha: Vec<f32>,
@@ -788,17 +833,7 @@ impl Sticker {
     fn draw_over(&self, clean: &[u8], pixels: &mut [u8], stride: usize,
                  rect: (usize, usize, usize, usize), movement: Kind, t: f32, unit: f32) {
         let (left, top, width, height) = rect;
-        let size = width.min(height) as f32;
-        let envelope = (PI * t).sin();
-        let (scale, dx, dy) = match movement {
-            // Grow, overshoot slightly, settle.
-            Kind::Pop => (1. + 0.16 * envelope * (1. + 0.35 * (TAU * t).sin()), 0., 0.),
-            // Two quick hops.
-            Kind::Hop => (1., 0., -(size * 0.10).clamp(3. * unit, 14. * unit) * (TAU * t).sin().abs()),
-            // A tremble that fades in and out (v0.4.0fix1: 2 swings, not 6 in 0.65 s).
-            Kind::Shake => (1., (size * 0.04).clamp(2. * unit, 5. * unit) * (TAU * 2. * t).sin() * envelope, 0.),
-            _ => (1., 0., 0.),
-        };
+        let (scale, dx, dy) = sticker_motion(movement, t, unit, width, height);
         let (cx, cy) = (width as f32 / 2., height as f32 / 2.);
         let (w, h) = ((width - 1) as f32, (height - 1) as f32);
         let sample = |data: &[u8], sx: f32, sy: f32, c: usize| {
@@ -931,6 +966,29 @@ fn taper(length: u32) -> Vec<f32> {
         .collect()
 }
 
+/// For a cue at `elapsed` into the page: seconds since it began, the fade-in
+/// of its first movement (0..=1), and how far into its motion it is (None at rest).
+fn cue_timing(cue: &Cue, elapsed: Duration) -> (f32, f32, Option<Duration>) {
+    // The first movement fades in over FADE_IN so a page whose scenes arrive
+    // at once (from the cache) does not jump into motion.
+    const FADE_IN: f32 = 0.20;
+    let since = elapsed.saturating_sub(cue.delay).as_secs_f32();
+    let ramp = {
+        let x = (since / FADE_IN).clamp(0., 1.);
+        x * x * (3. - 2. * x)
+    };
+    // A looping cue (continuous pace) replays its own motion from its delay on.
+    let elapsed = match cue.repeat {
+        Some(period) if elapsed > cue.delay && !period.is_zero() => {
+            let into = (elapsed - cue.delay).as_nanos() % period.as_nanos();
+            cue.delay + Duration::from_nanos(into as u64)
+        }
+        _ => elapsed,
+    };
+    let duration = cue.effect.duration();
+    (since, ramp, elapsed.checked_sub(cue.delay).filter(|t| !t.is_zero() && *t < duration))
+}
+
 impl Patch {
     fn from_surface(surface: &Surface, area: Area) -> Option<Self> {
         let width = u32::try_from(surface.info.width).ok()?;
@@ -952,7 +1010,9 @@ impl Patch {
             let start = (y as usize * width as usize + area.x as usize) * 4;
             clean.extend_from_slice(bgra.get(start..start + stride)?);
         }
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Some(Self {
+            id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             area,
             info: BitmapInfo::rgb32(area.w, area.h),
             pixels: clean.clone(),
@@ -1003,24 +1063,9 @@ impl Patch {
     }
 
     fn draw_scaled(&mut self, cue: &Cue, elapsed: Duration, strength: f32) -> Option<Rect> {
-        // The first movement fades in over FADE_IN so a page whose scenes arrive
-        // at once (from the cache) does not jump into motion.
-        const FADE_IN: f32 = 0.20;
-        let since = elapsed.saturating_sub(cue.delay).as_secs_f32();
-        let ramp = {
-            let x = (since / FADE_IN).clamp(0., 1.);
-            x * x * (3. - 2. * x)
-        };
-        // A looping cue (continuous pace) replays its own motion from its delay on.
-        let elapsed = match cue.repeat {
-            Some(period) if elapsed > cue.delay && !period.is_zero() => {
-                let into = (elapsed - cue.delay).as_nanos() % period.as_nanos();
-                cue.delay + Duration::from_nanos(into as u64)
-            }
-            _ => elapsed,
-        };
+        let (since, ramp, time) = cue_timing(cue, elapsed);
         let duration = cue.effect.duration();
-        let Some(time) = elapsed.checked_sub(cue.delay).filter(|t| !t.is_zero() && *t < duration) else {
+        let Some(time) = time else {
             // The AI loop runs on through the rests: its frames were drawn
             // from the looping motion, rests included, from the cue's start.
             if self.scene.is_some() && !self.ai.is_empty() {
@@ -2035,6 +2080,9 @@ impl Platform {
             self.hide();
             return;
         }
+        if self.gpu_motion_frame(cues, elapsed, strength) {
+            return;
+        }
         let mut changed_shape = false;
         let warp = std::time::Instant::now();
         let dirty: Vec<_> = self
@@ -2058,6 +2106,7 @@ impl Platform {
         self.repaint_patches(dirty);
     }
     pub fn finish_motion(&mut self) {
+        self.stop_gpu_motion(false);
         let dirty: Vec<_> = self
             .surface
             .motion

@@ -265,6 +265,12 @@ fn run() -> Result<(), String> {
     if args.iter().any(|arg| arg == "--prepare-only") {
         return Ok(());
     }
+    #[cfg(windows)]
+    if args.iter().any(|arg| arg == "--gpu-motion-check") {
+        let report = crate::window::gpu_motion_check();
+        fs::write(data.join("gpu-motion-check.txt"), report.as_bytes()).map_err(|e| e.to_string())?;
+        return if report.starts_with("PASS") { Ok(()) } else { Err(report) };
+    }
     if args.iter().any(|arg| arg == "--self-test") {
         let outcome = diagnostic(&data, &runtime);
         let report = match &outcome {

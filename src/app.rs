@@ -388,6 +388,65 @@ impl Preview {
         0.55 * (1. - decay).clamp(0., 1.)
     }
 }
+/// Frame-rate log for motion playback: every 2 s of continuous playback, one
+/// line with the frames shown, the CPU time per frame (GPU: without the wait for
+/// the screen) and the whole app's CPU use.
+static MOTION_FPS: std::sync::Mutex<Option<(Instant, Instant, Vec<u32>, u64, bool)>> = std::sync::Mutex::new(None);
+
+fn process_cpu_100ns() -> u64 {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn GetProcessTimes(process: isize, creation: *mut u64, exit: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
+    }
+    let (mut c, mut e, mut k, mut u) = (0u64, 0u64, 0u64, 0u64);
+    if unsafe { GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u) } == 0 {
+        return 0;
+    }
+    k + u
+}
+
+fn motion_fps_sample(log: &Path, cost: (bool, Duration), drawn: Instant, view: Option<(u32, u32)>) {
+    let now = Instant::now();
+    let (gpu, gpu_cpu) = cost;
+    let draw_us = if gpu { gpu_cpu } else { now.duration_since(drawn) }.as_micros();
+    let draw_us = u32::try_from(draw_us).unwrap_or(u32::MAX);
+    let mut guard = MOTION_FPS.lock().unwrap_or_else(|e| e.into_inner());
+    // A pause longer than half a second (no playback) or a change of drawing starts a new window.
+    if guard.as_ref().is_some_and(|(_, last, _, _, was)| now.duration_since(*last) > Duration::from_millis(500) || *was != gpu) {
+        *guard = None;
+    }
+    let (start, last, samples, cpu0, _) = guard.get_or_insert_with(|| (drawn, drawn, Vec::new(), process_cpu_100ns(), gpu));
+    *last = now;
+    samples.push(draw_us);
+    let span = now.duration_since(*start);
+    if span >= Duration::from_secs(2) {
+        let mut sorted = samples.clone();
+        sorted.sort_unstable();
+        let at = |p: f64| f64::from(sorted[((sorted.len() - 1) as f64 * p).round() as usize]) / 1000.;
+        let (w, h) = view.unwrap_or_default();
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
+        let used = process_cpu_100ns().saturating_sub(*cpu0) as f64 / 1e7;
+        crate::record(
+            log,
+            &format!(
+                "motion fps {:.1} by {} frames={} cpu per frame med {:.2}ms p95 {:.2}ms max {:.2}ms app cpu {:.1}% of {} cores view={}x{}",
+                (sorted.len() - 1) as f64 / span.as_secs_f64(),
+                if gpu { "GPU" } else { "CPU" },
+                sorted.len(),
+                at(0.5),
+                at(0.95),
+                at(1.),
+                100. * used / span.as_secs_f64() / cores,
+                cores,
+                w,
+                h
+            ),
+        );
+        *guard = None;
+    }
+}
+
 struct Playback {
     cues: Vec<crate::panel_motion::Cue>,
     duration: Duration,
@@ -1152,6 +1211,8 @@ impl Reader {
                 // 16 GB card ran over and the driver reset (NOTES 2026-12-18 15:23).
                 if run.lending.is_none() && job.wants_gpu() && gpu_free && !crate::gpu::lent() {
                     crate::record(&self.log, &format!("AIループ: 着色と動き解析のモデルをGPUから外して{}に渡します", job.model.name()));
+                    // The GPU motion's pictures leave the VRAM first (the AI tool counts what is free).
+                    self.platform.release_gpu_motion();
                     run.lending = Some((crate::gpu::lend(), self.worker.release_gpu(), self.qwen.release_gpu()));
                 }
                 let done = |r: &std::sync::mpsc::Receiver<()>| !matches!(r.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
@@ -1672,6 +1733,8 @@ impl Reader {
         }
         if self.export_lending.is_none() && free && self.worker.idle() && self.qwen.idle() && !crate::gpu::lent() {
             crate::record(&self.log, "書き出し AI: 着色と動き解析のモデルをGPUから外してAniSoraに渡します");
+            // The GPU motion's pictures leave the VRAM first (the AI tool counts what is free).
+            self.platform.release_gpu_motion();
             self.export_lending = Some((crate::gpu::lend(), self.worker.release_gpu(), self.qwen.release_gpu()));
         }
         let done = |r: &std::sync::mpsc::Receiver<()>| !matches!(r.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
@@ -2723,6 +2786,8 @@ impl Reader {
             run.job.set_gpu_free(gpu_free);
             if run.lending.is_none() && run.job.wants_gpu() && gpu_free && !crate::gpu::lent() {
                 crate::record(&self.log, &format!("AI作り置き: 着色と動き解析のモデルをGPUから外して{}に渡します", run.job.model.name()));
+                // The GPU motion's pictures leave the VRAM first (the AI tool counts what is free).
+                self.platform.release_gpu_motion();
                 run.lending = Some((crate::gpu::lend(), self.worker.release_gpu(), self.qwen.release_gpu()));
             }
             let done = |r: &std::sync::mpsc::Receiver<()>| !matches!(r.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
@@ -4709,6 +4774,11 @@ impl Reader {
                 }
                 let drawn = Instant::now();
                 self.platform.draw_motion(&play.cues, elapsed, 1.);
+                for line in self.platform.take_gpu_motion_notes() {
+                    crate::record(&self.log, &line);
+                }
+                motion_fps_sample(&self.log, self.platform.motion_frame_cost(), drawn,
+                    self.view.as_ref().map(|v| (v.width, v.height)));
                 if drawn.elapsed() >= Duration::from_millis(40) {
                     crate::record(
                         &self.log,
@@ -5762,10 +5832,15 @@ impl Reader {
                     .as_ref()
                     .is_some_and(|p| Instant::now() >= p.start)
                 {
-                    let large = self.view.as_ref().is_some_and(|v| big_view(v.width, v.height));
-                    let period = motion_period(self.motion_profile.fps60, large);
-                    let spent = u64::try_from(tick.elapsed().as_millis()).unwrap_or(u64::MAX);
-                    period.saturating_sub(spent).max(4)
+                    if self.platform.gpu_motion_active() {
+                        // The GPU frame waits for the screen itself (window_gpu.rs).
+                        1
+                    } else {
+                        let large = self.view.as_ref().is_some_and(|v| big_view(v.width, v.height));
+                        let period = motion_period(self.motion_profile.fps60, large);
+                        let spent = u64::try_from(tick.elapsed().as_millis()).unwrap_or(u64::MAX);
+                        period.saturating_sub(spent).max(4)
+                    }
                 } else if self.view.as_ref().is_some_and(|v| v.kind == crate::browser::ReaderKind::NeeView)
                     && self.platform.capture_pending() && self.candidate.as_ref().is_none_or(|c| c.frame.is_some()) {
                     12
