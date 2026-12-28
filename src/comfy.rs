@@ -44,7 +44,7 @@ pub const FLAG: &str = "--comfy-bridge";
 pub const NO_FACE: &str = "noface";
 /// Before how many faces a part shows, where it is more than one ("faces=2"), for `ACT`.
 pub const FACES: &str = "faces=";
-/// The app's motion names in this part, for example "motions=slide_bar,hip_bob".
+/// The app's motion names and measured directions, e.g. "motions=slide_bar:left,hip_bob".
 pub const MOTIONS: &str = "motions=";
 /// The bridge's option for face crops, made smaller.
 pub const FACE: &str = "--face";

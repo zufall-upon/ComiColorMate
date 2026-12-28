@@ -2223,16 +2223,26 @@ impl Platform {
 }
 
 /// A rig belongs to the part containing its centre, in cue-local coordinates.
-/// Report each motion once, even with several rigs or a second expression.
-fn motions_in(cue: &Cue, (x, y, w, h): (usize, usize, usize, usize)) -> Vec<&'static str> {
+/// For each moving region use the largest rig. A head and a lower body can
+/// both be IceBar, with independent axes in a single part.
+fn motions_in(cue: &Cue, (x, y, w, h): (usize, usize, usize, usize)) -> Vec<String> {
     let Some(scene) = &cue.effect.scene else { return Vec::new() };
-    crate::scene_words::MOTIONS.iter().filter_map(|&(kind, name)| {
-        scene.puppets.iter().any(|p| {
-            (p.kind == kind || p.also == Some(kind))
-                && (x..x + w).contains(&((p.rect.x + p.rect.w / 2) as usize))
-                && (y..y + h).contains(&((p.rect.y + p.rect.h / 2) as usize))
-        }).then_some(name)
-    }).collect()
+    let mut rigs: Vec<_> = scene.puppets.iter().filter(|p| {
+        (x..x + w).contains(&((p.rect.x + p.rect.w / 2) as usize))
+            && (y..y + h).contains(&((p.rect.y + p.rect.h / 2) as usize))
+    }).collect();
+    rigs.sort_by_key(|p| std::cmp::Reverse(u64::from(p.rect.w) * u64::from(p.rect.h)));
+    let mut motions = Vec::new();
+    for &kind in crate::scene_words::MOTIONS {
+        for p in rigs.iter().filter(|p| p.kind == kind || p.also == Some(kind)) {
+            if let Some(name) = crate::scene_words::motion_name(kind, p) {
+                if !motions.contains(&name) {
+                    motions.push(name);
+                }
+            }
+        }
+    }
+    motions
 }
 
 #[cfg(test)]
@@ -2247,10 +2257,29 @@ mod tests {
              P hip_bob 80 0 80 80 1 1 00 ff 40 40 100 0 | P hip_bob 90 5 30 50 1 1 00 ff 15 20 100 0",
             area.w, area.h).unwrap();
         let cue = Cue::grounded(area, area, "sway").unwrap().with_scene(Some(std::sync::Arc::new(scene)));
-        assert_eq!(motions_in(&cue, (0, 0, 80, 80)), ["slide_bar"]);
+        assert_eq!(motions_in(&cue, (0, 0, 80, 80)), ["slide_bar:right"]);
         assert_eq!(motions_in(&cue, (80, 0, 80, 80)), ["hip_bob"]);
-        assert_eq!(motions_in(&cue, (0, 0, 160, 80)), ["slide_bar", "hip_bob"]);
+        assert_eq!(motions_in(&cue, (0, 0, 160, 80)), ["slide_bar:right", "hip_bob"]);
         assert!(motions_in(&cue, (0, 0, 40, 80)).is_empty());
+    }
+
+    #[test]
+    fn ice_bar_keeps_its_axis_and_the_region_that_moves() {
+        let area = Area { x: 0, y: 0, w: 240, h: 80 };
+        let scene = Scene::parse(
+            "P ice_bar 0 0 80 80 1 1 ff ff 40 40 100 0 40 40 15 65 3 | \
+             P ice_bar 80 0 80 80 1 1 ff 00 40 40 100 0 40 40 40 10 3 | \
+             P ice_bar 160 0 80 80 1 1 ff 00 40 40 100 0",
+            area.w, area.h).unwrap();
+        let cue = Cue::grounded(area, area, "sway").unwrap().with_scene(Some(std::sync::Arc::new(scene)));
+        assert_eq!(motions_in(&cue, (0, 0, 80, 80)), ["ice_bar:head:down-left"]);
+        assert_eq!(motions_in(&cue, (80, 0, 80, 80)), ["ice_bar:body:up"]);
+        assert_eq!(motions_in(&cue, (160, 0, 80, 80)), ["ice_bar"]);
+        let motions = motions_in(&cue, (0, 0, 240, 80));
+        let names: Vec<_> = motions.iter().map(String::as_str).collect();
+        let prompt = crate::scene_words::words(|_| 0., 1, &names, None);
+        assert!(prompt.contains("head moves diagonally down and left") && prompt.contains("lower body moves straight up"));
+        assert!(!prompt.contains("sway from side to side"));
     }
 
     #[test]

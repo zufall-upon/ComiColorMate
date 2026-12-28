@@ -252,7 +252,7 @@ pub struct Draft {
     /// How many faces the part shows (`faces_shown`), for the words of scene_words.
     pub faces: usize,
     /// Motion cues in this part for ComfyAct, in the bridge's vocabulary.
-    pub motions: Vec<&'static str>,
+    pub motions: Vec<String>,
 }
 
 /// How sure the detector must be of a face (0-100) for ComfyUI to be told of it.
@@ -349,14 +349,15 @@ const COMFY_NOFACE: &str = "ai-loop-comfy-noface-1";
 const COMFY_HQ: &str = "ai-loop-comfy-hq-6";
 const COMFY_HQ_NOFACE: &str = "ai-loop-comfy-hq-noface-6";
 /// Another number when the words of scene_words change what is made.
-const COMFY_ACT: &str = "ai-loop-comfy-act-3";
-const COMFY_ACT_NOFACE: &str = "ai-loop-comfy-act-noface-3";
+const COMFY_ACT: &str = "ai-loop-comfy-act-4";
+const COMFY_ACT_NOFACE: &str = "ai-loop-comfy-act-noface-4";
 const COMFY_FACE: &str = "ai-loop-comfy-face-1";
 const COMFY_FACE_NOFACE: &str = "ai-loop-comfy-face-noface-1";
 /// The names after the first four are only read, for the parts chosen for a page
 /// (`chosen_parts`).
-const BODY_VARIANTS: [(&str, &str); 15] = [
+const BODY_VARIANTS: [(&str, &str); 16] = [
     (COMFY_BODY, COMFY_NOFACE), (COMFY_HQ, COMFY_HQ_NOFACE), (COMFY_FACE, COMFY_FACE_NOFACE), (COMFY_ACT, COMFY_ACT_NOFACE),
+    ("ai-loop-comfy-act-3", "ai-loop-comfy-act-noface-3"),
     ("ai-loop-comfy-act-2", "ai-loop-comfy-act-noface-2"),
     ("ai-loop-comfy-act-1", "ai-loop-comfy-act-noface-1"),
     ("ai-loop-comfy-5", "ai-loop-comfy-noface-3"), ("ai-loop-comfy-hq-5", "ai-loop-comfy-hq-noface-3"), ("ai-loop-comfy-face-5", "ai-loop-comfy-face-noface-3"),
@@ -3258,7 +3259,7 @@ fn write_draft(dir: &Path, n: usize, d: &Draft, indexed: bool) -> Result<(PathBu
 
 /// One part's line of a batch: "GIF PNG OUT CKPT", the tool's. Only the ComfyUI
 /// bridge receives the extra fields for visible faces and motion cues.
-fn job_line(paths: [&Path; 4], noface: bool, faces: usize, motions: &[&str]) -> String {
+fn job_line(paths: [&Path; 4], noface: bool, faces: usize, motions: &[String]) -> String {
     let [gif, png, base, ckpt] = paths.map(|p| p.display().to_string());
     let noface = if noface { format!("\t{}", crate::comfy::NO_FACE) } else { String::new() };
     let faces = if faces < 2 { String::new() } else { format!("\t{}{faces}", crate::comfy::FACES) };
@@ -3597,8 +3598,8 @@ mod tests {
         assert_eq!(job_line(paths, false, 1, &[]), "a.gif\ta.png\ta-ai\ta.ckpt\n");
         assert_eq!(job_line(paths, false, 2, &[]), "a.gif\ta.png\ta-ai\ta.ckpt\tfaces=2\n");
         assert_eq!(job_line(paths, true, 0, &[]), "a.gif\ta.png\ta-ai\ta.ckpt\tnoface\n");
-        assert_eq!(job_line(paths, false, 2, &["slide_bar", "hip_bob"]), "a.gif\ta.png\ta-ai\ta.ckpt\tfaces=2\tmotions=slide_bar,hip_bob\n");
-        assert_eq!(job_line(paths, true, 0, &["hip_bob"]), "a.gif\ta.png\ta-ai\ta.ckpt\tnoface\tmotions=hip_bob\n");
+        assert_eq!(job_line(paths, false, 2, &["slide_bar:left".into(), "ice_bar:body:down".into()]), "a.gif\ta.png\ta-ai\ta.ckpt\tfaces=2\tmotions=slide_bar:left,ice_bar:body:down\n");
+        assert_eq!(job_line(paths, true, 0, &["hip_bob".into()]), "a.gif\ta.png\ta-ai\ta.ckpt\tnoface\tmotions=hip_bob\n");
     }
 
     #[test]
@@ -3606,10 +3607,10 @@ mod tests {
         // Another name makes everything saved so far anew. (ComfyUI's usual ones
         // went back to 1 with the recipe those were made by.)
         assert_eq!(AiMake::ALL.map(|make| Model::AniSora.variant(make, false)), [
-            "ai-loop-anisora-face-2", "ai-loop-anisora-2", "ai-loop-comfy-face-1", "ai-loop-comfy-1", "ai-loop-comfy-hq-6", "ai-loop-comfy-act-3",
+            "ai-loop-anisora-face-2", "ai-loop-anisora-2", "ai-loop-comfy-face-1", "ai-loop-comfy-1", "ai-loop-comfy-hq-6", "ai-loop-comfy-act-4",
         ]);
-        assert_eq!(part_variant(COMFY_ACT, false), "ai-loop-comfy-act-noface-3");
-        for n in [1, 2] {
+        assert_eq!(part_variant(COMFY_ACT, false), "ai-loop-comfy-act-noface-4");
+        for n in [1, 2, 3] {
             assert_eq!(faceless(&format!("ai-loop-comfy-act-{n}")), Some(format!("ai-loop-comfy-act-noface-{n}")));
         }
     }

@@ -304,7 +304,7 @@ fn act_sends_each_parts_motion_even_without_the_tagger() {
     let file = parts.0.join("own.json");
     std::fs::write(&file, own.encode(None)).unwrap();
     let mut lines = parts.batch(3);
-    lines[1] += "\tfaces=2\tmotions=slide_bar,hip_bob";
+    lines[1] += "\tfaces=2\tmotions=slide_bar:down-left,ice_bar:body:right";
     lines[2] += "\tnoface\tmotions=hip_bob";
     let result = bridge(&[&fake.address, ACT, parts.0.to_str().unwrap(), WORDS, file.to_str().unwrap()], lines);
     assert!(result.ends_with("JOB ok\n"), "{result}");
@@ -314,11 +314,11 @@ fn act_sends_each_parts_motion_even_without_the_tagger() {
         request.get("prompt").unwrap().get("7").unwrap().get("inputs").unwrap().get("text").unwrap().text().unwrap().to_owned()
     }).collect();
     assert_eq!(sent.len(), 3);
-    assert!(sent[0].starts_with("Mine. The head moves") && sent[0].contains("hips rise and fall"), "{sent:?}");
+    assert!(sent[0].starts_with("Mine. The head moves diagonally down and left") && sent[0].contains("lower body moves to the right"), "{sent:?}");
     assert!(sent[1].starts_with("Detail. The hips") && !sent[1].contains("blink"), "{sent:?}");
     assert!(sent[2].contains("the pose stays") && !sent[2].contains("hips"), "{sent:?}");
     let log = std::fs::read_to_string(parts.0.join("part0-ai.words")).unwrap();
-    assert!(log.contains("faces=2, motions=slide_bar,hip_bob"), "{log}");
+    assert!(log.contains("faces=2, motions=slide_bar:down-left,ice_bar:body:right"), "{log}");
     let recent = Json::parse(&std::fs::read_to_string(recent_path(&parts.0)).unwrap()).unwrap();
     assert_eq!(recent.list().unwrap().iter().map(|s| s.text().unwrap()).collect::<Vec<_>>(), sent.iter().rev().collect::<Vec<_>>());
 }

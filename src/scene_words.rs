@@ -3,13 +3,50 @@
 //! no draft leads it there, so the words say what goes on in the picture. With one text
 //! for every picture a character eating noodles put them back and began to talk.
 
-use crate::panel_motion::Kind;
+use crate::panel_motion::{HeldStick, Kind, Puppet};
 
 // These come from the app's rigs, not the tagger. Keep the vocabulary small:
 // every new combination of sentences needs another text encoding in ComfyUI.
-const SLIDE_BAR: &str = "slide_bar";
-const HIP_BOB: &str = "hip_bob";
-pub const MOTIONS: &[(Kind, &str)] = &[(Kind::SlideBar, SLIDE_BAR), (Kind::HipBob, HIP_BOB)];
+pub const MOTIONS: &[Kind] = &[Kind::SlideBar, Kind::IceBar, Kind::HipBob];
+
+// Clockwise in image coordinates. Use the same start and tip as StickGuard.
+// Eight directions keep small differences between readings out of the prompt.
+const DIRECTIONS: [(&str, &str); 8] = [
+    ("right", "to the right"), ("down-right", "diagonally down and right"),
+    ("down", "straight down"), ("down-left", "diagonally down and left"),
+    ("left", "to the left"), ("up-left", "diagonally up and left"),
+    ("up", "straight up"), ("up-right", "diagonally up and right"),
+];
+
+fn direction(stick: HeldStick) -> &'static str {
+    let dx = f64::from(stick.tip.0) - f64::from(stick.mouth.0);
+    let dy = f64::from(stick.tip.1) - f64::from(stick.mouth.1);
+    let sector = (dy.atan2(dx) / std::f64::consts::FRAC_PI_4).round() as i32;
+    DIRECTIONS[sector.rem_euclid(8) as usize].0
+}
+
+/// The bridge carries motion and direction together, never raw coordinates.
+/// IceBar without a stick sways. With one, the renderer distinguishes a head
+/// following a held object from a lower-body rig by the empty body mask.
+pub fn motion_name(kind: Kind, p: &Puppet) -> Option<String> {
+    match (kind, p.stick) {
+        (Kind::SlideBar, Some(stick)) => Some(format!("slide_bar:{}", direction(stick))),
+        (Kind::IceBar, Some(stick)) => {
+            let part = if p.body.is_empty() { "body" } else { "head" };
+            Some(format!("ice_bar:{part}:{}", direction(stick)))
+        }
+        (Kind::IceBar, None) => Some("ice_bar".into()),
+        (Kind::HipBob, _) => Some("hip_bob".into()),
+        _ => None,
+    }
+}
+
+fn along(motions: &[&str], prefix: &str) -> Option<&'static str> {
+    motions.iter().find_map(|m| {
+        let name = m.strip_prefix(prefix)?;
+        DIRECTIONS.iter().find_map(|&(code, words)| (name == code).then_some(words))
+    })
+}
 
 /// The tags the rules ask for (Danbooru's, as wd-tagger names them).
 pub const TAGS: &[&str] = &[
@@ -25,6 +62,8 @@ pub const TAGS: &[&str] = &[
 
 /// From where a tag counts, as for the app's own motion.
 const SURE: f32 = 0.35;
+/// Tears alone are a detail of the drawing, not evidence of sobbing.
+const CRYING: f32 = 0.70;
 /// For what moves by itself in the air: saying it where there is little of it harms nothing.
 const LIKELY: f32 = 0.3;
 
@@ -56,24 +95,60 @@ pub fn words(score: impl Fn(&str) -> f32, faces: usize, motions: &[&str], letter
         (who, she, low.as_str(), her, s)
     };
     let asleep = has(&["sleeping"]);
-    let slide = !asleep && motions.contains(&SLIDE_BAR);
-    if face {
-        let done = face_action(&has, slide, face_she, face_low, face_her, face_s);
+    let head = along(motions, "slide_bar:").or_else(|| along(motions, "ice_bar:head:"));
+    let slide = head.is_some() || motions.contains(&"slide_bar");
+    let body = along(motions, "ice_bar:body:");
+    let hips = motions.contains(&"hip_bob");
+    let sway = motions.contains(&"ice_bar");
+    let guided = slide || body.is_some() || hips || sway;
+
+    // Describe each moving region once. An observed axis takes precedence over
+    // an inferred sway or bob, and a held object over a guess about speech.
+    if slide {
+        let subject = if face { "The head" } else { "The visible part" };
+        let way = head.unwrap_or("along the same line");
+        say.push(format!("{subject} moves {way} and returns along the same path."));
+    }
+    if let Some(way) = body {
+        say.push(format!("The lower body moves {way} and returns along the same path."));
+    } else if hips {
+        say.push("The hips rise and fall vertically in a steady rhythm.".into());
+    } else if sway {
+        say.push("The hips sway from side to side and return to center.".into());
+    }
+    if guided {
+        say.push("Repeat the motion twice in a smooth rhythm, returning to the starting pose each time.".into());
+        say.push(if face {
+            "Keep the original facial features, expression and clothing intact."
+        } else {
+            "Keep the original contours and clothing intact."
+        }.into());
+    }
+    let crying = face && !asleep && score("crying") >= CRYING;
+    let tear = face && !asleep && has(&["tears"]);
+    if face && !asleep && !slide && !crying {
+        let done = face_action(&has, face_she, face_low, face_her, face_s);
         acts |= done.is_some();
         say.extend(done);
-    } else if slide {
-        say.push("The movement slides gently back and forth along the same line.".to_owned());
-        acts = true;
+        if !acts && tear && has(&["smile"]) {
+            say.push(format!("{face_she} keep{face_s} the same gentle smile."));
+        }
     }
-    // HipBob can be assigned to any upright body. Keep a more specific action
-    // such as walking rather than asking for two different rhythms.
-    let done = body_action(&has, face, she, her, s).or_else(|| {
-        (!asleep && motions.contains(&HIP_BOB)).then(|| "The hips rise and fall slightly in a steady rhythm.".to_owned())
-    });
-    acts |= done.is_some();
-    say.extend(done);
+    if crying {
+        say.push(format!("{face_she} cr{} quietly. A tear rolls slowly down {face_her} cheek and {face_her} lips quiver slightly.",
+            if face_s.is_empty() { "y" } else { "ies" }));
+    } else if tear {
+        say.push("The eyes glisten. A single tear slowly traces the cheek.".into());
+    }
+    if !guided && !asleep {
+        let done = body_action(&has, face, she, her, s);
+        acts |= done.is_some();
+        say.extend(done);
+    }
     say.push(match (face, asleep) {
+        (true, true) if guided => "The eyes stay closed.".into(),
         (true, true) => format!("{face_who} sleep{face_s}: the eyes stay closed, the chest rises and falls slowly, hair and clothes follow the breath."),
+        (true, false) if guided || crying => format!("{face_who} blink{face_s} slowly."),
         (true, false) => format!("{face_who} blink{face_s} slowly, {face_her} shoulders rise and fall with the breath, hair and clothes follow the movement."),
         (false, _) => "This is a close view with no face in it: skin and cloth keep their drawn shapes and markings, the body rises and falls with the breath, hair and clothes follow the movement.".to_owned(),
     });
@@ -97,7 +172,11 @@ pub fn words(score: impl Fn(&str) -> f32, faces: usize, motions: &[&str], letter
     ];
     let likely = |tags: &[&str]| tags.iter().any(|tag| score(tag) >= LIKELY);
     say.extend(air.iter().filter(|(tags, _)| likely(tags) && (face || tags != &["breath"])).map(|(_, text)| (*text).to_owned()));
-    say.push(if acts { "Lively, continuous, natural motion." } else { "Small, calm, natural motion; the pose stays." }.to_owned());
+    if crying && !guided {
+        say.push("The expression stays subtle.".into());
+    } else if !guided {
+        say.push(if acts { "Lively, continuous, natural motion." } else { "Small, calm, natural motion; the pose stays." }.to_owned());
+    }
     say.push("Static camera, no cuts, no new objects. Clean line art, same character design and colors.".to_owned());
     if has(&["monochrome", "greyscale"]) {
         say.push("It stays a black and white ink drawing.".to_owned());
@@ -116,7 +195,7 @@ pub fn words(score: impl Fn(&str) -> f32, faces: usize, motions: &[&str], letter
 }
 
 /// What the face is busy with: the first that fits.
-fn face_action(has: &dyn Fn(&[&str]) -> bool, slide: bool, she: &str, low: &str, her: &str, s: &str) -> Option<String> {
+fn face_action(has: &dyn Fn(&[&str]) -> bool, she: &str, low: &str, her: &str, s: &str) -> Option<String> {
     let food = ["mochi", "rice", "onigiri", "cake", "bread", "burger", "ice_cream", "fruit", "cookie"].into_iter()
         .find(|food| has(&[food])).map_or("food".to_owned(), |food| food.replace('_', " "));
     Some(if has(&["mochi_trail"]) {
@@ -130,19 +209,12 @@ fn face_action(has: &dyn Fn(&[&str]) -> bool, slide: bool, she: &str, low: &str,
         format!("{she} drink{s}: the lips stay on the drink, {her} cheeks and throat move with each gulp.")
     } else if has(&["smoking"]) {
         format!("{she} smoke{s}: {low} breathe{s} out slowly, and thin smoke curls up from the cigarette.")
-    } else if has(&["crying", "tears"]) {
-        format!("{she} cr{}: tears well up and run down {her} cheeks, {her} lips tremble, {her} shoulders shake.", if s.is_empty() { "y" } else { "ies" })
-    } else if has(&["sleeping"]) {
-        return None;
     } else if has(&["laughing"]) {
         format!("{she} laugh{s}: the mouth opens and closes, {her} shoulders shake.")
     } else if has(&["shouting"]) || has(&["open_mouth"]) && has(&["angry"]) {
         format!("{she} shout{s}: the mouth opens wide and closes again, the head moves with it.")
     } else if has(&["singing"]) {
         format!("{she} sing{s}: the lips open and close, the body sways to the song.")
-    } else if slide {
-        // An open mouth beside a held object does not imply speech.
-        "The head moves gently back and forth along the object already at the lips. The object stays in place.".to_owned()
     } else if has(&["open_mouth"]) && has(&["smile"]) {
         format!("{she} smile{s} brightly and speak{s}: the lips open and close, the head tilts a little, the eyes shine.")
     } else if has(&["open_mouth"]) {
@@ -210,7 +282,7 @@ mod tests {
         // Held animals and birds move too, but do not make a picture a lively one.
         assert!(of(&["1girl", "holding_animal", "bird"], true).contains("ears twitch"));
         let two = of(&["1girl", "1boy", "crying"], true);
-        assert!(two.starts_with("They cry: ") && two.contains("The anime characters blink slowly"), "{two}");
+        assert!(two.starts_with("They cry quietly.") && two.contains("The anime characters blink slowly"), "{two}");
         assert!(of(&["1boy", "running"], true).starts_with("He keeps running"));
     }
 
@@ -224,19 +296,53 @@ mod tests {
     }
 
     #[test]
-    fn motion_cues_fill_in_missing_actions_without_replacing_specific_ones() {
+    fn measured_motion_wins_over_tags_and_repeats_without_adding_a_face() {
         let said = |tags: &[&str], faces, motions: &[&str]| words(|t| if tags.contains(&t) { 0.9 } else { 0. }, faces, motions, None);
-        let both = said(&["open_mouth", "smile"], 1, &[SLIDE_BAR, HIP_BOB, SLIDE_BAR]);
-        assert_eq!(both.matches("back and forth").count(), 1);
-        assert!(both.contains("hips rise and fall") && both.contains("Lively") && !both.contains("speak"), "{both}");
-        let no_face = said(&["open_mouth"], 0, &[SLIDE_BAR, HIP_BOB]);
-        assert!(no_face.contains("back and forth") && no_face.contains("hips rise and fall"), "{no_face}");
+        let cues = ["slide_bar:down-right", "hip_bob"];
+        let both = said(&["open_mouth", "smile", "hug", "tears"], 1, &cues);
+        assert!(both.starts_with("The head moves diagonally down and right") && both.contains("hips rise and fall"), "{both}");
+        assert!(both.contains("twice") && both.contains("facial features") && both.contains("clothing"), "{both}");
+        assert!(!["hold on", "speak", "pose stays", "shake", "cries"].iter().any(|s| both.contains(s)), "{both}");
+        let no_face = said(&["open_mouth", "tears", "crying"], 0, &cues);
+        assert!(no_face.contains("diagonally down and right") && no_face.contains("hips rise and fall"), "{no_face}");
         assert!(!["head", "eye", "blink", "mouth", "lips"].iter().any(|word| no_face.contains(word)), "{no_face}");
-        for (tags, motion) in [(&["running"][..], HIP_BOB), (&["eating", "noodles"], SLIDE_BAR)] {
-            assert_eq!(said(tags, 1, &[motion]), said(tags, 1, &[]));
-        }
-        assert_eq!(said(&["sleeping"], 1, &[SLIDE_BAR, HIP_BOB]), said(&["sleeping"], 1, &[]));
+        let crying = said(&["crying", "hug"], 1, &cues);
+        assert!(crying.starts_with("The head moves") && crying.contains("hips rise") && !crying.contains("shake"), "{crying}");
+        let axial = said(&["running"], 0, &["ice_bar:body:up", "hip_bob"]);
+        assert!(axial.contains("lower body moves straight up") && !axial.contains("running") && !axial.contains("hips rise"), "{axial}");
+        assert!(said(&["eating"], 1, &["ice_bar:head:left"]).starts_with("The head moves to the left"));
+        assert!(said(&[], 0, &["ice_bar"]).contains("sway from side to side"));
+        let shut = said(&["sleeping"], 1, &cues);
+        assert!(shut.contains("hips rise") && shut.contains("eyes stay closed") && !shut.contains("blink"), "{shut}");
         assert_eq!(said(&[], 1, &["happy", "flushed"]), said(&[], 1, &[]));
+    }
+
+    #[test]
+    fn tears_leave_room_for_a_smile_or_speech_and_only_confident_crying_moves_the_lips() {
+        let say = |crying, tears, tags: &[&str]| words(|t| match t {
+            "crying" => crying, "tears" => tears, _ if tags.contains(&t) => 0.9, _ => 0.,
+        }, 1, &[], None);
+        let quiet = say(0.699, 0.99, &["smile"]);
+        assert!(quiet.contains("gentle smile") && quiet.contains("single tear") && !quiet.contains("Lively"), "{quiet}");
+        let talking = say(0., 0.35, &["1girl", "open_mouth", "smile"]);
+        assert!(talking.starts_with("She smiles") && talking.contains("speaks") && talking.contains("single tear"), "{talking}");
+        for text in [quiet, talking, say(0.69, 0., &[])] {
+            assert!(!["cries", "quiver", "shake", "tremble"].iter().any(|s| text.contains(s)), "{text}");
+        }
+        assert_eq!(say(0.69, 0.34, &[]), say(0., 0., &[]));
+        let tears = say(0.70, 0.99, &[]);
+        assert!(tears.contains("cries quietly") && tears.contains("lips quiver slightly"), "{tears}");
+        assert!(!["shoulders", "shake", "Lively", "single tear"].iter().any(|s| tears.contains(s)), "{tears}");
+    }
+
+    #[test]
+    fn the_eight_directions_use_screen_coordinates() {
+        for ((x, y), code) in [
+            ((18, 10), "right"), ((18, 18), "down-right"), ((10, 18), "down"), ((2, 18), "down-left"),
+            ((2, 10), "left"), ((2, 2), "up-left"), ((10, 2), "up"), ((18, 2), "up-right"),
+        ] {
+            assert_eq!(direction(HeldStick { mouth: (10, 10), tip: (x, y), radius: 1 }), code);
+        }
     }
 
     #[test]
@@ -252,12 +358,12 @@ mod tests {
     fn of_several_people_only_the_face_that_shows_is_spoken_of() {
         let said = |tags: &[&str], faces| words(|t| if tags.contains(&t) { 0.9 } else { 0.1 }, faces, &[], None);
         let one = said(&["1girl", "1boy", "crying", "hug"], 1);
-        assert!(one.starts_with("The character whose face shows cries: ") && one.contains("whose face shows blinks slowly") && one.contains("They hold on"), "{one}");
+        assert!(one.starts_with("The character whose face shows cries quietly.") && one.contains("whose face shows blinks slowly") && one.contains("They hold on"), "{one}");
         assert!(!one.contains("The anime characters"), "{one}");
         let both = said(&["1girl", "1boy", "crying"], 2);
-        assert!(both.starts_with("They cry: ") && both.contains("The anime characters blink slowly"), "{both}");
+        assert!(both.starts_with("They cry quietly.") && both.contains("The anime characters blink slowly"), "{both}");
         // Alone, and with no face, as ever.
-        assert!(said(&["1girl", "crying"], 1).starts_with("She cries: "));
+        assert!(said(&["1girl", "crying"], 1).starts_with("She cries quietly."));
         assert!(!said(&["2girls", "crying"], 0).contains("blink"));
     }
 
