@@ -661,7 +661,7 @@ fn tuning_binding_modes_round_trip_with_legacy_default() {
             assert_eq!(decode_tuning_binding_with(&value, old_place), Some((tuning, make, Some(10), None)));
         }
     }
-    assert!(decode_tuning_binding("90,15;9").is_none());
+    assert!(decode_tuning_binding("90,15;10").is_none());
     assert_eq!(decode_tuning_binding("90,15;2;000000000000000a").unwrap().2, Some(10));
     assert!(decode_tuning_binding("90,15;2;private.cbz").is_none());
     assert_eq!(decode_tuning_binding("90,15;2;-;000000000000002a").unwrap().3, Some(42));
@@ -2055,7 +2055,7 @@ impl Reader {
     /// is made anew, or found again, under its own name.
     fn recipe_changed(&mut self, hq: Option<bool>) {
         let make = self.page_make();
-        if make.comfy() && hq.is_none_or(|hq| hq == make.hq()) && self.candidate.is_some() {
+        if make.comfy() && hq.is_none_or(|hq| hq == make.hq() && !make.act()) && self.candidate.is_some() {
             self.last_motion_scene = None;
             self.invalidate("AI recipe");
             self.platform.suspend_capture(); // a still page gives no new frame

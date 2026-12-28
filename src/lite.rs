@@ -26,6 +26,14 @@ pub fn installed(data: &Path) -> bool {
     models_dir(data).join(DETECTOR).is_file()
 }
 
+/// The tagger alone, on the CPU; None where its files are not there.
+pub fn tagger(data: &Path) -> Option<Result<WdTagger, String>> {
+    let dir = models_dir(data);
+    let library = data.join("runtime-0.1").join("onnxruntime.dll");
+    let file = [TAGGER, OLD_TAGGER].into_iter().map(|f| dir.join(f)).find(|p| p.is_file())?;
+    dir.join(TAGS).is_file().then(|| WdTagger::open(&library.to_string_lossy(), &file, &dir.join(TAGS), threads(), true))
+}
+
 /// The GPU pack's full-size models (ComiColorMate-data/qwen-motion), run
 /// by this same analysis on DirectML. Older packs also hold a Python
 /// runtime, which is no longer used.

@@ -55,10 +55,12 @@ pub enum AiMake {
     ComfyFaces,
     ComfyBody,
     ComfyHq,
+    /// No draft leads the motion: the words from the picture do (scene_words).
+    ComfyAct,
 }
 
 impl AiMake {
-    pub const ALL: [Self; 5] = [Self::LocalFaces, Self::LocalBody, Self::ComfyFaces, Self::ComfyBody, Self::ComfyHq];
+    pub const ALL: [Self; 6] = [Self::LocalFaces, Self::LocalBody, Self::ComfyFaces, Self::ComfyBody, Self::ComfyHq, Self::ComfyAct];
 
     /// Translation key (crate::i18n).
     pub fn label(self) -> &'static str {
@@ -68,6 +70,7 @@ impl AiMake {
             Self::ComfyFaces => "ComfyUI・顔のみ",
             Self::ComfyBody => "ComfyUI・体と顔",
             Self::ComfyHq => "ComfyUI・体と顔（高画質）",
+            Self::ComfyAct => "ComfyUI・AIにおまかせ（大きく動く）",
         }
     }
 
@@ -83,11 +86,16 @@ impl AiMake {
 
     /// Made in ComfyUI, not on this PC.
     pub fn comfy(self) -> bool {
-        matches!(self, Self::ComfyFaces | Self::ComfyBody | Self::ComfyHq)
+        matches!(self, Self::ComfyFaces | Self::ComfyBody | Self::ComfyHq | Self::ComfyAct)
     }
 
     pub fn hq(self) -> bool {
         self == Self::ComfyHq
+    }
+
+    /// The motion is left to the AI.
+    pub fn act(self) -> bool {
+        self == Self::ComfyAct
     }
 
     /// The choice that does what these three did while they were set apart: the
@@ -276,7 +284,8 @@ impl MotionProfile {
             u8::from(self.ai_fast),
             u8::from(self.ai_fast17),
             u8::from(self.ai_few),
-            u8::from(self.ai_make.hq()),
+            // 2: left to the AI (a version before it reads the usual quality).
+            if self.ai_make.act() { 2 } else { u8::from(self.ai_make.hq()) },
             if self.ai_make.comfy() { "comfy" } else { "pc" }
         )
     }
@@ -297,7 +306,7 @@ impl MotionProfile {
             _ => return None,
         };
         let mut p = Self::default();
-        let (mut comfy, mut faces, mut hq) = (old_place, false, false);
+        let (mut comfy, mut faces, mut hq, mut act) = (old_place, false, false, false);
         for part in parts {
             let Some((k, v)) = part.split_once('=') else { continue };
             let num = |max: u32| v.parse::<u32>().ok().filter(|n| *n <= max);
@@ -330,7 +339,7 @@ impl MotionProfile {
                 "fp" => p.fps60 = v != "30",
                 "ad" => p.ai_draft_only = v == "1",
                 "af" => faces = v == "1",
-                "hq" => hq = v == "1",
+                "hq" => (hq, act) = (v == "1", v == "2"),
                 "pl" => comfy = v == "comfy",
                 "ag" => p.ai_gentle = v == "1",
                 "w17" => p.ai_fast17 = v == "1",
@@ -339,7 +348,7 @@ impl MotionProfile {
                 _ => {}
             }
         }
-        p.ai_make = AiMake::from_parts(comfy, faces, hq);
+        p.ai_make = if act && comfy && !faces { AiMake::ComfyAct } else { AiMake::from_parts(comfy, faces, hq) };
         if old {
             let d = Self::default();
             for (v, was, now) in [(&mut p.face_score, 35, d.face_score), (&mut p.face_in_body, 35, d.face_in_body), (&mut p.body_score, 50, d.body_score)] {
@@ -481,9 +490,9 @@ mod tests {
                 assert_eq!(MotionProfile::decode_with(&text, old_place).unwrap().ai_make, make);
             }
             assert_eq!(AiMake::from_code(make.code()), Some(make));
-            assert_eq!(AiMake::from_parts(make.comfy(), make.faces(), make.hq()), make);
+            assert_eq!(AiMake::from_parts(make.comfy(), make.faces(), make.hq()), if make.act() { AiMake::ComfyBody } else { make });
         }
-        assert!((0..4).chain(9..12).all(|code| AiMake::from_code(code).is_none()));
+        assert!((0..4).chain(10..12).all(|code| AiMake::from_code(code).is_none()));
     }
 
     #[test]

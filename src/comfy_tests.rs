@@ -252,6 +252,55 @@ fn the_higher_quality_sends_its_pictures_at_its_size() {
     assert_eq!(input("9", "length"), Json::Number("29".into()));
 }
 
+/// Left to the AI: the original twice, 49 frames, and the words made for the picture
+/// (here without a tagger, so the calm ones); the strength and the general text are not used.
+#[test]
+fn what_is_left_to_the_ai_goes_without_a_draft() {
+    let fake = Fake::start(Mode::Done);
+    let parts = Parts::new("act");
+    let data = parts.0.display().to_string();
+    let mut batch = parts.batch(1);
+    batch[1] += "\tnoface";
+    let own = Words { face: "Mine.".into(), no_face: String::new() };
+    std::fs::write(parts.0.join("own.json"), own.encode(None)).unwrap();
+    for (extra, lines, text) in [
+        (vec![], parts.batch(1), crate::scene_words::words(|_| 0., true)),
+        (vec![], batch, crate::scene_words::words(|_| 0., false)),
+        (vec![WORDS.to_owned(), parts.0.join("own.json").display().to_string()], parts.batch(1), "Mine.".to_owned()),
+    ] {
+        fake.seen.lock().unwrap().clear();
+        let mut args = vec![fake.address.as_str(), HQ, ACT, &data, "--expression", "80"];
+        args.extend(extra.iter().map(String::as_str));
+        assert_eq!(bridge(&args, lines), "PART 0 ok\nPROGRESS 1 1\nJOB ok\n");
+        let seen = fake.seen.lock().unwrap();
+        let pictures: Vec<_> = seen.iter().filter(|r| r.0 == "POST /upload/image").collect();
+        assert_eq!(pictures.len(), 2);
+        let prompt = seen.iter().find(|r| r.0 == "POST /prompt").unwrap();
+        let sent = Json::parse(std::str::from_utf8(&prompt.1).unwrap()).unwrap();
+        let input = |id: &str, name: &str| sent.get("prompt").unwrap().get(id).unwrap().get("inputs").unwrap().get(name).unwrap().clone();
+        assert_eq!(input("9", "length"), Json::Number("49".into()));
+        assert_eq!(input("9", "positions"), Json::Text("0,48".into()));
+        assert_eq!(input("9", "positive").list().unwrap()[0].text(), Some("7"));
+        assert_eq!(input("7", "text"), Json::Text(text));
+    }
+    let workflow = Json::parse(WORKFLOW_ACT).unwrap();
+    assert_eq!((key_count(&workflow), asked_pixels(&workflow)), (Ok(2), Some(624 * 432)));
+    assert!(inspect(WORKFLOW_ACT).is_ok_and(|t| t.words && t.seed));
+}
+
+/// What the installed light tagger sees in SCENE_PICTURES (";" between) and the words made of
+/// it; CCM_DATA: the app's data folder, with motion-lite beside it.
+#[test]
+#[ignore = "needs CCM_DATA and SCENE_PICTURES"]
+fn words_for_pictures() {
+    let data = PathBuf::from(std::env::var("CCM_DATA").unwrap());
+    let mut seer = Seer::default();
+    for picture in std::env::var("SCENE_PICTURES").unwrap().split(';') {
+        let (text, seen) = seer.look(&data, Path::new(picture), !picture.contains("noface")).unwrap();
+        println!("{picture}\n  {seen}\n  {text}");
+    }
+}
+
 #[test]
 fn what_the_server_lacks_is_named() {
     assert_eq!(lacking(LACKS_NODE), Some(("node", "FrameInterpolate".into())));

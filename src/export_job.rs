@@ -705,6 +705,9 @@ fn recipe(params: &Params) -> Result<String, String> {
         if ai.make.hq() {
             motion += " hq";
         }
+        if ai.make.act() {
+            motion += " act";
+        }
         // As for the place set before it was part of the choice.
         if ai.make.comfy() != crate::settings::old_place() {
             motion += if ai.make.comfy() { " comfy" } else { " pc" };
@@ -1271,7 +1274,8 @@ mod tests {
         }
         assert_eq!([2, 3].map(|code| motion_of(code, true, false)), [with(AiMake::ComfyFaces), with(AiMake::ComfyBody)]);
         assert_eq!([2, 3].map(|code| motion_of(code, true, true)), [with(AiMake::ComfyFaces), with(AiMake::ComfyHq)]);
-        assert_eq!(motion_of(9, true, true), None);
+        assert_eq!(motion_of(9, true, true), with(AiMake::ComfyAct));
+        assert_eq!(motion_of(10, true, true), None);
     }
 
     #[test]

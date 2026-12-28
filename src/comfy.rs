@@ -22,6 +22,10 @@
 //!   (docs/comfyui/workflow_low_only.json: without the HIGH model);
 //! - the higher quality's (`--hq`): 2 + 2 steps at 432x352;
 //!   `workflow_hq.json` there replaces it (workflow_hq_low_only.json).
+//!
+//! A third one leaves the motion to the AI (`--act`): the original as first and last
+//! picture, 49 frames, 2 + 2 steps at 624x432, and words made for each part from what
+//! the anime tagger sees in it (scene_words).
 
 use std::io::{BufRead, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -43,6 +47,9 @@ pub const FACE: &str = "--face";
 pub const WORDS: &str = "--words";
 /// The bridge's option for the higher quality.
 pub const HQ: &str = "--hq";
+/// The bridge's option for leaving the motion to the AI, and the app's data folder with it
+/// (the tagger is found from there).
+pub const ACT: &str = "--act";
 /// The bridge's option for a ComfyUI on this PC's GPU: after each batch the
 /// models leave the card (kept in RAM) for the app's own.
 pub const FREE: &str = "--free";
@@ -52,6 +59,7 @@ pub const MISSING: &str = "MISSING ";
 pub const DEFAULT_ADDRESS: &str = "127.0.0.1:8188";
 const WORKFLOW: &str = include_str!("../docs/comfyui/workflow.json");
 const WORKFLOW_HQ: &str = include_str!("../docs/comfyui/workflow_hq.json");
+const WORKFLOW_ACT: &str = include_str!("../docs/comfyui/workflow_act.json");
 /// The pixels the usual workflow asks (352x288), at which `size_for`'s sizes are.
 const BASE_PIXELS: usize = 352 * 288;
 const PROMPT: &str = include_str!("../ai-loop/prompts/anisora-general-motion.txt");
@@ -139,6 +147,8 @@ struct Options {
     hq: bool,
     /// `FREE`: unload the models after each batch.
     free: bool,
+    /// `ACT`: the app's data folder.
+    act: Option<PathBuf>,
 }
 
 impl Options {
@@ -146,7 +156,7 @@ impl Options {
     fn parse(args: &[String]) -> Result<Self, String> {
         let mut args = args.iter();
         let address = args.next().and_then(|a| parse_address(a)).ok_or("bad ComfyUI address")?;
-        let mut o = Self { address, stop_file: None, workflow: None, expression: 0, seed: None, words: Words::default(), face: false, hq: false, free: false };
+        let mut o = Self { address, stop_file: None, workflow: None, expression: 0, seed: None, words: Words::default(), face: false, hq: false, free: false, act: None };
         while let Some(arg) = args.next() {
             if arg == FREE {
                 o.free = true;
@@ -163,6 +173,7 @@ impl Options {
             let value = args.next().ok_or_else(|| format!("{arg} needs a value"))?;
             match arg.as_str() {
                 "--stop-file" => o.stop_file = Some(value.into()),
+                ACT => o.act = Some(value.into()),
                 "--workflow" => o.workflow = Some(value.into()),
                 "--expression" => o.expression = value.parse().map_err(|_| "bad --expression")?,
                 "--seed" => o.seed = Some(value.parse().map_err(|_| "bad --seed")?),
@@ -244,6 +255,7 @@ fn batch(o: &Options, jobs: &[String], closed: &AtomicBool, out: &mut impl Write
             own = std::fs::read_to_string(path).map_err(|e| format!("ワークフローを読めません: {e}"))?;
             own.as_str()
         }
+        None if o.act.is_some() => WORKFLOW_ACT,
         None if o.hq => WORKFLOW_HQ,
         None => WORKFLOW,
     };
@@ -256,6 +268,7 @@ fn batch(o: &Options, jobs: &[String], closed: &AtomicBool, out: &mut impl Write
     // Every part is queued before the first result is waited for: ComfyUI makes
     // the next one while the last one's frames come over the network.
     let mut sent: Vec<Result<Sent, String>> = Vec::with_capacity(jobs.len());
+    let mut seer = Seer::default();
     for (i, job) in jobs.iter().enumerate() {
         if stopped() {
             cancel(o, &sent);
@@ -265,7 +278,8 @@ fn batch(o: &Options, jobs: &[String], closed: &AtomicBool, out: &mut impl Write
         let result = match fields[..] {
             [gif, png, base, ref more @ ..] => {
                 let face = !more.contains(&NO_FACE);
-                submit(o, &workflow, i, Path::new(gif), Path::new(png), Path::new(base), face)
+                let words = o.act.as_ref().map(|data| seer.words(data, &o.words, Path::new(png), Path::new(base), face));
+                submit(o, &workflow, i, Path::new(gif), Path::new(png), Path::new(base), face, words.as_ref())
             }
             _ => Err(Fail::Part("bad job line".to_owned())),
         };
@@ -323,6 +337,39 @@ fn batch(o: &Options, jobs: &[String], closed: &AtomicBool, out: &mut impl Write
         say(out, &format!("PROGRESS {} {}", i + 1, jobs.len()));
     }
     Ok(())
+}
+
+/// The words for each part from its own picture (`ACT`); the user's, where set, go first.
+#[derive(Default)]
+struct Seer {
+    tagger: Option<Option<ccm_motion_ort::WdTagger>>,
+}
+
+impl Seer {
+    /// What was seen and said goes beside the part's result too, for the app's log.
+    fn words(&mut self, data: &Path, own: &Words, png: &Path, base: &Path, face: bool) -> Words {
+        let (text, seen) = self.look(data, png, face).unwrap_or_else(|e| (crate::scene_words::words(|_| 0., face), e));
+        let _ = std::fs::write(base.with_extension("words"), format!("{seen} -> {text}"));
+        let pick = |set: &str| if set.trim().is_empty() { text.clone() } else { set.to_owned() };
+        Words { face: pick(&own.face), no_face: pick(&own.no_face) }
+    }
+
+    fn look(&mut self, data: &Path, png: &Path, face: bool) -> Result<(String, String), String> {
+        use ccm_motion_core::expression::Tagger;
+        use crate::scene_words::{words, TAGS};
+        let started = Instant::now();
+        if self.tagger.is_none() {
+            self.tagger = Some(crate::lite::tagger(data).transpose()?);
+        }
+        let tagger = self.tagger.as_mut().and_then(Option::as_mut).ok_or("no tagger")?;
+        let image = image::open(png).map_err(|e| e.to_string())?.to_rgb8();
+        let image = ccm_motion_core::img::Rgb { w: image.width() as usize, h: image.height() as usize, px: image.into_raw() };
+        let scores = tagger.scores(&[image], TAGS)?.pop().ok_or("no tags")?;
+        let score = |tag: &str| scores.get(tag) as f32;
+        let mut seen: Vec<_> = TAGS.iter().filter(|t| score(t) >= 0.2).map(|t| format!("{t} {:.2}", score(t))).collect();
+        seen.push(format!("{:.2}s", started.elapsed().as_secs_f32()));
+        Ok((words(score, face), seen.join(", ")))
+    }
 }
 
 /// A part waiting in ComfyUI's queue.
@@ -734,7 +781,8 @@ fn refusal(reply: &str) -> Option<String> {
 }
 
 /// Uploads the part's pictures and queues its workflow.
-fn submit(o: &Options, workflow: &Json, index: usize, gif: &Path, png: &Path, base: &Path, face: bool) -> Result<Sent, Fail> {
+#[allow(clippy::too_many_arguments)]
+fn submit(o: &Options, workflow: &Json, index: usize, gif: &Path, png: &Path, base: &Path, face: bool, words: Option<&Words>) -> Result<Sent, Fail> {
     let count = key_count(workflow).map_err(|flaw| Fail::Refused(flaw.code()))?;
     let pixels = asked_pixels(workflow);
     let (keys, size, loop_s) = key_pictures(gif, png, o.face, count, pixels).map_err(Fail::Part)?;
@@ -754,7 +802,11 @@ fn submit(o: &Options, workflow: &Json, index: usize, gif: &Path, png: &Path, ba
     let names = names.into_iter().collect::<Result<Vec<_>, _>>().map_err(Fail::Server)?;
     let mut workflow = workflow.clone();
     let output = fill(&mut workflow, &names, size, o.seed).map_err(Fail::Server)?;
-    fill_prompts(&mut workflow, o.workflow.is_some(), &o.words, o.expression, face);
+    match words {
+        // Its own words blink and talk where it suits the picture.
+        Some(words) => fill_prompts(&mut workflow, false, words, 0, face),
+        None => fill_prompts(&mut workflow, o.workflow.is_some(), &o.words, o.expression, face),
+    }
     let body = Json::Map(vec![("prompt".to_owned(), workflow)]).to_string();
     let (status, reply) = http(&o.address, "POST", "/prompt", Some("application/json"), body.as_bytes(), Duration::from_secs(30)).map_err(Fail::Server)?;
     let reply = String::from_utf8_lossy(&reply).into_owned();

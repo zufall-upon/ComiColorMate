@@ -848,6 +848,7 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("ComfyUI・顔のみ", "ComfyUI: faces only", "ComfyUI·仅脸部"),
     ("ComfyUI・体と顔", "ComfyUI: body and face", "ComfyUI·身体和脸"),
     ("ComfyUI・体と顔（高画質）", "ComfyUI: body and face (high quality)", "ComfyUI·身体和脸（高画质）"),
+    ("ComfyUI・AIにおまかせ（大きく動く）", "ComfyUI: left to the AI (large motion)", "ComfyUI·交给AI（大幅动作）"),
     ("上の選択と同じ", "Same as chosen above", "与上方的选择相同"),
     ("このPC: VRAM 12GB以上（12GBは未確認）とAIパックが必要です。\nComfyUI: 別に用意が必要です。絵をそのサーバーに送ります。", "This PC: 12 GB of VRAM (untested at 12 GB) and the AI pack.\nComfyUI: set it up yourself. Pictures are sent to it.", "本机：需要 12GB 以上显存（12GB 未确认）和 AI 生成补全包。\nComfyUI：需自行准备，图片会发送到该服务器。"),
     ("ComfyUIをこのPCのGPUで動かしている", "ComfyUI runs on this PC's GPU", "ComfyUI 运行在本机的 GPU 上"),

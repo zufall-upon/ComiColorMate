@@ -41,7 +41,7 @@ pub fn context(data: &Path, id: u64, make: crate::settings::AiMake) -> Option<Co
     if !crate::ai_loop::takes_words(data, make) { return None; }
     // The standard words said once more are no other text, unless a workflow of the
     // user's would use its own instead.
-    if crate::ai_loop::own_state(data, make.hq()).is_none() {
+    if crate::ai_loop::own_for(data, make).is_none() {
         for (set, standard) in [&mut words.face, &mut words.no_face].into_iter().zip(Words::STANDARD) {
             if set.trim() == standard.trim() { set.clear(); }
         }

@@ -80,6 +80,7 @@ impl Model {
             AiMake::ComfyFaces => return COMFY_FACE,
             AiMake::ComfyBody => return COMFY_BODY,
             AiMake::ComfyHq => return COMFY_HQ,
+            AiMake::ComfyAct => return COMFY_ACT,
             AiMake::LocalFaces => true,
             AiMake::LocalBody => false,
         };
@@ -328,12 +329,15 @@ const COMFY_BODY: &str = "ai-loop-comfy-1";
 const COMFY_NOFACE: &str = "ai-loop-comfy-noface-1";
 const COMFY_HQ: &str = "ai-loop-comfy-hq-6";
 const COMFY_HQ_NOFACE: &str = "ai-loop-comfy-hq-noface-6";
+/// Another number when the words of scene_words change what is made.
+const COMFY_ACT: &str = "ai-loop-comfy-act-1";
+const COMFY_ACT_NOFACE: &str = "ai-loop-comfy-act-noface-1";
 const COMFY_FACE: &str = "ai-loop-comfy-face-1";
 const COMFY_FACE_NOFACE: &str = "ai-loop-comfy-face-noface-1";
-/// The names after the first three are only read, for the parts chosen for a page
+/// The names after the first four are only read, for the parts chosen for a page
 /// (`chosen_parts`).
-const BODY_VARIANTS: [(&str, &str); 12] = [
-    (COMFY_BODY, COMFY_NOFACE), (COMFY_HQ, COMFY_HQ_NOFACE), (COMFY_FACE, COMFY_FACE_NOFACE),
+const BODY_VARIANTS: [(&str, &str); 13] = [
+    (COMFY_BODY, COMFY_NOFACE), (COMFY_HQ, COMFY_HQ_NOFACE), (COMFY_FACE, COMFY_FACE_NOFACE), (COMFY_ACT, COMFY_ACT_NOFACE),
     ("ai-loop-comfy-5", "ai-loop-comfy-noface-3"), ("ai-loop-comfy-hq-5", "ai-loop-comfy-hq-noface-3"), ("ai-loop-comfy-face-5", "ai-loop-comfy-face-noface-3"),
     ("ai-loop-comfy-4", "ai-loop-comfy-noface-3"), ("ai-loop-comfy-hq-4", "ai-loop-comfy-hq-noface-3"), ("ai-loop-comfy-face-4", "ai-loop-comfy-face-noface-3"),
     ("ai-loop-comfy-3", "ai-loop-comfy-noface-3"), ("ai-loop-comfy-hq-3", "ai-loop-comfy-hq-noface-3"), ("ai-loop-comfy-face-3", "ai-loop-comfy-face-noface-3"),
@@ -1415,6 +1419,18 @@ fn match_tone(ai: &[u8], target: &[u8]) -> Vec<u8> {
         .collect()
 }
 
+/// `finish` for a part whose motion was left to the AI: no draft pose is behind its frames,
+/// so they are neither moved onto one nor held to it. The original's fine lines come back
+/// where nothing moved.
+fn finish_act(ai: &[Vec<u8>], w: usize, h: usize, d: &Draft) -> Vec<Vec<u8>> {
+    finish_with(ai, w, h, &still(d), true, true, false)
+}
+
+fn still(d: &Draft) -> Draft {
+    Draft { cue: d.cue, area: d.area, rect: d.rect, clean: d.clean.clone(), frames: vec![d.clean.clone()], eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: d.whole, face: d.face, lively: Vec::new() }
+}
+
+/// `follow`: onto the draft's poses, and held to it where the AI strayed.
 fn finish_with(ai: &[Vec<u8>], w: usize, h: usize, d: &Draft, detail: bool, direct: bool, follow: bool) -> Vec<Vec<u8>> {
     let (rw, rh) = (d.rect.2, d.rect.3);
     let (same, fade) = if d.whole { (48., 24.) } else { (28., 20.) };
@@ -1458,7 +1474,7 @@ fn finish_with(ai: &[Vec<u8>], w: usize, h: usize, d: &Draft, detail: bool, dire
     } else {
         (Vec::new(), Vec::new())
     };
-    let held = direct.then(|| crate::stray::hold(&pairs, w, h, &free)).flatten();
+    let held = (direct && follow).then(|| crate::stray::hold(&pairs, w, h, &free)).flatten();
     let (toned_all, pairs) = if once { (toned_all, pairs) } else { (Vec::new(), Vec::new()) };
     ai.iter()
         .enumerate()
@@ -1971,6 +1987,7 @@ pub fn saved_rects(sf: &ScreenFiles, data: &Path, make: AiMake) -> (Vec<[f64; 4]
         AiMake::LocalFaces | AiMake::LocalBody => (AiMake::LocalBody, AiMake::LocalFaces),
         AiMake::ComfyFaces | AiMake::ComfyBody => (AiMake::ComfyBody, AiMake::ComfyFaces),
         AiMake::ComfyHq => (AiMake::ComfyHq, AiMake::ComfyFaces),
+        AiMake::ComfyAct => (AiMake::ComfyAct, AiMake::ComfyFaces),
     };
     (on(model.variant(body, sf.fast17)), on(model.variant(faces, sf.fast17)))
 }
@@ -2205,7 +2222,7 @@ fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util:
     let meter = progress.clone();
     // Read once: the address stays the same for the whole run. A book export
     // hands over the tool of its own choice, also for a page with another place.
-    let remote = make.comfy().then(|| Remote { address: comfy(), workflow: own_workflow(&data, make.hq()), hq: make.hq(), shares_gpu: COMFY_SHARES_GPU.load(Ordering::Relaxed), seed: comfy_seed() });
+    let remote = make.comfy().then(|| Remote { address: comfy(), workflow: (!make.act()).then(|| own_workflow(&data, make.hq())).flatten(), hq: make.hq() || make.act(), act: make.act().then(|| data.clone()), shares_gpu: COMFY_SHARES_GPU.load(Ordering::Relaxed), seed: comfy_seed() });
     let own = remote.as_ref().map(|r| own_tag(r.workflow.as_deref().map(|text| crate::ai_prompt::digest(text.as_bytes())), r.seed)).unwrap_or_default();
     // A book export's new motion, or a preview's; else the user's own number.
     let seed = keep.as_ref().and_then(|k| k.redo).or(noise);
@@ -2344,7 +2361,7 @@ fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util:
                 return true;
             };
             let t = std::time::Instant::now();
-            let frames: Arc<[Vec<u8>]> = finish(&frames, w, h, d, true).into();
+            let frames: Arc<[Vec<u8>]> = if make.act() { finish_act(&frames, w, h, d) } else { finish(&frames, w, h, d, true) }.into();
             // Every part's in-between motion from RIFE where it is installed, with the
             // frames' times from its motion (interp::retime). The part goes on screen
             // first with v0.7.1's (the block matching for faces or the faster pack,
@@ -2586,6 +2603,10 @@ fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util:
                 match res {
                     Ok(raw) => {
                         say(format!("AIループ: パーツ{n} 作成 {:.1}秒（{count}個まとめて） rect={:?}", started.elapsed().as_secs_f32(), d.rect));
+                        // What the picture shows is not for every log: with the test switches only.
+                        if let Some(words) = crate::test_switches::measuring().then(|| std::fs::read_to_string(dir.join(format!("part{n}-ai.words"))).ok()).flatten() {
+                            say(format!("AIループ: パーツ{n} おまかせの文 {words}"));
+                        }
                         // On screen first: saving encodes an AVI and writes it.
                         gone = !show(*n, d, &raw, false);
                         save(key, &raw, d, spots[*n].as_ref());
@@ -2692,7 +2713,9 @@ pub fn saved_variant(base: &str, id: u64) -> String {
 pub fn chosen_parts(data: &Path, id: u64) -> Option<(AiMake, String)> {
     let names = crate::ai_cache::Cache::selected_names(data, id);
     let name = names.iter().find(|n| !n.contains("-noface-")).or(names.first())?;
-    let make = AiMake::from_parts(name.starts_with("ai-loop-comfy-"), name.contains("-face-"), name.contains("-hq-"));
+    let make = if name.starts_with("ai-loop-comfy-act-") { AiMake::ComfyAct } else {
+        AiMake::from_parts(name.starts_with("ai-loop-comfy-"), name.contains("-face-"), name.contains("-hq-"))
+    };
     let beside = BODY_VARIANTS.iter().find_map(|(body, noface)| name.strip_prefix(noface).map(|rest| format!("{body}{rest}")));
     Some((make, beside.unwrap_or_else(|| name.clone())))
 }
@@ -2873,7 +2896,10 @@ struct Remote {
     /// Its text: what was read is what is sent and what the parts are named by.
     workflow: Option<String>,
     seed: Option<u64>,
+    /// The higher quality's sizes and time limits.
     hq: bool,
+    /// The motion is left to the AI; the app's data folder, for the tagger.
+    act: Option<PathBuf>,
     /// On this PC's GPU: parts take the app's turn for it, as this PC's tool.
     shares_gpu: bool,
 }
@@ -2931,15 +2957,21 @@ pub fn own_state(data: &Path, hq: bool) -> Option<Own> {
     own
 }
 
+/// `own_state` of the workflow this choice uses. What is left to the AI has the built-in one only.
+pub fn own_for(data: &Path, make: AiMake) -> Option<Own> {
+    if make.act() { None } else { own_state(data, make.hq()) }
+}
+
 /// Whether the app's words and strength reach where the parts are made: not into a
 /// workflow of the user's without a place for them.
 pub fn takes_words(data: &Path, make: AiMake) -> bool {
-    !make.comfy() || own_state(data, make.hq()).is_none_or(|own| own.takes.is_ok_and(|takes| takes.words))
+    !make.comfy() || own_for(data, make).is_none_or(|own| own.takes.is_ok_and(|takes| takes.words))
 }
 
 /// The strength of blinks and mouths as it takes effect there, the drafts' mouths included.
+/// Left to the AI, the words from the picture say what the face does.
 pub fn strength(data: &Path, make: AiMake, expression: u8) -> u8 {
-    if expression > 0 && takes_words(data, make) { expression.min(100) } else { 0 }
+    if expression > 0 && !make.act() && takes_words(data, make) { expression.min(100) } else { 0 }
 }
 
 /// What the user changed of ComfyUI's recipe, as the parts are named by it.
@@ -2947,7 +2979,7 @@ pub fn comfy_tag(data: &Path, make: AiMake) -> String {
     if !make.comfy() {
         return String::new();
     }
-    own_tag(own_state(data, make.hq()).map(|own| own.digest), comfy_seed())
+    own_tag(own_for(data, make).map(|own| own.digest), comfy_seed())
 }
 #[derive(PartialEq)]
 struct WarmKey {
@@ -3051,6 +3083,7 @@ impl Server {
             command.arg(crate::comfy::FLAG).arg(&remote.address).arg("--stop-file").arg(stop_file);
             if faces { command.arg(crate::comfy::FACE); }
             if remote.hq { command.arg(crate::comfy::HQ); }
+            if let Some(data) = &remote.act { command.arg(crate::comfy::ACT).arg(data); }
             if remote.shares_gpu { command.arg(crate::comfy::FREE); }
             if let Some(workflow) = &remote.workflow {
                 let path = stop_file.with_file_name("workflow.json");
@@ -3492,7 +3525,7 @@ mod tests {
         // Another name makes everything saved so far anew. (ComfyUI's usual ones
         // went back to 1 with the recipe those were made by.)
         assert_eq!(AiMake::ALL.map(|make| Model::AniSora.variant(make, false)), [
-            "ai-loop-anisora-face-2", "ai-loop-anisora-2", "ai-loop-comfy-face-1", "ai-loop-comfy-1", "ai-loop-comfy-hq-6",
+            "ai-loop-anisora-face-2", "ai-loop-anisora-2", "ai-loop-comfy-face-1", "ai-loop-comfy-1", "ai-loop-comfy-hq-6", "ai-loop-comfy-act-1",
         ]);
     }
 
