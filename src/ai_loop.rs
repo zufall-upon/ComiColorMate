@@ -960,6 +960,8 @@ pub enum Event {
     Saveable(Box<PreviewSave>),
     /// Every part is done or failed.
     Finished,
+    /// After Finished: RIFE's motion is all sent too (the parts can be kept for replay).
+    Settled,
     /// A line for the log (Japanese, like the rest of it).
     Log(String),
     /// RIFE's motion for a part already sent (the one with these very frames):
@@ -1022,8 +1024,8 @@ fn rife_mode(timed: bool) -> &'static str {
 
 /// RIFE after the part is on screen (it used to wait for it: 3.2 s on the CPU
 /// just after AniSora): one thread works through the run's parts in order and
-/// sends Event::Motion for each. While the GPU is lent it waits up to 10 s for
-/// it back, so DirectML does the work rather than the CPU.
+/// sends Event::Motion for each. While the GPU is lent it waits for it back, up to
+/// 10 s over all the parts, so DirectML does the work rather than the CPU.
 struct RifeLater {
     jobs: std::sync::Mutex<Option<mpsc::Sender<(Arc<[Vec<u8>]>, usize, usize, u64, usize)>>>,
     worker: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -1033,14 +1035,16 @@ impl RifeLater {
     fn start(tx: mpsc::Sender<Event>, stop: Arc<AtomicBool>) -> Self {
         let (jobs, todo) = mpsc::channel::<(Arc<[Vec<u8>]>, usize, usize, u64, usize)>();
         let worker = std::thread::spawn(move || {
+            let mut patience = Duration::from_secs(10);
             for (frames, w, h, print, n) in todo {
                 if stop.load(Ordering::Relaxed) {
                     continue;
                 }
                 let waited = std::time::Instant::now();
-                while crate::rife::held() && waited.elapsed() < Duration::from_secs(10) && !stop.load(Ordering::Relaxed) {
+                while crate::rife::held() && waited.elapsed() < patience && !stop.load(Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_millis(100));
                 }
+                patience = patience.saturating_sub(waited.elapsed());
                 let say = |line: String| {
                     let _ = tx.send(Event::Log(line));
                 };
@@ -1064,7 +1068,7 @@ impl RifeLater {
             let _ = jobs.send((frames, w, h, print, n));
         }
     }
-    /// The parts' motion is all sent (before Finished).
+    /// Waits until the parts' motion is all sent.
     fn finish(&self) {
         self.jobs.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(worker) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
@@ -2650,8 +2654,11 @@ fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util:
                 let _ = tx.send(Event::Saveable(Box::new(PreviewSave { _scratch: scratch, base: base_variant, parts: staged_preview })));
             }
         }
-        later.finish();
+        // The parts are done; RIFE may still wait for the warm tool to leave the GPU
+        // (6 s). A new version is shown, and the next page made, without waiting for it.
         let _ = tx.send(Event::Finished);
+        later.finish();
+        let _ = tx.send(Event::Settled);
     });
     Job { model, progress, cancel, gpu_free, want, leases, events, gpu_error, remote: is_remote, making, problem }
 }

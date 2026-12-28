@@ -160,10 +160,15 @@ pub fn flows(frames: &[Vec<u8>], w: usize, h: usize, say: &dyn Fn(String), stop:
             return None;
         }
         // The GPU lent meanwhile, or about to be: off DirectML before the next pair.
-        let want = if held() { Device::Cpu } else { chosen };
+        let mut want = if held() { Device::Cpu } else { chosen };
         if slot.as_ref().is_none_or(|r| r.device != want) {
             *slot = None;
             ON_GPU.store(want != Device::Cpu, Ordering::Relaxed);
+            // Asked off the GPU between the two lines above (release_gpu saw ON_GPU still false).
+            if want != Device::Cpu && held() {
+                want = Device::Cpu;
+                ON_GPU.store(false, Ordering::Relaxed);
+            }
             *slot = match open(want).or_else(|e| if want == Device::Cpu { Err(e) } else { open(Device::Cpu) }) {
                 Ok(r) => {
                     ON_GPU.store(r.device != Device::Cpu, Ordering::Relaxed);
@@ -293,5 +298,55 @@ mod tests {
         assert!(last_on_cpu());
         report("RIFE, CPU", Some(&flows));
         drop(lease);
+        // The frames' times from their motion (interp::retime): every hidden frame made
+        // at its own time between its neighbours, along the motion between them.
+        let motion = crate::interp::motion(&super::flows(&all, w, h, &say, &|| false).unwrap());
+        eprintln!("motion of each step: {}", motion.iter().map(|m| format!("{m:.2}")).collect::<Vec<_>>().join(" "));
+        let times = crate::interp::retime(&motion);
+        assert_eq!(times.len(), all.len() + 1);
+        let ways: Vec<f32> = (0..shown.len()).map(|i| (times[2 * i + 1] - times[2 * i]) / (times[2 * i + 2] - times[2 * i])).collect();
+        eprintln!("hidden frames' ways: {}", ways.iter().map(|t| format!("{t:.2}")).collect::<Vec<_>>().join(" "));
+        let timed = |flows: Option<&[crate::interp::Flow]>| {
+            let mut sum = 0f64;
+            for (i, a) in shown.iter().enumerate() {
+                let (b, truth, t) = (&shown[(i + 1) % shown.len()], &all[2 * i + 1], ways[i]);
+                let mut square = 0f64;
+                for y in 0..h {
+                    for x in 0..w {
+                        let v = flows.map_or([0., 0.], |f| f[i].at(x as f32 + 0.5, y as f32 + 0.5));
+                        let at = |s: f32| {
+                            let sx = ((x as f32 + s * v[0]).round().max(0.) as usize).min(w - 1);
+                            let sy = ((y as f32 + s * v[1]).round().max(0.) as usize).min(h - 1);
+                            (sy * w + sx) * 4
+                        };
+                        let (p, q, r) = (at(-t), at(1. - t), (y * w + x) * 4);
+                        for c in 0..3 {
+                            let mixed = f64::from(a[p + c]) * f64::from(1. - t) + f64::from(b[q + c]) * f64::from(t);
+                            square += (mixed - f64::from(truth[r + c])).powi(2);
+                        }
+                    }
+                }
+                sum += square / (w * h * 3) as f64;
+            }
+            10. * (255. * 255. / (sum / shown.len() as f64)).log10()
+        };
+        eprintln!("timed cross-fade: {:.2} dB, timed RIFE: {:.2} dB", timed(None), timed(Some(&flows)));
+        // The page turned: stops before the first pair; a lend is asked for: off the GPU at once.
+        assert!(super::flows(&all, w, h, &say, &|| true).is_none());
+        assert!(release_gpu());
+        // A lend asked for in the middle: RIFE leaves the GPU within a pair and goes on on the CPU.
+        std::thread::scope(|s| {
+            std::thread::sleep(std::time::Duration::from_millis(2100));
+            let work = s.spawn(|| super::flows(&all, w, h, &|line| eprintln!("{line}"), &|| false).is_some());
+            while !ON_GPU.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let t = std::time::Instant::now();
+            while !release_gpu() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            eprintln!("off the GPU {} ms after a lend asked", t.elapsed().as_millis());
+            assert!(work.join().unwrap() && last_on_cpu());
+        });
     }
 }

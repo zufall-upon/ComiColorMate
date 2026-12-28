@@ -760,6 +760,8 @@ struct AiLoopRun {
     planned: Option<usize>,
     done: usize,
     finished: bool,
+    /// Finished, and RIFE's motion for the parts is in too (Event::Settled).
+    settled: bool,
     fresh: bool,
     preview_save: Option<Box<crate::ai_loop::PreviewSave>>,
     preview_choice: Option<(u8, Option<u64>)>,
@@ -780,7 +782,7 @@ struct AiLoopRun {
 impl AiLoopRun {
     /// A page the AI loop does not run on (or has not started on yet).
     fn idle(generation: u64, cues: usize) -> Self {
-        Self { generation, cues, job: None, planned: None, done: 0, finished: false, fresh: false, preview_save: None, preview_choice: None, replacements: Vec::new(), replay_base: None, replay_parts: Vec::new(), replayed: false, draft_only: false, make: AiMake::LocalBody, lending: None }
+        Self { generation, cues, job: None, planned: None, done: 0, finished: false, settled: false, fresh: false, preview_save: None, preview_choice: None, replacements: Vec::new(), replay_base: None, replay_parts: Vec::new(), replayed: false, draft_only: false, make: AiMake::LocalBody, lending: None }
     }
 }
 
@@ -1145,7 +1147,7 @@ impl Reader {
 
     fn remember_ai_replay(&mut self) {
         let (Some(key), Some(play), Some(run)) = (self.replay_key(), self.playback.as_ref(), self.ai_loop.as_mut()) else { return };
-        if !run.finished || run.fresh || run.replayed || run.replay_parts.is_empty() {
+        if !run.settled || run.fresh || run.replayed || run.replay_parts.is_empty() {
             return;
         }
         // The final cue may be waiting for the current panel's rest. Cache
@@ -1300,10 +1302,12 @@ impl Reader {
                         self.ai_hold = None;
                         crate::record(&self.log, &format!("AIループ: 完了 {}/{} パーツ gen={}", run.done, run.planned.unwrap_or(0), run.generation));
                     }
+                    crate::ai_loop::Event::Settled => run.settled = true,
                     crate::ai_loop::Event::Log(line) => crate::record(&self.log, &line),
                 }
             }
-            if run.finished && !run.replay_parts.is_empty() {
+            // Kept for replay with RIFE's motion in it, not before.
+            if run.settled && !run.replay_parts.is_empty() {
                 self.remember_ai_replay();
             }
             return;
@@ -1557,7 +1561,7 @@ impl Reader {
         crate::record(&self.log, &format!("AI先読みから表示 gen={} parts={}/{planned} ずれ({dx},{dy}) elapsed={}ms",
             self.generation, planned, self.page_changed.elapsed().as_millis()));
         self.ai_hold = None;
-        self.ai_loop = Some(AiLoopRun { planned: Some(planned), done: shown.len(), finished: true, replay_base: Some(base), replay_parts: shown, make,
+        self.ai_loop = Some(AiLoopRun { planned: Some(planned), done: shown.len(), finished: true, settled: true, replay_base: Some(base), replay_parts: shown, make,
             ..AiLoopRun::idle(self.generation, play.cues.len()) });
         true
     }
