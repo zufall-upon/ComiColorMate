@@ -266,7 +266,7 @@ fn what_is_left_to_the_ai_goes_without_a_draft() {
     for (extra, lines, text) in [
         (vec![], parts.batch(1), crate::scene_words::words(|_| 0., true)),
         (vec![], batch, crate::scene_words::words(|_| 0., false)),
-        (vec![WORDS.to_owned(), parts.0.join("own.json").display().to_string()], parts.batch(1), "Mine.".to_owned()),
+        (vec![WORDS.to_owned(), parts.0.join("own.json").display().to_string()], parts.batch(1), format!("Mine. {}", crate::scene_words::words(|_| 0., true))),
     ] {
         fake.seen.lock().unwrap().clear();
         let mut args = vec![fake.address.as_str(), HQ, ACT, &data, "--expression", "80"];

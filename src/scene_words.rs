@@ -6,10 +6,10 @@
 /// The tags the rules ask for (Danbooru's, as wd-tagger names them).
 pub const TAGS: &[&str] = &[
     "1girl", "1boy", "2girls", "2boys", "multiple_girls", "multiple_boys", "3girls", "3boys",
-    "eating", "food", "noodles", "ramen", "mochi", "mochi_trail", "cheese_trail", "rice", "onigiri", "cake", "bread", "burger", "ice_cream", "fruit", "cookie", "chopsticks",
+    "eating", "food", "noodles", "ramen", "mochi", "mochi_trail", "rice", "onigiri", "cake", "bread", "burger", "ice_cream", "fruit", "cookie", "chopsticks",
     "drinking", "drinking_straw", "smoking", "cigarette", "crying", "tears", "laughing", "shouting", "singing", "open_mouth", "angry", "sleeping",
     "running", "walking", "jumping", "midair", "dancing", "swimming", "underwater", "fighting", "battle", "punching", "kicking",
-    "holding_weapon", "holding_sword", "waving", "hug", "reading", "holding_book", "writing", "typing", "holding_phone", "playing_instrument", "riding_bicycle", "cooking",
+    "holding_weapon", "holding_sword", "waving", "hug", "reading", "holding_book", "writing", "holding_phone", "playing_instrument", "riding_bicycle", "cooking",
     "steam", "snow", "snowing", "rain", "smoke", "fire", "petals", "falling_petals", "falling_leaves", "water", "ocean", "waves", "bubble", "wind", "floating_hair", "electricity", "sparks",
     "smile", "breath", "lantern", "paddle", "racket", "holding_animal", "cat", "dog", "bird",
     "speech_bubble", "comic", "text_focus", "monochrome", "greyscale",
@@ -41,7 +41,7 @@ pub fn words(score: impl Fn(&str) -> f32, face: bool) -> String {
         acts |= done.is_some();
         say.extend(done);
     }
-    let done = body_action(&has, she, her, s);
+    let done = body_action(&has, face, she, her, s);
     acts |= done.is_some();
     say.extend(done);
     let asleep = has(&["sleeping"]);
@@ -87,7 +87,7 @@ pub fn words(score: impl Fn(&str) -> f32, face: bool) -> String {
 fn face_action(has: &dyn Fn(&[&str]) -> bool, she: &str, low: &str, her: &str, s: &str) -> Option<String> {
     let food = ["mochi", "rice", "onigiri", "cake", "bread", "burger", "ice_cream", "fruit", "cookie"].into_iter()
         .find(|food| has(&[food])).map_or("food".to_owned(), |food| food.replace('_', " "));
-    Some(if has(&["mochi_trail", "cheese_trail"]) {
+    Some(if has(&["mochi_trail"]) {
         // "Pulls it with the hands" made an arm of the strip.
         format!("{she} eat{s} the {food}: a long strip of soft {food} is stretched from {her} mouth to the rest of the {food}. {she} pull{s} it with the mouth, the strip gets longer and thinner, sags and swings like rubber, {her} lips and cheeks move as {low} chew{s}. The strip stays {food}; the arms stay where they are.")
     } else if has(&["eating"]) && has(&["noodles", "ramen"]) {
@@ -118,7 +118,7 @@ fn face_action(has: &dyn Fn(&[&str]) -> bool, she: &str, low: &str, her: &str, s
 }
 
 /// What the body is busy with: the first that fits.
-fn body_action(has: &dyn Fn(&[&str]) -> bool, she: &str, her: &str, s: &str) -> Option<String> {
+fn body_action(has: &dyn Fn(&[&str]) -> bool, face: bool, she: &str, her: &str, s: &str) -> Option<String> {
     Some(if has(&["fighting", "battle", "punching", "kicking"]) {
         "The fight goes on: the blow follows through with force, the body turns with it, hair and clothes whip around.".to_owned()
     } else if has(&["holding_weapon", "holding_sword"]) {
@@ -147,10 +147,8 @@ fn body_action(has: &dyn Fn(&[&str]) -> bool, she: &str, her: &str, s: &str) -> 
         format!("{she} cook{s}: the hands stir and turn the food.")
     } else if has(&["writing"]) {
         format!("{she} write{s}: the hand moves along the line.")
-    } else if has(&["typing"]) {
-        format!("{she} type{s}: the fingers move over the keys.")
     } else if has(&["reading", "holding_book"]) {
-        format!("{she} read{s}: the eyes follow the lines, a page moves a little.")
+        if face { format!("{she} read{s}: the eyes follow the lines, a page moves a little.") } else { "A page of the book moves a little.".to_owned() }
     } else if has(&["holding_phone"]) {
         format!("{she} hold{s} the phone: the thumb moves over it.")
     } else {
@@ -195,6 +193,11 @@ mod tests {
         for tags in [&[][..], &["1girl", "eating", "noodles", "steam"], &["crying", "open_mouth"]] {
             let text = of(tags, false);
             assert!(!["eye", "blink", "mouth", "lips", "cheek"].iter().any(|w| text.contains(w)), "{text}");
+        }
+        // Whatever is seen, but for the animals: theirs is a face of their own.
+        for tag in TAGS.iter().filter(|t| !["cat", "holding_animal"].contains(t)) {
+            let text = of(&[tag], false);
+            assert!(!["eye", "blink", "mouth", "lips", "cheek"].iter().any(|w| text.contains(w)), "{tag}: {text}");
         }
     }
 

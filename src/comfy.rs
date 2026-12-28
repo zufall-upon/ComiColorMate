@@ -351,7 +351,7 @@ impl Seer {
     fn words(&mut self, data: &Path, own: &Words, png: &Path, base: &Path, face: bool) -> Words {
         let (text, seen) = self.look(data, png, face).unwrap_or_else(|e| (crate::scene_words::words(|_| 0., face), e));
         let _ = std::fs::write(base.with_extension("words"), format!("{seen} -> {text}"));
-        let pick = |set: &str| if set.trim().is_empty() { text.clone() } else { set.to_owned() };
+        let pick = |set: &str| if set.trim().is_empty() { text.clone() } else { format!("{} {text}", set.trim()) };
         Words { face: pick(&own.face), no_face: pick(&own.no_face) }
     }
 
