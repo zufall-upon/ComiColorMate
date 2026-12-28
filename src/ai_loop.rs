@@ -1309,10 +1309,18 @@ fn finish_with(ai: &[Vec<u8>], w: usize, h: usize, d: &Draft, detail: bool, dire
     let followed = (direct && follow && ai.len() <= d.frames.len()).then(|| crate::follow::follow(ai, &lows, &shrink(&d.clean, rw, rh, w, h), w, h, &free));
     let ai = followed.as_deref().unwrap_or(ai);
     let soft = |img: &[u8]| soften(&img.iter().map(|&v| f32::from(v)).collect::<Vec<_>>(), w, h);
-    let held = direct.then(|| {
-        let pairs: Vec<_> = ai.iter().zip(&lows).map(|(a, low)| (soft(&match_tone(a, low)), soft(low))).collect();
-        crate::stray::hold(&pairs, w, h, &free)
-    }).flatten();
+    // AniSora: each frame's tone match and both softened pictures, made once for
+    // the stray check and the line test below (they were made twice).
+    let (toned_all, pairs): (Vec<Vec<u8>>, Vec<(Vec<f32>, Vec<f32>)>) = if direct {
+        ai.iter().zip(&lows).map(|(a, low)| {
+            let toned = match_tone(a, low);
+            let pair = (soft(&toned), soft(low));
+            (toned, pair)
+        }).unzip()
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let held = direct.then(|| crate::stray::hold(&pairs, w, h, &free)).flatten();
     ai.iter()
         .enumerate()
         .map(|(o, a)| {
@@ -1334,10 +1342,17 @@ fn finish_with(ai: &[Vec<u8>], w: usize, h: usize, d: &Draft, detail: bool, dire
             // The AI frame in the draft frame's tone (per channel mean and spread):
             // AniSora's frames drifted lighter and paler towards the loop's end, and
             // the jump back at the seam flickered (user GIF 21:09, luma 141 -> 181).
-            let toned = match_tone(a, &low);
-            let a = &toned;
+            let made;
+            let (a, sa, sl): (&[u8], &[f32], &[f32]) = match (toned_all.get(o), pairs.get(o)) {
+                (Some(toned), Some((sa, sl))) => (toned, sa, sl),
+                _ => {
+                    let toned = match_tone(a, &low);
+                    let (sa, sl) = (soft(&toned), soft(&low));
+                    made = (toned, sa, sl);
+                    (&made.0, &made.1, &made.2)
+                }
+            };
             // How closely the AI kept to the draft: 1 = same, 0 = redrawn.
-            let (sa, sl) = (soft(a), soft(&low));
             let mut keep = vec![0f32; w * h];
             for (i, k) in keep.iter_mut().enumerate() {
                 let (x, y) = (i % w, i / w);
