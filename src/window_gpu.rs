@@ -80,6 +80,8 @@ pub(in crate::window) struct Slot {
     pub cpu: Duration,
     /// The time between two drawings of the CPU's own patches (set_cpu_patch_pace).
     cpu_every: Option<Duration>,
+    /// The "60 fps" setting is off (set_smooth_motion).
+    calm: bool,
     /// Why the CPU drew the last frame (empty: the GPU did).
     pub why: &'static str,
     /// Parts the CPU drew into the GPU's frame (AI parts and others the shader lacks).
@@ -122,6 +124,10 @@ impl Platform {
     /// GPU frame a large held bar or AI part took half as much CPU again as in v0.7.1.
     pub fn set_cpu_patch_pace(&mut self, every: Duration) {
         self.gpu.cpu_every = Some(every);
+    }
+    /// The "60 fps" setting: the GPU's frames with the screen, or about 30 a second.
+    pub fn set_smooth_motion(&mut self, on: bool) {
+        self.gpu.calm = !on;
     }
     pub fn take_gpu_motion_notes(&mut self) -> Vec<String> {
         self.gpu.take_notes()
@@ -227,6 +233,7 @@ impl Platform {
         unsafe { GetWindowRect(self.overlay, &mut overlay_rect) };
         let renderer = self.gpu.renderer.as_mut().unwrap();
         renderer.cpu_every = self.gpu.cpu_every.unwrap_or(CPU_PATCH_EVERY);
+        renderer.set_smooth(!self.gpu.calm);
         let waited = renderer.wait();
         let elapsed = elapsed + entered.elapsed();
         let busy = Instant::now();
@@ -346,8 +353,10 @@ struct Renderer {
     cpu_next: Option<Instant>,
     cpu_every: Duration,
     shown: bool,
-    /// Present every n-th refresh: 2 above about 140 Hz (120 fps is plenty).
-    interval: u32,
+    /// The "60 fps" setting: with the screen, or about 30 fps without it.
+    smooth: bool,
+    /// Milliseconds between two refreshes of the screen, as last measured (60 Hz until then).
+    refresh: f32,
     waits: Vec<f32>,
     last_wait: Option<Instant>,
 }
@@ -377,6 +386,21 @@ fn compile(entry: &str, target: &str) -> Result<Vec<u8>, String> {
     let code = compile_now(entry, target)?;
     done.push((entry.to_owned(), code.clone()));
     Ok(code)
+}
+
+/// The most refreshes one Present call may span.
+const MAX_INTERVAL: u32 = 4;
+
+/// Refreshes of the screen from one frame to the next, `refresh` ms each: every one
+/// (every second one above about 140 Hz: 120 fps is plenty), or as many as make
+/// about 30 fps when the motion is not to be smooth.
+fn refreshes(smooth: bool, refresh: f32) -> u32 {
+    if smooth {
+        if refresh < 7.1 { 2 } else { 1 }
+    } else {
+        // Halfway (75 Hz) takes the slower one, however the measured rate wavers.
+        ((1000. / 30. / refresh + 0.6) as u32).max(1)
+    }
 }
 
 /// The window the GPU shows its frames in (0: none), for the tray's window procedure.
@@ -527,7 +551,8 @@ impl Renderer {
             cpu_next: None,
             cpu_every: CPU_PATCH_EVERY,
             shown: false,
-            interval: 1,
+            smooth: true,
+            refresh: 1000. / 60.,
             waits: Vec::new(),
             last_wait: None,
         })
@@ -598,22 +623,36 @@ impl Renderer {
         Ok(())
     }
 
+    fn set_smooth(&mut self, on: bool) {
+        if self.smooth != on {
+            self.smooth = on;
+            self.waits.clear();
+            self.last_wait = None;
+        }
+    }
+
     /// Waits for the screen to take the next frame; the time waited.
     fn wait(&mut self) -> Duration {
+        /// Frames looked at for the refresh rate.
+        const LOOKED: usize = 24;
         let Some((_, _, waitable)) = &self.swap else { return Duration::ZERO };
         let start = Instant::now();
         unsafe { WaitForSingleObjectEx(*waitable, 50, 0) };
+        let every = refreshes(self.smooth, self.refresh);
+        if every > MAX_INTERVAL {
+            // More refreshes than Present can count: slept through, up to the last one.
+            std::thread::sleep(Duration::from_secs_f32((every - 1) as f32 * self.refresh / 1000.));
+        }
         let now = Instant::now();
         if let Some(last) = self.last_wait.replace(now) {
-            // The first frames tell the refresh rate (one present per refresh).
-            if self.interval == 1 && self.waits.len() < 40 {
-                self.waits.push(now.duration_since(last).as_secs_f32() * 1000.);
-                if self.waits.len() == 40 {
+            // The first frames tell the refresh rate.
+            if self.waits.len() < LOOKED {
+                self.waits.push(now.duration_since(last).as_secs_f32() * 1000. / every as f32);
+                if self.waits.len() == LOOKED {
                     let mut w = self.waits.clone();
                     w.sort_by(f32::total_cmp);
-                    if w[20] < 7.1 {
-                        self.interval = 2;
-                    }
+                    // Frames that took too long look like a slow screen: never below 60 Hz.
+                    self.refresh = w[LOOKED / 2].clamp(1., 1000. / 60.);
                 }
             }
         }
@@ -637,7 +676,6 @@ impl Renderer {
         }
         self.waits.clear();
         self.last_wait = None;
-        self.interval = 1;
     }
 
     /// Keeps the GPU window over the overlay, the same size, just above it.
@@ -748,7 +786,8 @@ impl Renderer {
         let Some((swap, rtv, _)) = &self.swap else { return Err("no swap chain".into()) };
         let (swap, rtv) = (swap.clone(), rtv.clone());
         self.render(surface, cues, elapsed, strength, opacity, &rtv, width, height)?;
-        unsafe { swap.Present(self.interval, DXGI_PRESENT(0)).ok().map_err(err) }
+        let every = refreshes(self.smooth, self.refresh);
+        unsafe { swap.Present(if every > MAX_INTERVAL { 1 } else { every }, DXGI_PRESENT(0)).ok().map_err(err) }
     }
 
     /// One frame into `rtv` (width x height, the surface's size).
@@ -1085,4 +1124,44 @@ pub(in crate::window) fn self_check() -> String {
     report += &speed.unwrap_or_else(|e| format!("speed: not measured ({e})\n"));
     let verdict = if all_ok { "PASS" } else { "FAIL" };
     format!("{verdict} (largest difference {worst})\n{report}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_frames_follow_the_screen_or_stay_at_30_a_second() {
+        let fps = |smooth, hz: f32| hz / refreshes(smooth, 1000. / hz) as f32;
+        for (hz, on, off) in [(60., 60., 30.), (59.94, 59.94, 29.97), (75., 75., 25.), (120., 120., 30.), (144., 72., 28.8), (165., 82.5, 27.5), (240., 120., 30.)] {
+            assert_eq!((fps(true, hz), fps(false, hz)), (on, off), "{hz} Hz");
+        }
+    }
+
+    /// The real pace on this PC's screen: a small picture at opacity 0 (nothing to see,
+    /// no focus, no input), with the setting on, off and on again.
+    #[test]
+    #[ignore = "needs a screen"]
+    fn pace_on_this_screen() {
+        let mut r = Renderer::new().unwrap();
+        let mut s = Surface::new();
+        s.info = BitmapInfo::rgb32(64, 64);
+        s.serial = 1;
+        s.bgra = vec![255; 64 * 64 * 4];
+        // Only an ordinary window to be placed above: the GPU window itself.
+        let below = r.out.as_ref().unwrap().window;
+        for smooth in [true, false, true] {
+            r.set_smooth(smooth);
+            let mut start = Instant::now();
+            for i in 0..130 {
+                if i == 40 {
+                    start = Instant::now();
+                }
+                r.wait();
+                r.frame(&mut s, &[], Duration::ZERO, 1., 0).unwrap();
+                r.show(below, &Rect { left: 0, top: 0, right: 64, bottom: 64 }, true).unwrap();
+            }
+            eprintln!("smooth={smooth}: {:.1} fps, refresh {:.2} ms", 90. / start.elapsed().as_secs_f32(), r.refresh);
+        }
+    }
 }

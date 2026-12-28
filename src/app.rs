@@ -4797,6 +4797,7 @@ impl Reader {
                 let drawn = Instant::now();
                 let large = self.view.as_ref().is_some_and(|v| big_view(v.width, v.height));
                 self.platform.set_cpu_patch_pace(Duration::from_millis(motion_period(self.motion_profile.fps60, large)));
+                self.platform.set_smooth_motion(self.motion_profile.fps60);
                 self.platform.draw_motion(&play.cues, elapsed, 1.);
                 record_gpu_motion_notes(&mut self.platform, &self.log);
                 motion_fps_sample(&self.log, self.platform.motion_frame_cost(), self.platform.motion_path(), drawn,
@@ -5062,6 +5063,7 @@ impl Reader {
             if !(resolved && elapsed < Duration::from_millis(45)) && strength > 0.
                 && elapsed < preview.cue.end()
             {
+                self.platform.set_smooth_motion(self.motion_profile.fps60);
                 self.platform.draw_motion(std::slice::from_ref(&preview.cue), elapsed, strength);
                 return;
             }

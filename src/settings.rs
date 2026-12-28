@@ -166,7 +166,8 @@ pub struct MotionProfile {
     pub ai_fast17: bool,
     /// With `ai_loop`: only the largest parts of a screen are made (ai_loop::FEW).
     pub ai_few: bool,
-    /// Play the motion at about 60 fps; off plays it at about 30 fps.
+    /// Play the motion with the screen (60 fps or more; about 60 fps, or 40 in a big
+    /// view, where the CPU draws it); off plays it at about 30 fps.
     pub fps60: bool,
 }
 

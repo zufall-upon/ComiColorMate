@@ -691,6 +691,7 @@ pub(crate) fn tooltip(parent: Handle, control: Handle, text: &str) {
         }
         unsafe {
             SendMessageW(tip, 0x0418, 0, 320); // TTM_SETMAXTIPWIDTH
+            SendMessageW(tip, 0x0403, 2, 20_000); // TTM_SETDELAYTIME, TTDT_AUTOPOP: time to read the long ones
         }
         look::dress(tip);
         UI.with(|ui| ui.borrow_mut().tip = tip);
@@ -970,8 +971,8 @@ fn build(hwnd: Handle) {
     tooltip(hwnd, ctl(ID_SFX), tr("描き文字の擬音も動かします"));
     y += 26;
     label(hwnd, tr("なめらかさ"), x0, y, lw, t);
-    check(hwnd, "60fps", cx, y, 106, ID_FPS60, t);
-    tooltip(hwnd, ctl(ID_FPS60), tr("オフにすると30fpsで再生します（なめらかすぎて気になるとき）"));
+    check(hwnd, tr("60fps以上（画面に合わせる）"), cx, y, cw, ID_FPS60, t);
+    tooltip(hwnd, ctl(ID_FPS60), tr("オン: 画面の更新に合わせて動かします（60Hzなら60fps、120Hzなら120fps）。GPUで描けないときは最大60fps、大きい表示では約40fpsです。オフ: 約30fpsで動かします（なめらかすぎて気になるとき）"));
     y += 34;
     button(hwnd, "", x0, y, 144, ID_MORE, t);
     button(hwnd, tr("AI生成補完・作り置き…"), x0 + 152, y, 208, ID_AI_WINDOW, t);
