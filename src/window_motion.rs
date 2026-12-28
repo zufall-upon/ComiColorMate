@@ -2360,7 +2360,7 @@ mod tests {
         let part = crate::ai_loop::Part {
             cue: 0, area, rect, frame_ms: 80,
             frames: vec![vec![230; 32 * 24 * 4]].into(), shown: std::time::Instant::now(),
-            eyes: Vec::new(), flows: Vec::new().into(), times: Vec::new().into(), next: None, last_phase: 0., pinned: false,
+            eyes: Vec::new(), flows: Vec::new().into(), times: Vec::new().into(), next: None, last_phase: 0., sent: None, pinned: false,
         };
         assert!(warm.replace_ai_parts(vec![part], Some(1), true));
         assert!(warm.motion.regions[0].draw(&cue, Duration::ZERO).is_some());
@@ -2435,7 +2435,7 @@ mod tests {
         assert_eq!(flows.is_empty(), !moving);
         let part = crate::ai_loop::Part {
             cue: 0, area, rect, frame_ms: 80, frames: frames.into(), shown: std::time::Instant::now(),
-            eyes: Vec::new(), flows: flows.into(), times: Vec::new().into(), next: None, last_phase: 0., pinned: false,
+            eyes: Vec::new(), flows: flows.into(), times: Vec::new().into(), next: None, last_phase: 0., sent: None, pinned: false,
         };
         assert!(surface.replace_ai_parts(vec![part], Some(1), true));
         (surface.motion.regions.remove(0), cue)
@@ -2542,7 +2542,7 @@ mod tests {
         let part = |x, v| crate::ai_loop::Part {
             cue: 0, area, rect: (x, 0, 8, 8), frame_ms: 80,
             frames: vec![vec![v; 8 * 8 * 4]].into(), shown: std::time::Instant::now(),
-            eyes: Vec::new(), flows: Vec::new().into(), times: Vec::new().into(), next: None, last_phase: 0., pinned: false,
+            eyes: Vec::new(), flows: Vec::new().into(), times: Vec::new().into(), next: None, last_phase: 0., sent: None, pinned: false,
         };
         assert!(surface.add_ai_part(part(0, 90), true));
         assert!(surface.add_ai_part(part(8, 91), true));

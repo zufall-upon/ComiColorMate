@@ -752,6 +752,40 @@ struct PagePreviewTask {
     done: std::sync::mpsc::Receiver<Result<(), String>>,
 }
 
+type SentText = (usize, Option<std::sync::Arc<str>>);
+
+#[test]
+fn the_text_sent_is_shown_in_the_pages_order() {
+    use crate::i18n::tr;
+    assert_eq!(sent_note(&[(0, Some("she waves".into()))], false), "she waves");
+    assert_eq!(sent_note(&[(2, None), (0, Some("she waves".into()))], true), format!("[1] she waves\n\n[2] {}", tr("（文の記録なし）")));
+    assert_eq!(sent_note(&[(0, None)], false), tr("文を残していなかったころの動きなので、分かりません。作り直すと出ます。"));
+    assert_ne!(sent_note(&[], true), sent_note(&[], false));
+}
+
+fn sent_texts(parts: &[AiPart]) -> Vec<SentText> {
+    parts.iter().map(|p| (p.cue, p.sent.clone())).collect()
+}
+
+/// What the ComfyUI window says was sent for the screen's parts, in the page's order;
+/// `making`: parts are still to come.
+fn sent_note(sent: &[SentText], making: bool) -> String {
+    use crate::i18n::tr;
+    if sent.is_empty() {
+        return tr(if making { "作っているところです。できあがると、ここに出ます。" } else { "この絵には、まだ送っていません。" }).to_owned();
+    }
+    if sent.iter().all(|(_, text)| text.is_none()) {
+        return tr("文を残していなかったころの動きなので、分かりません。作り直すと出ます。").to_owned();
+    }
+    let mut sent: Vec<_> = sent.iter().collect();
+    sent.sort_by_key(|(cue, _)| *cue);
+    let one = sent.len() == 1;
+    sent.iter().enumerate().map(|(i, (_, text))| {
+        let text = text.as_deref().unwrap_or(tr("（文の記録なし）"));
+        if one { text.to_owned() } else { format!("[{}] {text}", i + 1) }
+    }).collect::<Vec<_>>().join("\n\n")
+}
+
 struct AiLoopRun {
     generation: u64,
     cues: usize,
@@ -770,6 +804,8 @@ struct AiLoopRun {
     replay_base: Option<u64>,
     replay_parts: Vec<AiPart>,
     replayed: bool,
+    /// The cue and the text sent to ComfyUI (where known) of every part shown (`Part::sent`).
+    sent: Vec<SentText>,
     /// Drafts only (no AI): the setting it was started with.
     draft_only: bool,
     /// What it makes and where: the choice it was started with.
@@ -782,7 +818,7 @@ struct AiLoopRun {
 impl AiLoopRun {
     /// A page the AI loop does not run on (or has not started on yet).
     fn idle(generation: u64, cues: usize) -> Self {
-        Self { generation, cues, job: None, planned: None, done: 0, finished: false, settled: false, fresh: false, preview_save: None, preview_choice: None, replacements: Vec::new(), replay_base: None, replay_parts: Vec::new(), replayed: false, draft_only: false, make: AiMake::LocalBody, lending: None }
+        Self { generation, cues, job: None, planned: None, done: 0, finished: false, settled: false, fresh: false, preview_save: None, preview_choice: None, replacements: Vec::new(), replay_base: None, replay_parts: Vec::new(), replayed: false, sent: Vec::new(), draft_only: false, make: AiMake::LocalBody, lending: None }
     }
 }
 
@@ -1177,6 +1213,7 @@ impl Reader {
         let mut cues = screen.cues.clone();
         let parts = screen.parts.clone();
         let planned = parts.len();
+        let sent = sent_texts(&parts);
         let continuous = self.platform.motion_repeat() && self.platform.motion_pace() == crate::panel_motion::CONTINUOUS_PACE;
         if continuous {
             for cue in &mut cues {
@@ -1200,7 +1237,7 @@ impl Reader {
         let start = Instant::now();
         let duration = cues.iter().map(|c| c.end()).max().unwrap_or_default();
         self.platform.draw_motion(&cues, Duration::ZERO, 1.);
-        self.ai_loop = Some(AiLoopRun { planned: Some(planned), done: planned, finished: true, replayed: true,
+        self.ai_loop = Some(AiLoopRun { planned: Some(planned), done: planned, finished: true, replayed: true, sent,
             make: self.page_make(), ..AiLoopRun::idle(self.generation, cues.len()) });
         self.playback = Some(Playback { cues, duration, start, has_played: false, pending: Vec::new() });
         self.ai_hold = None;
@@ -1278,6 +1315,7 @@ impl Reader {
                         let rect = part.rect;
                         let ready = part.clone();
                         if self.platform.add_ai_part(part, instant) {
+                            run.sent.push((ready.cue, ready.sent.clone()));
                             run.replay_parts.push(ready);
                             run.done += 1;
                             if instant {
@@ -1292,7 +1330,10 @@ impl Reader {
                     crate::ai_loop::Event::Finished => {
                         if run.fresh {
                             let parts = std::mem::take(&mut run.replacements);
-                            if !self.platform.replace_ai_parts(parts, run.planned) {
+                            let sent = sent_texts(&parts);
+                            if self.platform.replace_ai_parts(parts, run.planned) {
+                                run.sent = sent;
+                            } else {
                                 run.done = 0;
                                 run.preview_save = None;
                                 crate::record(&self.log, "AI rerun incomplete; kept previous animation");
@@ -1419,7 +1460,9 @@ impl Reader {
         };
         let job = Some(crate::ai_loop::start(data.clone(), model, make, exe, self.platform.ai_drafts(&cues, &whole, make, expression, data, screen.clone()), model.gpu_duty(self.motion_profile.ai_gentle), screen, fast17, fresh, expression, prompt.clone(), if fresh { None } else { self.ai_saved_preview }, noise));
         let preview_choice = fresh.then_some((expression, self.ai_prompt_draft));
-        self.ai_loop = Some(AiLoopRun { job, draft_only, make, fresh, preview_choice, replay_base, ..AiLoopRun::idle(self.generation, play.cues.len()) });
+        // Made anew, the motion before stays on screen until it is replaced.
+        let sent = self.ai_loop.as_ref().filter(|r| fresh && r.generation == self.generation).map(|r| r.sent.clone()).unwrap_or_default();
+        self.ai_loop = Some(AiLoopRun { job, draft_only, make, fresh, preview_choice, replay_base, sent, ..AiLoopRun::idle(self.generation, play.cues.len()) });
     }
 
     /// Finishes the next screen's saved AI parts off screen once the page's own AI is done
@@ -1563,7 +1606,7 @@ impl Reader {
         crate::record(&self.log, &format!("AI先読みから表示 gen={} parts={}/{planned} ずれ({dx},{dy}) elapsed={}ms",
             self.generation, planned, self.page_changed.elapsed().as_millis()));
         self.ai_hold = None;
-        self.ai_loop = Some(AiLoopRun { planned: Some(planned), done: shown.len(), finished: true, settled: job.is_none(), job, replay_base: Some(base), replay_parts: shown, make,
+        self.ai_loop = Some(AiLoopRun { planned: Some(planned), done: shown.len(), finished: true, settled: job.is_none(), job, replay_base: Some(base), sent: sent_texts(&shown), replay_parts: shown, make,
             ..AiLoopRun::idle(self.generation, play.cues.len()) });
         true
     }
@@ -2124,6 +2167,10 @@ impl Reader {
             own: own.map(|own| own.is_some()),
             state,
             status: self.comfy_note.clone(),
+            sent: self.page_make().act().then(|| {
+                let run = self.ai_loop.as_ref().filter(|r| r.generation == self.generation && r.make.act());
+                run.map_or_else(|| sent_note(&[], false), |r| sent_note(&r.sent, r.job.is_some() && !r.finished))
+            }),
         }
     }
 
@@ -6414,7 +6461,7 @@ mod scheduling_tests {
         let part = crate::ai_loop::Part {
             cue: 0, area, rect: (0, 0, 8, 8), frame_ms: 80,
             frames: vec![vec![33; 8 * 8 * 4]].into(), shown: std::time::Instant::now(),
-            eyes: Vec::new(), flows: Vec::new().into(), times: Vec::new().into(), next: None, last_phase: 0., pinned: false,
+            eyes: Vec::new(), flows: Vec::new().into(), times: Vec::new().into(), next: None, last_phase: 0., sent: None, pinned: false,
         };
         let mut cache = ReplayCache::default();
         cache.remember(ReplayScreen { key: key(), base: 12, cues: Vec::new(), parts: vec![part.clone()], bytes: 0 });

@@ -330,6 +330,9 @@ fn act_sends_each_parts_motion_even_without_the_tagger() {
     assert!(sent[2].contains("the pose stays") && !sent[2].contains("hips"), "{sent:?}");
     let log = std::fs::read_to_string(parts.0.join("part0-ai.words")).unwrap();
     assert!(log.contains("faces=2, motions=slide_bar:down-left,ice_bar:body:right"), "{log}");
+    for (i, text) in sent.iter().enumerate() {
+        assert_eq!(&std::fs::read_to_string(parts.0.join(format!("part{i}-ai.sent"))).unwrap(), text, "what the app shows is what went out");
+    }
     let recent = Json::parse(&std::fs::read_to_string(recent_path(&parts.0)).unwrap()).unwrap();
     assert_eq!(recent.list().unwrap().iter().map(|s| s.text().unwrap()).collect::<Vec<_>>(), sent.iter().rev().collect::<Vec<_>>());
 }

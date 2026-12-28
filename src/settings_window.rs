@@ -2288,6 +2288,11 @@ mod tests {
             crate::comfy_window::open(&comfy);
             pump(300);
             shot_of(crate::comfy_window::hwnd(), format!("{code}-comfy.png"));
+            comfy.sent = Some("[1] The head turns to the left and comes back. The hair follows a little later. The camera, the background and the lettering stay still.\n\n[2] A hand waves slowly. The sleeve follows it.".to_owned());
+            crate::comfy_window::refresh(&comfy);
+            pump(300);
+            shot_of(crate::comfy_window::hwnd(), format!("{code}-comfy-act.png"));
+            comfy.sent = None;
             comfy.own = [false, true];
             comfy.state[1] = format!("{}\n{}", crate::i18n::trf("自分のワークフロー: {}", &[&"my-workflow.json"]), tr("「CCM prompt」と「CCM seed」がないので、アプリの文・まばたき・口の動き・シードは効きません。"));
             comfy.status = crate::i18n::trf("書き出しました: {}\nComfyUIの画面に落とすと開けます。直したら「エクスポート（API）」で保存して、「選ぶ…」で選んでください。", &[&"ccm-workflow.json"]);

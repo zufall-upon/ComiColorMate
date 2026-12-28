@@ -54,6 +54,7 @@ unsafe extern "system" {
     fn GetWindowTextW(hwnd: Handle, text: *mut u16, max: i32) -> i32;
     fn SetWindowTextW(hwnd: Handle, text: *const u16) -> Bool;
     fn EnableWindow(hwnd: Handle, enable: Bool) -> Bool;
+    fn MoveWindow(hwnd: Handle, x: i32, y: i32, w: i32, h: i32, repaint: Bool) -> Bool;
     fn MessageBoxW(hwnd: Handle, text: *const u16, title: *const u16, kind: u32) -> i32;
 }
 #[link(name = "kernel32")]
@@ -78,6 +79,16 @@ pub struct View {
     /// What each workflow is, and what of the settings it does not take.
     pub state: [String; 2],
     pub status: String,
+    /// The motion is left to the AI, with a text for each picture: what was sent for the
+    /// one on screen. The words set go in front of it, the standard ones are not used.
+    pub sent: Option<String>,
+}
+
+impl View {
+    /// A field left empty means something else than the standard words.
+    fn blank(&self) -> bool {
+        self.sent.is_some() || self.own.contains(&true)
+    }
 }
 
 const W: i32 = 500;
@@ -97,6 +108,10 @@ const ID_EXPORT: usize = 32;
 const ID_RESET: usize = 34;
 const ID_STATE: usize = 36;
 const ID_TEXT: usize = 40;
+const ID_FACE_LABEL: usize = 41;
+const ID_NO_FACE_LABEL: usize = 42;
+const ID_SENT_LABEL: usize = 43;
+const ID_SENT: usize = 44;
 /// Whole numbers ComfyUI's page keeps exactly are up to 2^53.
 const SEED_DIGITS: usize = 15;
 
@@ -121,8 +136,8 @@ fn scale() -> f32 {
     unsafe { GetDpiForSystem().max(96) as f32 / 96. }
 }
 
-/// The words a field shows: those set, else the standard ones, or nothing where a workflow
-/// of the user's has its own.
+/// The words a field shows: those set, else the standard ones, or nothing where an empty
+/// one means others (`View::blank`).
 fn shown(set: &str, standard: &str, own: bool) -> String {
     if !set.trim().is_empty() {
         set.to_owned()
@@ -133,8 +148,8 @@ fn shown(set: &str, standard: &str, own: bool) -> String {
     }
 }
 
-/// What a field's text means: "" (not set) for the standard words, unless a workflow of the
-/// user's would then use others.
+/// What a field's text means: "" (not set) for the standard words, unless that would mean
+/// others (`View::blank`).
 fn meant(typed: &str, standard: &str, own: bool) -> String {
     let typed = typed.trim();
     if !own && typed == standard.trim() { String::new() } else { typed.to_owned() }
@@ -225,17 +240,21 @@ fn build(window: Handle, s: f32) {
     };
     let button = |text: &str, x: i32, y: i32, w: i32, id: usize| create("BUTTON", text, 0x0001_0000, x, y, w, 26, id);
     // WS_BORDER | WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN
-    let words = |y: i32, h: i32, id: usize| unsafe {
-        let c = create("EDIT", "", 0x0080_0000 | 0x0001_0000 | 0x0020_0000 | 0x4 | 0x40 | 0x1000, x, y, full, h, id);
+    let words = |id: usize| unsafe {
+        let c = create("EDIT", "", 0x0080_0000 | 0x0001_0000 | 0x0020_0000 | 0x4 | 0x40 | 0x1000, x, 0, full, 0, id);
         SendMessageW(c, 0x00C5, Words::LIMIT, 0); // EM_LIMITTEXT
     };
     create("STATIC", tr("変えた条件で作った動きは、標準とは別に自動で保存します。標準に戻すと、前に作った動きをまた使います。"), 0, x, 10, full, 34, look::ID_NOTE);
     heading(tr("ComfyUIに送る文"), 48);
-    create("STATIC", tr("顔が写っている所"), 0, x, 75, full, 18, ID_TEXT);
-    words(94, 92, ID_FACE);
-    create("STATIC", tr("顔が写っていない所（手・服など）"), 0, x, 192, full, 18, ID_TEXT);
-    words(211, 70, ID_NO_FACE);
-    create("STATIC", "", 0, x, 286, full - 148, 34, ID_BLANK);
+    // Where these go: `arrange`.
+    create("STATIC", tr("いまの絵に送った文（自動・見るだけ）"), 0, x, 0, full, 0, ID_SENT_LABEL);
+    // As the fields below, ES_READONLY
+    create("EDIT", "", 0x0080_0000 | 0x0001_0000 | 0x0020_0000 | 0x4 | 0x40 | 0x800, x, 0, full, 0, ID_SENT);
+    create("STATIC", "", 0, x, 0, full, 0, ID_FACE_LABEL);
+    words(ID_FACE);
+    create("STATIC", "", 0, x, 0, full, 0, ID_NO_FACE_LABEL);
+    words(ID_NO_FACE);
+    create("STATIC", "", 0, x, 0, full, 0, ID_BLANK);
     button(tr("標準の文を入れる"), x + full - 140, 287, 140, ID_STANDARD);
 
     heading(tr("使うワークフロー"), 326);
@@ -260,6 +279,31 @@ fn build(window: Handle, s: f32) {
     button(tr("閉じる"), x + full - 108, H - 40, 108, ID_CLOSE);
 }
 
+/// The upper part: the two fields, or above them, smaller, the text sent for the picture.
+fn arrange(sent: bool) {
+    let s = scale();
+    let px = |v: i32| (v as f32 * s) as i32;
+    let full = W - 32;
+    let rows: [(usize, i32, i32); 6] = if sent {
+        [(ID_SENT_LABEL, 75, 18), (ID_SENT, 94, 88), (ID_FACE_LABEL, 187, 18), (ID_FACE, 205, 32), (ID_NO_FACE_LABEL, 240, 18), (ID_NO_FACE, 258, 32)]
+    } else {
+        [(ID_SENT_LABEL, 0, 0), (ID_SENT, 0, 0), (ID_FACE_LABEL, 75, 18), (ID_FACE, 94, 92), (ID_NO_FACE_LABEL, 192, 18), (ID_NO_FACE, 211, 70)]
+    };
+    unsafe {
+        for (id, y, h) in rows {
+            MoveWindow(ctl(id), px(16), px(y), px(full), px(h), 1);
+        }
+        for id in [ID_SENT_LABEL, ID_SENT] {
+            ShowWindow(ctl(id), if sent { 5 } else { 0 });
+        }
+        let (y, h, w) = if sent { (293, 32, full) } else { (286, 34, full - 148) };
+        MoveWindow(ctl(ID_BLANK), px(16), px(y), px(w), px(h), 1);
+        ShowWindow(ctl(ID_STANDARD), if sent { 0 } else { 5 });
+    }
+    set_text(ID_FACE_LABEL, if sent { tr("どの絵にも足す文: 顔が写っている所") } else { tr("顔が写っている所") });
+    set_text(ID_NO_FACE_LABEL, if sent { tr("どの絵にも足す文: 顔が写っていない所（手・服など）") } else { tr("顔が写っていない所（手・服など）") });
+}
+
 fn ctl(id: usize) -> Handle {
     unsafe { GetDlgItem(hwnd(), id as i32) }
 }
@@ -277,7 +321,7 @@ fn get_text(id: usize) -> String {
 
 /// What the fields say now.
 fn typed(view: &View) -> (Words, u64) {
-    let own = view.own.contains(&true);
+    let own = view.blank();
     let words = Words {
         face: meant(&get_text(ID_FACE), Words::STANDARD[0], own),
         no_face: meant(&get_text(ID_NO_FACE), Words::STANDARD[1], own),
@@ -286,7 +330,7 @@ fn typed(view: &View) -> (Words, u64) {
 }
 /// The words set, as `typed` gives them (the standard ones are not set).
 fn set(view: &View) -> Words {
-    let own = view.own.contains(&true);
+    let own = view.blank();
     Words { face: meant(&view.words.face, Words::STANDARD[0], own), no_face: meant(&view.words.no_face, Words::STANDARD[1], own) }
 }
 fn unapplied() -> bool {
@@ -302,8 +346,15 @@ pub fn refresh(view: &View) {
     if old.as_ref() == Some(view) {
         return;
     }
-    let own = view.own.contains(&true);
+    let own = view.blank();
     let typing = old.is_some() && unapplied();
+    if old.as_ref().is_none_or(|o| o.sent.is_some() != view.sent.is_some()) {
+        arrange(view.sent.is_some());
+    }
+    // Only a new text: setting it scrolls back to its start.
+    if let Some(sent) = view.sent.as_ref().filter(|sent| old.as_ref().is_none_or(|o| o.sent.as_ref() != Some(*sent))) {
+        set_text(ID_SENT, sent);
+    }
     if !typing || old.as_ref().is_some_and(|o| o.words != view.words) {
         set_text(ID_FACE, &shown(&view.words.face, Words::STANDARD[0], own));
         set_text(ID_NO_FACE, &shown(&view.words.no_face, Words::STANDARD[1], own));
@@ -311,7 +362,9 @@ pub fn refresh(view: &View) {
     if !typing || old.as_ref().is_some_and(|o| o.seed != view.seed) {
         set_text(ID_SEED, &view.seed.to_string());
     }
-    set_text(ID_BLANK, if own {
+    set_text(ID_BLANK, if view.sent.is_some() {
+        tr("空欄のままで大丈夫です。書くと、どの絵でも自動の文の前に付けて送ります。英語がおすすめです。")
+    } else if own {
         tr("書いたとおりに送ります。空欄なら、自分のワークフローの中の文を使います。")
     } else {
         tr("書いたとおりに送ります。英語がおすすめです。空欄なら標準の文を使います。")
@@ -447,5 +500,8 @@ mod tests {
         assert_eq!(set(&view).face, standard.trim());
         view.own = [false; 2];
         assert_eq!(set(&view), Words::default());
+        // Left to the AI the standard words are not used: an empty field stays empty.
+        view.sent = Some(String::new());
+        assert!(view.blank() && shown("", standard, view.blank()).is_empty());
     }
 }

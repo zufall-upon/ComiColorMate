@@ -975,7 +975,10 @@ fn submit(o: &Options, workflow: &Json, index: usize, gif: &Path, png: &Path, ba
         Some((words, _)) => {
             fill_prompts(&mut workflow, false, words, 0, face);
             if let Some(data) = &o.act {
-                known = keep_recent(&mut workflow, &recent_path(data), if face { &words.face } else { &words.no_face });
+                let text = if face { &words.face } else { &words.no_face };
+                known = keep_recent(&mut workflow, &recent_path(data), text);
+                // Beside the part's result: what the app shows as sent for it.
+                let _ = std::fs::write(base.with_extension("sent"), text);
             }
         }
         None => fill_prompts(&mut workflow, o.workflow.is_some(), &o.words, o.expression, face),

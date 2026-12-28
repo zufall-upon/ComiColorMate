@@ -978,6 +978,8 @@ pub struct Part {
     /// Made in ComfyUI: the motion around it keeps inside the panel
     /// as its drafts did.
     pub pinned: bool,
+    /// The text ComfyUI was sent for it, where the AI is left to choose the motion and it is known.
+    pub sent: Option<Arc<str>>,
 }
 
 impl Part {
@@ -2418,7 +2420,7 @@ fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util:
                 say(format!("AIループ: パーツ{n} まばたき（目{}個） 口{}個", d.eyes, d.mouths));
             }
             if !hidden && !fresh && exe.is_none() {
-                let part = Part { cue: d.cue, area: d.area, rect: d.rect, frame_ms: FRAME_MS, frames: preview(&d, true).into(), shown: std::time::Instant::now(), eyes: d.eye_rects.clone(), flows: Vec::new().into(), times: Vec::new().into(), next: None, last_phase: 0., pinned: is_remote };
+                let part = Part { cue: d.cue, area: d.area, rect: d.rect, frame_ms: FRAME_MS, frames: preview(&d, true).into(), shown: std::time::Instant::now(), eyes: d.eye_rects.clone(), flows: Vec::new().into(), times: Vec::new().into(), next: None, last_phase: 0., sent: None, pinned: is_remote };
                 if tx.send(Event::Part(part)).is_err() {
                     return;
                 }
@@ -2436,6 +2438,18 @@ fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util:
         // Saved parts go on screen at once; the others go to the tool as one
         // batch (CLIP, the encoder, the stack and the decoder load once for all).
         let later = RifeLater::start(tx.clone(), stop.clone());
+        // The parts' texts (`Part::sent`), as they are found or made.
+        let texts = std::sync::Mutex::new(std::collections::HashMap::<usize, Arc<str>>::new());
+        let text_of = |n: usize| texts.lock().unwrap_or_else(|e| e.into_inner()).get(&n).cloned();
+        let heard = |n: usize, text: String| { texts.lock().unwrap_or_else(|e| e.into_inner()).insert(n, text.into()); };
+        // Filed with the part; not by a run that only looks (`ahead`).
+        let file_text = |n: usize, d: &Draft, key: &str| {
+            if let (Some(c), Some(text)) = (cache.as_ref().filter(|_| !ahead), text_of(n)) {
+                if let Err(e) = c.put_words(key, &draft_variant(variant, d), &text) {
+                    say(format!("AIループ: 文の保存に失敗 {e}"));
+                }
+            }
+        };
         let show = |n: usize, d: &Draft, raw: &[u8], cached: bool| -> bool {
             if hidden {
                 return true;
@@ -2466,7 +2480,7 @@ fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util:
             if stop.load(Ordering::Relaxed) {
                 return false;
             }
-            let part = Part { cue: d.cue, area: d.area, rect: d.rect, frame_ms, frames: frames.clone(), shown: std::time::Instant::now(), eyes: d.eye_rects.clone(), flows, times: times.into(), next: None, last_phase: 0., pinned: is_remote };
+            let part = Part { cue: d.cue, area: d.area, rect: d.rect, frame_ms, frames: frames.clone(), shown: std::time::Instant::now(), eyes: d.eye_rects.clone(), flows, times: times.into(), next: None, last_phase: 0., sent: text_of(n), pinned: is_remote };
             let sent = tx.send(if cached { Event::CachedPart(part) } else { Event::Part(part) }).is_ok();
             if sent && later_too {
                 later.push(frames, d.rect.2, d.rect.3, print, n);
@@ -2537,6 +2551,9 @@ fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util:
             };
             let found = exact.or_else(by_page).or_else(in_cache).or_else(|| store.as_ref().and_then(|s| cached(s, d, key, variant)).filter(|(_, raw, _)| raw_layout(raw).is_some()).map(|(from, raw, near)| (from, raw, near, false, None))).or_else(by_loose);
             let (from, raw, near, moved, fit) = found?;
+            if let Some(text) = cache.as_ref().filter(|_| make.act()).and_then(|c| c.words(&from, variant)) {
+                heard(n, text);
+            }
             say(format!("AIループ: パーツ{n} 保存データから{} {from}", if near { "（ほぼ同じ下絵）" } else { "" }));
             // Under this draft's own key too (with its look), so the next return finds
             // it at once: a link to the saved part (no second AVI); parts from the main
@@ -2552,6 +2569,7 @@ fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util:
             if from != key || !moved {
                 if linked().is_none() {
                     save(key, &raw, d, spot);
+                    file_text(n, d, key);
                 }
             } else if let (Some(c), Some(s)) = (cache.as_ref().filter(|_| !ahead), spot) {
                 // Found by its own key: filed again where it is on its page now. Parts
@@ -2623,7 +2641,7 @@ fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util:
                 if stop.load(Ordering::Relaxed) {
                     return;
                 }
-                let part = Part { cue: d.cue, area: d.area, rect: d.rect, frame_ms: FRAME_MS, frames: preview(d, true).into(), shown: std::time::Instant::now(), eyes: d.eye_rects.clone(), flows: Vec::new().into(), times: Vec::new().into(), next: None, last_phase: 0., pinned: is_remote };
+                let part = Part { cue: d.cue, area: d.area, rect: d.rect, frame_ms: FRAME_MS, frames: preview(d, true).into(), shown: std::time::Instant::now(), eyes: d.eye_rects.clone(), flows: Vec::new().into(), times: Vec::new().into(), next: None, last_phase: 0., sent: None, pinned: is_remote };
                 if tx.send(Event::Preview(part)).is_err() {
                     return;
                 }
@@ -2724,9 +2742,13 @@ fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util:
                         if let Some(words) = crate::test_switches::measuring().then(|| std::fs::read_to_string(dir.join(format!("part{n}-ai.words"))).ok()).flatten() {
                             say(format!("AIループ: パーツ{n} おまかせの文 {words}"));
                         }
+                        if let Some(text) = make.act().then(|| std::fs::read_to_string(dir.join(format!("part{n}-ai.sent"))).ok()).flatten() {
+                            heard(*n, text);
+                        }
                         // On screen first: saving encodes an AVI and writes it.
                         gone = !show(*n, d, &raw, false);
                         save(key, &raw, d, spots[*n].as_ref());
+                        file_text(*n, d, key);
                         if hidden && stop.load(Ordering::Relaxed) {
                             // Nobody takes this run's messages any more.
                             crate::record(&data.join("ComiColorMate.log"), &format!("AI作り置き: 中断の前にできあがりが近かったパーツ{n}を保存しました"));
@@ -2734,7 +2756,7 @@ fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util:
                         if fresh {
                             let path = dir.join(format!("save-part-{n}.rgb"));
                             if raw_layout(&raw).is_some() && std::fs::write(&path, &raw).is_ok() {
-                                staged_preview.push((key.clone(), path, look(d), spots[*n].clone(), d.face));
+                                staged_preview.push((key.clone(), path, look(d), spots[*n].clone(), d.face, text_of(*n)));
                             }
                         }
                         !gone
@@ -2850,8 +2872,8 @@ pub fn chosen_variant(data: &Path, base: &str, make: AiMake, id: u64) -> String 
 pub struct PreviewSave {
     _scratch: RerunScratch,
     base: &'static str,
-    /// Key, raw frames, look, place on its page, shows a face (`part_variant`).
-    parts: Vec<(String, PathBuf, Vec<u8>, Option<Spot>, bool)>,
+    /// Key, raw frames, look, place on its page, shows a face (`part_variant`), its text.
+    parts: Vec<(String, PathBuf, Vec<u8>, Option<Spot>, bool, Option<Arc<str>>)>,
 }
 
 impl PreviewSave {
@@ -2861,7 +2883,7 @@ impl PreviewSave {
         let cache = crate::ai_cache::Cache::open(data)?;
         let chosen = saved_variant(self.base, id);
         let mut seen: std::collections::HashMap<&str, &Path> = std::collections::HashMap::new();
-        for (key, path, look, spot, face) in &self.parts {
+        for (key, path, look, spot, face, text) in &self.parts {
             let variant = part_variant(&chosen, *face);
             let raw = std::fs::read(path).map_err(|_| "preview part missing")?;
             if let Some(previous) = seen.insert(key, path) {
@@ -2870,6 +2892,9 @@ impl PreviewSave {
                 }
             } else {
                 cache.put_selected(key, &variant, &raw, look)?;
+                if let Some(text) = text {
+                    cache.put_words(key, &variant, text)?;
+                }
                 if let Some(spot) = spot {
                     // By page too, for a book export.
                     cache.add_page_part(&spot.page, &variant, spot.rect, key)?;
@@ -2894,13 +2919,14 @@ fn selected_preview_keeps_exact_frames_and_older_selection_on_failure() {
     let raw = encode_raw(2, 2, 70, &[vec![82; 12], vec![97; 12]]);
     let staged = dir.0.join("test.rgb");
     std::fs::write(&staged, &raw).unwrap();
-    let preview = PreviewSave { _scratch: dir, base: "ai-loop-test", parts: vec![("a".into(), staged.clone(), vec![0; 8], Some(Spot { page: "page/a".into(), rect: [1., 2., 3., 4.], shift: (0, 0) }), true)] };
+    let preview = PreviewSave { _scratch: dir, base: "ai-loop-test", parts: vec![("a".into(), staged.clone(), vec![0; 8], Some(Spot { page: "page/a".into(), rect: [1., 2., 3., 4.], shift: (0, 0) }), true, Some("she waves".into()))] };
     let cache = crate::ai_cache::Cache::open(&data).unwrap();
     if let Err(error) = preview.persist(&data, 12) {
         assert!(error.contains("ディスク"), "{error}");
     } else {
         let old = saved_variant("ai-loop-test", 12);
         assert_eq!(cache.read("a", &old), Some(raw.clone()));
+        assert_eq!(cache.words("a", &old).as_deref(), Some("she waves"));
         assert_eq!(cache.page_parts("page/a", &old), [([1., 2., 3., 4.], "a".to_owned())]);
         std::fs::write(&staged, b"bad").unwrap();
         assert!(preview.persist(&data, 13).is_err());
@@ -3348,6 +3374,7 @@ fn run_batch(server: &mut Server, dir: &Path, ckpt_dir: &Path, todo: &[(usize, D
         let base = dir.join(format!("part{n}-ai"));
         let out = base.with_extension("rgb");
         let _ = std::fs::remove_file(&out);
+        let _ = std::fs::remove_file(base.with_extension("sent"));
         // The denoise state after each step, by draft: a part stopped for the GPU goes on from there.
         let ckpt = ckpt_dir.join(format!("{}.ckpt", key.rsplit('/').next().unwrap_or(key)));
         let (noface, faces, motions) = if server.remote { (!d.face, d.faces, d.motions.as_slice()) } else { (false, 1, &[][..]) };
