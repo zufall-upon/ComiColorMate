@@ -2233,13 +2233,32 @@ fn motions_in(cue: &Cue, (x, y, w, h): (usize, usize, usize, usize)) -> Vec<Stri
     }).collect();
     rigs.sort_by_key(|p| std::cmp::Reverse(u64::from(p.rect.w) * u64::from(p.rect.h)));
     let mut motions = Vec::new();
+    let mut sides: [Option<(u8, Area, String)>; 2] = [None, None];
     for &kind in crate::scene_words::MOTIONS {
         for p in rigs.iter().filter(|p| p.kind == kind || p.also == Some(kind)) {
             if let Some(name) = crate::scene_words::motion_name(kind, p) {
+                // Only a wide crop with two distinct outer bodies qualifies.
+                // Centre detections on a spread are often duplicate boxes.
+                let rank = crate::scene_words::Hip::from_name(&name).map_or(0, |hip| hip.priority());
+                let cx = (p.rect.x + p.rect.w / 2) as usize - x;
+                if w > h && rank > 0 && (cx * 5 <= 2 * w || cx * 5 >= 3 * w) {
+                    let side = &mut sides[usize::from(cx * 2 >= w)];
+                    if side.as_ref().is_none_or(|(best, _, _)| rank > *best) {
+                        *side = Some((rank, p.rect, name.clone()));
+                    }
+                }
                 if !motions.contains(&name) {
                     motions.push(name);
                 }
             }
+        }
+    }
+    if let [Some((_, l, left)), Some((_, r, right))] = sides {
+        let overlap = (l.x + l.w).min(r.x + r.w).saturating_sub(l.x.max(r.x));
+        if overlap * 2 < l.w.min(r.w) {
+            motions.retain(|name| crate::scene_words::Hip::from_name(name).is_none());
+            motions.push(format!("{left}@left"));
+            motions.push(format!("{right}@right"));
         }
     }
     motions
@@ -2280,6 +2299,48 @@ mod tests {
         let prompt = crate::scene_words::words(|_| 0., 1, &names, None);
         assert!(prompt.contains("head moves diagonally down and left") && prompt.contains("lower body moves straight up"));
         assert!(!prompt.contains("sway from side to side"));
+    }
+
+    #[test]
+    fn spread_hips_keep_the_original_strength_head_and_two_repeats() {
+        // Two outer bodies plus a duplicate in the middle of one wide part.
+        let area = Area { x: 0, y: 0, w: 2707, h: 1685 };
+        let scene = Scene::parse(
+            "P hip_bob 1208 590 556 1088 1 1 ff 00 280 0 400 250 | \
+             P slide_bar 1383 0 1324 1684 1 1 ff ff 983 592 400 500 1017 475 941 585 136 | \
+             P hip_bob 1383 620 1288 1064 1 1 ff 00 645 0 400 750 | \
+             P hip_bob 1208 590 556 1088 1 1 ff 00 280 0 400 1250 | \
+             P hip_bob 0 597 1496 1088 1 1 ff 00 748 0 400 1750",
+            area.w, area.h).unwrap();
+        let cue = Cue::grounded(area, area, "sway").unwrap().with_scene(Some(std::sync::Arc::new(scene)));
+        let motions = motions_in(&cue, (0, 0, 2707, 1685));
+        assert_eq!(motions, ["slide_bar:down-left", "hip_bob@left", "hip_bob@right"]);
+        let say = |m: &[&str]| crate::scene_words::words(|_| 0., 2, m, None);
+        let before = say(&["slide_bar:down-left", "hip_bob"]);
+        let now = say(&motions.iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!(now, before.replace("The hips", "On both the left and the right, the hips"));
+        assert!(now.contains("rise and fall vertically in a steady rhythm. Repeat the motion twice"));
+        assert_eq!(motions_in(&cue, (0, 0, 1350, 1685)), ["hip_bob"]);
+    }
+
+    #[test]
+    fn spread_with_different_hips_keeps_each_direction_and_does_not_split_one_body() {
+        let area = Area { x: 0, y: 0, w: 2452, h: 1680 };
+        let words = |spec: &str| {
+            let scene = Scene::parse(spec, area.w, area.h).unwrap();
+            let cue = Cue::grounded(area, area, "sway").unwrap().with_scene(Some(std::sync::Arc::new(scene)));
+            motions_in(&cue, (0, 0, 2452, 1680))
+        };
+        let pair = words("P ice_bar 1092 588 1360 1092 1 1 ff 00 680 0 400 0 | \
+                          P hip_bob 1 588 1340 1092 1 1 ff 00 671 0 400 500 | \
+                          P slide_bar+flushed 0 0 1416 1680 1 1 ff ff 606 1101 400 750 530 812 699 981 259 | \
+                          P hip_bob 1 588 1340 1092 1 1 ff 00 671 0 400 1000");
+        assert_eq!(pair, ["slide_bar:down-right", "hip_bob@left", "ice_bar@right"]);
+        assert_eq!(words("P hip_bob 0 588 1920 1092 1 1 ff 00 970 0 400 0 | \
+                          P hip_bob 520 588 1900 1092 1 1 ff 00 950 0 400 250"), ["hip_bob"]);
+        let axis = words("P ice_bar 40 500 960 1000 1 1 ff 00 480 0 400 0 480 20 480 160 8 | \
+                          P hip_bob 1400 500 960 1000 1 1 ff 00 480 0 400 250");
+        assert_eq!(axis, ["ice_bar:body:down@left", "hip_bob@right"]);
     }
 
     #[test]

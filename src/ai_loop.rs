@@ -349,14 +349,17 @@ const COMFY_NOFACE: &str = "ai-loop-comfy-noface-1";
 const COMFY_HQ: &str = "ai-loop-comfy-hq-6";
 const COMFY_HQ_NOFACE: &str = "ai-loop-comfy-hq-noface-6";
 /// Another number when the words of scene_words change what is made.
-const COMFY_ACT: &str = "ai-loop-comfy-act-4";
-const COMFY_ACT_NOFACE: &str = "ai-loop-comfy-act-noface-4";
+const COMFY_ACT: &str = "ai-loop-comfy-act-6";
+const COMFY_ACT_NOFACE: &str = "ai-loop-comfy-act-noface-6";
+const COMFY_ACT_SINGLE: &str = "ai-loop-comfy-act-4";
 const COMFY_FACE: &str = "ai-loop-comfy-face-1";
 const COMFY_FACE_NOFACE: &str = "ai-loop-comfy-face-noface-1";
 /// The names after the first four are only read, for the parts chosen for a page
 /// (`chosen_parts`).
-const BODY_VARIANTS: [(&str, &str); 16] = [
+const BODY_VARIANTS: [(&str, &str); 18] = [
     (COMFY_BODY, COMFY_NOFACE), (COMFY_HQ, COMFY_HQ_NOFACE), (COMFY_FACE, COMFY_FACE_NOFACE), (COMFY_ACT, COMFY_ACT_NOFACE),
+    ("ai-loop-comfy-act-5", "ai-loop-comfy-act-noface-5"),
+    (COMFY_ACT_SINGLE, "ai-loop-comfy-act-noface-4"),
     ("ai-loop-comfy-act-3", "ai-loop-comfy-act-noface-3"),
     ("ai-loop-comfy-act-2", "ai-loop-comfy-act-noface-2"),
     ("ai-loop-comfy-act-1", "ai-loop-comfy-act-noface-1"),
@@ -368,12 +371,39 @@ const BODY_VARIANTS: [(&str, &str); 16] = [
 /// (comfy::HQ_PART_LIMIT).
 const HQ_PART_TIMEOUT: Duration = Duration::from_secs(930);
 
+/// Only a two-sided hip cue changes the text in act-6. Use the original
+/// act-4 clips for all other parts. Explicit page selections stay as saved.
+fn single_act_variant(variant: &str) -> Option<String> {
+    let rest = variant.strip_prefix(COMFY_ACT)?;
+    if rest.starts_with("-page-") || !(rest.is_empty() || rest.starts_with('-')) {
+        return None;
+    }
+    Some(format!("{COMFY_ACT_SINGLE}{rest}"))
+}
+
+fn draft_variant<'a>(variant: &'a str, d: &Draft) -> std::borrow::Cow<'a, str> {
+    if crate::scene_words::hip_pair(d.motions.iter().map(String::as_str)).is_none() {
+        if let Some(single) = single_act_variant(variant) {
+            return part_variant(&single, d.face).into_owned().into();
+        }
+    }
+    part_variant(variant, d.face)
+}
+
 /// Where the parts filed on a page under a variant sit, those without a face
 /// (`part_variant`) included.
 fn filed_rects(c: &crate::ai_cache::Cache, page: &str, variant: &str) -> Vec<[f64; 4]> {
     let mut parts = c.page_parts(page, variant);
     if let Some(without) = faceless(variant) {
         parts.extend(c.page_parts(page, &without));
+    }
+    // Before the draft is built we only know its position. The actual
+    // frame lookup below is always restricted to the draft's own variant.
+    if let Some(single) = single_act_variant(variant) {
+        parts.extend(c.page_parts(page, &single));
+        if let Some(without) = faceless(&single) {
+            parts.extend(c.page_parts(page, &without));
+        }
     }
     parts.into_iter().map(|(r, _)| r).collect()
 }
@@ -2324,7 +2354,7 @@ fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util:
                 return;
             }
             if let Some(c) = &cache {
-                let variant = &*part_variant(variant, d.face);
+                let variant = &*draft_variant(variant, d);
                 let filed = match &keep {
                     Some(k) => k.save(c, d, key, variant, raw),
                     None => c.put(key, variant, raw, &look(d)).and_then(|()| match spot {
@@ -2437,11 +2467,11 @@ fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util:
         // Don't reopen/decode the source pages merely to confirm its position.
         let exact_hits: Vec<_> = waiting.iter().map(|d| {
             let key = key(d);
-            let raw = cache.as_ref().and_then(|c| c.read(&key, &part_variant(variant, d.face))).filter(|raw| raw_layout(raw).is_some());
+            let raw = cache.as_ref().and_then(|c| c.read(&key, &draft_variant(variant, d))).filter(|raw| raw_layout(raw).is_some());
             (key, raw)
         }).collect();
         // Parts chosen for the page before they were filed by page are, once.
-        let variants: Vec<_> = waiting.iter().map(|d| part_variant(variant, d.face)).collect();
+        let variants: Vec<_> = waiting.iter().map(|d| draft_variant(variant, d)).collect();
         let filed_by_page = saved.is_none() || cache.as_ref().is_some_and(|c| variants.iter().all(|v| c.index.peek_motion(PLACED, v).ok().flatten().is_some()));
         let all_exact = !hidden && filed_by_page && !exact_hits.is_empty() && exact_hits.iter().all(|(_, raw)| raw.is_some());
         let placed = if all_exact { None } else if given.is_some() { given } else { match (&screen, waiting.first()) {
@@ -2470,7 +2500,7 @@ fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util:
         let mut hits: Vec<(usize, Draft, Vec<u8>)> = Vec::new();
         // A part's saved motion, filed under this draft's own key and place as well.
         let find_saved = |n: usize, d: &Draft, key: &str, raw: Option<Vec<u8>>| -> Option<Vec<u8>> {
-            let variant = &*part_variant(variant, d.face);
+            let variant = &*draft_variant(variant, d);
             let spot = spots[n].as_ref();
             // (key found, frames, near look, in the AI cache, moved and scaled from -> to)
             let exact = raw.map(|raw| (key.to_owned(), raw, false, true, None));
@@ -2526,7 +2556,7 @@ fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util:
             if stop.load(Ordering::Relaxed) {
                 return;
             }
-            let variant = &*part_variant(variant, d.face);
+            let variant = &*draft_variant(variant, &d);
             if let Some(k) = &keep {
                 // Nothing found is filed or linked anywhere.
                 match k.find(&d, &key, variant, raw, cache.as_ref(), store.as_ref()) {
@@ -3607,10 +3637,10 @@ mod tests {
         // Another name makes everything saved so far anew. (ComfyUI's usual ones
         // went back to 1 with the recipe those were made by.)
         assert_eq!(AiMake::ALL.map(|make| Model::AniSora.variant(make, false)), [
-            "ai-loop-anisora-face-2", "ai-loop-anisora-2", "ai-loop-comfy-face-1", "ai-loop-comfy-1", "ai-loop-comfy-hq-6", "ai-loop-comfy-act-4",
+            "ai-loop-anisora-face-2", "ai-loop-anisora-2", "ai-loop-comfy-face-1", "ai-loop-comfy-1", "ai-loop-comfy-hq-6", "ai-loop-comfy-act-6",
         ]);
-        assert_eq!(part_variant(COMFY_ACT, false), "ai-loop-comfy-act-noface-4");
-        for n in [1, 2, 3] {
+        assert_eq!(part_variant(COMFY_ACT, false), "ai-loop-comfy-act-noface-6");
+        for n in [1, 2, 3, 4, 5] {
             assert_eq!(faceless(&format!("ai-loop-comfy-act-{n}")), Some(format!("ai-loop-comfy-act-noface-{n}")));
         }
     }
@@ -3865,7 +3895,7 @@ mod tests {
                     waiting = true;
                     let d = draft();
                     crate::ai_cache::Cache::open(&dir).unwrap()
-                        .put(&key(&d), &part_variant(&variant, true), &encode_raw(32, 32, 80, &[d.clean.clone(), d.clean.clone()]), &look(&d)).unwrap();
+                        .put(&key(&d), &draft_variant(&variant, &d), &encode_raw(32, 32, 80, &[d.clean.clone(), d.clean.clone()]), &look(&d)).unwrap();
                 }
                 Event::Log(line) => assert!(!line.contains("失敗") && !line.contains("起動できません"), "{line}"),
                 Event::Part(_) => shown += 1,
@@ -3979,6 +4009,24 @@ mod tests {
             clean.extend_from_slice(&shown.rgb[(y * shown.width as usize + r.0) * 3..(y * shown.width as usize + r.0 + r.2) * 3]);
         }
         Draft { cue: 0, area: Area { x: 0, y: 0, w: shown.width, h: shown.height }, rect: r, clean, frames: Vec::new(), eyes: 0, mouths: 0, eye_rects: Vec::new(), whole: false, face: true, lively: Vec::new(), faces: 1, motions: Vec::new() }
+    }
+
+    #[test]
+    fn only_two_sided_hips_need_a_new_act_clip() {
+        let (_, screen) = screens(0);
+        let mut d = draft_at(&screen, (40, 30, 64, 48));
+        let variant = "ai-loop-comfy-act-6-own123";
+        d.motions = vec!["slide_bar:down-right".into(), "hip_bob".into()];
+        assert_eq!(draft_variant(variant, &d), "ai-loop-comfy-act-4-own123");
+        let chosen = saved_variant(COMFY_ACT, 42);
+        assert_eq!(draft_variant(&chosen, &d), chosen);
+        d.face = false;
+        assert_eq!(draft_variant(variant, &d), "ai-loop-comfy-act-noface-4-own123");
+        d.motions = vec!["hip_bob@left".into(), "ice_bar@right".into()];
+        assert_eq!(draft_variant(variant, &d), "ai-loop-comfy-act-noface-6-own123");
+        d.face = true;
+        assert_eq!(draft_variant(variant, &d), variant);
+        assert_eq!(draft_variant(COMFY_HQ, &d), COMFY_HQ);
     }
 
     #[test]

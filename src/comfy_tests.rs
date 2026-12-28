@@ -303,8 +303,10 @@ fn act_sends_each_parts_motion_even_without_the_tagger() {
     let own = Words { face: "Mine.".into(), no_face: "Detail.".into() };
     let file = parts.0.join("own.json");
     std::fs::write(&file, own.encode(None)).unwrap();
-    let mut lines = parts.batch(3);
+    let mut lines = parts.batch(5);
     lines[1] += "\tfaces=2\tmotions=slide_bar:down-left,ice_bar:body:right";
+    lines[4] += "\tmotions=slide_bar:down-right,hip_bob@left,ice_bar@right";
+    lines[5] += "\tfaces=2\tmotions=slide_bar:down-left,hip_bob@left,hip_bob@right";
     lines[2] += "\tnoface\tmotions=hip_bob";
     let result = bridge(&[&fake.address, ACT, parts.0.to_str().unwrap(), WORDS, file.to_str().unwrap()], lines);
     assert!(result.ends_with("JOB ok\n"), "{result}");
@@ -313,7 +315,10 @@ fn act_sends_each_parts_motion_even_without_the_tagger() {
         let request = Json::parse(std::str::from_utf8(&r.1).unwrap()).unwrap();
         request.get("prompt").unwrap().get("7").unwrap().get("inputs").unwrap().get("text").unwrap().text().unwrap().to_owned()
     }).collect();
-    assert_eq!(sent.len(), 3);
+    assert_eq!(sent.len(), 5);
+    assert!(sent[3].starts_with("Mine. The head moves diagonally down and right and returns along the same path. On the left, the hips rise and fall vertically in a steady rhythm. On the right, the hips sway from side to side and return to center."), "{sent:?}");
+    assert!(sent[4].contains("On both the left and the right, the hips rise and fall vertically in a steady rhythm."), "{sent:?}");
+    assert!(sent[3..].iter().all(|s| s.contains("Repeat the motion twice") && s.contains("Keep the original facial features")));
     assert!(sent[0].starts_with("Mine. The head moves diagonally down and left") && sent[0].contains("lower body moves to the right"), "{sent:?}");
     assert!(sent[1].starts_with("Detail. The hips") && !sent[1].contains("blink"), "{sent:?}");
     assert!(sent[2].contains("the pose stays") && !sent[2].contains("hips"), "{sent:?}");

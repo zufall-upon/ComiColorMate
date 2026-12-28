@@ -48,6 +48,55 @@ fn along(motions: &[&str], prefix: &str) -> Option<&'static str> {
     })
 }
 
+/// The same order as the original single subject prompt. Prefer a measured
+/// axis within one side, without letting it erase motion on the other.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Hip {
+    Sway,
+    Bob,
+    Along(&'static str),
+}
+
+impl Hip {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "ice_bar" => Some(Self::Sway),
+            "hip_bob" => Some(Self::Bob),
+            _ => along(&[name], "ice_bar:body:").map(Self::Along),
+        }
+    }
+
+    pub fn priority(self) -> u8 {
+        match self { Self::Sway => 1, Self::Bob => 2, Self::Along(_) => 3 }
+    }
+
+    fn action(self) -> String {
+        match self {
+            Self::Bob => "hips rise and fall vertically in a steady rhythm.".into(),
+            Self::Sway => "hips sway from side to side and return to center.".into(),
+            Self::Along(way) => format!("lower body moves {way} and returns along the same path."),
+        }
+    }
+}
+
+/// The two suffixes are added together, only to lower-body cues. Keep the
+/// unsuffixed job format for every other picture.
+pub fn hip_pair<'a>(motions: impl Iterator<Item = &'a str>) -> Option<[Hip; 2]> {
+    let (mut left, mut right) = (None, None);
+    for motion in motions {
+        if let Some((name, side)) = motion.split_once('@') {
+            if let Some(hip) = Hip::from_name(name) {
+                match side {
+                    "left" => left = Some(hip),
+                    "right" => right = Some(hip),
+                    _ => {}
+                }
+            }
+        }
+    }
+    Some([left?, right?])
+}
+
 /// The tags the rules ask for (Danbooru's, as wd-tagger names them).
 pub const TAGS: &[&str] = &[
     "1girl", "1boy", "2girls", "2boys", "multiple_girls", "multiple_boys", "3girls", "3boys",
@@ -97,10 +146,10 @@ pub fn words(score: impl Fn(&str) -> f32, faces: usize, motions: &[&str], letter
     let asleep = has(&["sleeping"]);
     let head = along(motions, "slide_bar:").or_else(|| along(motions, "ice_bar:head:"));
     let slide = head.is_some() || motions.contains(&"slide_bar");
-    let body = along(motions, "ice_bar:body:");
-    let hips = motions.contains(&"hip_bob");
-    let sway = motions.contains(&"ice_bar");
-    let guided = slide || body.is_some() || hips || sway;
+    let pair = hip_pair(motions.iter().copied());
+    // Rigs arrive largest first. Keep the first one on equal priority.
+    let body = motions.iter().rev().filter_map(|m| Hip::from_name(m)).max_by_key(|m| m.priority());
+    let guided = slide || body.is_some() || pair.is_some();
 
     // Describe each moving region once. An observed axis takes precedence over
     // an inferred sway or bob, and a held object over a guess about speech.
@@ -109,12 +158,15 @@ pub fn words(score: impl Fn(&str) -> f32, faces: usize, motions: &[&str], letter
         let way = head.unwrap_or("along the same line");
         say.push(format!("{subject} moves {way} and returns along the same path."));
     }
-    if let Some(way) = body {
-        say.push(format!("The lower body moves {way} and returns along the same path."));
-    } else if hips {
-        say.push("The hips rise and fall vertically in a steady rhythm.".into());
-    } else if sway {
-        say.push("The hips sway from side to side and return to center.".into());
+    if let Some([left, right]) = pair {
+        if left == right {
+            say.push(format!("On both the left and the right, the {}", left.action()));
+        } else {
+            say.push(format!("On the left, the {}", left.action()));
+            say.push(format!("On the right, the {}", right.action()));
+        }
+    } else if let Some(hip) = body {
+        say.push(format!("The {}", hip.action()));
     }
     if guided {
         say.push("Repeat the motion twice in a smooth rhythm, returning to the starting pose each time.".into());
