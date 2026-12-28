@@ -19,6 +19,7 @@ ComiColorMateの「AI生成補完」を、自分で用意した[ComfyUI](https:/
 | 測ったVRAM（カード全体の最大） | 23.1 GiB | 14.5 GiB |
 | 1パーツの時間: 体と顔 | 約8秒 | 約8秒 |
 | 1パーツの時間: 体と顔（高画質） | 約17秒 | 約17秒 |
+| 1パーツの時間: AIにおまかせ（大きく動く） | 初めての場面は約24秒、同じ文の場面は約14秒 | 使えません |
 | 絵の違い | こちらを基準に調整しています | 口や体の動きが小さくなり、色合いが揺れることがあります |
 
 時間はRX 7900 XTXで、2パーツ目からの値です。ComfyUIを起動した直後の1パーツ目は、モデルの読み込みで約1分かかりました。使ったPCのメモリ（RAM）は32 GBです。
@@ -59,7 +60,7 @@ ComiColorMateにつなぐ前に、サンプルの下絵で動くか確かめら�
 1. 設定の「導入」タブの「ComfyUI（別に用意した場合）」に、アドレスを入れます。同じPCなら空のままでかまいません（`127.0.0.1:8188`）。別のPCなら `192.168.1.20:8188` のように入れます。
 2. 「つながるか確かめる」を押し、「つながりました」と出ることを見ます。
 3. ComfyUIを、ComiColorMateと同じPCのGPUで動かしているときは、「ComfyUIをこのPCのGPUで動かしている」をオンにします。作る間、ComiColorMateが使っているGPUのメモリを空けます。
-4. 「AI生成補完・作り置き…」の「AI生成補完」で、「ComfyUI・顔のみ」「ComfyUI・体と顔」「ComfyUI・体と顔（高画質）」のどれかを選びます。
+4. 「AI生成補完・作り置き…」の「AI生成補完」で、「ComfyUI・顔のみ」「ComfyUI・体と顔」「ComfyUI・体と顔（高画質）」「ComfyUI・AIにおまかせ（大きく動く）」のどれかを選びます。
 
 画面の高さの約9%より小さいパーツは作らず、アプリの動きのままにします。
 
@@ -73,6 +74,13 @@ ComiColorMateにつなぐ前に、サンプルの下絵で動くか確かめら�
 - **シード**: 同じ文のまま、別の動きにします。0は標準です。番号を決めずに試すだけなら、何も変えずに「試しに再生成」を押せば、毎回別の動きになります。
 - **まばたき・口の動き**: AI生成補完の画面のつまみです。0%が標準です。上げるほど下絵の口を大きく開け、50%からは「話している」という文も加えます。まばたきの文は1%から加わります。効き方は絵によって違います。
 - **ワークフロー**: 「体と顔・顔のみ」用と「体と顔（高画質）」用を別々に選べます。
+
+**AIにおまかせ（大きく動く）**（v0.7.1より後の版から）: 下絵を使わず、元の絵だけから、場面に合わせて大きく動かします。
+
+- ComiColorMateが絵の中身（笑顔、食べている、風、動物など）を小さなAIで見分け、決まった規則で英語の文にして送ります。何か分からない絵では、まばたき・呼吸・髪と服の揺れだけを頼みます。
+- 「ComfyUIの作り方…」に自分の文を入れると、自動の文の前に付きます。シードも効きます。「まばたき・口の動き」のつまみと、選んだワークフローは使いません。いつも同梱の [`workflow_act.json`](workflow_act.json) と同じ作り方です。
+- 標準の2モデル（HIGHとLOW）が必要です。
+- 元の絵にない物（しっぽ、鳥、湯気など）が一瞬出る、細い線や小さな模様が動いている間にくずれる、ということがあります。気に入らないときは、作り直すか、ほかの項目を選んでください。
 
 **軽い方（LOWだけ）にする**: VRAMが足りないときに試せます。HIGHのモデル2つ（表の「標準だけ」）は要りません。「使うワークフロー」の「選ぶ…」で、このフォルダーの次のファイルを選びます。「標準に戻す」で戻ります。
 
@@ -125,6 +133,7 @@ How to have ComiColorMate's AI generation made by a [ComfyUI](https://github.com
 | VRAM measured (peak of the whole card) | 23.1 GiB | 14.5 GiB |
 | Time for a part: body and face | about 8 s | about 8 s |
 | Time for a part: body and face (high quality) | about 17 s | about 17 s |
+| Time for a part: left to the AI (large motion) | about 24 s for a new scene, about 14 s when the text is the same as before | cannot be used |
 | Picture | the one the app is tuned for | mouths and bodies move less, and the colors may shift a little |
 
 Times are for an RX 7900 XTX, from the second part on. The first part after ComfyUI starts took about a minute, as the models are loaded. The PC had 32 GB of RAM.
@@ -165,7 +174,7 @@ To use a ComfyUI on another PC, start it with `--listen` so other PCs can connec
 1. On the Setup tab in Settings, under "ComfyUI (if you have set it up)", type the address. Leave it empty for this PC (`127.0.0.1:8188`); for another PC type it like `192.168.1.20:8188`.
 2. Press "Test the connection" and look for "Connected".
 3. If ComfyUI uses the GPU of the PC ComiColorMate runs on, turn on "ComfyUI runs on this PC's GPU". ComiColorMate then frees its GPU memory while parts are made.
-4. In "AI generation and make-ahead…", choose "ComfyUI: faces only", "ComfyUI: body and face" or "ComfyUI: body and face (high quality)".
+4. In "AI generation and make-ahead…", choose "ComfyUI: faces only", "ComfyUI: body and face", "ComfyUI: body and face (high quality)" or "ComfyUI: left to the AI (large motion)".
 
 Parts smaller than about 9% of the screen's height are not made; they keep the app's motion.
 
@@ -179,6 +188,13 @@ Motion made with "Regenerate preview" on the AI tab is a trial and is not saved 
 - **Seed**: another motion from the same text. 0 is the standard. To just try, press "Regenerate preview" with nothing changed: each time gives another motion.
 - **Blink & mouth cue**: the slider on the AI generation screen. 0% is the standard. Higher values open the mouth wider in the drafts, and from 50% the text also says the character is talking. Text about blinking is added from 1%. The effect depends on the picture.
 - **Workflow**: chosen separately for "Body+face, face only" and "Body and face (HQ)".
+
+**Left to the AI (large motion)** (versions after v0.7.1): no drafts; from the original picture alone, with a large motion that suits the scene.
+
+- ComiColorMate recognizes what is in the picture (a smile, eating, wind, an animal and so on) with a small AI and turns it into an English text by fixed rules. For a picture it cannot make out, it asks only for a blink, breathing, and hair and clothes that sway.
+- Your own prompt, if you set one, goes before the automatic text, and the seed works too. The blink & mouth cue and a workflow you have chosen are not used: it is always made as in [`workflow_act.json`](workflow_act.json).
+- It needs both standard models (HIGH and LOW).
+- Things that are not in the picture (a tail, a bird, steam) may show for a moment, and thin lines and small patterns may break up while they move. If you do not like the result, make it again or choose another item.
 
 **The light one (LOW only)**: try this when VRAM runs out. The two HIGH models ("standard only" in the table) are not needed. Under "Workflow", press "Choose…" and pick these files from this folder. "Use standard" goes back.
 
@@ -231,6 +247,7 @@ While the app's prompt is empty, the text in your workflow is used. While the se
 | 实测显存（整张显卡的峰值） | 23.1 GiB | 14.5 GiB |
 | 每个部件的时间：身体和脸 | 约 8 秒 | 约 8 秒 |
 | 每个部件的时间：身体和脸（高画质） | 约 17 秒 | 约 17 秒 |
+| 每个部件的时间：交给AI（大幅动作） | 新场景约 24 秒，提示词与之前相同时约 14 秒 | 无法使用 |
 | 画面差别 | 应用按此调整 | 嘴和身体的动作较小，色调可能略有波动 |
 
 时间为 RX 7900 XTX 上从第二个部件起的数值。ComfyUI 启动后的第一个部件因加载模型，约需 1 分钟。所用电脑的内存为 32 GB。
@@ -271,7 +288,7 @@ While the app's prompt is empty, the text in your workflow is used. While the se
 1. 在设置的"安装"标签页的"ComfyUI（如已自行准备）"中填写地址。同一台电脑可留空（`127.0.0.1:8188`），另一台电脑请像 `192.168.1.20:8188` 这样填写。
 2. 按"测试连接"，确认显示"已连接"。
 3. 如果 ComfyUI 使用的是运行 ComiColorMate 的这台电脑的 GPU，请开启"ComfyUI 运行在本机的 GPU 上"。生成期间 ComiColorMate 会让出 GPU 显存。
-4. 在"AI生成补全・预先生成…"中选择"ComfyUI·仅脸部"、"ComfyUI·身体和脸"或"ComfyUI·身体和脸（高画质）"。
+4. 在"AI生成补全・预先生成…"中选择"ComfyUI·仅脸部"、"ComfyUI·身体和脸"、"ComfyUI·身体和脸（高画质）"或"ComfyUI·交给AI（大幅动作）"。
 
 小于画面高度约 9% 的部件不会生成，保持应用自身的动作。
 
@@ -285,6 +302,13 @@ While the app's prompt is empty, the text in your workflow is used. While the se
 - **种子**：提示词不变，生成不同的动画。0 为标准。只想试试时，不改任何设置直接按"预览重新生成"，每次都会得到不同的动画。
 - **眨眼与口部动作**：AI 生成画面上的滑块。0% 为标准。数值越高，草图中的嘴张得越大；从 50% 起还会加入"正在说话"的提示词。眨眼的提示词从 1% 起加入。效果因画面而异。
 - **工作流**："身体和脸／仅脸部"与"身体和脸（高画质）"可分别选择。
+
+**交给AI（大幅动作）**（v0.7.1 之后的版本）：不使用草图，只根据原图，按场景做出大幅动作。
+
+- ComiColorMate 用小型 AI 识别画面内容（笑容、吃东西、风、动物等），并按固定规则写成英文提示词。无法识别的画面只要求眨眼、呼吸以及头发和衣服的摆动。
+- 如果填写了自己的提示词，会放在自动提示词之前，种子也有效。不使用眨眼与口部动作的滑块和所选的工作流，始终按 [`workflow_act.json`](workflow_act.json) 生成。
+- 需要标准的两个模型（HIGH 和 LOW）。
+- 可能会短暂出现原图中没有的东西（尾巴、鸟、热气等），细线和小图案在动作中也可能变形。不满意时，请重新生成或选择其他项目。
 
 **轻量版（仅 LOW）**：显存不足时可以尝试。不需要两个 HIGH 模型（表中的"仅标准"）。在工作流一栏中按"选择…"，选择本文件夹中的以下文件。按"恢复标准"即可恢复。
 
