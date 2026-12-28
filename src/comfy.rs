@@ -479,6 +479,8 @@ fn keep_recent(workflow: &mut Json, path: &Path, text: &str) -> bool {
     let count = texts.len();
     texts.retain(|t| t != text);
     let known = texts.len() < count;
+    // Retire the old generated slide sentence from the unconnected cache nodes too.
+    texts.retain(|t| !t.contains("along the existing bar and travels fully back. The bar stays fixed."));
     texts.truncate(RECENT - 1);
     if let Some((_, plain)) = titled(workflow, "CCM prompt").cloned() {
         if let (Some((name, _)), Json::Map(nodes)) = (words_input(&plain), workflow) {

@@ -41,11 +41,17 @@ pub fn motion_name(kind: Kind, p: &Puppet) -> Option<String> {
     }
 }
 
-fn along(motions: &[&str], prefix: &str) -> Option<&'static str> {
+fn along(motions: &[impl AsRef<str>], prefix: &str) -> Option<&'static str> {
     motions.iter().find_map(|m| {
-        let name = m.strip_prefix(prefix)?;
+        let name = m.as_ref().strip_prefix(prefix)?;
         DIRECTIONS.iter().find_map(|&(code, words)| (name == code).then_some(words))
     })
+}
+
+/// Use the same rule for the prompt and for deciding which clips need replacing.
+pub(crate) fn slide_way(motions: &[impl AsRef<str>]) -> Option<&'static str> {
+    along(motions, "slide_bar:").or_else(|| along(motions, "ice_bar:head:"))
+        .or_else(|| motions.iter().any(|m| m.as_ref() == "slide_bar").then_some("in a straight line"))
 }
 
 /// The same order as the original single subject prompt. Prefer a measured
@@ -145,8 +151,8 @@ pub fn words(score: impl Fn(&str) -> f32, faces: usize, motions: &[&str], letter
     };
     let asleep = has(&["sleeping"]);
     let close = face && motions.contains(&"close_up");
-    let head = along(motions, "slide_bar:").or_else(|| along(motions, "ice_bar:head:"));
-    let slide = head.is_some() || motions.contains(&"slide_bar");
+    let head = slide_way(motions);
+    let slide = head.is_some();
     let pair = hip_pair(motions.iter().copied());
     // Rigs arrive largest first. Keep the first one on equal priority.
     let body = motions.iter().rev().filter_map(|m| Hip::from_name(m)).max_by_key(|m| m.priority());
@@ -163,11 +169,10 @@ pub fn words(score: impl Fn(&str) -> f32, faces: usize, motions: &[&str], letter
     } else if let Some(hip) = body {
         say.push(format!("The {}", hip.action()));
     }
-    if slide {
-        // Naming an obscured feature invites the model to uncover or draw it.
+    if let Some(way) = head {
+        // Describe only the trajectory. Naming an object can make the model draw one.
         let subject = if face { "The head" } else { "The visible part" };
-        let way = head.map(|way| format!(" {way}")).unwrap_or_default();
-        say.push(format!("{subject} slides{way} along the existing bar and travels fully back. The bar stays fixed. Maintain contact and keep hidden details covered."));
+        say.push(format!("{subject} slides {way}, then slides all the way back along the same path."));
     }
     if guided {
         say.push("Repeat the motion twice in a smooth rhythm, returning to the starting pose each time.".into());
@@ -360,7 +365,7 @@ mod tests {
         let said = |tags: &[&str], faces, motions: &[&str]| words(|t| if tags.contains(&t) { 0.9 } else { 0. }, faces, motions, None);
         let cues = ["slide_bar:down-right", "hip_bob"];
         let both = said(&["open_mouth", "smile", "hug", "tears"], 1, &cues);
-        assert!(both.starts_with("The hips pump straight up and down") && both.contains("The head slides diagonally down and right along the existing bar"), "{both}");
+        assert!(both.starts_with("The hips pump straight up and down") && both.contains("The head slides diagonally down and right, then slides all the way back"), "{both}");
         assert!(both.contains("twice") && both.contains("facial features") && both.contains("clothing"), "{both}");
         assert!(!["hold on", "speak", "pose stays", "shake", "cries"].iter().any(|s| both.contains(s)), "{both}");
         let no_face = said(&["open_mouth", "tears", "crying"], 0, &cues);
@@ -370,11 +375,26 @@ mod tests {
         assert!(crying.contains("The head slides") && crying.contains("hips pump") && !crying.contains("shake"), "{crying}");
         let axial = said(&["running"], 0, &["ice_bar:body:up", "hip_bob"]);
         assert!(axial.contains("hips drive straight up") && !axial.contains("running") && !axial.contains("hips pump"), "{axial}");
-        assert!(said(&["eating"], 1, &["ice_bar:head:left"]).starts_with("The head slides to the left along the existing bar"));
+        assert!(said(&["eating"], 1, &["ice_bar:head:left"]).starts_with("The head slides to the left, then slides all the way back"));
         assert!(said(&[], 0, &["ice_bar"]).contains("drive from side to side"));
         let shut = said(&["sleeping"], 1, &cues);
         assert!(shut.contains("hips pump") && shut.contains("eyes stay closed") && !shut.contains("blink"), "{shut}");
         assert_eq!(said(&[], 1, &["happy", "flushed"]), said(&[], 1, &[]));
+    }
+
+    #[test]
+    fn slides_describe_only_the_path_with_or_without_a_detected_face() {
+        for (code, way) in DIRECTIONS {
+            for cue in [format!("slide_bar:{code}"), format!("ice_bar:head:{code}")] {
+                for (faces, subject) in [(0, "The visible part"), (1, "The head")] {
+                    let text = words(|_| 0., faces, &[&cue], None);
+                    assert!(text.starts_with(&format!("{subject} slides {way}, then slides all the way back along the same path.")), "{text}");
+                    assert!(text.contains("Repeat the motion twice") && !text.to_lowercase().contains("bar"), "{text}");
+                }
+            }
+        }
+        let text = words(|_| 0., 0, &["slide_bar"], None);
+        assert!(text.starts_with("The visible part slides in a straight line, then slides all the way back") && !text.contains("bar"), "{text}");
     }
 
     #[test]
@@ -383,7 +403,7 @@ mod tests {
         for faces in [0, 1] {
             let text = words(score, faces, &["slide_bar:left", "close_up", "hip_bob"], None);
             assert!(text.starts_with("The hips pump") && text.contains("forceful strokes") && text.contains("quick reversals"), "{text}");
-            assert!(text.contains("slides to the left along the existing bar and travels fully back") && text.contains("Maintain contact"), "{text}");
+            assert!(text.contains("slides to the left, then slides all the way back along the same path."), "{text}");
             assert!(text.contains("Repeat the motion twice"), "{text}");
             assert!(!["mouth", "lips", "speak", "shout", "breath", "quiver", "nearly still"].iter().any(|s| text.contains(s)), "{text}");
             assert_eq!(text.contains("subtle changes"), faces == 1);

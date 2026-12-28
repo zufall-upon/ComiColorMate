@@ -306,6 +306,9 @@ fn what_is_left_to_the_ai_goes_without_a_draft() {
 fn act_sends_each_parts_motion_even_without_the_tagger() {
     let fake = Fake::start(Mode::Done);
     let parts = Parts::new("act-motion");
+    let history = recent_path(&parts.0);
+    std::fs::create_dir_all(history.parent().unwrap()).unwrap();
+    std::fs::write(history, r#"["The head slides straight up along the existing bar and travels fully back. The bar stays fixed."]"#).unwrap();
     let own = Words { face: "Mine.".into(), no_face: "Detail.".into() };
     let file = parts.0.join("own.json");
     std::fs::write(&file, own.encode(None)).unwrap();
@@ -319,13 +322,15 @@ fn act_sends_each_parts_motion_even_without_the_tagger() {
     assert!(result.ends_with("JOB ok\n"), "{result}");
     let seen = fake.seen.lock().unwrap();
     let sent: Vec<String> = seen.iter().filter(|r| r.0 == "POST /prompt").map(|r| {
+        assert!(!String::from_utf8_lossy(&r.1).contains("existing bar"));
         let request = Json::parse(std::str::from_utf8(&r.1).unwrap()).unwrap();
         request.get("prompt").unwrap().get("7").unwrap().get("inputs").unwrap().get("text").unwrap().text().unwrap().to_owned()
     }).collect();
     assert_eq!(sent.len(), 6);
     assert!(sent[3].starts_with("Mine. On the left, the hips pump straight up and down") && sent[3].contains("On the right, the hips drive from side to side"), "{sent:?}");
     assert!(sent[4].contains("On both the left and the right, the hips pump straight up and down in long, forceful strokes"), "{sent:?}");
-    assert!(sent[5].contains("subtle changes") && sent[5].contains("slides diagonally down and right along the existing bar"), "{sent:?}");
+    assert!(sent[5].contains("subtle changes") && sent[5].contains("slides diagonally down and right, then slides all the way back along the same path."), "{sent:?}");
+    assert!(sent.iter().all(|s| !s.to_lowercase().contains("bar")), "{sent:?}");
     assert!(sent[3..].iter().all(|s| !s.contains("mouth") && !s.contains("lips") && !s.contains("nearly still")));
     assert!(sent[3..].iter().all(|s| s.contains("Repeat the motion twice") && s.contains("Keep the original facial features")));
     assert!(sent[0].starts_with("Mine. The hips drive to the right") && sent[0].contains("The head slides diagonally down and left"), "{sent:?}");

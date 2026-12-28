@@ -349,15 +349,16 @@ const COMFY_NOFACE: &str = "ai-loop-comfy-noface-1";
 const COMFY_HQ: &str = "ai-loop-comfy-hq-6";
 const COMFY_HQ_NOFACE: &str = "ai-loop-comfy-hq-noface-6";
 /// Another number when the words of scene_words change what is made.
-const COMFY_ACT: &str = "ai-loop-comfy-act-7";
-const COMFY_ACT_NOFACE: &str = "ai-loop-comfy-act-noface-7";
+const COMFY_ACT: &str = "ai-loop-comfy-act-8";
+const COMFY_ACT_NOFACE: &str = "ai-loop-comfy-act-noface-8";
+const COMFY_ACT_NO_SLIDE: &str = "ai-loop-comfy-act-7";
 const COMFY_ACT_UNCHANGED: &str = "ai-loop-comfy-act-4";
 const COMFY_FACE: &str = "ai-loop-comfy-face-1";
 const COMFY_FACE_NOFACE: &str = "ai-loop-comfy-face-noface-1";
-/// The names after the first four are only read, for the parts chosen for a page
-/// (`chosen_parts`).
-const BODY_VARIANTS: [(&str, &str); 19] = [
+/// Keep earlier names for unchanged prompts and parts chosen for a page.
+const BODY_VARIANTS: [(&str, &str); 20] = [
     (COMFY_BODY, COMFY_NOFACE), (COMFY_HQ, COMFY_HQ_NOFACE), (COMFY_FACE, COMFY_FACE_NOFACE), (COMFY_ACT, COMFY_ACT_NOFACE),
+    (COMFY_ACT_NO_SLIDE, "ai-loop-comfy-act-noface-7"),
     ("ai-loop-comfy-act-6", "ai-loop-comfy-act-noface-6"),
     ("ai-loop-comfy-act-5", "ai-loop-comfy-act-noface-5"),
     (COMFY_ACT_UNCHANGED, "ai-loop-comfy-act-noface-4"),
@@ -372,20 +373,21 @@ const BODY_VARIANTS: [(&str, &str); 19] = [
 /// (comfy::HQ_PART_LIMIT).
 const HQ_PART_TIMEOUT: Duration = Duration::from_secs(930);
 
-/// Act-7 changes every measured motion and close-up. Clips without these cues
-/// still use the act-4 wording. Explicit page selections stay as saved.
-fn unchanged_act_variant(variant: &str) -> Option<String> {
+/// Keep custom prompt suffixes. Explicit page selections stay as saved.
+fn act_suffix(variant: &str) -> Option<&str> {
     let rest = variant.strip_prefix(COMFY_ACT)?;
     if rest.starts_with("-page-") || !(rest.is_empty() || rest.starts_with('-')) {
         return None;
     }
-    Some(format!("{COMFY_ACT_UNCHANGED}{rest}"))
+    Some(rest)
 }
 
 fn draft_variant<'a>(variant: &'a str, d: &Draft) -> std::borrow::Cow<'a, str> {
-    if d.motions.is_empty() {
-        if let Some(single) = unchanged_act_variant(variant) {
-            return part_variant(&single, d.face).into_owned().into();
+    if let Some(rest) = act_suffix(variant) {
+        // Only slides changed in act-8. Parts without any cue still use act-4.
+        if crate::scene_words::slide_way(&d.motions).is_none() {
+            let base = if d.motions.is_empty() { COMFY_ACT_UNCHANGED } else { COMFY_ACT_NO_SLIDE };
+            return part_variant(&format!("{base}{rest}"), d.face).into_owned().into();
         }
     }
     part_variant(variant, d.face)
@@ -400,10 +402,13 @@ fn filed_rects(c: &crate::ai_cache::Cache, page: &str, variant: &str) -> Vec<[f6
     }
     // Before the draft is built we only know its position. The actual
     // frame lookup below is always restricted to the draft's own variant.
-    if let Some(single) = unchanged_act_variant(variant) {
-        parts.extend(c.page_parts(page, &single));
-        if let Some(without) = faceless(&single) {
-            parts.extend(c.page_parts(page, &without));
+    if let Some(rest) = act_suffix(variant) {
+        for base in [COMFY_ACT_NO_SLIDE, COMFY_ACT_UNCHANGED] {
+            let prior = format!("{base}{rest}");
+            parts.extend(c.page_parts(page, &prior));
+            if let Some(without) = faceless(&prior) {
+                parts.extend(c.page_parts(page, &without));
+            }
         }
     }
     parts.into_iter().map(|(r, _)| r).collect()
@@ -3686,10 +3691,10 @@ mod tests {
         // Another name makes everything saved so far anew. (ComfyUI's usual ones
         // went back to 1 with the recipe those were made by.)
         assert_eq!(AiMake::ALL.map(|make| Model::AniSora.variant(make, false)), [
-            "ai-loop-anisora-face-2", "ai-loop-anisora-2", "ai-loop-comfy-face-1", "ai-loop-comfy-1", "ai-loop-comfy-hq-6", "ai-loop-comfy-act-7",
+            "ai-loop-anisora-face-2", "ai-loop-anisora-2", "ai-loop-comfy-face-1", "ai-loop-comfy-1", "ai-loop-comfy-hq-6", "ai-loop-comfy-act-8",
         ]);
-        assert_eq!(part_variant(COMFY_ACT, false), "ai-loop-comfy-act-noface-7");
-        for n in [1, 2, 3, 4, 5, 6] {
+        assert_eq!(part_variant(COMFY_ACT, false), "ai-loop-comfy-act-noface-8");
+        for n in [1, 2, 3, 4, 5, 6, 7] {
             assert_eq!(faceless(&format!("ai-loop-comfy-act-{n}")), Some(format!("ai-loop-comfy-act-noface-{n}")));
         }
     }
@@ -4068,14 +4073,18 @@ mod tests {
     }
 
     #[test]
-    fn measured_actions_and_close_ups_bypass_old_clips_but_untouched_parts_keep_them() {
+    fn only_slides_need_new_act_clips() {
         let (_, screen) = screens(0);
         let mut d = draft_at(&screen, (40, 30, 64, 48));
-        let variant = "ai-loop-comfy-act-7-own123";
+        let variant = "ai-loop-comfy-act-8-own123";
         assert_eq!(draft_variant(variant, &d), "ai-loop-comfy-act-4-own123");
-        for cue in ["slide_bar:down-right", "hip_bob", "ice_bar", "ice_bar:body:right", "close_up"] {
+        for cue in ["slide_bar:down-right", "slide_bar", "ice_bar:head:left"] {
             d.motions = vec![cue.into()];
             assert_eq!(draft_variant(variant, &d), variant, "{cue}");
+        }
+        for cue in ["hip_bob", "ice_bar", "ice_bar:body:right", "close_up"] {
+            d.motions = vec![cue.into()];
+            assert_eq!(draft_variant(variant, &d), "ai-loop-comfy-act-7-own123", "{cue}");
         }
         d.motions.clear();
         let chosen = saved_variant(COMFY_ACT, 42);
@@ -4084,6 +4093,8 @@ mod tests {
         assert_eq!(draft_variant(variant, &d), "ai-loop-comfy-act-noface-4-own123");
         d.motions = vec!["hip_bob@left".into(), "ice_bar@right".into()];
         assert_eq!(draft_variant(variant, &d), "ai-loop-comfy-act-noface-7-own123");
+        d.motions.push("slide_bar:up".into());
+        assert_eq!(draft_variant(variant, &d), "ai-loop-comfy-act-noface-8-own123");
         d.face = true;
         assert_eq!(draft_variant(variant, &d), variant);
         assert_eq!(draft_variant(COMFY_HQ, &d), COMFY_HQ);
