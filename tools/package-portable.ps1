@@ -5,6 +5,8 @@ param(
     [string]$ReleaseVersion,
     # The light animation models (not in git): the folder shipped next to the EXE.
     [string]$MotionLiteDirectory,
+    # rife-flow.onnx (tools/rife/README.md), not in git either.
+    [string]$RifeDirectory,
     [string]$AppExe,
     [string]$WorkerExe,
     [string]$AniSoraUpdateDirectory,
@@ -98,6 +100,12 @@ if ($NeeViewSetupOnly) {
     foreach ($name in @('README.txt', 'animeface-2009.bin', 'koharu-layout-768-int8.onnx', 'rtdetr-1280-int8.onnx', 'selected_tags.csv', 'wd-convnext-int8.onnx')) {
         $files['motion-lite/' + $name] = (Get-Item -LiteralPath (Join-Path $MotionLiteDirectory $name)).FullName
     }
+    # The in-between motion of the AI's parts; without it they play as in v0.7.1.
+    if (!$RifeDirectory) { $RifeDirectory = Join-Path $root 'rife' }
+    $rife = Join-Path $RifeDirectory 'rife-flow.onnx'
+    if ((Get-FileHash -LiteralPath $rife -Algorithm SHA256).Hash -ne 'F94C662ADDF0EF95715701936E51B61E4979C5DF194321AF5A23F4FFCB452A38') { throw 'Not the checked rife-flow.onnx.' }
+    $files['rife/rife-flow.onnx'] = $rife
+    $files['rife/Practical-RIFE-LICENSE.txt'] = Join-Path $root 'third-party\Practical-RIFE-LICENSE.txt'
     # animeface-2009.bin (the other AnimeFace notice is for the cascade built into the EXE).
     $files['licenses/AnimeFace2009-MIT.txt'] = Join-Path $root 'third-party\AnimeFace2009-MIT.txt'
     foreach ($notice in (Get-ChildItem -LiteralPath (Join-Path $root 'third-party\motion-lite-licenses') -File)) {

@@ -75,7 +75,7 @@ ComiColorMateにつなぐ前に、サンプルの下絵で動くか確かめら�
 - **まばたき・口の動き**: AI生成補完の画面のつまみです。0%が標準です。上げるほど下絵の口を大きく開け、50%からは「話している」という文も加えます。まばたきの文は1%から加わります。効き方は絵によって違います。
 - **ワークフロー**: 「体と顔・顔のみ」用と「体と顔（高画質）」用を別々に選べます。
 
-**AIにおまかせ（大きく動く）**（v0.7.1より後の版から）: 下絵を使わず、元の絵だけから、場面に合わせて大きく動かします。
+**AIにおまかせ（大きく動く）**（v0.7.2から）: 下絵を使わず、元の絵だけから、場面に合わせて大きく動かします。
 
 - ComiColorMateが絵の中身（笑顔、食べている、風、動物など）を小さなAIで見分け、決まった規則で英語の文にして送ります。何か分からない絵では、まばたき・呼吸・髪と服の揺れだけを頼みます。
 - フキダシと、まわりが動かない所の文字は、元の絵のまま残します。フキダシを消した絵をComfyUIに送り、できた動きの上に元のフキダシを戻します。見つけられなかったフキダシや、動く所にある描き文字は、形が変わることがあります。
@@ -191,7 +191,7 @@ Motion made with "Regenerate preview" on the AI tab is a trial and is not saved 
 - **Blink & mouth cue**: the slider on the AI generation screen. 0% is the standard. Higher values open the mouth wider in the drafts, and from 50% the text also says the character is talking. Text about blinking is added from 1%. The effect depends on the picture.
 - **Workflow**: chosen separately for "Body+face, face only" and "Body and face (HQ)".
 
-**Left to the AI (large motion)** (versions after v0.7.1): no drafts; from the original picture alone, with a large motion that suits the scene.
+**Left to the AI (large motion)** (from v0.7.2): no drafts; from the original picture alone, with a large motion that suits the scene.
 
 - ComiColorMate recognizes what is in the picture (a smile, eating, wind, an animal and so on) with a small AI and turns it into an English text by fixed rules. For a picture it cannot make out, it asks only for a blink, breathing, and hair and clothes that sway.
 - Speech balloons, and lettering where nothing round it moves, stay as in the original: the picture is sent to ComfyUI without its balloons, and the original ones are put back over the motion. A balloon that was not found, and lettering drawn over moving parts, may change shape.
@@ -307,7 +307,7 @@ While the app's prompt is empty, the text in your workflow is used. While the se
 - **眨眼与口部动作**：AI 生成画面上的滑块。0% 为标准。数值越高，草图中的嘴张得越大；从 50% 起还会加入"正在说话"的提示词。眨眼的提示词从 1% 起加入。效果因画面而异。
 - **工作流**："身体和脸／仅脸部"与"身体和脸（高画质）"可分别选择。
 
-**交给AI（大幅动作）**（v0.7.1 之后的版本）：不使用草图，只根据原图，按场景做出大幅动作。
+**交给AI（大幅动作）**（v0.7.2 起）：不使用草图，只根据原图，按场景做出大幅动作。
 
 - ComiColorMate 用小型 AI 识别画面内容（笑容、吃东西、风、动物等），并按固定规则写成英文提示词。无法识别的画面只要求眨眼、呼吸以及头发和衣服的摆动。
 - 对话框以及周围没有动作的文字保持原图不变：发送给 ComfyUI 的图片会去掉对话框，再把原来的对话框放回生成的动作之上。未能识别的对话框和画在运动部分上的文字可能会变形。

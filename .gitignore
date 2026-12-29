@@ -7,4 +7,5 @@
 *.pdb
 __pycache__/
 /motion-lite/
+/rife/
 /tmp/

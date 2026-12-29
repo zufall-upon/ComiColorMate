@@ -10,9 +10,9 @@
 
 ![オリジナル漫画『鉢植えの新入り』をNeeViewで開いたときのアニメーション / Animation of the original manga "The New Arrival in a Pot" in NeeView / 在 NeeView 中打开原创漫画《花盆里的新来客》时的动画](docs/animation-demo.gif)
 
-**ダウンロード / Download / 下载 · v0.7.1**
+**ダウンロード / Download / 下载 · v0.7.2**
 
-- [ComiColorMate v0.7.1 Windows x64 ポータブル版（着色＋軽量アニメ / Portable: coloring + light animation / 便携版：上色＋轻量动画）](https://github.com/zufall-upon/ComiColorMate/releases/download/v0.7.1/ComiColorMate-v0.7.1-windows-x64.zip)
+- [ComiColorMate v0.7.2 Windows x64 ポータブル版（着色＋軽量アニメ / Portable: coloring + light animation / 便携版：上色＋轻量动画）](https://github.com/zufall-upon/ComiColorMate/releases/download/v0.7.2/ComiColorMate-v0.7.2-windows-x64.zip)
 - [変更点・前の版 / What's new and older versions / 更新内容与旧版本](https://github.com/zufall-upon/ComiColorMate/releases)
 - [Android版（ComittoNxX-CCMver） / Android version / Android 版](https://github.com/zufall-upon/ComittoNxX-CCMver-oss)
 
@@ -26,7 +26,7 @@ AI生成補完（試験的）では、画像から動画を作るAI（Index-AniS
 
 ### 使い方
 
-1. ZIPを展開して `ComiColorMate.exe` を起動します。タスクトレイにComiColorMateのアイコンが出ます。初回は小さな窓で、言語・着色・コマの動きを選びます。`motion-lite` フォルダーはexeの隣に置いたままにしてください。
+1. ZIPを展開して `ComiColorMate.exe` を起動します。タスクトレイにComiColorMateのアイコンが出ます。初回は小さな窓で、言語・着色・コマの動きを選びます。`motion-lite` と `rife` のフォルダーはexeの隣に置いたままにしてください。
 2. NeeViewか対応ブラウザで白黒ページを開くと色がつき、コマが動きます。オフラインでも使えます（ネットにつながるときは、新しい版をGitHubに自動で確かめます）。
 3. GPUでより細かく動かしたいときは、設定の「導入」タブでGPUパックをダウンロードし、「着色」タブの「使うGPU・CPU」でGPUを選びます。
 4. AI生成補完を使うときは、設定の「導入」タブでAI生成補完パック（約11.4 GB）をダウンロードし、タスクトレイのメニューの「AI生成補完・作り置き…」でオンにします。専用VRAMが12GB以上のGPUが必要です。動きのパーツをAI（Index-AniSora）が裏で作り、できたものは保存されて次からすぐ表示されます。同じ画面からフォルダーの本をまとめて作り置きすることもできます。専用VRAMが16GB以上なら、「導入」タブの「高速版にする」で速くなります（試験的）。12GBのGPUでは「高速版にする」が必須です（実物の12GBのGPUでは未確認）。
@@ -74,6 +74,8 @@ AI生成補完の動きを、自分で用意したComfyUI（同じPCでも、自
 
 モデル（約27.5 GB）と、同梱の小さなノードをComfyUIに入れる必要があります。**[ComfyUIの用意のしかた](docs/comfyui/README.md)** を見て入れたら、設定の「導入」タブでアドレスを確かめ、「AI生成補完・作り置き…」で「ComfyUI・」で始まる項目を選びます。読んでいるページの絵が、暗号化されない通信でそのComfyUIに送られます。
 
+「ComfyUI・AIにおまかせ（大きく動く）」は、下絵を使わず、絵に合わせた文をアプリが自動で作って、大きく動かします。1パーツに約24秒、同じ文の場面は約14秒です。送った文はアプリの画面で見て、絵ごとに直して作り直せます。
+
 送る文、使うワークフロー、シード、まばたき・口の動きの強さは、アプリの画面で変えられます。標準のワークフローを書き出してComfyUIで直し、自分のワークフローとして使うこともできます。
 
 ## English
@@ -84,7 +86,7 @@ The AI animation (experimental) runs an image-to-video model (Index-AniSora V3.1
 
 ### Getting started
 
-1. Extract the ZIP and run `ComiColorMate.exe`. The ComiColorMate icon appears in the system tray. The first time, a small window asks for the language, the coloring and how much the panels move. Keep the `motion-lite` folder next to the EXE.
+1. Extract the ZIP and run `ComiColorMate.exe`. The ComiColorMate icon appears in the system tray. The first time, a small window asks for the language, the coloring and how much the panels move. Keep the `motion-lite` and `rife` folders next to the EXE.
 2. Open a black-and-white page in NeeView or a supported browser. It is colored and its panels move. It works offline (when online, it automatically asks GitHub for new versions).
 3. For finer GPU motion, download the GPU pack on the Setup tab in Settings, then choose your GPU under GPU / CPU on the Coloring tab.
 4. For AI generation, download the AI generation pack (about 11.4 GB) on the Setup tab in Settings, then turn it on in "AI generation and make-ahead…" in the system tray menu. It needs a GPU with 12 GB or more of dedicated VRAM. The AI (Index-AniSora) makes the moving parts in the background; finished parts are saved and show at once next time. The same window can also make them ahead for the books in a folder. With 16 GB or more of dedicated VRAM, "Make faster" on the Setup tab speeds it up (experimental). A 12 GB GPU cannot do without it (not yet tested on a real 12 GB card).
@@ -132,6 +134,8 @@ The AI motion can be made by a ComfyUI you set up yourself, on the same PC or an
 
 ComfyUI needs the models (about 27.5 GB) and a small node that comes with the app. Follow **[Setting up ComfyUI](docs/comfyui/README.md#english)**, test the address on the Setup tab in Settings, then choose an item starting with "ComfyUI:" in the AI generation window. Pictures of the pages you read are sent to that ComfyUI over an unencrypted connection.
 
+"ComfyUI: left to the AI (large motion)" uses no drafts: the app writes a text that suits each picture and the picture moves more. A part takes about 24 seconds, about 14 when the text is the same as before. The app shows the text it sent; you can edit it for one picture and make its motion again.
+
 You can change the prompt, the workflow, the seed and the strength of blinks and mouths on the app's screen. You can also export the standard workflow, edit it in ComfyUI and use it as your own.
 
 ## 简体中文
@@ -142,7 +146,7 @@ AI 动画补全（实验性）在 Windows 上通过 DirectML 运行图生视频�
 
 ### 使用方法
 
-1. 解压 ZIP 并运行 `ComiColorMate.exe`。系统托盘会出现 ComiColorMate 图标。首次启动时，可在小窗口中选择语言、上色和分格动画。请把 `motion-lite` 文件夹保留在 exe 旁边。
+1. 解压 ZIP 并运行 `ComiColorMate.exe`。系统托盘会出现 ComiColorMate 图标。首次启动时，可在小窗口中选择语言、上色和分格动画。请把 `motion-lite` 和 `rife` 文件夹保留在 exe 旁边。
 2. 在 NeeView 或支持的浏览器中打开黑白页面，即可上色并让分格动起来。可离线使用（联网时会自动向 GitHub 检查新版本）。
 3. 想用 GPU 获得更细致的动画时，在设置的"安装"标签页下载 GPU 包，再在"上色"标签页的"使用的GPU/CPU"中选择 GPU。
 4. 使用 AI 生成补全时，在设置的"安装"标签页下载 AI 生成补全包（约 11.4 GB），再在系统托盘菜单的"AI生成补全・预先生成…"中开启。需要专用显存 12GB 以上的 GPU。AI（Index-AniSora）会在后台生成动作部件，完成后会保存，下次立即显示。在同一窗口中还可以为文件夹中的书预先生成。专用显存 16GB 以上时，可在"安装"标签页按"启用加速版"提速（实验性）。12GB 的 GPU 必须启用加速版（尚未在真实的 12GB 显卡上确认）。
@@ -190,6 +194,8 @@ v0.6.0 及更早版本没有此功能：请退出程序后，将新的 ZIP 解�
 
 需要把模型（约 27.5 GB）和随附的小节点放入 ComfyUI。请按 **[ComfyUI 的准备方法](docs/comfyui/README.md#简体中文)** 放好，在设置的"安装"标签页测试地址，然后在 AI 生成补全窗口中选择以"ComfyUI·"开头的项目。正在阅读的页面图片会通过未加密的通信发送到该 ComfyUI。
 
+“ComfyUI·交给AI（大幅动作）”不使用草图，由应用根据图片自动编写提示词，动作幅度更大。每个部件约 24 秒，提示词与之前相同时约 14 秒。应用会显示已发送的提示词，可以逐图修改并重新生成。
+
 可以在应用画面中更改提示词、工作流、种子以及眨眼与口部动作的强度。也可以导出标准工作流，在 ComfyUI 中修改后作为自己的工作流使用。
 
 ## 作例 / Examples / 示例
@@ -217,7 +223,7 @@ AI生成補完はとても時間がかかります。この例では、フォル
 
 ![羽根つきで負けて顔に墨で丸とバツを描かれ、涙目になった女の子 / A teary girl with a circle and a cross inked on her face after losing at hanetsuki / 打羽子板输了、脸上被墨水画上圆圈和叉号而眼泪汪汪的女孩](docs/year-end-hanetsuki.gif)
 
-ページ先頭の年越しそばと、この2枚は、同じ作り方です。NeeViewの実画面を録り、ページ部分を切り出しました。着色はSana（濃さ80%）、動きは「ComfyUI・体と顔（高画質）」です。元の白黒の絵は、この作例用に画像生成AI（Anima）で作りました。最初の白黒から色への切り替わりは編集で加え、動かない部分のちらつきも編集で止めています。 / The soba picture at the top of this page and these two were made the same way: recorded from a real NeeView screen and cropped to the page, colored with Sana at 80% strength, and moved with "ComfyUI: body and face (high quality)". The black-and-white pictures were generated with an image AI (Anima) for these examples. The change from black and white to color at the start was added in editing, which also removed flicker from the parts that stand still. / 页面顶部的荞麦面与这两张图的制作方法相同：录制 NeeView 的实际画面并裁剪出页面部分，使用 Sana（浓度 80%）上色，动作由“ComfyUI·身体和脸（高画质）”生成。黑白原图为此示例由图像生成 AI（Anima）制作。开头从黑白变为彩色的切换是后期编辑添加的，静止部分的闪烁也在编辑中去除。
+ページ先頭の年越しそばと、この2枚は、NeeViewの実画面を録り、ページ部分を切り出したものです。着色はSana（濃さ80%）です。動きは、年越しそばがv0.7.2の「ComfyUI・AIにおまかせ（大きく動く）」、この2枚が「ComfyUI・体と顔（高画質）」です。元の白黒の絵は、この作例用に画像生成AI（Anima）で作りました。最初の白黒から色への切り替わりは編集で加え、動かない部分のちらつきも編集で止めています。 / The soba picture at the top of this page and these two were recorded from a real NeeView screen and cropped to the page, and colored with Sana at 80% strength. The soba picture was moved with "ComfyUI: left to the AI (large motion)" of v0.7.2, these two with "ComfyUI: body and face (high quality)". The black-and-white pictures were generated with an image AI (Anima) for these examples. The change from black and white to color at the start was added in editing, which also removed flicker from the parts that stand still. / 页面顶部的荞麦面与这两张图都是录制 NeeView 的实际画面并裁剪出页面部分，使用 Sana（浓度 80%）上色。荞麦面的动作由 v0.7.2 的“ComfyUI·交给AI（大幅动作）”生成，这两张由“ComfyUI·身体和脸（高画质）”生成。黑白原图为此示例由图像生成 AI（Anima）制作。开头从黑白变为彩色的切换是后期编辑添加的，静止部分的闪烁也在编辑中去除。
 
 ### 葛飾北斎『北斎漫画』 / Katsushika Hokusai, *Hokusai Manga* / 葛饰北斋《北斋漫画》
 
