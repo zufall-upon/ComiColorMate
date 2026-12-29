@@ -18,7 +18,7 @@ pub const EXPRESSION_TAGS: &[(&str, &[&str])] = &[
     ("sad", &["crying", "tears", "sad", "shaded_face"]),
     ("flushed", &["blush", "full-face_blush", "heavy_breathing", "ahegao", "heart-shaped_pupils", "drooling", "saliva", "tongue_out"]),
 ];
-const EXTRA_TAGS: &[&str] = &["looking_to_the_side", "looking_down", "averting_eyes", "covering_face", "wince", "grimace"];
+const EXTRA_TAGS: &[&str] = &["looking_to_the_side", "looking_down", "averting_eyes", "covering_face", "wince", "grimace", "chopsticks"];
 const EXPRESSION_ORDER: &[(&str, f64)] = &[
     ("angry", 0.35),
     ("twitch", 0.32),
@@ -35,14 +35,14 @@ pub const MOUTH_PROP_TAGS: &[&str] = &[
     "drinking_straw_in_mouth", "pocky_in_mouth", "stalk_in_mouth", "popsicle_in_mouth", "drinking_straw", "pocky", "mouth_hold", "popsicle",
     "holding_popsicle", "chocolate_bar", "drinking", "food", "food_in_mouth", "biting", "eating",
 ];
-/// worker.MOUTH_OBJECT_TAGS
+/// worker.MOUTH_OBJECT_TAGS, without chopsticks, cigarettes, fingers and hands at
+/// the mouth: faces swayed along those for no reason.
 pub const MOUTH_OBJECT_TAGS: &[&str] = &[
-    "mouth_hold", "food_in_mouth", "biting", "licking", "lollipop", "cigarette", "candy", "candy_cane", "stick", "chopsticks",
-    "finger_in_own_mouth", "finger_to_mouth", "hand_to_own_mouth", "licking_finger", "hair_tie_in_mouth", "clothes_in_mouth", "holding_lollipop",
-    "holding_cigarette", "holding_candy",
+    "mouth_hold", "food_in_mouth", "biting", "licking", "lollipop", "candy", "candy_cane", "stick",
+    "hair_tie_in_mouth", "clothes_in_mouth", "holding_lollipop", "holding_candy",
 ];
-const HELD_SCORE: f64 = 0.25;
-const HINT_SCORE: f64 = 0.10;
+const HELD_SCORE: f64 = 0.45;
+const HINT_SCORE: f64 = 0.12;
 const CLEAR_EXPRESSION: f64 = 0.60;
 const COLOUR_SHARE: f64 = 0.05;
 const FIGURE_SHARE: f64 = 0.35;
@@ -242,15 +242,15 @@ fn face_action_inner(
             }
         }
     }
-    if !(thin || chocolate) {
+    if !(thin || chocolate || s.get("chopsticks") >= 0.35) {
         let held = s.max_of(MOUTH_OBJECT_TAGS);
-        let hint = colour || held >= HINT_SCORE;
+        let hint = held >= HINT_SCORE;
         if !hint && !always && clear_expression(s) {
             return Action::of(expression(s), None);
         }
         let drawn = |found: Option<Prop>| -> Option<Prop> {
             match (found, silhouette) {
-                (Some(p), Some(sil)) if !aggressive => {
+                (Some(p), Some(sil)) if !aggressive || !hint => {
                     if props::figure_share(sil, image.w, image.h, p) >= FIGURE_SHARE {
                         Some(p)
                     } else {
@@ -260,7 +260,7 @@ fn face_action_inner(
                 (f, _) => f,
             }
         };
-        let blocks = !aggressive;
+        let blocks = !aggressive || !hint; // no sign of anything held: be sure of the shape
         let mut source = "clipped_bar".to_string();
         let mut prop = props::clipped_bar(image, face);
         if prop.is_none() && hint {
