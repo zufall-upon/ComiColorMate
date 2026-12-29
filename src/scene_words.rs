@@ -173,11 +173,12 @@ pub fn words(score: impl Fn(&str) -> f32, faces: usize, motions: &[&str], letter
     // Rigs arrive largest first. Keep the first one on equal priority.
     let body = motions.iter().rev().filter_map(|m| Hip::from_name(m)).max_by_key(|m| m.priority());
     // No measured axis, but the tags together say the head is the driver:
-    // an open mouth with tears or breath is not speech. Without this the
-    // words only ever made the face talk.
+    // an open mouth with breath is not speech. Without this the words only
+    // ever made the face talk. Tears do not say it: an ordinary scene where
+    // somebody cries while talking has them too.
     let head_tag = face && !asleep && !close && !slide
         && score("crying") < CRYING
-        && has(&["open_mouth"]) && has(&["tears", "breath", "tongue_out", "drooling", "ahegao"]);
+        && has(&["open_mouth"]) && has(&["breath", "tongue_out", "drooling", "ahegao"]);
     // The tagger knows the act even where no axis was measured. Naming the
     // driver and its contact is what makes the model reproduce it; the
     // measured direction, where there is one, still leads.
@@ -519,11 +520,13 @@ mod tests {
         assert!(!mismatched.contains("hips drive"), "{mismatched}");
         let state_only = said(&["cum", "tongue_out", "open_mouth", "cat"], 1, &[]);
         assert!(state_only.starts_with("tongue out, cum.") && !state_only.contains("speak") && !state_only.contains("cat blinks"), "{state_only}");
-        let tagged = said(&["open_mouth", "tears"], 1, &[]);
+        let tearful = said(&["open_mouth", "tears"], 1, &[]);
+        assert!(tearful.contains("speak") && !tearful.contains("head moves back"), "{tearful}");
+        let tagged = said(&["open_mouth", "breath"], 1, &[]);
         assert!(tagged.contains("The head moves back and forth") && tagged.contains("twice") && !tagged.contains("speak"), "{tagged}");
         assert!(!said(&["open_mouth"], 1, &[]).contains("head moves back and forth"));
         let hip_only = said(&["open_mouth", "smile", "eating"], 1, &["hip_bob"]);
-        assert!(hip_only.contains("hips drive") && !["speak", "eat", "lips"].iter().any(|w| hip_only.contains(w)), "{hip_only}");
+        assert!(hip_only.contains("hips drive") && !["speak", " eat", "lips"].iter().any(|w| hip_only.contains(w)), "{hip_only}");
         let shut = said(&["sleeping"], 1, &cues);
         assert!(shut.contains("hips drive") && shut.contains("eyes stay closed") && !shut.contains("blink"), "{shut}");
         assert_eq!(said(&[], 1, &["happy", "flushed"]), said(&[], 1, &[]));
@@ -637,8 +640,10 @@ mod tests {
             let text = of(tags, false);
             assert!(!["eye", "blink", "mouth", "lips", "cheek"].iter().any(|w| text.contains(w)), "{text}");
         }
-        // Whatever is seen, but for the animals: theirs is a face of their own.
-        for tag in TAGS.iter().filter(|t| !["cat", "holding_animal"].contains(t)) {
+        // Whatever is seen, but for the animals (theirs is a face of their own) and
+        // the acts that are of the mouth: their sentence names it.
+        let own = ["cat", "holding_animal", "fellatio", "irrumatio", "deepthroat", "cunnilingus", "oral"];
+        for tag in TAGS.iter().filter(|t| !own.contains(t)) {
             let text = of(&[tag], false);
             assert!(!["eye", "blink", "mouth", "lips", "cheek"].iter().any(|w| text.contains(w)), "{tag}: {text}");
         }

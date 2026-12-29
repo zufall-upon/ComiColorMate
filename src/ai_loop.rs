@@ -3739,9 +3739,9 @@ mod tests {
         // Another name makes everything saved so far anew. (ComfyUI's usual ones
         // went back to 1 with the recipe those were made by.)
         assert_eq!(AiMake::ALL.map(|make| Model::AniSora.variant(make, false)), [
-            "ai-loop-anisora-face-2", "ai-loop-anisora-2", "ai-loop-comfy-face-1", "ai-loop-comfy-1", "ai-loop-comfy-hq-6", "ai-loop-comfy-act-13",
+            "ai-loop-anisora-face-2", "ai-loop-anisora-2", "ai-loop-comfy-face-1", "ai-loop-comfy-1", "ai-loop-comfy-hq-6", "ai-loop-comfy-act-18",
         ]);
-        assert_eq!(part_variant(COMFY_ACT, false), "ai-loop-comfy-act-noface-13");
+        assert_eq!(part_variant(COMFY_ACT, false), "ai-loop-comfy-act-noface-18");
         for n in 1..=9 {
             assert_eq!(faceless(&format!("ai-loop-comfy-act-{n}")), Some(format!("ai-loop-comfy-act-noface-{n}")));
         }
@@ -4124,11 +4124,12 @@ mod tests {
     fn only_slides_and_hips_need_new_act_clips() {
         let (_, screen) = screens(0);
         let mut d = draft_at(&screen, (40, 30, 64, 48));
-        let variant = "ai-loop-comfy-act-13-own123";
+        let variant = &format!("{COMFY_ACT}-own123");
+        let faceless = format!("{COMFY_ACT_NOFACE}-own123");
         assert_eq!(draft_variant(variant, &d), "ai-loop-comfy-act-4-own123");
         for cue in ["slide_bar:down-right~303", "slide_bar", "ice_bar:head:left", "hip_bob~400", "ice_bar", "ice_bar:body:right"] {
             d.motions = vec![cue.into()];
-            assert_eq!(draft_variant(variant, &d), variant, "{cue}");
+            assert_eq!(draft_variant(variant, &d), *variant, "{cue}");
         }
         d.motions = vec!["close_up".into()];
         assert_eq!(draft_variant(variant, &d), "ai-loop-comfy-act-7-own123");
@@ -4138,11 +4139,11 @@ mod tests {
         d.face = false;
         assert_eq!(draft_variant(variant, &d), "ai-loop-comfy-act-noface-4-own123");
         d.motions = vec!["hip_bob~400@left".into(), "ice_bar~300@right".into()];
-        assert_eq!(draft_variant(variant, &d), "ai-loop-comfy-act-noface-13-own123");
+        assert_eq!(draft_variant(variant, &d), faceless);
         d.motions.push("slide_bar:up".into());
-        assert_eq!(draft_variant(variant, &d), "ai-loop-comfy-act-noface-13-own123");
+        assert_eq!(draft_variant(variant, &d), faceless);
         d.face = true;
-        assert_eq!(draft_variant(variant, &d), variant);
+        assert_eq!(draft_variant(variant, &d), *variant);
         assert_eq!(draft_variant(COMFY_HQ, &d), COMFY_HQ);
     }
 
