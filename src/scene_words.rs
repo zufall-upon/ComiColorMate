@@ -43,19 +43,12 @@ pub fn motion_name(kind: Kind, p: &Puppet) -> Option<String> {
     Some(if p.scale == 100 { name } else { format!("{name}~{}", p.scale) })
 }
 
-/// Keep exact measurements in the log but reuse text encodings within a band.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Strength { Normal, Strong, Full }
-
-fn measured(cue: &str) -> (&str, Strength) {
-    let Some((name, pct)) = cue.split_once('~') else { return (cue, Strength::Normal) };
-    let level = match pct.parse::<u32>() {
-        Ok(400..) => Strength::Full,
-        Ok(300..) => Strength::Strong,
-        Ok(_) => Strength::Normal,
-        Err(_) => return (cue, Strength::Normal),
-    };
-    (name, level)
+/// Scale is diagnostic only. A side suffix, if present, is parsed by hip_pair first.
+fn cue_name(cue: &str) -> &str {
+    match cue.split_once('~') {
+        Some((name, pct)) if pct.parse::<u32>().is_ok() => name,
+        _ => cue,
+    }
 }
 
 fn along(name: &str, prefix: &str) -> Option<&'static str> {
@@ -63,58 +56,39 @@ fn along(name: &str, prefix: &str) -> Option<&'static str> {
     DIRECTIONS.iter().find_map(|&(code, words)| (name == code).then_some(words))
 }
 
-fn slide_way(motions: &[&str]) -> Option<(&'static str, Strength)> {
-    let find = |prefix| motions.iter().find_map(|m| {
-        let (name, scale) = measured(m);
-        along(name, prefix).map(|way| (way, scale))
-    });
+fn slide_way(motions: &[&str]) -> Option<&'static str> {
+    let find = |prefix| motions.iter().find_map(|m| along(cue_name(m), prefix));
     find("slide_bar:").or_else(|| find("ice_bar:head:"))
-        .or_else(|| motions.iter().find_map(|m| {
-            let (name, scale) = measured(m);
-            (name == "slide_bar").then_some(("in a straight line", scale))
-        }))
+        .or_else(|| motions.iter().any(|m| cue_name(m) == "slide_bar").then_some("in a straight line"))
 }
 
 /// The same order as the original single subject prompt. Prefer a measured
 /// axis within one side, without letting it erase motion on the other.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum HipKind {
+pub enum Hip {
     Sway,
     Bob,
     Along(&'static str),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Hip(HipKind, Strength);
-
 impl Hip {
     pub fn from_name(name: &str) -> Option<Self> {
-        let (name, scale) = measured(name);
-        let kind = match name {
-            "ice_bar" => HipKind::Sway,
-            "hip_bob" => HipKind::Bob,
-            _ => HipKind::Along(along(name, "ice_bar:body:")?),
-        };
-        Some(Self(kind, scale))
+        match cue_name(name) {
+            "ice_bar" => Some(Self::Sway),
+            "hip_bob" => Some(Self::Bob),
+            name => along(name, "ice_bar:body:").map(Self::Along),
+        }
     }
 
     pub fn priority(self) -> u8 {
-        match self.0 { HipKind::Sway => 1, HipKind::Bob => 2, HipKind::Along(_) => 3 }
+        match self { Self::Sway => 1, Self::Bob => 2, Self::Along(_) => 3 }
     }
 
     fn action(self) -> String {
-        let pace = match self.1 {
-            Strength::Normal => "steady",
-            Strength::Strong => "strong, broad",
-            Strength::Full => "powerful, rapid",
-        };
         match self {
-            Self(HipKind::Bob, Strength::Full) => "hips pump straight up and down in long, forceful strokes with quick reversals.".into(),
-            Self(HipKind::Along(way @ ("straight up" | "straight down")), Strength::Full) =>
-                format!("hips bounce vigorously up and down in large, fast movements, driving {way}."),
-            Self(HipKind::Bob, _) => format!("hips pump straight up and down in {pace} strokes."),
-            Self(HipKind::Sway, _) => format!("hips drive from side to side in {pace} strokes."),
-            Self(HipKind::Along(way), _) => format!("hips drive {way} in {pace} strokes."),
+            Self::Bob => "hips pump straight up and down in steady strokes.".into(),
+            Self::Sway => "hips drive from side to side in steady strokes.".into(),
+            Self::Along(way) => format!("hips drive {way} in steady strokes."),
         }
     }
 }
@@ -203,20 +177,10 @@ pub fn words(score: impl Fn(&str) -> f32, faces: usize, motions: &[&str], letter
     } else if let Some(hip) = body {
         say.push(format!("The {}", hip.action()));
     }
-    if let Some((way, scale)) = head {
+    if let Some(way) = head {
         // Describe only the trajectory. Naming an object can make the model draw one.
         let subject = if face { "The head" } else { "The visible part" };
-        let extent = match scale {
-            Strength::Normal => "smooth",
-            Strength::Strong => "broad",
-            Strength::Full => "vigorous",
-        };
-        say.push(format!("{subject} slides {way} in a {extent} back-and-forth motion."));
-        // At the longest stroke the model can separate the moving parts and
-        // uncover details that were never visible in the drawing.
-        if scale == Strength::Full {
-            say.push("Maintain contact and keep hidden details covered.".into());
-        }
+        say.push(format!("{subject} slides {way} in a smooth back-and-forth motion."));
     }
     if guided {
         say.push(if slide && (pair.is_some() || body.is_some()) {
@@ -431,18 +395,19 @@ mod tests {
     }
 
     #[test]
-    fn the_slide_and_each_hip_use_their_own_strength() {
+    fn measured_scale_never_changes_the_words_or_splits_matching_sides() {
         let say = |cues: &[&str]| words(|_| 0., 1, cues, None);
-        let separate = say(&["slide_bar:right~303", "hip_bob~400@left", "hip_bob~300@right"]);
-        assert!(separate.contains("On the left, the hips pump straight up and down in long, forceful strokes"), "{separate}");
-        assert!(separate.contains("On the right, the hips pump straight up and down in strong, broad strokes"), "{separate}");
-        assert!(separate.contains("to the right in a broad"), "{separate}");
-        assert_eq!(say(&["hip_bob~300"]), say(&["hip_bob~399"]));
-        assert_eq!(say(&["slide_bar:up"]), say(&["slide_bar:up~100"]));
-        assert_eq!(say(&["ice_bar:head:left~400"]), say(&["slide_bar:left~400"]));
-        assert!(say(&["slide_bar:left~400"]).contains("Maintain contact"));
-        assert!(!separate.contains("Maintain contact"));
-        assert_eq!(say(&["hip_bob~300@left", "hip_bob~305@right"]).matches("On both").count(), 1);
+        for name in ["slide_bar", "slide_bar:right", "ice_bar:head:left", "ice_bar:body:down", "hip_bob", "ice_bar"] {
+            let standard = say(&[name]);
+            for pct in [100, 299, 300, 303, 399, 400] {
+                assert_eq!(say(&[&format!("{name}~{pct}")]), standard, "{name} at {pct}%");
+            }
+        }
+        let pair = say(&["slide_bar:right~303", "hip_bob~400@left", "hip_bob~300@right"]);
+        assert_eq!(pair, say(&["slide_bar:right", "hip_bob@left", "hip_bob@right"]));
+        assert!(pair.contains("On both the left and the right") && pair.contains("to the right in a smooth"), "{pair}");
+        assert_eq!(say(&["ice_bar:body:down~400@left", "hip_bob~299@right"]),
+                   say(&["ice_bar:body:down@left", "hip_bob@right"]));
         assert!(!say(&["close_up"]).contains("immediately"));
     }
 
@@ -466,8 +431,8 @@ mod tests {
         let score = |t: &str| if ["open_mouth", "crying", "breath", "shouting", "singing"].contains(&t) { 0.9 } else { 0. };
         for faces in [0, 1] {
             let text = words(score, faces, &["slide_bar:left~303", "close_up", "hip_bob~400"], None);
-            assert!(text.starts_with("The hips pump") && text.contains("forceful strokes") && text.contains("quick reversals"), "{text}");
-            assert!(text.contains("slides to the left in a broad back-and-forth motion."), "{text}");
+            assert!(text.starts_with("The hips pump straight up and down in steady strokes."), "{text}");
+            assert!(text.contains("slides to the left in a smooth back-and-forth motion."), "{text}");
             assert!(text.contains("twice"), "{text}");
             assert!(!["mouth", "lips", "speak", "shout", "breath", "quiver", "nearly still"].iter().any(|s| text.contains(s)), "{text}");
             assert_eq!(text.contains("subtle changes"), faces == 1);

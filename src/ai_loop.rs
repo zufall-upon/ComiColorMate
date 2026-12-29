@@ -372,15 +372,16 @@ const COMFY_NOFACE: &str = "ai-loop-comfy-noface-1";
 const COMFY_HQ: &str = "ai-loop-comfy-hq-6";
 const COMFY_HQ_NOFACE: &str = "ai-loop-comfy-hq-noface-6";
 /// Another number when the words of scene_words change what is made.
-const COMFY_ACT: &str = "ai-loop-comfy-act-9";
-const COMFY_ACT_NOFACE: &str = "ai-loop-comfy-act-noface-9";
+const COMFY_ACT: &str = "ai-loop-comfy-act-10";
+const COMFY_ACT_NOFACE: &str = "ai-loop-comfy-act-noface-10";
 const COMFY_ACT_CLOSE_ONLY: &str = "ai-loop-comfy-act-7";
 const COMFY_ACT_UNCHANGED: &str = "ai-loop-comfy-act-4";
 const COMFY_FACE: &str = "ai-loop-comfy-face-1";
 const COMFY_FACE_NOFACE: &str = "ai-loop-comfy-face-noface-1";
 /// Keep earlier names for unchanged prompts and parts chosen for a page.
-const BODY_VARIANTS: [(&str, &str); 21] = [
+const BODY_VARIANTS: [(&str, &str); 22] = [
     (COMFY_BODY, COMFY_NOFACE), (COMFY_HQ, COMFY_HQ_NOFACE), (COMFY_FACE, COMFY_FACE_NOFACE), (COMFY_ACT, COMFY_ACT_NOFACE),
+    ("ai-loop-comfy-act-9", "ai-loop-comfy-act-noface-9"),
     ("ai-loop-comfy-act-8", "ai-loop-comfy-act-noface-8"),
     (COMFY_ACT_CLOSE_ONLY, "ai-loop-comfy-act-noface-7"),
     ("ai-loop-comfy-act-6", "ai-loop-comfy-act-noface-6"),
@@ -408,7 +409,7 @@ fn act_suffix(variant: &str) -> Option<&str> {
 
 fn draft_variant<'a>(variant: &'a str, d: &Draft) -> std::borrow::Cow<'a, str> {
     if let Some(rest) = act_suffix(variant) {
-        // Act-9 changes both hips and slides, but leaves pure portraits alone.
+        // Only hips and slides need new prompts. Keep the existing portrait clips.
         if d.motions.iter().all(|m| m == "close_up") {
             let base = if d.motions.is_empty() { COMFY_ACT_UNCHANGED } else { COMFY_ACT_CLOSE_ONLY };
             return part_variant(&format!("{base}{rest}"), d.face).into_owned().into();
@@ -3731,10 +3732,10 @@ mod tests {
         // Another name makes everything saved so far anew. (ComfyUI's usual ones
         // went back to 1 with the recipe those were made by.)
         assert_eq!(AiMake::ALL.map(|make| Model::AniSora.variant(make, false)), [
-            "ai-loop-anisora-face-2", "ai-loop-anisora-2", "ai-loop-comfy-face-1", "ai-loop-comfy-1", "ai-loop-comfy-hq-6", "ai-loop-comfy-act-9",
+            "ai-loop-anisora-face-2", "ai-loop-anisora-2", "ai-loop-comfy-face-1", "ai-loop-comfy-1", "ai-loop-comfy-hq-6", "ai-loop-comfy-act-10",
         ]);
-        assert_eq!(part_variant(COMFY_ACT, false), "ai-loop-comfy-act-noface-9");
-        for n in [1, 2, 3, 4, 5, 6, 7, 8] {
+        assert_eq!(part_variant(COMFY_ACT, false), "ai-loop-comfy-act-noface-10");
+        for n in 1..=9 {
             assert_eq!(faceless(&format!("ai-loop-comfy-act-{n}")), Some(format!("ai-loop-comfy-act-noface-{n}")));
         }
     }
@@ -4116,7 +4117,7 @@ mod tests {
     fn only_slides_and_hips_need_new_act_clips() {
         let (_, screen) = screens(0);
         let mut d = draft_at(&screen, (40, 30, 64, 48));
-        let variant = "ai-loop-comfy-act-9-own123";
+        let variant = "ai-loop-comfy-act-10-own123";
         assert_eq!(draft_variant(variant, &d), "ai-loop-comfy-act-4-own123");
         for cue in ["slide_bar:down-right~303", "slide_bar", "ice_bar:head:left", "hip_bob~400", "ice_bar", "ice_bar:body:right"] {
             d.motions = vec![cue.into()];
@@ -4130,9 +4131,9 @@ mod tests {
         d.face = false;
         assert_eq!(draft_variant(variant, &d), "ai-loop-comfy-act-noface-4-own123");
         d.motions = vec!["hip_bob~400@left".into(), "ice_bar~300@right".into()];
-        assert_eq!(draft_variant(variant, &d), "ai-loop-comfy-act-noface-9-own123");
+        assert_eq!(draft_variant(variant, &d), "ai-loop-comfy-act-noface-10-own123");
         d.motions.push("slide_bar:up".into());
-        assert_eq!(draft_variant(variant, &d), "ai-loop-comfy-act-noface-9-own123");
+        assert_eq!(draft_variant(variant, &d), "ai-loop-comfy-act-noface-10-own123");
         d.face = true;
         assert_eq!(draft_variant(variant, &d), variant);
         assert_eq!(draft_variant(COMFY_HQ, &d), COMFY_HQ);

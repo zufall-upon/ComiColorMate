@@ -328,13 +328,15 @@ fn act_sends_each_parts_motion_even_without_the_tagger() {
     }).collect();
     assert_eq!(sent.len(), 6);
     assert!(sent[3].starts_with("Mine. On the left, the hips pump straight up and down") && sent[3].contains("On the right, the hips drive from side to side"), "{sent:?}");
-    assert!(sent[4].contains("On both the left and the right, the hips pump straight up and down in long, forceful strokes"), "{sent:?}");
+    assert!(sent[4].contains("On both the left and the right, the hips pump straight up and down in steady strokes"), "{sent:?}");
+    let standard = crate::scene_words::words(|_| 0., 2, &["slide_bar:down-left", "hip_bob@left", "hip_bob@right"], None);
+    assert_eq!(sent[4], format!("Mine. {standard}"));
     assert!(sent[5].contains("subtle changes") && sent[5].contains("slides diagonally down and right"), "{sent:?}");
     assert!(sent.iter().all(|s| !s.to_lowercase().contains("bar")), "{sent:?}");
     assert!(sent[3..].iter().all(|s| !s.contains("mouth") && !s.contains("lips") && !s.contains("nearly still")));
     assert!(sent[3..].iter().all(|s| s.contains("twice") && s.contains("Preserve character identity.")));
     for text in &sent {
-        assert!(!["all the way back", "starting pose", "original facial features", "~400", "~303"].iter().any(|s| text.contains(s)), "{text}");
+        assert!(!["all the way back", "starting pose", "original facial features", "~400", "~303", "vigorous", "forceful", "broad", "Maintain contact"].iter().any(|s| text.contains(s)), "{text}");
     }
     assert!(sent[0].starts_with("Mine. The hips drive to the right") && sent[0].contains("The head slides diagonally down and left"), "{sent:?}");
     assert!(sent[1].starts_with("Detail. The hips") && !sent[1].contains("blink"), "{sent:?}");

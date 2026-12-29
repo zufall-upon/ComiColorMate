@@ -2313,7 +2313,7 @@ mod tests {
     }
 
     #[test]
-    fn a_slide_and_a_lower_body_keep_their_own_measured_strengths() {
+    fn a_slide_and_lower_body_log_their_scales_but_only_prompt_for_direction() {
         let area = Area { x: 0, y: 0, w: 1188, h: 1578 };
         let scene = Scene::parse(
             "P slide_bar+flushed 0 13 1188 1564 1 1 ff ff 677 446 303 0 691 374 776 405 77 | \
@@ -2323,11 +2323,11 @@ mod tests {
         let motions = motions_in(&cue, (0, 0, 1188, 1578));
         assert_eq!(motions, ["slide_bar:right~303", "ice_bar:body:down~400"]);
         let text = crate::scene_words::words(|_| 0., 1, &motions.iter().map(String::as_str).collect::<Vec<_>>(), None);
-        assert!(text.contains("driving straight down") && text.contains("slides to the right in a broad"), "{text}");
+        assert_eq!(text, crate::scene_words::words(|_| 0., 1, &["slide_bar:right", "ice_bar:body:down"], None));
     }
 
     #[test]
-    fn spread_hips_lead_with_forceful_strokes_and_keep_the_slide_and_two_repeats() {
+    fn spread_hips_lead_and_keep_the_slide_and_two_repeats() {
         // Two outer bodies plus a duplicate in the middle of one wide part.
         let area = Area { x: 0, y: 0, w: 2707, h: 1685 };
         let scene = Scene::parse(
@@ -2345,7 +2345,7 @@ mod tests {
         let now = say(&motions.iter().map(String::as_str).collect::<Vec<_>>());
         assert_eq!(now, before.replace("The hips", "On both the left and the right, the hips"));
         assert!(now.starts_with("On both the left and the right, the hips pump straight up and down"));
-        assert!(now.contains("forceful strokes") && now.contains("head slides diagonally down and left") && now.contains("twice"));
+        assert!(now.contains("steady strokes") && now.contains("head slides diagonally down and left") && now.contains("twice"));
         assert_eq!(motions_in(&cue, (0, 0, 1350, 1685)), ["hip_bob~400"]);
     }
 
