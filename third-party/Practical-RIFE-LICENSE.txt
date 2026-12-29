@@ -1,6 +1,40 @@
+補間モデル（rife/rife-flow.onnx）の出典とライセンス
+Source and license of the interpolation model (rife/rife-flow.onnx)
+
+- 元: Practical-RIFE 4.22 lite（hzwer、github.com/hzwer/Practical-RIFE、MIT）。重みは huggingface.co/daydreamlive/RIFE から、モデルのコードは vs-rife（HolyWu、github.com/HolyWu/vs-rife、MIT）から取得しました。
+  改変: 学習用の重みを除き、絵の代わりに動きの向きと量を出すようにして、ONNX形式へ変換しました。
+- Source: Practical-RIFE 4.22 lite by hzwer (MIT). Weights from huggingface.co/daydreamlive/RIFE, model code from vs-rife by HolyWu (MIT).
+  Modified: weights used only for training removed, the output changed from the picture to the motion, converted to ONNX.
+
+---- Practical-RIFE ----
+
 MIT License
 
 Copyright (c) 2021 hzwer
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+---- vs-rife ----
+
+MIT License
+
+Copyright (c) 2021 HolyWu
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

@@ -238,4 +238,4 @@ AI生成補完はとても時間がかかります。この例では、フォル
 ## ライセンス / License / 许可
 
 ComiColorMateの自作コードはMITライセンスです。モデルと外部ライブラリには各配布元の条件が適用されます。 / ComiColorMate's own code is under the MIT License. Models and third-party libraries follow their own terms. / ComiColorMate 自身的代码采用 MIT 许可。模型和第三方库遵循各自的条款。
-[MITライセンス / MIT License](LICENSE) · [Sanaモデルの表記 / Sana model notice](tools/sana-NOTICE.txt) · [AI生成補完パック（Index-AniSora・Wan2.1、Apache 2.0）の表記 / AI generation pack notice (Index-AniSora, Wan2.1, Apache 2.0)](third-party/AniSora-NOTICE.txt)
+[MITライセンス / MIT License](LICENSE) · [Sanaモデルの表記 / Sana model notice](tools/sana-NOTICE.txt) · [AI生成補完パック（Index-AniSora・Wan2.1、Apache 2.0）の表記 / AI generation pack notice (Index-AniSora, Wan2.1, Apache 2.0)](third-party/AniSora-NOTICE.txt) · [補間モデル（Practical-RIFE、MIT）の表記 / Interpolation model notice (Practical-RIFE, MIT)](third-party/Practical-RIFE-LICENSE.txt)
