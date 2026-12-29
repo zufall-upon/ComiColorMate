@@ -2313,6 +2313,20 @@ mod tests {
     }
 
     #[test]
+    fn a_slide_and_a_lower_body_keep_their_own_measured_strengths() {
+        let area = Area { x: 0, y: 0, w: 1188, h: 1578 };
+        let scene = Scene::parse(
+            "P slide_bar+flushed 0 13 1188 1564 1 1 ff ff 677 446 303 0 691 374 776 405 77 | \
+             P ice_bar 0 490 1188 1088 1 1 ff 00 594 744 400 250 594 744 594 1065 34",
+            area.w, area.h).unwrap();
+        let cue = Cue::grounded(area, area, "sway").unwrap().with_scene(Some(std::sync::Arc::new(scene)));
+        let motions = motions_in(&cue, (0, 0, 1188, 1578));
+        assert_eq!(motions, ["slide_bar:right~303", "ice_bar:body:down~400"]);
+        let text = crate::scene_words::words(|_| 0., 1, &motions.iter().map(String::as_str).collect::<Vec<_>>(), None);
+        assert!(text.contains("driving straight down") && text.contains("slides to the right in a broad"), "{text}");
+    }
+
+    #[test]
     fn spread_hips_lead_with_forceful_strokes_and_keep_the_slide_and_two_repeats() {
         // Two outer bodies plus a duplicate in the middle of one wide part.
         let area = Area { x: 0, y: 0, w: 2707, h: 1685 };
@@ -2325,14 +2339,14 @@ mod tests {
             area.w, area.h).unwrap();
         let cue = Cue::grounded(area, area, "sway").unwrap().with_scene(Some(std::sync::Arc::new(scene)));
         let motions = motions_in(&cue, (0, 0, 2707, 1685));
-        assert_eq!(motions, ["slide_bar:down-left", "hip_bob@left", "hip_bob@right"]);
+        assert_eq!(motions, ["slide_bar:down-left~400", "hip_bob~400@left", "hip_bob~400@right"]);
         let say = |m: &[&str]| crate::scene_words::words(|_| 0., 2, m, None);
-        let before = say(&["slide_bar:down-left", "hip_bob"]);
+        let before = say(&["slide_bar:down-left~400", "hip_bob~400"]);
         let now = say(&motions.iter().map(String::as_str).collect::<Vec<_>>());
         assert_eq!(now, before.replace("The hips", "On both the left and the right, the hips"));
         assert!(now.starts_with("On both the left and the right, the hips pump straight up and down"));
-        assert!(now.contains("forceful strokes") && now.contains("head slides diagonally down and left") && now.contains("Repeat the motion twice"));
-        assert_eq!(motions_in(&cue, (0, 0, 1350, 1685)), ["hip_bob"]);
+        assert!(now.contains("forceful strokes") && now.contains("head slides diagonally down and left") && now.contains("twice"));
+        assert_eq!(motions_in(&cue, (0, 0, 1350, 1685)), ["hip_bob~400"]);
     }
 
     #[test]
@@ -2364,12 +2378,12 @@ mod tests {
                           P hip_bob 1 588 1340 1092 1 1 ff 00 671 0 400 500 | \
                           P slide_bar+flushed 0 0 1416 1680 1 1 ff ff 606 1101 400 750 530 812 699 981 259 | \
                           P hip_bob 1 588 1340 1092 1 1 ff 00 671 0 400 1000");
-        assert_eq!(pair, ["slide_bar:down-right", "hip_bob@left", "ice_bar@right"]);
+        assert_eq!(pair, ["slide_bar:down-right~400", "hip_bob~400@left", "ice_bar~400@right"]);
         assert_eq!(words("P hip_bob 0 588 1920 1092 1 1 ff 00 970 0 400 0 | \
-                          P hip_bob 520 588 1900 1092 1 1 ff 00 950 0 400 250"), ["hip_bob"]);
+                          P hip_bob 520 588 1900 1092 1 1 ff 00 950 0 400 250"), ["hip_bob~400"]);
         let axis = words("P ice_bar 40 500 960 1000 1 1 ff 00 480 0 400 0 480 20 480 160 8 | \
                           P hip_bob 1400 500 960 1000 1 1 ff 00 480 0 400 250");
-        assert_eq!(axis, ["ice_bar:body:down@left", "hip_bob@right"]);
+        assert_eq!(axis, ["ice_bar:body:down~400@left", "hip_bob~400@right"]);
     }
 
     #[test]
