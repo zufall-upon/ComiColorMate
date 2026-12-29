@@ -373,15 +373,20 @@ const COMFY_HQ: &str = "ai-loop-comfy-hq-6";
 const COMFY_HQ_NOFACE: &str = "ai-loop-comfy-hq-noface-6";
 /// Another number when the words of scene_words change what is made (11 and 12 were
 /// builds of their own).
-const COMFY_ACT: &str = "ai-loop-comfy-act-13";
-const COMFY_ACT_NOFACE: &str = "ai-loop-comfy-act-noface-13";
+const COMFY_ACT: &str = "ai-loop-comfy-act-18";
+const COMFY_ACT_NOFACE: &str = "ai-loop-comfy-act-noface-18";
 const COMFY_ACT_CLOSE_ONLY: &str = "ai-loop-comfy-act-7";
 const COMFY_ACT_UNCHANGED: &str = "ai-loop-comfy-act-4";
 const COMFY_FACE: &str = "ai-loop-comfy-face-1";
 const COMFY_FACE_NOFACE: &str = "ai-loop-comfy-face-noface-1";
 /// Keep earlier names for unchanged prompts and parts chosen for a page.
-const BODY_VARIANTS: [(&str, &str); 23] = [
+const BODY_VARIANTS: [(&str, &str); 28] = [
     (COMFY_BODY, COMFY_NOFACE), (COMFY_HQ, COMFY_HQ_NOFACE), (COMFY_FACE, COMFY_FACE_NOFACE), (COMFY_ACT, COMFY_ACT_NOFACE),
+    ("ai-loop-comfy-act-17", "ai-loop-comfy-act-noface-17"),
+    ("ai-loop-comfy-act-16", "ai-loop-comfy-act-noface-16"),
+    ("ai-loop-comfy-act-15", "ai-loop-comfy-act-noface-15"),
+    ("ai-loop-comfy-act-14", "ai-loop-comfy-act-noface-14"),
+    ("ai-loop-comfy-act-13", "ai-loop-comfy-act-noface-13"),
     ("ai-loop-comfy-act-10", "ai-loop-comfy-act-noface-10"),
     ("ai-loop-comfy-act-9", "ai-loop-comfy-act-noface-9"),
     ("ai-loop-comfy-act-8", "ai-loop-comfy-act-noface-8"),

@@ -2308,7 +2308,7 @@ mod tests {
         let motions = motions_in(&cue, (0, 0, 240, 80));
         let names: Vec<_> = motions.iter().map(String::as_str).collect();
         let prompt = crate::scene_words::words(|_| 0., 1, &names, None);
-        assert!(prompt.contains("head slides diagonally down and left") && prompt.contains("hips drive straight up"));
+        assert!(prompt.contains("head slides diagonally down and left") && prompt.contains("hips drive straight up and back"));
         assert!(!prompt.contains("drive from side to side"));
     }
 
@@ -2344,8 +2344,8 @@ mod tests {
         let before = say(&["slide_bar:down-left~400", "hip_bob~400"]);
         let now = say(&motions.iter().map(String::as_str).collect::<Vec<_>>());
         assert_eq!(now, before.replace("The hips", "On both the left and the right, the hips"));
-        assert!(now.starts_with("On both the left and the right, the hips pump straight up and down"));
-        assert!(now.contains("steady strokes") && now.contains("head slides diagonally down and left") && now.contains("twice"));
+        assert!(now.starts_with("On both the left and the right, the hips drive back and forth along the direction they face"));
+        assert!(now.contains("firm, full strokes") && now.contains("head slides diagonally down and left") && now.contains("twice"));
         assert_eq!(motions_in(&cue, (0, 0, 1350, 1685)), ["hip_bob~400"]);
     }
 

@@ -482,6 +482,9 @@ impl Seer {
 /// (The usual way pads every text to 512 tokens before reading it, 19 s. The workflow
 /// reads the text alone and puts 384 empty ones, read once, behind it: the same motion.)
 const RECENT: usize = 12;
+/// The file keeps more than the request carries, so the words lately sent
+/// can be looked back over when a generation goes wrong.
+const RECENT_FILE: usize = 50;
 
 fn recent_path(data: &Path) -> PathBuf {
     data.join("comfyui").join("recent-words.json")
@@ -496,10 +499,10 @@ fn keep_recent(workflow: &mut Json, path: &Path, text: &str) -> bool {
     let known = texts.len() < count;
     // Retire the old generated slide sentence from the unconnected cache nodes too.
     texts.retain(|t| !t.contains("along the existing bar and travels fully back. The bar stays fixed."));
-    texts.truncate(RECENT - 1);
+    texts.truncate(RECENT_FILE - 1);
     if let Some((_, plain)) = titled(workflow, "CCM prompt").cloned() {
         if let (Some((name, _)), Json::Map(nodes)) = (words_input(&plain), workflow) {
-            for (i, text) in texts.iter().enumerate() {
+            for (i, text) in texts.iter().take(RECENT - 1).enumerate() {
                 let mut node = plain.clone();
                 if let Some(inputs) = node.get_mut("inputs") {
                     inputs.set(name, Json::Text(text.clone()));

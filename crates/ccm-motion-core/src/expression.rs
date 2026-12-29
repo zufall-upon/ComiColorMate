@@ -19,6 +19,9 @@ pub const EXPRESSION_TAGS: &[(&str, &[&str])] = &[
     ("flushed", &["blush", "full-face_blush", "heavy_breathing", "ahegao", "heart-shaped_pupils", "drooling", "saliva", "tongue_out"]),
 ];
 const EXTRA_TAGS: &[&str] = &["looking_to_the_side", "looking_down", "averting_eyes", "covering_face", "wince", "grimace", "chopsticks"];
+/// Tags that say the head itself is the driver, in contact at the mouth.
+/// The tagger knows the act even where the prop tags only see food.
+pub const HEAD_TAGS: &[&str] = &["fellatio", "irrumatio", "deepthroat", "cunnilingus", "oral"];
 const EXPRESSION_ORDER: &[(&str, f64)] = &[
     ("angry", 0.35),
     ("twitch", 0.32),
@@ -50,7 +53,7 @@ const FIGURE_SHARE: f64 = 0.35;
 /// Every tag the motion reads, once each (the tagger's output is reduced to these).
 pub fn tag_names() -> Vec<&'static str> {
     let mut out: Vec<&'static str> = Vec::new();
-    let all = EXPRESSION_TAGS.iter().flat_map(|(_, t)| t.iter().copied()).chain(EXTRA_TAGS.iter().copied()).chain(MOUTH_PROP_TAGS.iter().copied()).chain(MOUTH_OBJECT_TAGS.iter().copied());
+    let all = EXPRESSION_TAGS.iter().flat_map(|(_, t)| t.iter().copied()).chain(EXTRA_TAGS.iter().copied()).chain(HEAD_TAGS.iter().copied()).chain(MOUTH_PROP_TAGS.iter().copied()).chain(MOUTH_OBJECT_TAGS.iter().copied());
     for t in all {
         if !out.contains(&t) {
             out.push(t);
@@ -213,7 +216,8 @@ fn face_action_inner(
     let face = [face[0] as f64, face[1] as f64, face[2] as f64, face[3] as f64];
     let contact = s.max_of(&["mouth_hold", "biting", "food_in_mouth", "eating"]);
     let ice_hint = s.get("popsicle").max(s.get("holding_popsicle"));
-    let ice_bar = s.get("popsicle_in_mouth") >= 0.25 || (ice_hint >= 0.4 && contact >= 0.25);
+    let head_act = s.max_of(HEAD_TAGS) >= 0.30;
+    let ice_bar = head_act || s.get("popsicle_in_mouth") >= 0.25 || (ice_hint >= 0.4 && contact >= 0.25);
     let eating_bar = s.get("food_in_mouth") >= 0.55 && s.get("eating") >= 0.30;
     let chocolate = s.get("chocolate_bar") >= 0.4 && contact >= 0.25;
     let thin = s.max_of(&["drinking_straw_in_mouth", "pocky_in_mouth", "stalk_in_mouth"]) >= 0.25
@@ -225,6 +229,9 @@ fn face_action_inner(
         let prop = props::mouth_stick(image, face, wide, ice_bar, true);
         stick = prop;
         if let Some(p) = prop {
+            if head_act {
+                return Action::of("ice_bar", Some(p));
+            }
             let fw = face[2] - face[0];
             if 2. * p[4] + 0.5 >= 0.20 * fw {
                 if ice_bar || (eating_bar && ice_hint >= 0.18 && !(thin || chocolate)) {
@@ -243,7 +250,7 @@ fn face_action_inner(
         }
     }
     if !(thin || chocolate || s.get("chopsticks") >= 0.35) {
-        let held = s.max_of(MOUTH_OBJECT_TAGS);
+        let held = s.max_of(MOUTH_OBJECT_TAGS).max(if head_act { HELD_SCORE } else { 0. });
         let hint = held >= HINT_SCORE;
         if !hint && !always && clear_expression(s) {
             return Action::of(expression(s), None);
@@ -295,7 +302,7 @@ fn face_action_inner(
             }
         }
         if let Some(p) = prop {
-            return Action { kind: "slide_bar".into(), prop: Some(p), source: Some(format!("{source}, mouth tag {held:.2}{}", if colour { ", colour page" } else { "" })) };
+            return Action { kind: if head_act { "ice_bar".into() } else { "slide_bar".into() }, prop: Some(p), source: Some(format!("{source}, mouth tag {held:.2}{}", if colour { ", colour page" } else { "" })) };
         }
     }
     Action::of(expression(s), None)
@@ -320,5 +327,6 @@ mod tests {
         assert_eq!(expression(&scores(&[("blush", 0.6), ("looking_down", 0.5)])), "shy");
         assert_eq!(expression(&scores(&[("wince", 0.4), ("tears", 0.5)])), "twitch");
         assert!(tag_names().len() > 60);
+        assert!(HEAD_TAGS.iter().all(|t| tag_names().contains(t)));
     }
 }

@@ -86,9 +86,11 @@ impl Hip {
 
     fn action(self) -> String {
         match self {
-            Self::Bob => "hips pump straight up and down in steady strokes.".into(),
-            Self::Sway => "hips drive from side to side in steady strokes.".into(),
-            Self::Along(way) => format!("hips drive {way} in steady strokes."),
+            // Along the facing line, not a sway: the stroke has a clear far
+            // end, a brief hold there, and a return along the same line.
+            Self::Bob => "hips drive back and forth along the direction they face, in firm, full strokes, pausing briefly at the far end of each stroke.".into(),
+            Self::Sway => "hips drive back and forth in firm, full strokes, pausing briefly at the far end of each stroke.".into(),
+            Self::Along(way) => format!("hips drive {way} and back along the same line, in firm, full strokes, pausing briefly at the far end of each stroke."),
         }
     }
 }
@@ -120,6 +122,12 @@ pub const TAGS: &[&str] = &[
     "holding_weapon", "holding_sword", "waving", "hug", "reading", "holding_book", "writing", "holding_phone", "playing_instrument", "riding_bicycle", "cooking",
     "steam", "snow", "snowing", "rain", "smoke", "fire", "petals", "falling_petals", "falling_leaves", "water", "ocean", "waves", "bubble", "wind", "floating_hair", "electricity", "sparks",
     "smile", "breath", "lantern", "paddle", "racket", "holding_animal", "cat", "dog", "bird",
+    "explicit", "questionable", "fellatio", "irrumatio", "deepthroat", "cunnilingus", "oral",
+    "paizuri", "handjob", "footjob", "masturbation", "thigh_sex", "fingering", "sex_toy", "vibrator", "dildo",
+    "sex", "vaginal", "anal", "cowgirl_position", "missionary", "doggystyle", "sex_from_behind",
+    "girl_on_top", "boy_on_top", "standing_sex",
+    "nude", "topless", "tongue_out", "drooling", "blush", "sweat", "ahegao", "cum", "saliva", "after_sex",
+    "penis", "pussy", "breasts", "nipples", "erection", "anus", "testicles",
     "speech_bubble", "comic", "text_focus", "monochrome", "greyscale",
 ];
 
@@ -164,42 +172,135 @@ pub fn words(score: impl Fn(&str) -> f32, faces: usize, motions: &[&str], letter
     let pair = hip_pair(motions.iter().copied());
     // Rigs arrive largest first. Keep the first one on equal priority.
     let body = motions.iter().rev().filter_map(|m| Hip::from_name(m)).max_by_key(|m| m.priority());
-    let guided = slide || body.is_some() || pair.is_some();
+    // No measured axis, but the tags together say the head is the driver:
+    // an open mouth with tears or breath is not speech. Without this the
+    // words only ever made the face talk.
+    let head_tag = face && !asleep && !close && !slide
+        && score("crying") < CRYING
+        && has(&["open_mouth"]) && has(&["tears", "breath", "tongue_out", "drooling", "ahegao"]);
+    // The tagger knows the act even where no axis was measured. Naming the
+    // driver and its contact is what makes the model reproduce it; the
+    // measured direction, where there is one, still leads.
+    let act = |tags: &[&str]| tags.iter().any(|tag| score(tag) >= LIKELY);
+    let head_act = !asleep && act(&["fellatio", "irrumatio", "deepthroat", "cunnilingus", "oral"]);
+    let shaft_act = !asleep && act(&["paizuri", "handjob", "footjob", "masturbation", "thigh_sex", "fingering", "sex_toy", "vibrator", "dildo"]);
+    let hip_act = !asleep && act(&["sex", "vaginal", "anal", "cowgirl_position", "missionary", "doggystyle", "sex_from_behind", "girl_on_top", "boy_on_top", "standing_sex"]);
+    let rated = has(&["explicit", "questionable"]);
+    let guided = slide || body.is_some() || pair.is_some() || head_tag || head_act || shaft_act || hip_act;
+    // State tags alone still name the scene; without them a close view
+    // read as speech and a stray animal.
+    let state = !asleep && act(&["tongue_out", "drooling", "ahegao", "cum", "saliva", "after_sex"]);
+    // A close view may show no act tag at all, only the parts in contact.
+    let parts = !asleep && act(&["penis", "pussy", "erection", "anus", "testicles"]);
+    let act_any = head_act || shaft_act || hip_act;
+    let tagged = act_any || rated || state || parts;
 
-    // Lead with the main motion. Give each side its own axis where needed.
-    if let Some([left, right]) = pair {
-        if left == right {
-            say.push(format!("On both the left and the right, the {}", left.action()));
-        } else {
-            say.push(format!("On the left, the {}", left.action()));
-            say.push(format!("On the right, the {}", right.action()));
+    // The tags name the act directly; the sentences after them only say
+    // what tags cannot: direction, rhythm, and what must stay intact.
+    if tagged {
+        let mut line: Vec<String> = Vec::new();
+        for tag in ["1girl", "1boy", "2girls", "2boys", "multiple_girls", "multiple_boys"] {
+            if score(tag) >= SURE { line.push(tag.replace('_', " ")); }
         }
-    } else if let Some(hip) = body {
-        say.push(format!("The {}", hip.action()));
+        for tag in ["fellatio", "irrumatio", "deepthroat", "cunnilingus", "oral",
+                    "paizuri", "handjob", "footjob", "masturbation", "thigh_sex", "fingering", "sex_toy", "vibrator", "dildo",
+                    "sex", "vaginal", "anal", "cowgirl_position", "missionary", "doggystyle", "sex_from_behind",
+                    "girl_on_top", "boy_on_top", "standing_sex",
+                    "nude", "topless", "tongue_out", "drooling", "blush", "sweat", "ahegao", "cum", "saliva", "after_sex",
+                    "penis", "pussy", "breasts", "nipples", "erection", "anus", "testicles",
+                    "explicit", "questionable"] {
+            if score(tag) >= LIKELY { line.push(tag.replace('_', " ")); }
+        }
+        say.push(format!("{}.", line.join(", ")));
     }
-    if let Some(way) = head {
+    // Tags name the scene, not the strength. Say the strength plainly.
+    // Name the visible result, not only the driver: a piston reads from
+    // the shaking body and the bouncing that follows it.
+    let piston = if score("breasts") >= LIKELY {
+        "The hips slam back and forth in a fast piston motion, the whole body shaking with each thrust and the breasts bouncing, again and again."
+    } else {
+        "The hips slam back and forth in a fast piston motion, the whole body shaking with each thrust, again and again."
+    };
+    if hip_act {
+        say.push(piston.into());
+    }
+    if head_act {
+        say.push("The head bobs fast and deep, sucking in and out with large movement, again and again. The partner stays visible and in contact with the mouth through the whole motion; nothing disappears.".into());
+    }
+    if shaft_act {
+        say.push("Fast stroking back and forth with large movement, again and again.".into());
+    }
+    if tagged && !act_any && (body.is_some() || pair.is_some()) && !slide && !head_tag {
+        say.push(piston.into());
+    }
+    if tagged && !act_any && (slide || head_tag) {
+        say.push("Fast, deep movement back and forth with large travel, again and again.".into());
+    }
+    // Lead with the main motion. Give each side its own axis where needed.
+    // Beside an act tag, a direction for another driver only fights it:
+    // a head scene measured as hips made the hips drive instead.
+    let hip_cue = hip_act || (!act_any && !(tagged && (slide || head_tag)));
+    let head_cue = !act_any || head_act || shaft_act;
+    if hip_cue {
+      let action = |hip: Hip| {
+          let text = hip.action();
+          if tagged { text.replace(", pausing briefly at the far end of each stroke", "") } else { text }
+      };
+      if let Some([left, right]) = pair {
+        if left == right {
+            say.push(format!("On both the left and the right, the {}", action(left)));
+        } else {
+            say.push(format!("On the left, the {}", action(left)));
+            say.push(format!("On the right, the {}", action(right)));
+        }
+      } else if let Some(hip) = body {
+        say.push(format!("The {}", action(hip)));
+      }
+    }
+    if head_tag && !act_any {
+        say.push("The head moves back and forth along a straight line, in firm, full strokes, pausing briefly at the far end of each stroke.".into());
+    }
+    if head_cue {
+      if let Some(way) = head {
         // Describe only the trajectory. Naming an object can make the model draw one.
         let subject = if face { "The head" } else { "The visible part" };
-        say.push(format!("{subject} slides {way} in a smooth back-and-forth motion."));
+        say.push(if tagged {
+            format!("{subject} slides {way} and back along the same straight line, in firm, full strokes.")
+        } else {
+            format!("{subject} slides {way} and back along the same straight line, in firm, full strokes, pausing briefly at the far end of each stroke.")
+        });
+      }
     }
     if guided {
-        say.push(if slide && (pair.is_some() || body.is_some()) {
-            "Both motions start immediately and repeat twice in rhythm."
+        // The followers lag a moment behind the driver instead of moving
+        // as one rigid piece, and everything else in the scene stays put.
+        // The piston reads at three strokes; twice felt slow for it alone.
+        let piston = hip_act || (tagged && !act_any && (body.is_some() || pair.is_some()) && !slide && !head_tag);
+        say.push(if piston {
+            "The motion starts immediately and repeats three times in a firm, even rhythm. Hair and soft parts follow a moment behind the main movement."
+        } else if tagged {
+            "The motion starts immediately and repeats twice in a firm, even rhythm. Hair and soft parts follow a moment behind the main movement."
+        } else if slide && (pair.is_some() || body.is_some()) {
+            "Both motions start immediately and repeat twice in a firm, even rhythm. Hair and soft parts follow a moment behind the main movement, and the rest of the scene stays in place."
         } else {
-            "The motion starts immediately and repeats twice in rhythm."
+            "The motion starts immediately and repeats twice in a firm, even rhythm. Hair and soft parts follow a moment behind the main movement, and the rest of the scene stays in place."
         }.into());
-        say.push(if face {
-            "Preserve character identity."
-        } else {
-            "Keep the original contours and clothing intact."
-        }.into());
+        if !tagged {
+            say.push(if face {
+                "The travel is clear and full, but character identity and shapes stay intact; nothing stretches or melts."
+            } else {
+                "The travel is clear and full, but the original contours and clothing stay intact; nothing stretches or melts."
+            }.into());
+        }
     }
     if close {
         say.push("Keep the original expression with only subtle changes around the eyes.".into());
     }
     let crying = face && !asleep && score("crying") >= CRYING;
     let tear = face && !asleep && has(&["tears"]);
-    if face && !asleep && !slide && !close && !crying {
+    // A measured driver wins over the tags: an open mouth beside it is not
+    // speech, and saying so made the face talk while the body stayed still.
+    if face && !asleep && !guided && !tagged && !close && !crying {
         let done = face_action(&has, face_she, face_low, face_her, face_s);
         acts |= done.is_some();
         say.extend(done);
@@ -207,25 +308,29 @@ pub fn words(score: impl Fn(&str) -> f32, faces: usize, motions: &[&str], letter
             say.push(format!("{face_she} keep{face_s} the same gentle smile."));
         }
     }
-    if crying && !slide && !close {
+    if crying && !slide && !close && !tagged {
         say.push(format!("{face_she} cr{} quietly. A tear rolls slowly down {face_her} cheek and {face_her} lips quiver slightly.",
             if face_s.is_empty() { "y" } else { "ies" }));
-    } else if tear || crying {
+    } else if (tear || crying) && !tagged {
         say.push("The eyes glisten. A single tear slowly traces the cheek.".into());
     }
-    if !guided && !asleep {
+    if !guided && !tagged && !asleep {
         let done = body_action(&has, face, she, her, s);
         acts |= done.is_some();
         say.extend(done);
     }
-    say.push(match (face, asleep) {
+    let framing = match (face, asleep) {
         (true, true) if guided => "The eyes stay closed.".into(),
         (true, true) => format!("{face_who} sleep{face_s}: the eyes stay closed, the chest rises and falls slowly, hair and clothes follow the breath."),
+        (true, false) if tagged => String::new(),
         (true, false) if guided || crying => format!("{face_who} blink{face_s} slowly."),
         (true, false) => format!("{face_who} blink{face_s} slowly, {face_her} shoulders rise and fall with the breath, hair and clothes follow the movement."),
         (false, _) if guided => "Keep the framing and all cropped edges as drawn.".to_owned(),
         (false, _) => "This is a close view with no face in it: skin and cloth keep their drawn shapes and markings, the body rises and falls with the breath, hair and clothes follow the movement.".to_owned(),
-    });
+    };
+    if !framing.is_empty() {
+        say.push(framing);
+    }
     let air: [(&[&str], &str); 16] = [
         (&["holding_animal"], "The small animal in the arms looks around, its ears twitch and it blinks."),
         (&["cat"], "The cat blinks, its ears twitch and the tip of its tail moves."),
@@ -245,7 +350,11 @@ pub fn words(score: impl Fn(&str) -> f32, faces: usize, motions: &[&str], letter
         (&["electricity", "sparks"], "Sparks flash."),
     ];
     let likely = |tags: &[&str]| tags.iter().any(|tag| score(tag) >= LIKELY);
-    say.extend(air.iter().filter(|(tags, _)| likely(tags) && ((face && !slide && !close) || tags != &["breath"])).map(|(_, text)| (*text).to_owned()));
+    // Beside a measured driver, a stray surroundings tag (a cat, steam)
+    // only pulls the generation away from the main movement.
+    if !guided && !tagged {
+        say.extend(air.iter().filter(|(tags, _)| likely(tags) && ((face && !slide && !close) || tags != &["breath"])).map(|(_, text)| (*text).to_owned()));
+    }
     // Holding the expression should never imply holding the whole pose.
     if close && !guided && !asleep && !acts {
         say.push("The movement flows naturally.".into());
@@ -377,20 +486,46 @@ mod tests {
         let said = |tags: &[&str], faces, motions: &[&str]| words(|t| if tags.contains(&t) { 0.9 } else { 0. }, faces, motions, None);
         let cues = ["slide_bar:down-right~400", "hip_bob~400"];
         let both = said(&["open_mouth", "smile", "hug", "tears"], 1, &cues);
-        assert!(both.starts_with("The hips pump straight up and down") && both.contains("The head slides diagonally down and right"), "{both}");
-        assert!(both.contains("twice") && both.contains("Preserve character identity."), "{both}");
+        assert!(both.starts_with("The hips drive back and forth along the direction they face") && both.contains("The head slides diagonally down and right"), "{both}");
+        assert!(both.contains("twice") && both.contains("character identity"), "{both}");
         assert!(!["hold on", "speak", "pose stays", "shake", "cries"].iter().any(|s| both.contains(s)), "{both}");
         let no_face = said(&["open_mouth", "tears", "crying"], 0, &cues);
-        assert!(no_face.contains("diagonally down and right") && no_face.contains("hips pump straight up and down"), "{no_face}");
+        assert!(no_face.contains("diagonally down and right") && no_face.contains("hips drive back and forth"), "{no_face}");
         assert!(!["head", "eye", "blink", "mouth", "lips"].iter().any(|word| no_face.contains(word)), "{no_face}");
         let crying = said(&["crying", "hug"], 1, &cues);
-        assert!(crying.contains("The head slides") && crying.contains("hips pump") && !crying.contains("shake"), "{crying}");
+        assert!(crying.contains("The head slides") && crying.contains("hips drive") && !crying.contains("shake"), "{crying}");
         let axial = said(&["running"], 0, &["ice_bar:body:up", "hip_bob"]);
         assert!(axial.contains("hips drive straight up") && !axial.contains("running") && !axial.contains("hips pump"), "{axial}");
-        assert!(said(&["eating"], 1, &["ice_bar:head:left"]).starts_with("The head slides to the left in a smooth back-and-forth motion."));
-        assert!(said(&[], 0, &["ice_bar"]).contains("drive from side to side"));
+        assert!(said(&["eating"], 1, &["ice_bar:head:left"]).starts_with("The head slides to the left and back along the same straight line"));
+        assert!(said(&[], 0, &["ice_bar"]).contains("hips drive back and forth in firm, full strokes"));
+        let stray = said(&["cat", "steam", "snowing"], 1, &["hip_bob"]);
+        assert!(!["cat", "steam", "Snow"].iter().any(|w| stray.contains(w)), "{stray}");
+        let acted = said(&["fellatio"], 1, &[]);
+        assert!(acted.starts_with("fellatio.") && acted.contains("twice") && !acted.contains("speak"), "{acted}");
+        let shafted = said(&["handjob"], 1, &[]);
+        assert!(shafted.starts_with("handjob.") && !shafted.contains("speak"), "{shafted}");
+        let hipped = said(&["sex"], 1, &[]);
+        assert!(hipped.starts_with("sex.") && hipped.contains("three times"), "{hipped}");
+        let rated_only = said(&["explicit", "open_mouth", "smile"], 1, &[]);
+        assert!(!rated_only.contains("speak"), "{rated_only}");
+        assert!(acted.contains("sucking in and out") && !acted.contains("blink"), "{acted}");
+        assert!(hipped.contains("fast piston motion"), "{hipped}");
+        assert!(shafted.contains("Fast stroking"), "{shafted}");
+        let close_view = said(&["pussy", "penis"], 0, &["hip_bob"]);
+        assert!(close_view.starts_with("penis, pussy.") && close_view.contains("fast piston motion"), "{close_view}");
+        let state_cue = said(&["cum", "tongue_out", "tears"], 1, &["hip_bob", "ice_bar:head:left"]);
+        assert!(!state_cue.contains("hips drive") && !state_cue.contains("blink") && !state_cue.contains("glisten"), "{state_cue}");
+        let mismatched = said(&["fellatio"], 1, &["hip_bob"]);
+        assert!(!mismatched.contains("hips drive"), "{mismatched}");
+        let state_only = said(&["cum", "tongue_out", "open_mouth", "cat"], 1, &[]);
+        assert!(state_only.starts_with("tongue out, cum.") && !state_only.contains("speak") && !state_only.contains("cat blinks"), "{state_only}");
+        let tagged = said(&["open_mouth", "tears"], 1, &[]);
+        assert!(tagged.contains("The head moves back and forth") && tagged.contains("twice") && !tagged.contains("speak"), "{tagged}");
+        assert!(!said(&["open_mouth"], 1, &[]).contains("head moves back and forth"));
+        let hip_only = said(&["open_mouth", "smile", "eating"], 1, &["hip_bob"]);
+        assert!(hip_only.contains("hips drive") && !["speak", "eat", "lips"].iter().any(|w| hip_only.contains(w)), "{hip_only}");
         let shut = said(&["sleeping"], 1, &cues);
-        assert!(shut.contains("hips pump") && shut.contains("eyes stay closed") && !shut.contains("blink"), "{shut}");
+        assert!(shut.contains("hips drive") && shut.contains("eyes stay closed") && !shut.contains("blink"), "{shut}");
         assert_eq!(said(&[], 1, &["happy", "flushed"]), said(&[], 1, &[]));
     }
 
@@ -405,7 +540,7 @@ mod tests {
         }
         let pair = say(&["slide_bar:right~303", "hip_bob~400@left", "hip_bob~300@right"]);
         assert_eq!(pair, say(&["slide_bar:right", "hip_bob@left", "hip_bob@right"]));
-        assert!(pair.contains("On both the left and the right") && pair.contains("to the right in a smooth"), "{pair}");
+        assert!(pair.contains("On both the left and the right") && pair.contains("slides to the right and back"), "{pair}");
         assert_eq!(say(&["ice_bar:body:down~400@left", "hip_bob~299@right"]),
                    say(&["ice_bar:body:down@left", "hip_bob@right"]));
         assert!(!say(&["close_up"]).contains("immediately"));
@@ -417,7 +552,7 @@ mod tests {
             for cue in [format!("slide_bar:{code}"), format!("ice_bar:head:{code}")] {
                 for (faces, subject) in [(0, "The visible part"), (1, "The head")] {
                     let text = words(|_| 0., faces, &[&cue], None);
-                    assert!(text.starts_with(&format!("{subject} slides {way} in a smooth back-and-forth motion.")), "{text}");
+                    assert!(text.starts_with(&format!("{subject} slides {way} and back along the same straight line")), "{text}");
                     assert!(text.contains("starts immediately") && text.contains("twice") && !text.to_lowercase().contains("bar"), "{text}");
                 }
             }
@@ -431,8 +566,8 @@ mod tests {
         let score = |t: &str| if ["open_mouth", "crying", "breath", "shouting", "singing"].contains(&t) { 0.9 } else { 0. };
         for faces in [0, 1] {
             let text = words(score, faces, &["slide_bar:left~303", "close_up", "hip_bob~400"], None);
-            assert!(text.starts_with("The hips pump straight up and down in steady strokes."), "{text}");
-            assert!(text.contains("slides to the left in a smooth back-and-forth motion."), "{text}");
+            assert!(text.starts_with("The hips drive back and forth along the direction they face"), "{text}");
+            assert!(text.contains("slides to the left and back along the same straight line"), "{text}");
             assert!(text.contains("twice"), "{text}");
             assert!(!["mouth", "lips", "speak", "shout", "breath", "quiver", "nearly still"].iter().any(|s| text.contains(s)), "{text}");
             assert_eq!(text.contains("subtle changes"), faces == 1);
