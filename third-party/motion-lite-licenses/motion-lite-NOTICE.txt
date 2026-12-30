@@ -6,6 +6,11 @@ Light animation models (motion-lite folder): sources and licenses
   改変: ONNX Runtimeで静的INT8量子化しました。元のモデルとは出力が少し異なります。
   Source: RT-DETRv4-X Manga109-s v2 (Apache-2.0). Modified: statically quantized to INT8 with ONNX Runtime; outputs differ slightly from the original.
 
+- motion-lite/rtdetr-640-int8.onnx
+  元: 同上（RT-DETRv4-X Manga109-s v2、Apache-2.0）。
+  改変: 入力640px用に定数を作り直し、ONNX Runtimeで静的INT8量子化しました。元のモデルとは出力が異なります。
+  Source: as above (RT-DETRv4-X Manga109-s v2, Apache-2.0). Modified: constants remade for 640 px input, statically quantized to INT8 with ONNX Runtime; outputs differ from the original.
+
 - motion-lite/wd-convnext-int8.onnx / motion-lite/selected_tags.csv
   元: wd-convnext-tagger-v3（SmilingWolf、Hugging Face SmilingWolf/wd-convnext-tagger-v3、Apache-2.0、licenses/wd-tagger-Apache-2.0.txt）。
   改変: ONNX RuntimeでINT8量子化しました。元のモデルとは出力が少し異なります。selected_tags.csv は元のまま。

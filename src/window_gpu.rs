@@ -1422,4 +1422,116 @@ mod tests {
             eprintln!("smooth={smooth}: {:.1} fps, refresh {:.2} ms", 90. / start.elapsed().as_secs_f32(), r.refresh);
         }
     }
+
+    /// The pace of a page's motion alone and beside each analysis. At opacity 0.
+    /// CCM_TEST_DATA: a ComiColorMate-data folder; CCM_TEST_PAGE: a page.rgb ("width height\n", then RGB).
+    #[test]
+    #[ignore = "needs a screen, a GPU and the GPU pack"]
+    fn drawing_beside_an_analysis() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let data = std::path::PathBuf::from(std::env::var("CCM_TEST_DATA").unwrap());
+        let bytes = std::fs::read(std::env::var("CCM_TEST_PAGE").unwrap()).unwrap();
+        let nl = bytes.iter().position(|b| *b == b'\n').unwrap();
+        let head: Vec<u32> = std::str::from_utf8(&bytes[..nl]).unwrap().split_whitespace().map(|v| v.parse().unwrap()).collect();
+        let (w, h) = (head[0] as usize, head[1] as usize);
+        let rgb = &bytes[nl + 1..];
+        let mut s = Surface::new();
+        s.info = BitmapInfo::rgb32(w as u32, h as u32);
+        s.serial = 1;
+        s.bgra = rgb.chunks_exact(3).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
+        let mask = |rows: &str| rows.repeat(4);
+        let spec = format!("P laugh 0 0 500 1400 4 4 {} {} 250 800 200 0 | P angry 450 0 500 1400 4 4 {} {} 250 800 200 0",
+            mask("40ffff40"), "00".repeat(8) + &"ff".repeat(8), mask("40ffff40"), "00".repeat(8) + &"ff".repeat(8));
+        let cues: Vec<Cue> = [60u32, 1180].iter().map(|&x| {
+            let area = Area { x, y: 100, w: 980, h: 1450 };
+            let scene = Arc::new(Scene::parse(&spec, area.w, area.h).unwrap());
+            Cue::grounded(area, area, "scene").unwrap().with_scene(Some(scene))
+        }).collect();
+        s.motion.regions = cues.iter().map(|c| {
+            Patch::from_surface(&s, c.panel).and_then(|p| p.with_scene(c.effect.scene.as_deref())).unwrap()
+        }).collect();
+        assert!(s.motion.regions.iter().all(Patch::gpu_ready));
+        let index = crate::gpu::inference_adapter(crate::gpu::AUTO).map_or(0, |(i, _)| i);
+        for engine in ["none", "high quality", "light"] {
+            let mut r = Renderer::new().unwrap();
+            let below = r.out.as_ref().unwrap().window;
+            // When each reading began: the people first, then the rest.
+            let phases = std::sync::Mutex::new(Vec::<(Instant, &str)>::new());
+            let mut slow = Vec::new();
+            let (ready, stop) = (AtomicBool::new(engine == "none"), AtomicBool::new(false));
+            std::thread::scope(|scope| {
+                let work = (engine != "none").then(|| scope.spawn(|| {
+                    let mut l = if engine == "light" {
+                        crate::lite::LiteSession::launch(&data, false, true, Default::default()).unwrap()
+                    } else {
+                        crate::lite::LiteSession::launch_gpu(&data, ccm_motion_ort::Device::Dml(index), false, true, Default::default()).unwrap()
+                    };
+                    let mut frame = crate::window::Frame { width: w as u32, height: h as u32, rgb: rgb.to_vec() };
+                    let (mut first, mut full) = (Vec::new(), Vec::new());
+                    let mut n = 0usize;
+                    while !stop.load(Ordering::Relaxed) {
+                        // Another picture each time: the last answers are remembered.
+                        frame.rgb[3 * n] ^= 0x7f;
+                        let t = Instant::now();
+                        phases.lock().unwrap().push((t, "first"));
+                        l.page(&frame, &[], false).unwrap();
+                        let a = t.elapsed().as_millis();
+                        phases.lock().unwrap().push((Instant::now(), "full"));
+                        let done = l.letters(&|| stop.load(Ordering::Relaxed)).unwrap();
+                        if n > 0 {
+                            first.push(a);
+                            if done { full.push(t.elapsed().as_millis()); }
+                        }
+                        n += 1;
+                        ready.store(true, Ordering::Relaxed);
+                    }
+                    format!("{} | first {first:?} full {full:?} fallbacks {:?} | {}", l.describe(), l.take_fallbacks(), l.take_notes().iter().filter(|n| n.starts_with("内訳 ")).last().cloned().unwrap_or_default())
+                }));
+                while !ready.load(Ordering::Relaxed) {
+                    assert!(work.as_ref().is_none_or(|w| !w.is_finished()));
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                let mut gaps = Vec::new();
+                let start = Instant::now();
+                let mut last: Option<Instant> = None;
+                while start.elapsed() < Duration::from_secs(if engine == "none" { 4 } else { 12 }) {
+                    r.wait();
+                    r.frame(&mut s, &cues, start.elapsed(), 1., 0).unwrap();
+                    r.show(below, &Rect { left: 0, top: 0, right: w as i32, bottom: h as i32 }, true).unwrap();
+                    // Windows ends a program whose window does not answer.
+                    unsafe {
+                        let mut m = std::mem::zeroed();
+                        while PeekMessageW(&mut m, 0, 0, 0, 1) != 0 {
+                            DispatchMessageW(&m);
+                        }
+                    }
+                    let now = Instant::now();
+                    if let Some(l) = last.replace(now) {
+                        let gap = now.duration_since(l).as_secs_f32() * 1000.;
+                        gaps.push(gap);
+                        if gap >= 40. {
+                            slow.push(now);
+                        }
+                    }
+                }
+                stop.store(true, Ordering::Relaxed);
+                let fps = gaps.len() as f32 / (gaps.iter().sum::<f32>() / 1000.);
+                gaps.sort_by(f32::total_cmp);
+                let at = |p: f32| gaps[((gaps.len() - 1) as f32 * p) as usize];
+                eprintln!("analysis {engine}: {fps:.1} fps, gap med {:.1} p95 {:.1} p99 {:.1} max {:.1} ms, 40 ms or more: {}",
+                    at(0.5), at(0.95), at(0.99), at(1.), gaps.iter().filter(|g| **g >= 40.).count());
+                if let Some(w) = work {
+                    let phases = phases.lock().unwrap().clone();
+                    let mut counts = std::collections::BTreeMap::new();
+                    for at in &slow {
+                        if let Some((began, name)) = phases.iter().rev().find(|(t, _)| t <= at) {
+                            *counts.entry((*name, at.duration_since(*began).as_millis() / 500)).or_insert(0) += 1;
+                        }
+                    }
+                    eprintln!("    slow frames by reading and half second: {counts:?}");
+                    eprintln!("    {}", w.join().unwrap());
+                }
+            });
+        }
+    }
 }

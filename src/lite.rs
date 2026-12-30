@@ -1,6 +1,6 @@
 //! The bundled light animation: the GPU pack's questions answered in this
 //! process on the CPU, with the reply strings the Python worker would send.
-//! The people detector (RT-DETR 1280 INT8), expression tagger and lettering
+//! The people detector (RT-DETR INT8, 640 and 1280 px), expression tagger and lettering
 //! detector run through the app's own onnxruntime.dll; ccm-motion-core does
 //! the rest. One analysis per page answers PAGE, then every FACES and FINAL.
 use crate::{layout::Area, window::Frame};
@@ -10,6 +10,9 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
 pub const DETECTOR: &str = "rtdetr-1280-int8.onnx";
+/// The same detector for 640 px (the Android app's model): about three times faster. It
+/// reads the page first; DETECTOR looks again where it was not sure (`Again`).
+pub const DETECTOR_640: &str = "rtdetr-640-int8.onnx";
 /// wd-convnext-tagger-v3 INT8 (the Android app's model): about 1.6x faster
 /// per face than wd-swinv2 INT8 on the CPU, with the same tags.
 pub const TAGGER: &str = "wd-convnext-int8.onnx";
@@ -136,6 +139,10 @@ pub struct LiteSession {
     letters: Option<Koharu>,
     tagger: Option<WdTagger>,
     detector: RtDetr,
+    /// The 1280 px detector where the light mode reads with the 640 px one (see `Again`).
+    surer: Option<RtDetr>,
+    /// Its file and the runtime library; None: `detector` is all there is.
+    surer_file: Option<(String, PathBuf)>,
     tuning: Tuning,
     options: Options,
     threads: i32,
@@ -154,26 +161,57 @@ pub struct LiteSession {
     /// The page still waiting for its full reading.
     unread: Option<(CoreFrame, Vec<CoreArea>, bool)>,
     /// Recent people-detector results, so the full reading reuses the first.
-    seen: VecDeque<(u64, Detections)>,
+    seen: VecDeque<Seen>,
     /// Recent silhouettes, for the same reason.
     cuts: VecDeque<(u64, Vec<f32>)>,
 }
 
-/// About half of the cores, at most four: more threads were not faster in
-/// the check tool, and the reader and the colorizer keep the rest.
-/// Half the logical cores, up to 8: on a 4-core test machine 2 -> 4 threads
-/// took a light page from 23 s to 15 s, and the old cap of 4 left most of a
-/// larger CPU idle while the page waited for its motion.
+/// Half the logical cores, at most four. With 8 threads on a Ryzen 7 8845HS the page's
+/// motion lost frames beside the analysis (51 to 59 fps, with 4 as without it: 59 to 60),
+/// and people moved only 0.15 s sooner.
 fn threads() -> i32 {
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-    (cores / 2).clamp(1, 8) as i32
+    (cores / 2).clamp(1, 4) as i32
 }
 
 /// The people detector, remembering its last few answers by input, so the
 /// full reading of a page (and a quick return to it) skips the detector.
 struct Remembered<'a> {
     inner: &'a mut RtDetr,
-    seen: &'a mut VecDeque<(u64, Detections)>,
+    seen: &'a mut VecDeque<Seen>,
+    /// With the full reading: the second look at a page the 640 px model was not sure of.
+    again: Option<Again<'a>>,
+}
+
+/// A detector's answer: the input's hash, what was found, whether it was looked at again.
+type Seen = (u64, Detections, bool);
+
+/// The 1280 px detector behind the 640 px one, opened at its first use.
+struct Again<'a> {
+    detector: &'a mut Option<RtDetr>,
+    library: String,
+    file: PathBuf,
+    threads: i32,
+    stop: &'a dyn Fn() -> bool,
+}
+
+impl Again<'_> {
+    fn look(&mut self, page: &Luma, found: &mut Detections) -> Result<(), String> {
+        if !ccm_motion_core::rtdetr::doubtful(found) || !self.file.is_file() {
+            return Ok(());
+        }
+        if (self.stop)() {
+            return Err(STOPPED.into());
+        }
+        if self.detector.is_none() {
+            let mut d = RtDetr::open(&self.library, &self.file, 1280, self.threads, true)?;
+            d.threshold = 0.1;
+            *self.detector = Some(d);
+        }
+        let more = self.detector.as_mut().unwrap().detect(page)?;
+        ccm_motion_core::rtdetr::filled(found, more);
+        Ok(())
+    }
 }
 
 impl PeopleDetector for Remembered<'_> {
@@ -188,13 +226,21 @@ impl PeopleDetector for Remembered<'_> {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         (page.w, page.h, &page.px).hash(&mut h);
         let key = h.finish();
-        if let Some((_, found)) = self.seen.iter().find(|(k, _)| *k == key) {
-            return Ok(found.clone());
+        let i = match self.seen.iter().position(|s| s.0 == key) {
+            Some(i) => i,
+            None => {
+                let found = self.inner.detect(page)?;
+                self.seen.push_front((key, found, false));
+                self.seen.truncate(24);
+                0
+            }
+        };
+        let (_, found, twice) = &mut self.seen[i];
+        if let (Some(again), false) = (self.again.as_mut(), *twice) {
+            again.look(page, found)?;
+            *twice = true;
         }
-        let found = self.inner.detect(page)?;
-        self.seen.push_front((key, found.clone()));
-        self.seen.truncate(24);
-        Ok(found)
+        Ok(found.clone())
     }
 }
 
@@ -280,7 +326,13 @@ impl LiteSession {
             ));
         }
         let threads = threads();
-        let mut detector = RtDetr::open(&library, &dir.join(DETECTOR), 1280, threads, true)?;
+        let fast = dir.join(DETECTOR_640);
+        let surer_file = fast.is_file().then(|| (library.to_string(), dir.join(DETECTOR)));
+        let mut detector = if fast.is_file() {
+            RtDetr::open(&library, &fast, 640, threads, true)?
+        } else {
+            RtDetr::open(&library, &dir.join(DETECTOR), 1280, threads, true)?
+        };
         // Weak candidates stay; the tuning thresholds decide what is used.
         detector.threshold = 0.1;
         // A motion-lite folder from v0.4.0 has only the older swinv2 model.
@@ -301,6 +353,8 @@ impl LiteSession {
             letters,
             tagger,
             detector,
+            surer: None,
+            surer_file,
             tuning: Tuning { head_aggressive, hip, ..Tuning::default() },
             options,
             threads,
@@ -345,6 +399,8 @@ impl LiteSession {
             letters: Some(letters),
             tagger: Some(tagger),
             detector,
+            surer: None,
+            surer_file: None,
             tuning: Tuning { head_aggressive, hip, ..Tuning::default() },
             options,
             threads,
@@ -488,7 +544,10 @@ impl LiteSession {
         if let Some(c) = cut.as_mut() {
             models.segmenter = Some(c as &mut dyn ccm_motion_core::silhouette::Segmenter);
         }
-        let mut detector = Remembered { inner: &mut self.detector, seen: &mut self.seen };
+        let again = self.surer_file.clone().filter(|_| full).map(|(library, file)| Again {
+            detector: &mut self.surer, library, file, threads: self.threads, stop,
+        });
+        let mut detector = Remembered { inner: &mut self.detector, seen: &mut self.seen, again };
         analyze_pages(frame, pages, &mut detector, &mut models, &tuning)
     }
 
@@ -545,9 +604,11 @@ impl LiteSession {
     /// props and lettering at once); a panel the analysis did not report has none.
     pub fn request(&mut self, panel: Area, mode: &str) -> Result<(), String> {
         let answers = if mode == "FINAL" && self.unread.is_none() { &self.finals } else { &self.panels };
+        // A panel the second look at the people drew otherwise keeps its first reading.
         let line = match mode {
             "FACES" | "FINAL" => answers
                 .iter()
+                .chain(&self.panels)
                 .find(|(area, _)| *area == panel)
                 .map_or_else(|| "NONE".to_owned(), |(_, line)| line.clone()),
             _ => "NONE".to_owned(),

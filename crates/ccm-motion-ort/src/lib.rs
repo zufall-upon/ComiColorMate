@@ -164,11 +164,19 @@ impl PeopleDetector for RtDetr {
         true
     }
     fn detect(&mut self, page: &Luma) -> Result<Detections, String> {
-        let Some((pair, width)) = rtdetr::doubled(page) else { return self.look(page) };
-        let mut found = rtdetr::single(self.look(&pair)?, width);
-        if rtdetr::unsure(&found) {
-            let (parts, below) = rtdetr::halves(page);
-            rtdetr::surer(&mut found, &self.look(&parts)?, width, below);
+        let mut found = match rtdetr::doubled(page) {
+            None => self.look(page)?,
+            Some((pair, width)) => {
+                let mut found = rtdetr::single(self.look(&pair)?, width);
+                if rtdetr::unsure(&found) {
+                    let (parts, below) = rtdetr::halves(page);
+                    rtdetr::surer(&mut found, &self.look(&parts)?, width, below);
+                }
+                found
+            }
+        };
+        if self.size == 640 {
+            rtdetr::grown(&mut found, page);
         }
         Ok(found)
     }

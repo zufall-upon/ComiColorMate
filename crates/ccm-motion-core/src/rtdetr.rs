@@ -54,6 +54,55 @@ pub fn single(mut d: Detections, width: usize) -> Detections {
     d
 }
 
+/// The 640 px model draws its boxes too small, by about the same share everywhere:
+/// left, top, right and bottom to add, in parts of the box, against the 1280 px model on
+/// 18 test pictures (frames then overlap its frames by 0.95 instead of 0.85, bodies by
+/// 0.91 instead of 0.82).
+pub fn grown(d: &mut Detections, page: &Luma) {
+    let (pw, ph) = (page.w as f32, page.h as f32);
+    for (list, by) in [
+        (&mut d.faces, [0.02, 0.03, 0.02, 0.03]),
+        (&mut d.bodies, [0.04, 0.05, 0.03, 0.04]),
+        (&mut d.frames, [0.035, 0.05, 0.025, 0.045]),
+    ] {
+        for (_, b) in list.iter_mut() {
+            let (w, h) = (b[2] - b[0], b[3] - b[1]);
+            *b = [(b[0] - by[0] * w).max(0.), (b[1] - by[1] * h).max(0.), (b[2] + by[2] * w).min(pw), (b[3] + by[3] * h).min(ph)];
+        }
+    }
+}
+
+/// Whether the 640 px model may have missed someone: a person it is not sure of, a face
+/// without a body, or nobody at all. On the test pictures every page with a miss was one.
+pub fn doubtful(d: &Detections) -> bool {
+    const FACE: std::ops::Range<f32> = 0.2..0.45;
+    const BODY: std::ops::Range<f32> = 0.2..0.6;
+    let bare = |f: &[f32; 4]| {
+        let (x, y) = ((f[0] + f[2]) / 2., (f[1] + f[3]) / 2.);
+        !d.bodies.iter().any(|(s, b)| *s >= BODY.end && b[0] <= x && x <= b[2] && b[1] <= y && y <= b[3])
+    };
+    d.faces.iter().any(|(s, f)| FACE.contains(s) || (*s >= FACE.end && bare(f)))
+        || d.bodies.iter().any(|(s, _)| BODY.contains(s))
+        || !d.bodies.iter().any(|(s, _)| *s >= BODY.end)
+}
+
+/// The people of `more` (the 1280 px model) put into `first`: its box and the higher score
+/// for someone in both, and those `first` missed. The frames stay, and so do the panels.
+pub fn filled(first: &mut Detections, more: Detections) {
+    for (list, more) in [(&mut first.faces, more.faces), (&mut first.bodies, more.bodies)] {
+        let old = std::mem::take(list);
+        let mut left: Vec<_> = old.into_iter().map(Some).collect();
+        for (score, b) in more {
+            let same = left.iter_mut().filter(|o| o.as_ref().is_some_and(|(_, a)| overlap(a, &b) > 0.5))
+                .max_by(|p, q| p.as_ref().unwrap().0.total_cmp(&q.as_ref().unwrap().0));
+            let was = same.and_then(Option::take).map_or(0., |(s, _)| s);
+            list.push((score.max(was), b));
+        }
+        list.extend(left.into_iter().flatten());
+        list.sort_by(|a, b| b.0.total_cmp(&a.0));
+    }
+}
+
 /// People between these scores are looked at once more (`halves`).
 const UNSURE: std::ops::Range<f32> = 0.2..0.45;
 
@@ -188,5 +237,37 @@ mod tests {
         assert_eq!(single(Detections { bodies, ..Default::default() }, 10).bodies, [(0.7, [0., 0., 6., 6.])], "cut at the seam, then whole on both: one person");
         assert!(doubled(&Luma { w: 6, h: 4, px: vec![0; 24] }).is_none(), "a wide picture");
         assert!(doubled(&Luma { w: 2, h: 12, px: vec![0; 24] }).is_none(), "a long strip");
+    }
+
+    #[test]
+    fn small_boxes_grow_within_the_page() {
+        let page = Luma { w: 200, h: 100, px: vec![0; 20_000] };
+        let mut d = Detections { bodies: vec![(0.9, [50., 20., 150., 60.])], frames: vec![(0.9, [2., 2., 198., 98.])], ..Default::default() };
+        grown(&mut d, &page);
+        assert_eq!(d.bodies[0].1.map(f32::round), [46., 18., 153., 62.]);
+        assert_eq!(d.frames[0].1, [0., 0., 200., 100.]);
+    }
+
+    #[test]
+    fn a_page_with_a_possible_miss_is_doubtful() {
+        let body = |s| vec![(s, [0., 0., 100., 200.])];
+        let face = |s| vec![(s, [30., 10., 60., 50.])];
+        let page = |faces, bodies| Detections { faces, bodies, ..Default::default() };
+        assert!(!doubtful(&page(face(0.8), body(0.8))));
+        assert!(!doubtful(&page(Vec::new(), body(0.8))), "someone from behind");
+        assert!(doubtful(&page(face(0.8), body(0.5))), "an unsure body");
+        assert!(doubtful(&page(face(0.3), body(0.8))), "an unsure face");
+        assert!(doubtful(&page(face(0.8), vec![(0.9, [300., 0., 400., 200.])])), "a face without its body");
+        assert!(doubtful(&page(Vec::new(), Vec::new())), "nobody");
+        assert!(!doubtful(&page(face(0.8), vec![(0.8, [0., 0., 100., 200.]), (0.15, [5., 0., 90., 90.])])), "hardly anything is nothing");
+    }
+
+    #[test]
+    fn the_second_look_adds_who_was_missed_and_keeps_the_frames() {
+        let mut first = Detections { bodies: vec![(0.5, [10., 10., 100., 200.]), (0.7, [300., 0., 400., 200.])], frames: vec![(0.9, [0., 0., 500., 300.])], ..Default::default() };
+        let more = Detections { bodies: vec![(0.9, [5., 5., 105., 205.]), (0.6, [150., 0., 250., 200.])], frames: vec![(0.9, [0., 0., 250., 300.])], ..Default::default() };
+        filled(&mut first, more);
+        assert_eq!(first.bodies, [(0.9, [5., 5., 105., 205.]), (0.7, [300., 0., 400., 200.]), (0.6, [150., 0., 250., 200.])]);
+        assert_eq!(first.frames, [(0.9, [0., 0., 500., 300.])]);
     }
 }

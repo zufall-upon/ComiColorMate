@@ -238,7 +238,7 @@ fn apply_profile_to(
     profile: &crate::settings::MotionProfile,
     lite_ready: bool,
 ) {
-    let lite = profile.engine_lite(platform.gpu_motion_possible());
+    let lite = profile.engine_lite(platform.gpu_motion_possible() && !platform.motion_gpu_built_in());
     platform.set_motion_lite(lite, lite_ready);
     platform.set_motion_repeat(profile.repeat());
     platform.set_motion_pace(profile.pace());

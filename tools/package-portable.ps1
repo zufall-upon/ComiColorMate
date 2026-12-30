@@ -97,9 +97,10 @@ if ($NeeViewSetupOnly) {
     # The light animation models and their notices (motion-lite/README.txt points to licenses/motion-lite-NOTICE.txt).
     # wd-tagger-int8.onnx is only a fallback when wd-convnext-int8.onnx is missing (src/lite.rs), so it stays out.
     if (!$MotionLiteDirectory) { $MotionLiteDirectory = Join-Path $root 'motion-lite' }
-    foreach ($name in @('README.txt', 'animeface-2009.bin', 'koharu-layout-768-int8.onnx', 'rtdetr-1280-int8.onnx', 'selected_tags.csv', 'wd-convnext-int8.onnx')) {
+    foreach ($name in @('README.txt', 'animeface-2009.bin', 'koharu-layout-768-int8.onnx', 'rtdetr-1280-int8.onnx', 'rtdetr-640-int8.onnx', 'selected_tags.csv', 'wd-convnext-int8.onnx')) {
         $files['motion-lite/' + $name] = (Get-Item -LiteralPath (Join-Path $MotionLiteDirectory $name)).FullName
     }
+    if ((Get-FileHash -LiteralPath $files['motion-lite/rtdetr-640-int8.onnx'] -Algorithm SHA256).Hash -ne '213C2F48DEEE0674907179AEAA7B22C6052AF9C36EE11B39B2D7A69FF978466E') { throw 'Not the checked rtdetr-640-int8.onnx.' }
     # The in-between motion of the AI's parts; without it they play as in v0.7.1.
     if (!$RifeDirectory) { $RifeDirectory = Join-Path $root 'rife' }
     $rife = Join-Path $RifeDirectory 'rife-flow.onnx'
