@@ -226,6 +226,7 @@ impl Drop for Analyzer {
 
 /// A screen NeeView will show next, analysed from its page files while the
 /// GPU is idle. When it comes on screen, the reading is used at once.
+#[derive(Clone)]
 pub struct Ahead {
     pub generation: u64,
     pub book: String,
@@ -248,6 +249,8 @@ pub struct Ahead {
 /// keeps the screen it was drawn as, to go on from its characters.
 struct Ready {
     key: String,
+    /// Its page files in screen order (cut_key at height 0).
+    files: String,
     frame: Option<Arc<Frame>>,
     sketch: Vec<u8>,
     /// The sketch cells on the pages (see `prefetch::page_cells`).
@@ -262,6 +265,25 @@ struct Ready {
     /// Where each page sits on that cut (page_parts).
     parts: Vec<Area>,
     places: Vec<Place>,
+}
+
+impl Ready {
+    /// Whether it is the page on screen: the same files, cut a pixel or two apart
+    /// at most (as for saved plans). A capture is often a pixel wider than the pages drawn.
+    fn shows(&self, files: &str, width: u32, height: u32) -> bool {
+        self.files == files && self.width.abs_diff(width) <= 2 && self.height.abs_diff(height) <= 2
+    }
+
+    /// Its plan for a page of that size; None when a panel would not fit on it.
+    fn plan_for(&self, key: &str, width: u32, height: u32) -> Option<Plan> {
+        if (self.width, self.height) == (width, height) {
+            return Some(Plan { page_key: key.to_owned(), persisted: false, saved_faces: false, ..self.plan.clone() });
+        }
+        let mut plan = Plan::decode(&self.plan.encode(), key.to_owned(), self.adapter, width, height)?;
+        plan.persisted = false;
+        plan.saved_faces = false;
+        Some(plan)
+    }
 }
 
 /// A plan's cues as the screen plays them, from the pages' cut at `at` on it.
@@ -403,6 +425,8 @@ struct Page {
     parts: Vec<Area>,
     /// The reader's view width and where the capture starts in it (prefetch::render_in).
     view: (u32, u32),
+    /// The second half of a page whose people move already (State::rest).
+    rest: bool,
 }
 
 #[derive(Default)]
@@ -418,6 +442,18 @@ struct State {
     pending: Option<Page>,
     /// A screen to read ahead; dropped whenever a page arrives.
     ahead: Option<Ahead>,
+    /// On a GPU that also draws the screen, expressions and lettering take 5 to 10 s of a
+    /// spread. While another screen waits to be read ahead (`people_first`, told by the
+    /// app), a page stops once its people move; the next screen's people are read, then
+    /// this rest of the page, then the next screen's. Turned to early, the next page
+    /// moves at once.
+    people_first: bool,
+    /// The page to go on with, at the latest at this time.
+    rest: Option<(Page, Instant)>,
+    /// The next screen's people had their turn.
+    rest_due: bool,
+    /// The next screen, its people read.
+    ahead_rest: Option<Ahead>,
     solo: Option<Solo>,
     /// The export that asked for `solo` pages is over.
     solo_over: bool,
@@ -432,6 +468,21 @@ struct State {
     /// Drop the inference session from the GPU (AniSora AI loop); answered when done.
     release: Option<std::sync::mpsc::Sender<()>>,
     closed: bool,
+}
+
+impl State {
+    fn drop_rest(&mut self) {
+        self.rest = None;
+        self.ahead_rest = None;
+    }
+    /// The page's rest is next: nothing to read ahead came, or it has been.
+    fn rest_next(&self) -> bool {
+        self.rest.as_ref().is_some_and(|(_, until)| self.rest_due || self.ahead.is_none() && (!self.people_first || Instant::now() >= *until))
+    }
+    /// The screen read ahead can go on.
+    fn ahead_rest_next(&self) -> bool {
+        self.rest.is_none() && self.ahead.is_none() && self.ahead_rest.is_some()
+    }
 }
 
 struct Control {
@@ -453,6 +504,22 @@ impl Control {
             s = self.changed.wait_timeout(s, remaining).unwrap().0;
         }
         false
+    }
+    /// Leaves the rest of this page for after the next screen's people. False: go on.
+    fn put_off(&self, page: &Page, revision: u64) -> bool {
+        const LATEST: Duration = Duration::from_secs(4);
+        let mut s = self.state.lock().unwrap();
+        if page.rest || !s.people_first || s.closed || s.forget || s.revision != revision || s.generation != page.generation
+            || s.pending.is_some() || s.release.is_some()
+        {
+            return false;
+        }
+        s.rest = Some((Page { rest: true, ..page.clone() }, Instant::now() + LATEST));
+        s.rest_due = false;
+        true
+    }
+    fn page_waits(&self) -> bool {
+        self.state.lock().unwrap().rest.is_some()
     }
     fn signal_cancel(&self) {
         unsafe {
@@ -532,6 +599,7 @@ impl Worker {
             state.revision = state.revision.wrapping_add(1);
             state.pending = None;
             state.ahead = None;
+            state.drop_rest();
             state.busy = true;
             self.control.signal_cancel();
             self.control.changed.notify_one();
@@ -550,6 +618,7 @@ impl Worker {
         state.shaft_bob_aggressive = shaft;
         state.hip_bob_aggressive = hip;
         state.pending = None;
+        state.drop_rest();
         self.control.signal_cancel();
         if restart {
             state.revision = state.revision.wrapping_add(1);
@@ -565,6 +634,7 @@ impl Worker {
             // Both modes take the values with each page; no restart.
             state.lite = options;
             state.pending = None;
+            state.drop_rest();
             self.control.signal_cancel();
         }
     }
@@ -575,9 +645,23 @@ impl Worker {
 
     /// Nothing is being processed or waiting.
     pub fn idle(&self) -> bool {
+        self.free() && self.control.state.lock().unwrap().rest.is_none()
+    }
+
+    /// As `idle`, but a page may wait for a screen to be read ahead (State::rest).
+    pub fn free(&self) -> bool {
         let state = self.control.state.lock().unwrap();
         !state.busy && !state.forget && state.pending.is_none() && state.probe.is_none() && state.ahead.is_none() && state.release.is_none()
-            && state.solo.is_none()
+            && state.solo.is_none() && state.ahead_rest.is_none()
+    }
+
+    /// Whether another screen waits to be read ahead (State::people_first).
+    pub fn set_people_first(&self, on: bool) {
+        let mut state = self.control.state.lock().unwrap();
+        if state.people_first != on {
+            state.people_first = on;
+            self.control.changed.notify_one();
+        }
     }
 
     /// The only work is a page of a book export.
@@ -632,6 +716,7 @@ impl Worker {
         state.forget = true;
         state.pending = None;
         state.ahead = None;
+        state.drop_rest();
         state.probe = None;
         self.control.signal_cancel();
         self.control.changed.notify_one();
@@ -655,6 +740,7 @@ impl Worker {
                 views,
                 parts: Vec::new(),
                 view,
+                rest: false,
             });
             self.control.changed.notify_one();
         }
@@ -674,6 +760,7 @@ impl Worker {
         state.generation = generation;
         state.pending = None;
         state.ahead = None;
+        state.drop_rest();
         self.control.signal_cancel();
         self.control.changed.notify_one();
     }
@@ -728,6 +815,10 @@ impl Session {
     }
     fn describe(&self) -> String {
         self.0.describe()
+    }
+    /// The people are read on a GPU that also draws the screen, the rest on the CPU.
+    fn shares_gpu(&self) -> bool {
+        self.0.shares_gpu()
     }
     /// Models that left DirectML for the CPU since the last call.
     fn fallbacks(&mut self) -> Vec<String> {
@@ -875,6 +966,7 @@ fn parse_scene(rest: &str, panel: Area) -> Result<Hit, String> {
     })
 }
 
+#[derive(Clone)]
 struct Plan {
     page_key: String,
     adapter: u64,
@@ -1317,6 +1409,8 @@ fn scan(
     out: &mpsc::Sender<Event>,
     log: &Path,
     previous: impl FnOnce() -> Option<Plan>,
+    // Asked once the people move: whether the rest is for later.
+    later: &dyn Fn() -> bool,
 ) -> Result<(), String> {
     let generation = page.generation;
     // Only read the old SQLite record on a miss, at most once across both passes.
@@ -1435,6 +1529,9 @@ fn scan(
     if plan.finals.len() < plan.panels.len() && !letters {
         // The light mode's full reading is real work: a turned page stops here
         // and keeps the characters found so far.
+        if later() {
+            return Ok(());
+        }
         if !control.begin_panel(revision, generation) || !session.letters(control, revision, generation)? {
             return Ok(());
         }
@@ -1532,6 +1629,7 @@ fn read_solo(session: &mut Option<Session>, data: &Path, control: &Control, revi
         views: Vec::new(),
         parts: Vec::new(),
         view: (solo.frame.width, 0),
+        rest: false,
     };
     let mut plan = Plan {
         page_key: page.exact.clone(),
@@ -1547,7 +1645,7 @@ fn read_solo(session: &mut Option<Session>, data: &Path, control: &Control, revi
     };
     // Nothing of it reaches the display.
     let (sink, _) = mpsc::channel();
-    let scanned = scan(&page, &mut plan, worker, control, revision, &sink, log, || None);
+    let scanned = scan(&page, &mut plan, worker, control, revision, &sink, log, || None, &|| false);
     match scanned {
         Ok(()) if plan.finished() => Ok(ahead_cues(&plan)),
         Ok(()) => Err(SoloError::Interrupted),
@@ -1594,8 +1692,13 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
         state.busy = false;
         while !state.closed && !state.forget && state.revision == revision && state.pending.is_none() && state.probe.is_none()
             && state.ahead.is_none() && state.release.is_none() && state.solo.is_none() && !state.solo_over
+            && !state.rest_next() && !state.ahead_rest_next()
         {
-            state = control.changed.wait(state).unwrap();
+            let left = state.rest.as_ref().map(|(_, until)| until.saturating_duration_since(Instant::now()));
+            state = match left {
+                Some(left) => control.changed.wait_timeout(state, left).unwrap().0,
+                None => control.changed.wait(state).unwrap(),
+            };
         }
         if state.closed {
             break;
@@ -1621,11 +1724,25 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
         let changed = revision != state.revision;
         let forget = std::mem::take(&mut state.forget);
         revision = state.revision;
-        let page = state.pending.take();
+        let mut page = state.pending.take();
+        if page.is_some() {
+            state.drop_rest();
+        } else if state.rest_next() {
+            page = state.rest.take().map(|(p, _)| p);
+        }
         if let Some(p) = page.as_ref() {
             screen = Some((p.generation, p.frame.clone(), p.view));
         }
-        let ahead = state.ahead.take().filter(|_| page.is_none());
+        // A screen to read ahead waits for the page's rest; a new page drops it.
+        let ahead = match page.as_ref() {
+            Some(p) if p.rest => None,
+            Some(_) => { state.ahead = None; None }
+            None if state.ahead.is_none() && state.rest.is_none() => state.ahead_rest.take(),
+            None => state.ahead.take(),
+        };
+        if ahead.is_some() {
+            state.rest_due = true;
+        }
         let shaft_bob_aggressive = state.shaft_bob_aggressive;
         let probe = state.probe.take();
         // An export's page runs when nothing for the screen waits.
@@ -1665,6 +1782,8 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
         let Some(adapter) = adapter else { continue };
         let mut page = page;
         let mut back = None;
+        // As it came, for its second half (State::rest).
+        let whole = page.clone();
         // The page's files and height on screen (cut_key).
         let mut alias: Option<(Vec<String>, u32)> = None;
         if let Some(p) = page.as_mut() {
@@ -1739,6 +1858,7 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                 if !control.begin_panel(revision, ahead.generation) {
                     return Ok(());
                 }
+                let as_asked = ahead.clone();
                 // The prebuild's pages as tall as NeeView shows pages (its view's height
                 // counts bars that come and go).
                 if let Some(h) = page_height.filter(|&h| ahead.batch && h <= ahead.height) {
@@ -1869,7 +1989,7 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                             crate::record(&log, &format!("動き: 先読み（保存から） {names:?} panels={}", plan.panels.len()));
                             let _ = out.send(Event::Ahead(AheadScreen { pages: ahead.pages.clone(), width: ahead.width, height: ahead.height,
                                 background: ahead.background, illustration: ahead.illustration, cues: moved_cues(&plan, at), batch: ahead.batch, places: places.clone() }));
-                            ready.push_front(Ready { key, frame: None, sketch, cells, width: frame.width, height: frame.height,
+                            ready.push_front(Ready { key, files: cut_key(&ahead.pages, 0), frame: None, sketch, cells, width: frame.width, height: frame.height,
                                                      variant, adapter, plan, at, parts, places });
                             ready.truncate(crate::prefetch::MAX_NEXT);
                             return Ok(());
@@ -1894,6 +2014,7 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                     views: Vec::new(),
                     parts: parts.clone(),
                     view: (frame.width, 0),
+                    rest: false,
                 };
                 let mut plan = plan.unwrap_or_else(|| Plan {
                     page_key: key.clone(),
@@ -1909,7 +2030,7 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                 });
                 // Nothing of a screen not yet shown reaches the display.
                 let (sink, _) = mpsc::channel();
-                scan(&page, &mut plan, worker, &control, revision, &sink, &log, || None)?;
+                scan(&page, &mut plan, worker, &control, revision, &sink, &log, || None, &|| control.page_waits())?;
                 let finished = plan.finished();
                 if finished {
                     if let Some(s) = store.as_ref() {
@@ -1926,6 +2047,13 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                                                  plan.panels.len(), started.elapsed().as_secs_f64()));
                     let _ = out.send(Event::Ahead(AheadScreen { pages: ahead.pages.clone(), width: ahead.width, height: ahead.height,
                         background: ahead.background, illustration: ahead.illustration, cues: moved_cues(&plan, at), batch: ahead.batch, places: places.clone() }));
+                } else if !plan.panels.is_empty() && plan.faces.len() == plan.panels.len() && !control.stale(revision, generation) {
+                    crate::record(&log, &format!("動き: 先読み 体の動きまで（残りは表示中のページのあと） {names:?} {:.2}秒",
+                                                 started.elapsed().as_secs_f64()));
+                    let mut state = control.state.lock().unwrap();
+                    if state.generation == generation && state.revision == revision && state.pending.is_none() {
+                        state.ahead_rest = Some(as_asked);
+                    }
                 } else if !plan.panels.is_empty() && plan.faces.len() == plan.panels.len() {
                     crate::record(&log, &format!("動き: 先読み解析を中断（ページが変わった・体の動きまで済み） {names:?} {:.2}秒",
                                                  started.elapsed().as_secs_f64()));
@@ -1939,6 +2067,7 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                 }
                 ready.push_front(Ready {
                     key,
+                    files: cut_key(&ahead.pages, 0),
                     width: frame.width,
                     height: frame.height,
                     sketch,
@@ -2051,7 +2180,20 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                             }
                         }
                         if hit.is_none() {
-                            // A screen read ahead from its page files.
+                            // A screen read ahead from the page's own files.
+                            let own = alias.as_ref().map(|(files, _)| cut_key(files, 0)).and_then(|files| {
+                                let (w, h) = (page.frame.width, page.frame.height);
+                                ready.iter().enumerate()
+                                    .filter(|(_, r)| r.shows(&files, w, h) && r.variant == variant && r.adapter == adapter && r.plan.reusable_across_rasters())
+                                    .find_map(|(i, r)| Some((i, r.plan_for(&key, w, h)?)))
+                            });
+                            if let Some((i, plan)) = own {
+                                drawn = ready.remove(i).and_then(|r| Some((r.frame?, r.parts)));
+                                hit = Some((plan, "先読み・同じページ".to_owned()));
+                            }
+                        }
+                        if hit.is_none() {
+                            // Or from files that look like the screen.
                             let sketch = crate::prefetch::sketch(&page.frame);
                             let closest = ready.iter().enumerate()
                                 .filter(|(_, r)| r.width == page.frame.width && r.height == page.frame.height && r.plan.reusable_across_rasters()
@@ -2130,7 +2272,10 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
             }
             // Show saved scenes before model startup or lettering. A resumed
             // scan only emits newly computed results and progress updates.
-            plan.replay(page.generation, &out);
+            // Its second half: they are on screen already.
+            if !page.rest {
+                plan.replay(page.generation, &out);
+            }
             if plan.saved_faces || plan.persisted {
                 if let Some(s) = store.as_ref() {
                     if let Err(e) = s.track_motion(&page.book, &plan.page_key) {
@@ -2149,6 +2294,7 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                     session = Some(launch()?);
                 }
                 let worker = session.as_mut().unwrap();
+                let aside = worker.shares_gpu();
                 let old_key = plan.page_key.clone();
                 let page = match drawn.take() {
                     Some((frame, parts)) => Page { frame, parts, ..page.clone() },
@@ -2162,7 +2308,7 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                     let old_variant = if head_bob_aggressive { "motion-v32-aggressive" } else { "motion-v32" };
                     let bytes = store.as_ref()?.peek_motion(&old_key, old_variant).ok()??;
                     Plan::decode(std::str::from_utf8(&bytes).ok()?, old_key, adapter, page.frame.width, page.frame.height)
-                })
+                }, &|| aside && whole.as_ref().is_some_and(|p| control.put_off(p, revision)))
             };
             if let Some(worker) = session.as_mut() {
                 for f in worker.fallbacks() {
@@ -2344,6 +2490,52 @@ mod tests {
         let pair = |x: &str, y: &str| cut_key(&[x.into(), y.into()], 1684);
         assert_ne!(pair("a.jpg", "b.jpg"), pair("b.jpg", "a.jpg"));
         assert!(a.starts_with("pagecut-1684-"));
+    }
+
+    #[test]
+    fn a_page_read_ahead_in_part_serves_the_same_files_a_pixel_wider() {
+        let files = cut_key(&["b/2.png".into()], 0);
+        let plan = Plan::decode("PANELS 10 10 890 600\nF 0 NONE\n", "ahead".into(), 5, 904, 1309).unwrap();
+        assert!(!plan.finished() && plan.faces.len() == 1);
+        let ready = Ready { key: "ahead".into(), files: files.clone(), frame: None, sketch: Vec::new(), cells: Vec::new(), width: 904, height: 1309,
+            variant: "v".into(), adapter: 5, plan, at: (398, 0), parts: Vec::new(), places: Vec::new() };
+        assert!(ready.shows(&files, 904, 1309) && ready.shows(&files, 905, 1309));
+        assert!(!ready.shows(&files, 907, 1309), "another size");
+        assert!(!ready.shows(&cut_key(&["b/3.png".into()], 0), 904, 1309), "another page");
+        for width in [904, 905] {
+            let plan = ready.plan_for("shown", width, 1309).unwrap();
+            assert_eq!((plan.page_key.as_str(), plan.panels.len(), plan.faces.len()), ("shown", 1, 1));
+            assert!(!plan.finished() && !plan.persisted && !plan.saved_faces, "saved again under the page on screen");
+        }
+        assert!(ready.plan_for("shown", 899, 1309).is_none(), "the panel does not fit");
+    }
+
+    #[test]
+    fn the_rest_of_a_page_waits_for_the_next_screens_people_and_not_longer() {
+        let page = || Page { book: "b".into(), inference_after: Instant::now(), exact: "e".into(), illustration: false, shaft_bob_aggressive: false,
+            lite: Default::default(), generation: 7, frame: Arc::new(Frame { width: 1, height: 1, rgb: vec![0; 3] }), views: Vec::new(),
+            parts: Vec::new(), view: (1, 0), rest: false };
+        let ahead = || Ahead { generation: 7, book: "b".into(), pages: Vec::new(), shown: Vec::new(), width: 1, height: 1, background: [0; 3],
+            illustration: false, batch: false };
+        let later = Instant::now() + Duration::from_secs(60);
+        let mut s = State { generation: 7, people_first: true, rest: Some((page(), later)), ..Default::default() };
+        assert!(!s.rest_next(), "a screen to read ahead is about to come");
+        s.ahead = Some(ahead());
+        assert!(!s.rest_next() && !s.ahead_rest_next(), "it goes first");
+        // Its people are read (supervise): the page on screen, then the other's rest.
+        s.ahead = None;
+        s.rest_due = true;
+        s.ahead_rest = Some(ahead());
+        assert!(s.rest_next() && !s.ahead_rest_next());
+        s.rest = None;
+        assert!(!s.rest_next() && s.ahead_rest_next());
+        // Nothing comes to be read ahead, or not in time.
+        let s = State { people_first: false, rest: Some((page(), later)), ..Default::default() };
+        assert!(s.rest_next());
+        let mut s = State { people_first: true, rest: Some((page(), Instant::now())), ahead_rest: Some(ahead()), ..Default::default() };
+        assert!(s.rest_next());
+        s.drop_rest();
+        assert!(!s.rest_next() && !s.ahead_rest_next(), "a page turn drops both");
     }
 
     #[test]

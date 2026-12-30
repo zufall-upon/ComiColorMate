@@ -55,7 +55,7 @@ fn wide(path: &std::ffi::OsStr) -> Vec<u16> {
 /// A Direct3D 12 compute queue and a DirectML device on one adapter, by hand: this
 /// crate has no Windows bindings.
 #[cfg(windows)]
-mod compute {
+pub mod compute {
     use super::*;
 
     #[repr(C)]

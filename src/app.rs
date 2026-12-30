@@ -5599,6 +5599,9 @@ impl Reader {
         const PREFETCH_QUIET: Duration = Duration::from_secs(2);
         let color_ok = self.color_enabled && self.platform.model() != crate::engine::Model::Sana;
         let motion_ok = self.platform.motion_enabled() && self.qwen.adapter().is_some() && self.motion_screen.is_some();
+        // The page's AI parts wait for the whole page: nothing goes before it then.
+        self.qwen.set_people_first(motion_ok && !self.motion_queue.is_empty() && !self.paused
+            && (!self.motion_profile.ai_loop || self.motion_profile.ai_draft_only));
         if (self.prefetch_queue.is_empty() || !color_ok) && (self.motion_queue.is_empty() || !motion_ok)
             || self.paused
             || self.capture_resume.is_some()
@@ -5611,7 +5614,7 @@ impl Reader {
             || self.view.as_ref().is_none_or(|v| self.pages.as_ref().is_none_or(|p| !reader_pages(p, v, &self.book)))
             || self.candidate.as_ref().is_none_or(|c| c.frame.is_some() || c.pending_motion.is_some() || c.scene.blank)
             || !self.worker.idle()
-            || !self.qwen.idle()
+            || !self.qwen.free()
             || self.ai_loop.as_ref().is_some_and(|r| r.job.as_ref().is_some_and(|j| !j.remote || self.comfy_shares_gpu) && !r.finished)
             // The page's own AI first: it starts once the page's motion is in.
             || (self.motion_profile.ai_loop && !self.motion_profile.ai_draft_only && self.playback.is_some()

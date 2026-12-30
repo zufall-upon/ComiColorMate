@@ -148,6 +148,8 @@ pub struct LiteSession {
     threads: i32,
     /// The DirectML adapter of the full-size models, or None for the light ones.
     gpu: Option<Device>,
+    /// That GPU also draws the screen (see `launch_gpu`).
+    shared: bool,
     panels: Vec<(Area, String)>,
     replies: VecDeque<String>,
     /// The last page's detector output, for the check shown after a threshold moves.
@@ -350,6 +352,7 @@ impl LiteSession {
         let mut session = Self {
             segmenter: None,
             gpu: None,
+            shared: false,
             letters,
             tagger,
             detector,
@@ -420,6 +423,7 @@ impl LiteSession {
         let mut session = Self {
             segmenter: Some(segmenter),
             gpu: Some(device),
+            shared,
             letters: Some(letters),
             tagger: Some(tagger),
             detector,
@@ -439,6 +443,10 @@ impl LiteSession {
         };
         session.apply_options();
         Ok(session)
+    }
+
+    pub fn shares_gpu(&self) -> bool {
+        self.shared
     }
 
     /// Models that left DirectML for the CPU since the last call, with why.

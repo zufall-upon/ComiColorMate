@@ -303,6 +303,26 @@ impl Api {
             Ok(Owned(raw, ort!(self, 94, Release)))
         }
     }
+    /// On a GPU that also draws the screen: beside the drawing (ccm_motion_ort's
+    /// Device::DmlAside), so a page colored ahead does not hold up the motion.
+    #[cfg(windows)]
+    fn on_compute_queue(&self, options: &Owned, index: i32) -> bool {
+        type Append = unsafe extern "system" fn(Handle, Handle, Handle) -> Status;
+        if !crate::gpu::built_in_at(index) {
+            return false;
+        }
+        let append = unsafe { loader::symbol(self.library.0, c"OrtSessionOptionsAppendExecutionProviderEx_DML") };
+        if append.is_null() {
+            return false;
+        }
+        let Some((device, queue)) = ccm_motion_ort::ort::compute::queue(index) else { return false };
+        // The provider holds its own references to both.
+        unsafe { self.check(mem::transmute::<_, Append>(append)(options.0, device.0, queue.0)).is_ok() }
+    }
+    #[cfg(not(windows))]
+    fn on_compute_queue(&self, _: &Owned, _: i32) -> bool {
+        false
+    }
     fn session(
         &self,
         env: &Owned,
@@ -362,14 +382,16 @@ impl Api {
                 self.check(ort!(self, 17, unsafe extern "system" fn(Handle) -> Status)(
                     options.0,
                 ))?;
-                let ptr = loader::symbol(
-                    self.library.0,
-                    c"OrtSessionOptionsAppendExecutionProvider_DML",
-                );
-                if ptr.is_null() {
-                    return Err("DirectML provider is unavailable".into());
+                if !self.on_compute_queue(&options, index) {
+                    let ptr = loader::symbol(
+                        self.library.0,
+                        c"OrtSessionOptionsAppendExecutionProvider_DML",
+                    );
+                    if ptr.is_null() {
+                        return Err("DirectML provider is unavailable".into());
+                    }
+                    self.check(mem::transmute::<_, SetInt>(ptr)(options.0, index))?;
                 }
-                self.check(mem::transmute::<_, SetInt>(ptr)(options.0, index))?;
             }
             let model = loader::path_buf(path)?;
             let mut session = ptr::null_mut();
