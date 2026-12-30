@@ -1452,7 +1452,7 @@ mod tests {
         }).collect();
         assert!(s.motion.regions.iter().all(Patch::gpu_ready));
         let index = crate::gpu::inference_adapter(crate::gpu::AUTO).map_or(0, |(i, _)| i);
-        for engine in ["none", "high quality", "light"] {
+        for engine in ["none", "all on the GPU", "high quality", "light"] {
             let mut r = Renderer::new().unwrap();
             let below = r.out.as_ref().unwrap().window;
             // When each reading began: the people first, then the rest.
@@ -1464,7 +1464,7 @@ mod tests {
                     let mut l = if engine == "light" {
                         crate::lite::LiteSession::launch(&data, false, true, Default::default()).unwrap()
                     } else {
-                        crate::lite::LiteSession::launch_gpu(&data, ccm_motion_ort::Device::Dml(index), false, true, Default::default()).unwrap()
+                        crate::lite::LiteSession::launch_gpu_with(&data, ccm_motion_ort::Device::Dml(index), engine == "high quality", false, true, Default::default()).unwrap()
                     };
                     let mut frame = crate::window::Frame { width: w as u32, height: h as u32, rgb: rgb.to_vec() };
                     let (mut first, mut full) = (Vec::new(), Vec::new());

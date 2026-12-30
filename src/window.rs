@@ -1379,13 +1379,6 @@ impl Platform {
     pub fn gpu_motion_possible(&self) -> bool {
         self.menu.has_motion && self.menu.motion_gpu_selected()
     }
-    /// The selected device is a GPU built into the CPU. The high-quality analysis keeps
-    /// such a GPU busy and the motion on the screen waits for it (Radeon 780M: 34 to 59
-    /// frames of 40 ms or more in 12 s, none beside the light analysis, which is also
-    /// done sooner).
-    pub fn motion_gpu_built_in(&self) -> bool {
-        self.menu.devices.get(self.menu.selected).is_some_and(|d| crate::gpu::built_in(&d.key))
-    }
     pub fn has_sana(&self) -> bool {
         self.menu.has_sana
     }

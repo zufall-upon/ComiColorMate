@@ -40,7 +40,7 @@
 <p>別の色にしたいときは、元からカラーのページを表示して、「この作品」タブの「このページの色で読む」を押します。表紙より優先し、保存済みのページにも使います。「選んだ色をやめる」で元に戻ります。ブラウザでは使えません。</p>
 <p>ブラウザでゆっくりスクロールすると、塗り終わった色が絵と一緒に動きます。速いときは色を消し、止まるとすぐに戻して、新しく出た部分だけに色を足します。</p>
 <h3>GPUでより細かく動かす</h3>
-<p>「導入」タブでGPUパックをダウンロードし（導入時は約3 GBの空きが必要）、「着色」タブの使うGPU・CPUでGPUを選びます。方式が「自動」なら高品質（GPU）で動きます。ただしCPU内蔵のGPUでは、画面の動きがなめらかなまま早く動き出す軽量を使います。GPUで解析済みのページはその結果を優先して使います。高品質も軽量と同じ解析をアプリ内で行うので、検出の調整や判定表示も使えます。</p>
+<p>「導入」タブでGPUパックをダウンロードし（導入時は約3 GBの空きが必要）、「着色」タブの使うGPU・CPUでGPUを選びます。方式が「自動」なら高品質（GPU）で動きます。GPUで解析済みのページはその結果を優先して使います。高品質も軽量と同じ解析をアプリ内で行うので、検出の調整や判定表示も使えます。</p>
 <h3>AI生成補完（専用VRAM 12GB以上）</h3>
 <p>表示中のページの動きのパーツを、AI（Index-AniSora V3.1）が裏で作り直して重ねます。「導入」タブでAI生成補完パック（約11.4 GB、導入時は約23 GBの空きが必要）をダウンロードし、タスクトレイのメニューか「動き」タブの「AI生成補完・作り置き…」で「このPC・体と顔」か「このPC・顔のみ」を選びます。VRAMが12GBのGPUでは、先に「導入」タブの「高速版にする」も押してください（実物の12GBのGPUでは未確認です）。1パーツにかかる時間は、RX 6950 XTで、体が高速版で約25秒（高速版なしで約75秒）、顔が約14秒（同じく約55〜60秒）です。AIがGPUを使っている間は画面の動きが止まります。できたパーツはページごとに保存され、次に開くとすぐ動きます。</p>
 <p>同じ画面で、フォルダーの本を先に作り置きできます。とても時間がかかり、数百画面で十数時間になることがあります。読書中は待ち、NeeViewを最小化しているときや5分操作がないときに進めます（「読書中も作る」で読書中も進めます）。NeeViewを閉じても続き、終わるとアプリも終了します。</p>
@@ -93,7 +93,7 @@
 <p>To follow other colors, show a page that was in color from the start and press Use this page's colors on the This title tab. It wins over the cover and applies to saved pages too. Stop using them brings the earlier colors back. Not available in browsers.</p>
 <p>In a browser, colors go along with the page while you scroll slowly. They disappear while you scroll fast and return as soon as you stop; only the part that came into view is colored anew.</p>
 <h3>Finer motion on the GPU</h3>
-<p>Download the GPU pack on the Setup tab (about 3 GB of free space is needed while installing), then choose your GPU under GPU / CPU on the Coloring tab. With the method on Auto, motion uses high quality (GPU); on a GPU built into the CPU it uses light, which starts sooner and keeps the motion on screen smooth. Pages already analysed on the GPU keep that result. High quality runs the same analysis as light inside the app, so detection tuning and its overlay work there too.</p>
+<p>Download the GPU pack on the Setup tab (about 3 GB of free space is needed while installing), then choose your GPU under GPU / CPU on the Coloring tab. With the method on Auto, motion uses high quality (GPU). Pages already analysed on the GPU keep that result. High quality runs the same analysis as light inside the app, so detection tuning and its overlay work there too.</p>
 <h3>AI generation (12 GB or more of dedicated VRAM)</h3>
 <p>The AI (Index-AniSora V3.1) remakes the moving parts of the page on screen in the background and lays them over the motion. Download the AI generation pack on the Setup tab (about 11.4 GB; about 23 GB of free space is needed while installing), then choose "This PC: body and face" or "This PC: faces only" in "AI generation and make-ahead…" from the system tray menu or the Motion tab. With a 12 GB GPU, press "Make faster" on the Setup tab first (not yet tested on a real 12 GB card). On an RX 6950 XT a body part takes about 25 seconds with the fast version (about 75 without it), and a face about 14 (about 55 to 60 without it). The screen's motion pauses while the AI uses the GPU. Finished parts are saved by page and move at once the next time you open it.</p>
 <p>The same window makes parts ahead for the books in a folder. It is very slow: a few hundred screens can take over ten hours. It waits while you read and works while NeeView is minimized or nobody has used the PC for 5 minutes ("Also while reading" lets it go on while you read). It keeps going after NeeView closes, and the app exits when it is done.</p>
@@ -146,7 +146,7 @@
 <p>想改用其他颜色时，请显示原本就是彩色的页面，然后按"此作品"标签页中的"使用本页的配色"。它优先于封面，也会用于已保存的页面。按"取消所选配色"可恢复。浏览器中不可用。</p>
 <p>在浏览器中缓慢滚动时，已上好的颜色会跟着画面移动。滚动较快时颜色会暂时消失，停下后立即恢复，只为新出现的部分上色。</p>
 <h3>用 GPU 获得更细致的动画</h3>
-<p>在"安装"标签页下载 GPU 包（安装时需要约 3 GB 空闲空间），再在"上色"标签页的"使用的GPU/CPU"中选择 GPU。方式为"自动"时会使用高质量（GPU）；若为CPU内置的GPU，则使用轻量，动画开始更快且画面保持流畅。已用 GPU 分析过的页面会优先使用该结果。高质量与轻量在应用内进行相同的分析，因此检测调整及其显示也可使用。</p>
+<p>在"安装"标签页下载 GPU 包（安装时需要约 3 GB 空闲空间），再在"上色"标签页的"使用的GPU/CPU"中选择 GPU。方式为"自动"时会使用高质量（GPU）。已用 GPU 分析过的页面会优先使用该结果。高质量与轻量在应用内进行相同的分析，因此检测调整及其显示也可使用。</p>
 <h3>AI 生成补全（需要专用显存 12GB 以上）</h3>
 <p>AI（Index-AniSora V3.1）会在后台重新生成当前页面的动作部件并叠加显示。在"安装"标签页下载 AI 生成补全包（约 11.4 GB，安装时需要约 23 GB 空闲空间），再在系统托盘菜单或"动作"标签页的"AI生成补全・预先生成…"中选择"本机·身体和脸"或"本机·仅脸部"。使用 12GB 显存的 GPU 时，请先在"安装"标签页按"启用加速版"（尚未在真实的 12GB 显卡上确认）。在 RX 6950 XT 上，每个身体部件在加速版下约 25 秒（未启用时约 75 秒），脸部约 14 秒（未启用时约 55〜60 秒）。AI 使用 GPU 期间画面的动画会暂停。完成的部件按页面保存，下次打开时立即动起来。</p>
 <p>在同一窗口中可以为文件夹中的书预先生成。这非常耗时，几百个画面可能需要十几个小时。阅读期间会等待，在 NeeView 最小化或 5 分钟无操作时进行（开启"阅读时也生成"后阅读期间也会继续）。关闭 NeeView 后也会继续，完成后应用也会退出。</p>

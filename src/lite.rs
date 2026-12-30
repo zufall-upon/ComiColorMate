@@ -375,6 +375,17 @@ impl LiteSession {
     /// adapter of `device` (each falls back to the CPU on its own), plus the
     /// character cut-out model, with the same analysis as the light mode.
     pub fn launch_gpu(data: &Path, device: Device, head_aggressive: bool, hip: bool, options: Options) -> Result<Self, String> {
+        // A GPU built into the CPU also draws the screen, and the lettering and expression
+        // models keep it busy for 5 to 7 s a page (Radeon 780M). The light mode's own run on
+        // the CPU there: 32 of 35 moving parts came out the same, all of the same kind.
+        // People and their cut-outs, which shape the motion, stay on the GPU, on a queue
+        // beside the drawing. Frames of 40 ms or more in 12 s: 49 before, 3 to 6 now.
+        let shared = matches!(device, Device::Dml(i) if crate::gpu::built_in_at(i));
+        Self::launch_gpu_with(data, device, shared, head_aggressive, hip, options)
+    }
+
+    /// `shared`: the GPU also draws the screen (built into the CPU).
+    pub(crate) fn launch_gpu_with(data: &Path, device: Device, shared: bool, head_aggressive: bool, hip: bool, options: Options) -> Result<Self, String> {
         let dir = gpu_dir(data);
         if !gpu_installed(data) {
             return Err(crate::i18n::tr("高品質アニメのGPUパックが見つかりません（設定の「導入」タブで入れてください）").into());
@@ -388,10 +399,23 @@ impl LiteSession {
         // Kept at 4 as in v0.4.0: with the light mode's higher cap the
         // high-quality pages on an RX 6950 XT were about 2 s slower.
         let threads = threads().min(4);
+        let device = match device {
+            Device::Dml(i) if shared => Device::DmlAside(i),
+            other => other,
+        };
         let mut detector = RtDetr::open_on(&library, &dir.join(GPU_FILES[0]), 1280, threads, false, device)?;
         detector.threshold = 0.1;
-        let tagger = WdTagger::open_on(&library, &dir.join(GPU_FILES[1]), &dir.join(GPU_FILES[2]), threads, false, device)?;
-        let letters = Koharu::open_highres(&library, &dir.join(GPU_FILES[3]), &dir.join(GPU_FILES[4]), threads, device)?;
+        let small = models_dir(data);
+        let tagger = if shared && [TAGGER, TAGS].iter().all(|f| small.join(f).is_file()) {
+            WdTagger::open(&library, &small.join(TAGGER), &small.join(TAGS), threads, true)?
+        } else {
+            WdTagger::open_on(&library, &dir.join(GPU_FILES[1]), &dir.join(GPU_FILES[2]), threads, false, device)?
+        };
+        let letters = if shared && small.join(LETTERS).is_file() {
+            Koharu::open(&library, &small.join(LETTERS), threads, true)?
+        } else {
+            Koharu::open_highres(&library, &dir.join(GPU_FILES[3]), &dir.join(GPU_FILES[4]), threads, device)?
+        };
         let segmenter = IsNet::open(&library, &dir.join(GPU_FILES[5]), threads, device)?;
         let mut session = Self {
             segmenter: Some(segmenter),
@@ -464,6 +488,7 @@ impl LiteSession {
         let place = |d: Device| match d {
             Device::Cpu => "CPU".to_owned(),
             Device::Dml(i) => format!("DirectML#{i}"),
+            Device::DmlAside(i) => format!("DirectML#{i}c"),
         };
         let engine = match self.gpu {
             None => "軽量 CPU".to_owned(),
@@ -624,5 +649,52 @@ impl LiteSession {
         let bodies = scene.detections.bodies.iter().filter(|(s, _)| *s >= self.tuning.body_score).count();
         self.replies.push_back(format!("PROBE {} {faces} {bodies}", scene.panels.len()));
         Ok(())
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    /// What the page's motion is made of with every model on the GPU, with the lettering
+    /// and expressions on the CPU, and in the light mode. CCM_TEST_DATA: a
+    /// ComiColorMate-data folder; CCM_TEST_PAGES: page pictures, ";" between.
+    #[test]
+    #[ignore = "needs a GPU and the GPU pack"]
+    fn motion_of_each_mode() {
+        let data = PathBuf::from(std::env::var("CCM_TEST_DATA").unwrap());
+        let device = Device::Dml(crate::gpu::inference_adapter(crate::gpu::AUTO).map_or(0, |(i, _)| i));
+        let options = Options::default();
+        let mut modes = [
+            ("all on the GPU", LiteSession::launch_gpu_with(&data, device, false, false, true, options).unwrap()),
+            ("shared GPU", LiteSession::launch_gpu_with(&data, device, true, false, true, options).unwrap()),
+            ("light", LiteSession::launch(&data, false, true, options).unwrap()),
+        ];
+        // The parts of a panel's line: people with their masks, and lettering.
+        let parts = |s: &LiteSession, mark: &str| -> Vec<Vec<String>> {
+            s.finals.iter().flat_map(|(_, l)| l.split(" | ").map(str::to_owned).collect::<Vec<_>>())
+                .filter_map(|p| p.find(&format!("{mark} ")).map(|at| p[at..].split(' ').map(str::to_owned).collect::<Vec<_>>()))
+                .filter(|p| p.len() > 8 && p[0] == mark).collect()
+        };
+        for page in std::env::var("CCM_TEST_PAGES").unwrap().split(';') {
+            let i = image::open(page).unwrap().to_rgb8();
+            let frame = Frame { width: i.width(), height: i.height(), rgb: i.into_raw() };
+            eprintln!("## {page}");
+            let mut first: Option<Vec<Vec<String>>> = None;
+            for (name, s) in &mut modes {
+                let t = std::time::Instant::now();
+                s.page(&frame, &[], false).unwrap();
+                let start = t.elapsed().as_millis();
+                s.letters(&|| false).unwrap();
+                let people = parts(s, "P");
+                let kinds: Vec<&str> = people.iter().map(|p| p[1].as_str()).collect();
+                let base = first.get_or_insert_with(|| people.clone());
+                let shape = |p: &Vec<String>| p[2..12].join(" ");
+                let same = people.iter().filter(|p| base.iter().any(|b| shape(b) == shape(p))).count();
+                let kind = people.iter().filter(|p| base.iter().any(|b| shape(b) == shape(p) && b[1] == p[1])).count();
+                eprintln!("{name}: people move {start} ms, all {} ms | parts {} same shape {same} same kind {kind} of {} {kinds:?} | lettering {}",
+                    t.elapsed().as_millis(), people.len(), base.len(), parts(s, "S").len());
+            }
+        }
     }
 }

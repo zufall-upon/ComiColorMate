@@ -153,9 +153,9 @@ pub fn inference_luid(key: &str) -> Option<u64> {
     selected_adapter(key).map(|a| a.luid)
 }
 
-/// Whether the chosen device is a GPU built into the CPU.
-pub fn built_in(key: &str) -> bool {
-    selected_adapter(key).is_some_and(|a| a.integrated)
+/// Whether the adapter at this DXGI index is a GPU built into the CPU.
+pub fn built_in_at(index: i32) -> bool {
+    adapters().iter().any(|a| a.index == index && a.integrated)
 }
 
 pub fn physical_integrated_adapter() -> Option<(i32, IDXGIAdapter)> {

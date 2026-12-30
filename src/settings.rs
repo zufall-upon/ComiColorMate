@@ -141,7 +141,7 @@ pub const SPEEDS: [u32; 7] = [50, 70, 85, 100, 125, 150, 200];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MotionProfile {
-    /// Pick the engine: the GPU pack when it can run on a GPU of its own, otherwise light.
+    /// Pick the engine: the GPU pack when it can run, otherwise light.
     pub auto_engine: bool,
     /// With auto_engine off: bundled CPU analysis (true) or the GPU pack.
     pub lite: bool,
