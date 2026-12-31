@@ -1616,22 +1616,20 @@ impl Surface {
         let mut rects = self.gauge.map(|f|
             gauge_rects(self.info.width, self.info.height.abs(), f)
         ).unwrap_or_default();
-        for patch in self.motion.regions.iter().filter(|p| p.animated) {
-            if let Some(scene) = &patch.scene {
-                let origin = patch.rect();
-                for (x, y, w, h) in scene.puppets.iter().map(|p| p.rect)
-                    .chain(scene.decals.iter().map(|d| d.rect))
-                {
-                    rects.push(Rect {
-                        left: origin.left + x as i32, top: origin.top + y as i32,
-                        right: origin.left + (x + w) as i32, bottom: origin.top + (y + h) as i32,
-                    });
-                }
-            } else {
-                rects.push(patch.rect());
-            }
-        }
+        rects.extend(self.motion.regions.iter().filter(|p| p.animated).flat_map(Patch::moving_rects));
         rects
+    }
+}
+
+impl Patch {
+    /// Where on the page it can differ from what is there: all an uncolored page shows of it.
+    pub(super) fn moving_rects(&self) -> Vec<Rect> {
+        let Some(scene) = &self.scene else { return vec![self.rect()] };
+        let origin = self.rect();
+        scene.puppets.iter().map(|p| p.rect).chain(scene.decals.iter().map(|d| d.rect)).map(|(x, y, w, h)| Rect {
+            left: origin.left + x as i32, top: origin.top + y as i32,
+            right: origin.left + (x + w) as i32, bottom: origin.top + (y + h) as i32,
+        }).collect()
     }
 }
 

@@ -173,6 +173,8 @@ impl Platform {
             }
         }
         self.gpu.last = None;
+        // An uncolored page's overlay has the shape of what the CPU drew last.
+        let _ = self.update_original_shape();
         let shown = self.compare.shown(self.gpu.opacity.get());
         unsafe {
             InvalidateRect(self.overlay, null(), 0);
@@ -208,11 +210,11 @@ impl Platform {
             self.gpu.why = "GPU lent to the AI tool";
             return false;
         }
-        if self.surface.original_only || self.surface.reference_border || self.scrolled.is_some()
+        if self.surface.reference_border || self.scrolled.is_some()
             || self.surface.bgra.is_empty() || self.surface.info.width <= 0
         {
             self.stop_gpu_motion(false);
-            self.gpu.why = "original, scrolled or empty view";
+            self.gpu.why = "reference, scrolled or empty view";
             return false;
         }
         if self.gpu.renderer.is_none() {
@@ -978,13 +980,24 @@ impl Renderer {
         }
         let page = self.page.as_ref().unwrap().1.view.clone();
         let mut c = Consts { area: [0, 0, width as i32, height as i32], misc: [o, 0., 0., 0.], ..Default::default() };
-        self.draw(&self.ps_copy, &c, full, &[Some(page.clone())])?;
+        // An uncolored page stays the reader's own: only what moves is drawn, on nothing.
+        let bare = surface.original_only;
+        if bare {
+            unsafe { self.context.ClearRenderTargetView(rtv, &[0.; 4]) };
+        } else {
+            self.draw(&self.ps_copy, &c, full, &[Some(page.clone())])?;
+        }
         for a in &mut self.ai {
             a.used = false;
         }
         for (i, (p, cue)) in regions.iter_mut().zip(cues).enumerate() {
             let area = [p.area.x as i32, p.area.y as i32, p.area.w as i32, p.area.h as i32];
             let scissor = RECT { left: area[0], top: area[1], right: area[0] + area[2], bottom: area[1] + area[3] };
+            let scissors: Vec<RECT> = if bare {
+                p.moving_rects().iter().map(|r| RECT { left: r.left, top: r.top, right: r.right, bottom: r.bottom }).collect()
+            } else {
+                vec![scissor]
+            };
             // The patch's copies, taken out so the AI parts' can be made below.
             let (cpu_view, scene_views, fixed) = match &self.patches[i].gpu {
                 PatchGpu::Cpu { view, .. } => (Some(view.clone()), Vec::new(), None),
@@ -1007,11 +1020,23 @@ impl Renderer {
                     continue;
                 }
                 c = Consts { area, misc: [o, 0., 0., 0.], ..Default::default() };
-                self.draw(&self.ps_copy, &c, scissor, &[Some(view)])?;
+                for s in &scissors {
+                    self.draw(&self.ps_copy, &c, *s, &[Some(view.clone())])?;
+                }
                 continue;
             }
             let Some(fixed) = fixed else { continue };
             let (since, ramp, time) = cue_timing(cue, elapsed);
+            let plan = if p.ai.is_empty() { Vec::new() } else { p.ai_plan(ai_phase(cue, since)) };
+            if bare {
+                // What an AI part fades in over.
+                c = Consts { area: [0, 0, width as i32, height as i32], misc: [o, 0., 0., 0.], ..Default::default() };
+                for (k, ..) in &plan {
+                    let (x, y, w, h) = p.ai[*k].rect;
+                    let (left, top) = (area[0] + x as i32, area[1] + y as i32);
+                    self.draw(&self.ps_copy, &c, RECT { left, top, right: left + w as i32, bottom: top + h as i32 }, &[Some(page.clone())])?;
+                }
+            }
             if let Some(time) = time {
                 let scene = p.scene.as_ref().unwrap();
                 let seconds = time.as_secs_f32();
@@ -1045,14 +1070,12 @@ impl Renderer {
                     }
                 }
                 if moving {
-                    self.draw(&self.ps_scene, &c, scissor, &scene_views)?;
+                    for s in &scissors {
+                        self.draw(&self.ps_scene, &c, *s, &scene_views)?;
+                    }
                 }
             }
-            if p.ai.is_empty() {
-                continue;
-            }
             // The AI parts over the scene (or the page while it rests), as blend_ai lays them.
-            let plan = p.ai_plan(ai_phase(cue, since));
             for (k, i0, t, env) in plan {
                 let part = &p.ai[k];
                 let (x, y, w, h) = part.rect;
@@ -1236,6 +1259,7 @@ pub(in crate::window) fn self_check() -> String {
         let on_gpu = gpu.gpu_ready();
         surface.motion.regions = vec![gpu];
         let (mut frames, mut differing, mut moved, mut max, mut far) = (0, 0usize, 0usize, 0u8, 0usize);
+        let (mut drawn, mut lost) = (0usize, 0usize);
         for step in 1..=24u32 {
             let at = cue.end() * step / 25;
             cpu.draw(&cue, at);
@@ -1271,6 +1295,22 @@ pub(in crate::window) fn self_check() -> String {
                     far += 1;
                 }
             }
+            // An uncolored page: the same where something is drawn, and nothing missing elsewhere.
+            surface.original_only = true;
+            let bare = r.render(&mut surface, &cues, at, 1., 255, &rtv, w as u32, h as u32).and_then(|()| read(&r));
+            surface.original_only = false;
+            match bare {
+                Ok(bare) => for ((b, g), page) in bare.chunks_exact(4).zip(got.chunks_exact(4)).zip(surface.bgra.chunks_exact(4)) {
+                    let want = if b[3] == 255 { b } else { page };
+                    drawn += usize::from(b[3] != 0);
+                    lost += usize::from((b[3] != 0 && b[3] != 255) || want[..3] != g[..3]);
+                },
+                Err(e) => {
+                    report += &format!("{name}: GPU error without color {e}\n");
+                    all_ok = false;
+                    break;
+                }
+            }
         }
         // Float rounding may differ by one step at a few pixels; more is a fault. An AI
         // part is laid by the GPU's blend unit, which rounds in its own way: one step
@@ -1280,7 +1320,11 @@ pub(in crate::window) fn self_check() -> String {
         if !*with_ai {
             worst = worst.max(max);
         }
-        all_ok &= ok;
+        // The CPU leaves out the same: what a held bar moves outside its character.
+        let bare_ok = lost * 100 <= moved.max(1);
+        all_ok &= ok && bare_ok;
+        report += &format!("{name}, uncolored: {}, {:.0} % of the page drawn, {lost} pixels not as with color\n",
+            if bare_ok { "OK" } else { "DIFFERENT" }, 100. * drawn as f32 / (frames.max(1) * w * h) as f32);
         report += &format!("{name}: {} on the {}, {frames} frames, {moved} moved pixels, {differing} differ, {far} by more than one step (largest by {max})\n",
             if ok { "OK" } else { "DIFFERENT" }, if on_gpu { "GPU" } else { "CPU (copied)" });
     }
