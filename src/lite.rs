@@ -137,7 +137,7 @@ pub struct LiteSession {
     // Models drop before anything else; the runtime library is never unloaded.
     segmenter: Option<IsNet>,
     letters: Option<Koharu>,
-    tagger: Option<WdTagger>,
+    tagger: Option<crate::npu::Faces>,
     detector: RtDetr,
     /// The 1280 px detector where the light mode reads with the 640 px one (see `Again`).
     surer: Option<RtDetr>,
@@ -340,7 +340,7 @@ impl LiteSession {
         // A motion-lite folder from v0.4.0 has only the older swinv2 model.
         let tagger_file = [TAGGER, OLD_TAGGER].into_iter().map(|f| dir.join(f)).find(|p| p.is_file());
         let tagger = if let (Some(file), true) = (tagger_file, dir.join(TAGS).is_file()) {
-            Some(WdTagger::open(&library, &file, &dir.join(TAGS), threads, true)?)
+            Some(crate::npu::Faces::new(WdTagger::open(&library, &file, &dir.join(TAGS), threads, true)?, data))
         } else {
             None
         };
@@ -425,7 +425,7 @@ impl LiteSession {
             gpu: Some(device),
             shared,
             letters: Some(letters),
-            tagger: Some(tagger),
+            tagger: Some(crate::npu::Faces::new(tagger, data)),
             detector,
             surer: None,
             surer_file: None,
@@ -451,7 +451,7 @@ impl LiteSession {
 
     /// Models that left DirectML for the CPU since the last call, with why.
     pub fn take_fallbacks(&mut self) -> Vec<String> {
-        let mut out = Vec::new();
+        let mut out: Vec<String> = self.tagger.as_mut().and_then(crate::npu::Faces::take_note).into_iter().collect();
         let mut note = |name: &str, reason: Option<String>| {
             if let Some(r) = reason {
                 out.push(format!("{name}: {r}"));
@@ -503,7 +503,7 @@ impl LiteSession {
             Some(_) => format!(
                 "高品質 人物={} 表情={} 擬音={} 切り抜き={}",
                 place(self.detector.device()),
-                self.tagger.as_ref().map_or("-".into(), |t| place(t.device())),
+                self.tagger.as_ref().map_or("-".into(), |t| if t.npu().is_some() { "NPU".into() } else { place(t.device()) }),
                 self.letters.as_ref().map_or("-".into(), |t| place(t.device())),
                 self.segmenter.as_ref().map_or("-".into(), |t| place(t.device())),
             ),

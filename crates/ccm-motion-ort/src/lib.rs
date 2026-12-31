@@ -219,6 +219,14 @@ impl WdTagger {
         let net = Net::open(library, model, threads, lean, device, false, &[])?;
         Ok(Self { net, tags, classes, batch: 4 })
     }
+    /// How many tags the model knows: one probability each.
+    pub fn classes(&self) -> usize {
+        self.classes
+    }
+    /// The probabilities of `names` out of one face's.
+    pub fn pick(&self, all: &[f32], names: &[&str]) -> Scores {
+        Scores(names.iter().filter_map(|n| Some((n.to_string(), *all.get(*self.tags.get(*n)?)?))).collect())
+    }
 }
 placement!(WdTagger);
 

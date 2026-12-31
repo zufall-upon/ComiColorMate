@@ -71,6 +71,7 @@ mod portable;
 mod profile;
 #[cfg(windows)]
 mod lite;
+mod npu;
 #[cfg(windows)]
 mod qwen;
 #[cfg(windows)]
@@ -335,6 +336,9 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|a| a == comfy::FLAG) {
         std::process::exit(comfy::serve(&args[1..]));
+    }
+    if args.first().is_some_and(|a| a == npu::FLAG) {
+        std::process::exit(npu::serve(&args[1..]));
     }
     if let Err(e) = run() {
         if let Ok(exe) = std::env::current_exe() {

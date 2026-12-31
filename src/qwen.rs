@@ -43,6 +43,15 @@ pub struct Place {
     pub color: bool,
 }
 
+/// A line of `fallbacks` for the log: a model that left DirectML, or news of the NPU.
+fn fallback_line(f: &str) -> String {
+    if f.starts_with("NPU") {
+        format!("アニメ解析: {f}")
+    } else {
+        format!("アニメ解析: DirectMLで動かないためCPUで実行 {f}")
+    }
+}
+
 /// The places of the pages on the screen, from their cut, their `parts` of it
 /// (page_parts) and `colors`, in the same order.
 fn placed(cut: (u32, u32, u32, u32), parts: &[Area], colors: &[bool]) -> Vec<Place> {
@@ -1837,7 +1846,7 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
                 }
                 crate::record(&log, &format!("Qwen 準備完了 luid={adapter:#x}"));
                 for f in fresh.fallbacks() {
-                    crate::record(&log, &format!("アニメ解析: DirectMLで動かないためCPUで実行 {f}"));
+                    crate::record(&log, &fallback_line(&f));
                 }
                 Ok(fresh)
             };
@@ -2312,7 +2321,7 @@ fn supervise(data: &Path, control: Arc<Control>, out: mpsc::Sender<Event>) {
             };
             if let Some(worker) = session.as_mut() {
                 for f in worker.fallbacks() {
-                    crate::record(&log, &format!("アニメ解析: DirectMLで動かないためCPUで実行 {f}"));
+                    crate::record(&log, &fallback_line(&f));
                 }
             }
             // Left before the lettering finished: keep the characters already found.

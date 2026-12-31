@@ -192,6 +192,12 @@ pub enum Device {
     DmlAside(i32),
 }
 
+/// A processor's own provider (an NPU's), by ONNX Runtime's name for it, and its options.
+pub struct Provider {
+    pub name: String,
+    pub options: Vec<(String, String)>,
+}
+
 pub struct Api {
     slots: *const *const c_void,
     _library: Library,
@@ -268,6 +274,44 @@ impl Api {
             Ok(Owned(raw, ort!(self, 94, Release)))
         }
     }
+    /// A session on a provider that comes with `library`; what it cannot take runs on the CPU.
+    pub fn session_by(&self, env: &Owned, path: &Path, threads: i32, provider: &Provider) -> Result<Owned, String> {
+        type Append = unsafe extern "C" fn(Handle, *const *const c_char, *const *const c_char, usize) -> Status;
+        type Named = unsafe extern "C" fn(Handle, *const c_char, *const *const c_char, *const *const c_char, usize) -> Status;
+        let text = |s: &str| std::ffi::CString::new(s).map_err(|e| e.to_string());
+        let options = provider.options.iter().map(|(k, v)| Ok((text(k)?, text(v)?))).collect::<Result<Vec<_>, String>>()?;
+        let keys: Vec<_> = options.iter().map(|o| o.0.as_ptr()).collect();
+        let values: Vec<_> = options.iter().map(|o| o.1.as_ptr()).collect();
+        unsafe {
+            let mut raw = ptr::null_mut();
+            self.check(ort!(self, 10, unsafe extern "C" fn(OutHandle) -> Status)(&mut raw))?; // CreateSessionOptions
+            let session = Owned(raw, ort!(self, 100, Release));
+            self.check(ort!(self, 24, SetInt)(session.0, threads))?; // SetIntraOpNumThreads
+            self.check(ort!(self, 25, SetInt)(session.0, 1))?; // SetInterOpNumThreads
+            self.check(ort!(self, 130, SetEntry)(session.0, c"session.intra_op.allow_spinning".as_ptr(), c"0".as_ptr()))?;
+            // NPUs take fixed shapes only.
+            for dim in [c"batch_size", c"N"] {
+                self.check(ort!(self, 124, unsafe extern "C" fn(Handle, *const c_char, i64) -> Status)(session.0, dim.as_ptr(), 1))?;
+            }
+            match provider.name.as_str() {
+                "CPU" => {}
+                "VitisAI" => self.check(ort!(self, 276, Append)(session.0, keys.as_ptr(), values.as_ptr(), keys.len()))?,
+                "OpenVINO" => self.check(ort!(self, 275, Append)(session.0, keys.as_ptr(), values.as_ptr(), keys.len()))?,
+                other => {
+                    let name = text(other)?;
+                    self.check(ort!(self, 216, Named)(session.0, name.as_ptr(), keys.as_ptr(), values.as_ptr(), keys.len()))?;
+                }
+            }
+            #[cfg(not(windows))]
+            let model = CString::new(path.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
+            #[cfg(windows)]
+            let model = wide(path.as_os_str());
+            let mut made = ptr::null_mut();
+            self.check(ort!(self, 7, unsafe extern "C" fn(Handle, *const c_void, Handle, OutHandle) -> Status)(env.0, model.as_ptr() as *const c_void, session.0, &mut made))?;
+            Ok(Owned(made, ort!(self, 95, Release)))
+        }
+    }
+
     /// CPU session. `threads` is the intra-op thread count (4 suits Snapdragon 662's big cores).
     pub fn session(&self, env: &Owned, path: &Path, threads: i32) -> Result<Owned, String> {
         self.session_with(env, path, threads, false)
