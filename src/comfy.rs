@@ -71,6 +71,9 @@ pub const PACE: &str = "--pace";
 pub const TOOK: &str = "TOOK ";
 /// The part waited for is still behind others in ComfyUI's queue: no time of its own is spent.
 pub const QUEUED: &str = "QUEUED";
+/// "DOING fraction": about how much of the batch is made, by the time the last part took
+/// (ComfyUI tells its steps over a WebSocket only, and a relay before it may not pass that).
+pub const DOING: &str = "DOING ";
 /// In the stop file: a part nearly done is finished before leaving, the others are not made.
 pub const NEARLY: &[u8] = b"nearly";
 pub const DEFAULT_ADDRESS: &str = "127.0.0.1:8188";
@@ -89,6 +92,10 @@ const PART_LIMIT: Duration = Duration::from_secs(390);
 const QUEUE_LIMIT: Duration = Duration::from_secs(1800);
 /// Between two looks at the queue while a part is waited for.
 const QUEUE_LOOK: Duration = Duration::from_millis(if cfg!(test) { 60 } else { 5000 });
+/// The same until ComfyUI has begun the part: its time is counted from there.
+const BEGUN_LOOK: Duration = Duration::from_millis(if cfg!(test) { 60 } else { 1000 });
+/// Between two `DOING` lines.
+const TELL: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 500 });
 /// The higher quality's: about 16 s a part warm, but the first also loads the
 /// models and reads both texts.
 const HQ_PART_LIMIT: Duration = Duration::from_secs(900);
@@ -385,9 +392,18 @@ fn batch(o: &Options, jobs: &[String], closed: &AtomicBool, out: &mut impl Write
                     });
                     spent > limit
                 };
-                let waiting = wait(o, &part.id, &give_up, &mut || {
-                    begun.set(Instant::now());
-                    say(out, QUEUED);
+                let mut told = Instant::now();
+                let waiting = wait(o, &part.id, &give_up, &mut |behind| {
+                    if behind {
+                        begun.set(Instant::now());
+                        say(out, QUEUED);
+                    } else if told.elapsed() >= TELL {
+                        told = Instant::now();
+                        let pace = *o.pace.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(f) = about_done(begun.get().elapsed().as_secs_f64(), pace, part.known) {
+                            say(out, &format!("{DOING}{:.3}", (i as f64 + f) / jobs.len() as f64));
+                        }
+                    }
                 });
                 waiting.and_then(|history| {
                     before = Some(Instant::now());
@@ -541,6 +557,13 @@ fn stay(spent: f64, pace: Option<f64>) -> f64 {
     const REST: f64 = 5.;
     const LATE: f64 = 3.;
     pace.filter(|pace| spent + REST >= *pace).map_or(0., |pace| pace + LATE)
+}
+
+/// About how much of a part is made after `spent` seconds, by the last part of its kind,
+/// else of the other; never quite all of it, for it may take longer. None before the first.
+fn about_done(spent: f64, pace: Pace, known: bool) -> Option<f64> {
+    let kind = usize::from(!known);
+    pace[kind].or(pace[1 - kind]).filter(|pace| *pace > 0.).map(|pace| (spent / pace).min(0.95))
 }
 
 /// How long ComfyUI worked on a prompt, from its history entry.
@@ -1077,10 +1100,12 @@ fn get_all(address: &str, paths: &[String]) -> Vec<Result<Vec<u8>, String>> {
 }
 
 /// Waits for the prompt's history entry; takes it out of the queue when asked to stop.
-/// `behind` is called now and then while others are before it in the queue.
-fn wait(o: &Options, id: &str, stopped: &dyn Fn() -> bool, behind: &mut dyn FnMut()) -> Result<Json, Fail> {
+/// `state` is called now and then once it is known: true while others are before it in
+/// the queue, false while it is being made.
+fn wait(o: &Options, id: &str, stopped: &dyn Fn() -> bool, state: &mut dyn FnMut(bool)) -> Result<Json, Fail> {
     let sent = Instant::now();
     let mut started = Instant::now();
+    let mut running = false;
     let mut looked = Instant::now();
     let mut missing = 0;
     loop {
@@ -1105,18 +1130,22 @@ fn wait(o: &Options, id: &str, stopped: &dyn Fn() -> bool, behind: &mut dyn FnMu
             return Ok(entry.clone());
         }
         // Neither queued nor done: the server restarted or the job was removed.
-        if looked.elapsed() > QUEUE_LOOK {
+        if looked.elapsed() > if running { QUEUE_LOOK } else { BEGUN_LOOK } {
             looked = Instant::now();
             let queue = get_json(&o.address, "/queue", Duration::from_secs(30)).map_err(Fail::Server)?;
             let pending = queued(&queue, "queue_pending", id);
             if pending && sent.elapsed() < QUEUE_LIMIT {
                 started = Instant::now();
-                behind();
+                state(true);
             }
-            missing = if pending || queued(&queue, "queue_running", id) { 0 } else { missing + 1 };
+            running = queued(&queue, "queue_running", id);
+            missing = if pending || running { 0 } else { missing + 1 };
             if missing >= 2 {
                 return Err(Fail::Part("ComfyUI から依頼が消えました".to_owned()));
             }
+        }
+        if running {
+            state(false);
         }
         std::thread::sleep(Duration::from_millis(100));
     }

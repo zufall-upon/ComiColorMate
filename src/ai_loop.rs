@@ -3446,6 +3446,11 @@ fn run_batch(server: &mut Server, dir: &Path, ckpt_dir: &Path, todo: &[(usize, D
             Ok(line) if line == "FFN cached" => server.weights_cached = true,
             // Others' parts come first (the bridge limits how long).
             Ok(line) if line == crate::comfy::QUEUED => started = std::time::Instant::now(),
+            Ok(line) if line.starts_with(crate::comfy::DOING) => {
+                if let Ok(f) = line[crate::comfy::DOING.len()..].parse::<f32>() {
+                    progress(f.clamp(0., 1.));
+                }
+            }
             Ok(line) if line.starts_with(crate::comfy::TOOK) => {
                 if let Some(pace) = crate::comfy::parse_pace(&line[crate::comfy::TOOK.len()..]) {
                     *PACE.lock().unwrap_or_else(|e| e.into_inner()) = pace;

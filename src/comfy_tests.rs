@@ -734,6 +734,7 @@ fn a_part_nearly_done_is_finished_before_leaving() {
             std::fs::rename(ask.with_extension("new"), ask).unwrap();
         });
         let out = bridge(&[&fake.address, "--stop-file", stop.to_str().unwrap(), PACE, pace], parts.batch(2));
+        let out: String = out.lines().filter(|l| !l.starts_with(DOING)).map(|l| format!("{l}\n")).collect();
         let made = if kept { "PART 0 ok\nPROGRESS 1 2\n" } else { "" };
         assert_eq!(out, format!("{made}JOB error {STOPPED}\n"), "{pace}");
         assert_eq!(parts.0.join("part0-ai.rgb").exists(), kept);
@@ -769,6 +770,23 @@ fn a_part_behind_others_waits_and_is_given_back_at_once() {
     assert!(out.ends_with(&format!("JOB error {STOPPED}\n")) && !out.contains("PART"), "{out}");
     assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
     assert!(fake.requests().iter().any(|r| r == "POST /queue"));
+}
+
+/// The percentage is by the last part's time, from when ComfyUI began this one.
+#[test]
+fn a_part_being_made_tells_about_how_far_it_is() {
+    let parts = Parts::new("doing");
+    let told = |mode, pace: &str| -> Vec<f64> {
+        let fake = Fake::start(mode);
+        bridge(&[&fake.address, PACE, pace], parts.batch(2)).lines().filter_map(|l| l.strip_prefix(DOING)?.parse().ok()).collect()
+    };
+    let seen = told(Mode::Late, "2.0,-");
+    assert!(seen.len() > 3 && seen.windows(2).all(|w| w[0] <= w[1]), "{seen:?}");
+    assert!(seen[0] < 0.2 && seen.iter().all(|f| (0. ..0.5).contains(f)), "the first of two parts: {seen:?}");
+    assert!(told(Mode::Late, "-,-").is_empty(), "nothing to go by yet");
+    assert!(told(Mode::Behind, "2.0,2.0").is_empty(), "not begun");
+    assert_eq!((about_done(7., [Some(14.), None], true), about_done(7., [Some(14.), None], false)), (Some(0.5), Some(0.5)));
+    assert_eq!((about_done(99., [None, Some(14.)], false), about_done(9., [None, None], true)), (Some(0.95), None));
 }
 
 #[test]
