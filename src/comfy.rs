@@ -74,6 +74,10 @@ pub const QUEUED: &str = "QUEUED";
 /// "DOING fraction": about how much of the batch is made, by the time the last part took
 /// (ComfyUI tells its steps over a WebSocket only, and a relay before it may not pass that).
 pub const DOING: &str = "DOING ";
+/// The app's name at ComfyUI (`comfy_progress::client`), and what the bridge says of every
+/// part it has sent under it: "SENT part prompt stages".
+pub const CLIENT: &str = "--client";
+pub const SENT: &str = "SENT ";
 /// In the stop file: a part nearly done is finished before leaving, the others are not made.
 pub const NEARLY: &[u8] = b"nearly";
 pub const DEFAULT_ADDRESS: &str = "127.0.0.1:8188";
@@ -186,6 +190,7 @@ struct Options {
     /// `PACE`: how long the last part took in ComfyUI, with words it had read before and
     /// with new ones. Kept up to date with every part.
     pace: std::sync::Mutex<Pace>,
+    client: Option<String>,
 }
 
 /// Seconds of a part whose words ComfyUI knew, and of one with new words.
@@ -205,7 +210,7 @@ impl Options {
     fn parse(args: &[String]) -> Result<Self, String> {
         let mut args = args.iter();
         let address = args.next().and_then(|a| parse_address(a)).ok_or("bad ComfyUI address")?;
-        let mut o = Self { address, stop_file: None, workflow: None, expression: 0, seed: None, words: Words::default(), face: false, hq: false, free: false, act: None, pace: Default::default() };
+        let mut o = Self { address, stop_file: None, workflow: None, expression: 0, seed: None, words: Words::default(), face: false, hq: false, free: false, act: None, pace: Default::default(), client: None };
         while let Some(arg) = args.next() {
             if arg == FREE {
                 o.free = true;
@@ -223,6 +228,7 @@ impl Options {
             match arg.as_str() {
                 "--stop-file" => o.stop_file = Some(value.into()),
                 ACT => o.act = Some(value.into()),
+                CLIENT => o.client = Some(value.clone()),
                 PACE => o.pace = parse_pace(value).ok_or("bad --pace")?.into(),
                 "--workflow" => o.workflow = Some(value.into()),
                 "--expression" => o.expression = value.parse().map_err(|_| "bad --expression")?,
@@ -345,7 +351,12 @@ fn batch(o: &Options, jobs: &[String], closed: &AtomicBool, out: &mut impl Write
             _ => Err(Fail::Part("bad job line".to_owned())),
         };
         match result {
-            Ok(part) => sent.push(Ok(part)),
+            Ok(part) => {
+                if o.client.is_some() {
+                    say(out, &format!("{SENT}{i} {} {}", part.id, part.stages));
+                }
+                sent.push(Ok(part));
+            }
             Err(Fail::Part(e) | Fail::Broken(e)) => sent.push(Err(e)),
             Err(Fail::Refused(e)) => {
                 cancel(o, &sent);
@@ -595,6 +606,8 @@ struct Sent {
     loop_s: f64,
     /// The balloons and lettering to put back in every frame (`ACT`).
     kept: Option<crate::balloons::Kept>,
+    /// How far it is when which node starts, for the app.
+    stages: String,
 }
 
 /// The size asked of ComfyUI for a w x h part: the shape this PC's tool would
@@ -1045,7 +1058,13 @@ fn submit(o: &Options, workflow: &Json, index: usize, gif: &Path, png: &Path, ba
         }
         None => fill_prompts(&mut workflow, o.workflow.is_some(), &o.words, o.expression, face),
     }
-    let body = Json::Map(vec![("prompt".to_owned(), workflow)]).to_string();
+    let stages = crate::comfy_progress::plan_text(&crate::comfy_progress::plan(&workflow));
+    let mut body = vec![("prompt".to_owned(), workflow)];
+    // Whoever sends without a name is not told which node is at work.
+    if let Some(client) = &o.client {
+        body.push(("client_id".to_owned(), Json::Text(client.clone())));
+    }
+    let body = Json::Map(body).to_string();
     let (status, reply) = http(&o.address, "POST", "/prompt", Some("application/json"), body.as_bytes(), Duration::from_secs(30)).map_err(Fail::Server)?;
     let reply = String::from_utf8_lossy(&reply).into_owned();
     let id = Json::parse(&reply).and_then(|r| r.get("prompt_id").and_then(Json::text).map(str::to_owned));
@@ -1055,7 +1074,7 @@ fn submit(o: &Options, workflow: &Json, index: usize, gif: &Path, png: &Path, ba
         }
         return Err(Fail::Refused(refusal(&reply).unwrap_or_else(|| format!("HTTP {status}: {}", reply.chars().take(300).collect::<String>()))));
     };
-    Ok(Sent { id, at: Instant::now(), known, output, base: base.to_path_buf(), loop_s, kept })
+    Ok(Sent { id, at: Instant::now(), known, output, base: base.to_path_buf(), loop_s, kept, stages })
 }
 
 /// Fetches a finished part's frames and writes them as the tool does.
@@ -1264,15 +1283,13 @@ fn get_json(address: &str, path: &str, limit: Duration) -> Result<Json, String> 
     Json::parse(&String::from_utf8_lossy(&get(address, path, limit)?)).ok_or_else(|| "ComfyUI: unreadable reply".to_owned())
 }
 
-/// One plain HTTP/1.1 request on its own connection. No proxy: the pictures go
-/// to the address the user gave and nowhere else.
-fn http(address: &str, method: &str, path: &str, kind: Option<&str>, body: &[u8], limit: Duration) -> Result<(u16, Vec<u8>), String> {
-    let fail = |e: std::io::Error| format!("{address}: {e}");
+/// A connection to ComfyUI, tried again for some seconds while the PC has no port left.
+pub(crate) fn connect(address: &str, limit: Duration) -> std::io::Result<TcpStream> {
     let mut stream = None;
     let mut last = std::io::Error::from(std::io::ErrorKind::NotFound);
     for attempt in 0..PORT_TRIES {
-        for socket in address.to_socket_addrs().map_err(fail)? {
-            match TcpStream::connect_timeout(&socket, limit.min(Duration::from_secs(5))) {
+        for socket in address.to_socket_addrs()? {
+            match TcpStream::connect_timeout(&socket, limit) {
                 Ok(s) => {
                     stream = Some(s);
                     break;
@@ -1286,7 +1303,14 @@ fn http(address: &str, method: &str, path: &str, kind: Option<&str>, body: &[u8]
         // Ports come free all the time.
         std::thread::sleep(Duration::from_secs(1));
     }
-    let Some(mut stream) = stream else { return Err(fail(last)) };
+    stream.ok_or(last)
+}
+
+/// One plain HTTP/1.1 request on its own connection. No proxy: the pictures go
+/// to the address the user gave and nowhere else.
+fn http(address: &str, method: &str, path: &str, kind: Option<&str>, body: &[u8], limit: Duration) -> Result<(u16, Vec<u8>), String> {
+    let fail = |e: std::io::Error| format!("{address}: {e}");
+    let mut stream = connect(address, limit.min(Duration::from_secs(5))).map_err(fail)?;
     stream.set_read_timeout(Some(limit)).and_then(|()| stream.set_write_timeout(Some(limit))).map_err(fail)?;
     let mut head = format!("{method} {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\nContent-Length: {}\r\n", body.len());
     if let Some(kind) = kind {
@@ -1351,7 +1375,7 @@ fn read_reply(mut r: impl BufRead) -> std::io::Result<(u16, Vec<u8>)> {
 
 /// The JSON of ComfyUI's API: key order and numbers are kept as written.
 #[derive(Clone, Debug, PartialEq)]
-enum Json {
+pub(crate) enum Json {
     Null,
     Bool(bool),
     Number(String),
@@ -1361,12 +1385,12 @@ enum Json {
 }
 
 impl Json {
-    fn parse(text: &str) -> Option<Json> {
+    pub(crate) fn parse(text: &str) -> Option<Json> {
         let mut rest = text;
         let value = Self::value(&mut rest, 0)?;
         rest.trim().is_empty().then_some(value)
     }
-    fn get(&self, key: &str) -> Option<&Json> {
+    pub(crate) fn get(&self, key: &str) -> Option<&Json> {
         match self {
             Self::Map(map) => map.iter().find(|(k, _)| k == key).map(|(_, v)| v),
             _ => None,
@@ -1385,13 +1409,13 @@ impl Json {
             map.push((key.to_owned(), value));
         }
     }
-    fn text(&self) -> Option<&str> {
+    pub(crate) fn text(&self) -> Option<&str> {
         match self {
             Self::Text(t) => Some(t),
             _ => None,
         }
     }
-    fn list(&self) -> Option<&[Json]> {
+    pub(crate) fn list(&self) -> Option<&[Json]> {
         match self {
             Self::List(l) => Some(l),
             _ => None,

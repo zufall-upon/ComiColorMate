@@ -776,6 +776,24 @@ fn a_part_behind_others_waits_and_is_given_back_at_once() {
     assert!(fake.requests().iter().any(|r| r == "POST /queue"));
 }
 
+/// Under the app's name, and the app is told which prompt is which part.
+#[test]
+fn the_apps_name_goes_with_the_prompt() {
+    let fake = Fake::start(Mode::Done);
+    let parts = Parts::new("client");
+    let out = bridge(&[&fake.address, CLIENT, "abc123"], parts.batch(2));
+    let body = fake.seen.lock().unwrap().iter().find(|r| r.0 == "POST /prompt").map(|r| String::from_utf8(r.1.clone()).unwrap()).unwrap();
+    let body = Json::parse(&body).unwrap();
+    assert_eq!(body.get("client_id").and_then(Json::text), Some("abc123"));
+    assert!(body.get("prompt").is_some());
+    let sent: Vec<&str> = out.lines().filter(|l| l.starts_with(SENT)).collect();
+    assert!(sent.len() == 2 && sent[1].starts_with("SENT 1 job-1 ") && sent[1].contains("14:0.750:3"), "{out}");
+    let plain = bridge(&[&fake.address], parts.batch(1));
+    assert!(!plain.contains(SENT));
+    let last = fake.seen.lock().unwrap().iter().rfind(|r| r.0 == "POST /prompt").map(|r| String::from_utf8(r.1.clone()).unwrap()).unwrap();
+    assert!(!last.contains("client_id"));
+}
+
 /// The percentage is by the last part's time, from when ComfyUI began this one.
 #[test]
 fn a_part_being_made_tells_about_how_far_it_is() {

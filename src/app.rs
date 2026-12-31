@@ -961,6 +961,17 @@ struct BatchRun {
 /// with one at a time it waited while the next was analysed and drafted here.
 const BATCH_SENT: usize = 4;
 
+const SENDING: &str = "ComfyUIで作っています。次の画面も同時に準備して送ります。";
+
+/// How a run in ComfyUI stands, in a word.
+fn comfy_state(job: &crate::ai_loop::Job) -> String {
+    match job.progress() {
+        _ if job.queued() => crate::i18n::tr("順番待ち").to_owned(),
+        Some(f) => format!("{}%", (f * 100.).floor().min(99.) as u32),
+        None => crate::i18n::tr("準備中").to_owned(),
+    }
+}
+
 /// Where an analysed screen of the folder prebuild belongs.
 #[derive(Clone, Copy)]
 struct BatchAt {
@@ -2722,8 +2733,10 @@ impl Reader {
         let page_guide = page_note.or(off(page_model)).unwrap_or_else(|| tr("オンです。開いたページの動きをAIが裏で作り、できたら差し替えます。結果は保存され、次からすぐ出ます。"));
         let off = off(model);
         // What ComfyUI lacks for this page's parts comes before the rest.
+        let page_job = self.ai_loop.as_ref().filter(|r| r.generation == self.generation && !r.finished).and_then(|r| r.job.as_ref());
         let page_guide = self.ai_loop.as_ref().filter(|r| r.generation == self.generation)
             .and_then(|r| r.job.as_ref()).and_then(|j| j.problem())
+            .or_else(|| page_job.filter(|j| page_note.is_none() && j.remote && j.comes_first()).map(|j| trf("ComfyUIで作っています: {}", &[&comfy_state(j)])))
             .unwrap_or_else(|| page_guide.to_owned());
         let guide = if let Some(why) = off {
             why
@@ -2746,12 +2759,15 @@ impl Reader {
         } else if page_ai {
             tr("表示中のページのAIが終わるのを待っています。")
         } else if !self.batch_sent.is_empty() {
-            tr("ComfyUIで作っています。次の画面も同時に準備して送ります。")
+            tr(SENDING)
         } else if self.prebuild.as_ref().is_some_and(|r| r.screen.batch) {
             tr("AIで作っています。作っている間は、表示中のページの動きが止まります。")
         } else {
             tr("次の画面を準備しています（着色と動きの解析）。")
         };
+        // Each screen's own number, in the order they were sent.
+        let sending = (!self.batch_sent.is_empty() && guide == tr(SENDING))
+            .then(|| trf("ComfyUIで作っています: {}", &[&self.batch_sent.iter().map(|r| comfy_state(&r.job)).collect::<Vec<_>>().join(" ・ ")]));
         let page_comfy = self.page_make().comfy();
         let own_words = self.ai_prompt_draft.is_some_and(|id| crate::ai_prompt::context(self.log.parent().unwrap(), id, self.page_make()).is_some());
         let takes_words = crate::ai_loop::takes_words(self.log.parent().unwrap(), self.page_make());
@@ -2798,7 +2814,7 @@ impl Reader {
             paused,
             progress,
             status,
-            guide: guide.to_owned(),
+            guide: sending.unwrap_or_else(|| guide.to_owned()),
             page_guide,
             no_pack: !p.ai_make.comfy() && crate::ai_loop::Model::installed(self.log.parent().unwrap()).is_none(),
             export,

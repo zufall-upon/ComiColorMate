@@ -1199,6 +1199,8 @@ pub struct Job {
     pub remote: bool,
     /// ComfyUI is making this run's parts now.
     making: Arc<AtomicBool>,
+    /// Others' parts are before this run's there.
+    queued: Arc<AtomicBool>,
     /// What the ComfyUI server lacks, in words for the screen.
     problem: Arc<std::sync::Mutex<Option<String>>>,
 }
@@ -1212,6 +1214,11 @@ impl Job {
     pub fn progress(&self) -> Option<f32> {
         let n = self.progress.load(Ordering::Relaxed);
         (n > 0).then_some(n as f32 / 1000.)
+    }
+
+    /// Sent to ComfyUI, which has not begun it.
+    pub fn queued(&self) -> bool {
+        self.queued.load(Ordering::Relaxed)
     }
 
     /// A GPU error ended the run (hung, removed or reset device, too little VRAM),
@@ -2358,6 +2365,8 @@ fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util:
     let is_remote = remote.is_some();
     let making = Arc::new(AtomicBool::new(false));
     let busy = making.clone();
+    let queued = Arc::new(AtomicBool::new(false));
+    let behind = queued.clone();
     let problem = Arc::new(std::sync::Mutex::new(None));
     let why = problem.clone();
     let app = std::env::current_exe().ok();
@@ -2762,9 +2771,11 @@ fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util:
             let mut handled = Vec::new();
             let mut gone = false;
             let r = run_batch(&mut server.as_mut().unwrap().0, &dir, &ckpt_dir, &todo[..count], &stop, gpu_free, &stop_file, own_gpu && hidden, &typed, &why, &|fraction| {
+                behind.store(fraction.is_none(), Ordering::Relaxed);
+                let Some(fraction) = fraction else { return };
                 // Retries have fewer parts and can start from a checkpoint.
                 let p = (total.saturating_sub(left) as f32 + count as f32 * fraction) / total.max(1) as f32;
-                meter.fetch_max((p * 1000.) as u32, Ordering::Relaxed);
+                meter.fetch_max(((p * 1000.) as u32).max(1), Ordering::Relaxed);
             }, &mut |j, res| {
                 let (n, d, key) = &todo[j];
                 handled.push(j);
@@ -2849,6 +2860,7 @@ fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util:
         drop(server);
         drop(ahead_now);
         busy.store(false, Ordering::Relaxed);
+        behind.store(false, Ordering::Relaxed);
         if fresh && total != 0 && staged_preview.len() == total && !stop.load(Ordering::Relaxed) {
             if let Some(scratch) = scratch.take() {
                 let _ = tx.send(Event::Saveable(Box::new(PreviewSave { _scratch: scratch, base: base_variant, parts: staged_preview })));
@@ -2860,7 +2872,7 @@ fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util:
         later.finish();
         let _ = tx.send(Event::Settled);
     });
-    Job { model, progress, cancel, gpu_free, want, leases, events, gpu_error, remote: is_remote, making, problem }
+    Job { model, progress, cancel, gpu_free, want, leases, events, gpu_error, remote: is_remote, making, queued, problem }
 }
 
 /// The variant of the parts made with a text or an expression of the user's, and with
@@ -3226,6 +3238,8 @@ struct Server {
     stdin: Option<std::process::ChildStdin>,
     lines: mpsc::Receiver<String>,
     pack: PathBuf,
+    /// Where ComfyUI is.
+    address: Option<String>,
     /// The bridge to ComfyUI, not the tool.
     remote: bool,
     /// How long one part may take.
@@ -3276,6 +3290,7 @@ impl Server {
             if let Some(words) = prompt { command.arg(crate::comfy::WORDS).arg(&words.path); }
             if expression > 0 { command.arg("--expression").arg(expression.to_string()); }
             if let Some(seed) = seed.or(remote.seed) { command.arg("--seed").arg(seed.to_string()); }
+            command.arg(crate::comfy::CLIENT).arg(crate::comfy_progress::client());
             command.arg(crate::comfy::PACE).arg(crate::comfy::pace_text(&PACE.lock().unwrap_or_else(|e| e.into_inner())));
         } else {
             if let Some(prompt) = prompt { command.arg("--ani-custom-text").arg(&prompt.path); }
@@ -3314,7 +3329,7 @@ impl Server {
             }
         });
         let part_limit = if remote.is_some_and(|r| r.hq) { HQ_PART_TIMEOUT } else { PART_TIMEOUT };
-        Ok(Self { child, stdin, lines, weights_cached: false, pack: pack.to_path_buf(), remote: remote.is_some(), part_limit, leave_limit: remote.filter(|r| r.shares_gpu).map(|_| crate::comfy::LEAVE_LIMIT) })
+        Ok(Self { child, stdin, lines, weights_cached: false, pack: pack.to_path_buf(), address: remote.map(|r| r.address.clone()), remote: remote.is_some(), part_limit, leave_limit: remote.filter(|r| r.shares_gpu).map(|_| crate::comfy::LEAVE_LIMIT) })
     }
 }
 
@@ -3381,7 +3396,7 @@ fn job_line(paths: [&Path; 4], noface: bool, faces: usize, motions: &[String], t
 /// `nearly`: when the page changed, a part ComfyUI has nearly done is still finished.
 /// `typed`: the texts typed for some of the parts (`Again`).
 #[allow(clippy::too_many_arguments)]
-fn run_batch(server: &mut Server, dir: &Path, ckpt_dir: &Path, todo: &[(usize, Draft, String)], stop: &AtomicBool, gpu_free: &AtomicBool, stop_file: &Path, nearly: bool, typed: &[(PartAt, Arc<str>)], problem: &std::sync::Mutex<Option<String>>, progress: &dyn Fn(f32), part: &mut dyn FnMut(usize, Result<Vec<u8>, String>) -> bool) -> Result<(), String> {
+fn run_batch(server: &mut Server, dir: &Path, ckpt_dir: &Path, todo: &[(usize, Draft, String)], stop: &AtomicBool, gpu_free: &AtomicBool, stop_file: &Path, nearly: bool, typed: &[(PartAt, Arc<str>)], problem: &std::sync::Mutex<Option<String>>, progress: &dyn Fn(Option<f32>), part: &mut dyn FnMut(usize, Result<Vec<u8>, String>) -> bool) -> Result<(), String> {
     use std::io::Write;
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     server.weights_cached = false;
@@ -3416,6 +3431,7 @@ fn run_batch(server: &mut Server, dir: &Path, ckpt_dir: &Path, todo: &[(usize, D
         batch += &job_line([&gif, &png, &base, &ckpt], noface, faces, motions, text);
         outs.push(out);
     }
+    let mut notices = crate::comfy_progress::Notices::new(server.address.as_deref(), todo.len());
     let stdin = server.stdin.as_mut().ok_or("tool input closed")?;
     stdin.write_all(batch.as_bytes()).and_then(|_| stdin.flush()).map_err(|e| format!("ツールに渡せません: {e}"))?;
     // A part takes over a minute; a stuck tool must not hold the GPU (and the prefetch) for good.
@@ -3442,23 +3458,25 @@ fn run_batch(server: &mut Server, dir: &Path, ckpt_dir: &Path, todo: &[(usize, D
         if started.elapsed() > limit {
             return Err(format!("{}秒たっても終わらないので中止", limit.as_secs()));
         }
-        match server.lines.recv_timeout(Duration::from_millis(100)) {
+        let line = server.lines.recv_timeout(Duration::from_millis(100));
+        if let Some(notices) = &mut notices {
+            if let Ok(line) = &line {
+                notices.line(line);
+            }
+            progress(notices.fraction());
+        }
+        match line {
             Ok(line) if line == "FFN cached" => server.weights_cached = true,
             // Others' parts come first (the bridge limits how long).
             Ok(line) if line == crate::comfy::QUEUED => started = std::time::Instant::now(),
-            Ok(line) if line.starts_with(crate::comfy::DOING) => {
-                if let Ok(f) = line[crate::comfy::DOING.len()..].parse::<f32>() {
-                    progress(f.clamp(0., 1.));
-                }
-            }
             Ok(line) if line.starts_with(crate::comfy::TOOK) => {
                 if let Some(pace) = crate::comfy::parse_pace(&line[crate::comfy::TOOK.len()..]) {
                     *PACE.lock().unwrap_or_else(|e| e.into_inner()) = pace;
                 }
             }
-            Ok(line) if line.starts_with("PROGRESS ") => {
+            Ok(line) if line.starts_with("PROGRESS ") && notices.is_none() => {
                 if let Some(f) = worker_progress(&line) {
-                    progress(f);
+                    progress(Some(f));
                 }
             }
             // "PART i ok" / "PART i error ..."
@@ -3532,7 +3550,7 @@ mod tests {
             let child = std::process::Command::new("cmd.exe")
                 .args(["/d", "/c", "exit", "0"]).creation_flags(0x0800_0000).spawn().unwrap();
             let (_tx, lines) = mpsc::channel();
-            let worker = Server { weights_cached: true, child, stdin: None, lines, pack: PathBuf::new(), remote: false, part_limit: PART_TIMEOUT, leave_limit: None };
+            let worker = Server { weights_cached: true, child, stdin: None, lines, pack: PathBuf::new(), address: None, remote: false, part_limit: PART_TIMEOUT, leave_limit: None };
             (worker, Some((std::fs::File::open(std::env::current_exe().unwrap()).unwrap(), crate::gpu::lend())))
         };
         let long = Duration::from_secs(1);
@@ -4293,7 +4311,7 @@ mod tests {
                 .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).spawn().unwrap();
             let (tx, lines) = mpsc::channel();
             let stdin = child.stdin.take();
-            let mut server = Server { weights_cached: false, child, stdin, lines, pack: PathBuf::new(), remote: true, part_limit: PART_TIMEOUT, leave_limit: None };
+            let mut server = Server { weights_cached: false, child, stdin, lines, pack: PathBuf::new(), address: None, remote: true, part_limit: PART_TIMEOUT, leave_limit: None };
             let page = crate::window::Frame { width: 64, height: 64, rgb: vec![90; 64 * 64 * 3] };
             let todo = [(0, still(&draft_at(&page, (0, 0, 64, 64))), "key".to_owned())];
             let stop_file = dir.join("stop");

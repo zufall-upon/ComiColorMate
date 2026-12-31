@@ -17,6 +17,7 @@ mod avif;
 mod balloons;
 mod browser;
 mod comfy;
+mod comfy_progress;
 #[cfg(windows)]
 mod comfy_window;
 #[cfg(any(windows, test))]
