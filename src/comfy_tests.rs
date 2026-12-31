@@ -69,8 +69,8 @@ impl Fake {
                     Mode::Behind => {
                         let looks = log.lock().unwrap().iter().filter(|r| r.0 == "GET /queue").count();
                         match request.as_str() {
-                            "GET /queue" => Some(PENDING.to_vec()),
-                            "GET /history/job-1" if looks < 3 => Some(b"{}".to_vec()),
+                            "GET /queue" if looks <= 3 => Some(PENDING.to_vec()),
+                            "GET /history/job-1" if looks <= 3 => Some(b"{}".to_vec()),
                             _ => None,
                         }
                     }
@@ -752,6 +752,10 @@ fn a_part_behind_others_waits_and_is_given_back_at_once() {
     let parts = Parts::new("behind");
     let out = bridge(&[&fake.address], parts.batch(1));
     assert!(out.starts_with(&format!("{QUEUED}\n{QUEUED}\n")) && out.ends_with("PART 0 ok\nPROGRESS 1 1\nJOB ok\n"), "{out}");
+    // Every request takes a port for two minutes: no result is asked for meanwhile.
+    let requests = fake.requests();
+    let begun = requests.iter().enumerate().filter(|r| r.1 == "GET /queue").nth(3).unwrap().0;
+    assert_eq!(requests[..begun].iter().filter(|r| r.starts_with("GET /history")).count(), 1, "{requests:?}");
 
     let fake = Fake::start(Mode::Pending);
     let parts = Parts::new("pending");
@@ -784,7 +788,7 @@ fn a_part_being_made_tells_about_how_far_it_is() {
     assert!(seen.len() > 3 && seen.windows(2).all(|w| w[0] <= w[1]), "{seen:?}");
     assert!(seen[0] < 0.2 && seen.iter().all(|f| (0. ..0.5).contains(f)), "the first of two parts: {seen:?}");
     assert!(told(Mode::Late, "-,-").is_empty(), "nothing to go by yet");
-    assert!(told(Mode::Behind, "2.0,2.0").is_empty(), "not begun");
+    assert!(told(Mode::Behind, "2.0,2.0").first().is_none_or(|f| *f < 0.1), "the time behind others is not counted");
     assert_eq!((about_done(7., [Some(14.), None], true), about_done(7., [Some(14.), None], false)), (Some(0.5), Some(0.5)));
     assert_eq!((about_done(99., [None, Some(14.)], false), about_done(9., [None, None], true)), (Some(0.95), None));
 }

@@ -93,7 +93,13 @@ const QUEUE_LIMIT: Duration = Duration::from_secs(1800);
 /// Between two looks at the queue while a part is waited for.
 const QUEUE_LOOK: Duration = Duration::from_millis(if cfg!(test) { 60 } else { 5000 });
 /// The same until ComfyUI has begun the part: its time is counted from there.
-const BEGUN_LOOK: Duration = Duration::from_millis(if cfg!(test) { 60 } else { 1000 });
+const BEGUN_LOOK: Duration = Duration::from_millis(if cfg!(test) { 60 } else { 2000 });
+/// Between two looks for the result, once the part is begun. Every look is a connection,
+/// whose port stays taken for two minutes: four bridges asking ten times a second used up
+/// a PC's 3000 (2026-12-31), and every program on it failed to connect.
+const RESULT_LOOK: Duration = Duration::from_millis(if cfg!(test) { 60 } else { 400 });
+/// How often a connection is tried again when the PC has no port left for it.
+const PORT_TRIES: u32 = 8;
 /// Between two `DOING` lines.
 const TELL: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 500 });
 /// The higher quality's: about 16 s a part warm, but the first also loads the
@@ -1105,8 +1111,8 @@ fn get_all(address: &str, paths: &[String]) -> Vec<Result<Vec<u8>, String>> {
 fn wait(o: &Options, id: &str, stopped: &dyn Fn() -> bool, state: &mut dyn FnMut(bool)) -> Result<Json, Fail> {
     let sent = Instant::now();
     let mut started = Instant::now();
-    let mut running = false;
-    let mut looked = Instant::now();
+    let (mut pending, mut running) = (false, false);
+    let (mut asked, mut looked) = (None::<Instant>, None::<Instant>);
     let mut missing = 0;
     loop {
         if stopped() {
@@ -1116,9 +1122,14 @@ fn wait(o: &Options, id: &str, stopped: &dyn Fn() -> bool, state: &mut dyn FnMut
         if started.elapsed() > limit {
             return Err(Fail::Server(format!("{}秒たっても終わらないので中止", limit.as_secs())));
         }
-        let path = format!("/history/{id}");
-        let history = get_json(&o.address, &path, Duration::from_secs(30)).map_err(Fail::Server)?;
-        if let Some(entry) = history.get(id) {
+        // Behind others there is no result to ask for.
+        let history = if !pending && asked.is_none_or(|t| t.elapsed() >= RESULT_LOOK) {
+            asked = Some(Instant::now());
+            Some(get_json(&o.address, &format!("/history/{id}"), Duration::from_secs(30)).map_err(Fail::Server)?)
+        } else {
+            None
+        };
+        if let Some(entry) = history.as_ref().and_then(|h| h.get(id)) {
             let status = entry.get("status");
             if status.and_then(|s| s.get("status_str")).and_then(Json::text) == Some("error") {
                 let why = status.and_then(|s| s.get("messages")).and_then(Json::list).and_then(|all| {
@@ -1130,17 +1141,17 @@ fn wait(o: &Options, id: &str, stopped: &dyn Fn() -> bool, state: &mut dyn FnMut
             return Ok(entry.clone());
         }
         // Neither queued nor done: the server restarted or the job was removed.
-        if looked.elapsed() > if running { QUEUE_LOOK } else { BEGUN_LOOK } {
-            looked = Instant::now();
+        if looked.is_none_or(|t| t.elapsed() > if running { QUEUE_LOOK } else { BEGUN_LOOK }) {
+            looked = Some(Instant::now());
             let queue = get_json(&o.address, "/queue", Duration::from_secs(30)).map_err(Fail::Server)?;
-            let pending = queued(&queue, "queue_pending", id);
+            pending = queued(&queue, "queue_pending", id);
             if pending && sent.elapsed() < QUEUE_LIMIT {
                 started = Instant::now();
                 state(true);
             }
             running = queued(&queue, "queue_running", id);
             missing = if pending || running { 0 } else { missing + 1 };
-            if missing >= 2 {
+            if missing >= 3 {
                 return Err(Fail::Part("ComfyUI から依頼が消えました".to_owned()));
             }
         }
@@ -1259,14 +1270,21 @@ fn http(address: &str, method: &str, path: &str, kind: Option<&str>, body: &[u8]
     let fail = |e: std::io::Error| format!("{address}: {e}");
     let mut stream = None;
     let mut last = std::io::Error::from(std::io::ErrorKind::NotFound);
-    for socket in address.to_socket_addrs().map_err(fail)? {
-        match TcpStream::connect_timeout(&socket, limit.min(Duration::from_secs(5))) {
-            Ok(s) => {
-                stream = Some(s);
-                break;
+    for attempt in 0..PORT_TRIES {
+        for socket in address.to_socket_addrs().map_err(fail)? {
+            match TcpStream::connect_timeout(&socket, limit.min(Duration::from_secs(5))) {
+                Ok(s) => {
+                    stream = Some(s);
+                    break;
+                }
+                Err(e) => last = e,
             }
-            Err(e) => last = e,
         }
+        if stream.is_some() || last.kind() != std::io::ErrorKind::AddrInUse || attempt + 1 == PORT_TRIES {
+            break;
+        }
+        // Ports come free all the time.
+        std::thread::sleep(Duration::from_secs(1));
     }
     let Some(mut stream) = stream else { return Err(fail(last)) };
     stream.set_read_timeout(Some(limit)).and_then(|()| stream.set_write_timeout(Some(limit))).map_err(fail)?;
