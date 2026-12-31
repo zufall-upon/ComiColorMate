@@ -69,6 +69,8 @@ pub const MISSING: &str = "MISSING ";
 /// The last parts' times (`Pace`), and the line the bridge reports them with.
 pub const PACE: &str = "--pace";
 pub const TOOK: &str = "TOOK ";
+/// The part waited for is still behind others in ComfyUI's queue: no time of its own is spent.
+pub const QUEUED: &str = "QUEUED";
 /// In the stop file: a part nearly done is finished before leaving, the others are not made.
 pub const NEARLY: &[u8] = b"nearly";
 pub const DEFAULT_ADDRESS: &str = "127.0.0.1:8188";
@@ -83,6 +85,10 @@ const PROMPT: &str = include_str!("../ai-loop/prompts/anisora-general-motion.txt
 const PROMPT_NO_FACE: &str = "Continue the moment shown in this anime panel. Follow the direction and timing of the supplied motion, but redraw the in-between motion naturally. Preserve the composition, character design, line art and muted colors. This is a close view of a body and clothes with no face in it: skin and cloth keep their drawn shapes and markings. Something already moving should carry through naturally; quiet areas should stay still. Fixed camera, no cuts, no new objects or text. aesthetic score: 5.5. motion score: 3.0. There is no text in the video.";
 /// One part, waiting in ComfyUI's queue included (under the app's own limit).
 const PART_LIMIT: Duration = Duration::from_secs(390);
+/// Behind others in ComfyUI's queue at most this long: several screens are sent ahead.
+const QUEUE_LIMIT: Duration = Duration::from_secs(1800);
+/// Between two looks at the queue while a part is waited for.
+const QUEUE_LOOK: Duration = Duration::from_millis(if cfg!(test) { 60 } else { 5000 });
 /// The higher quality's: about 16 s a part warm, but the first also loads the
 /// models and reads both texts.
 const HQ_PART_LIMIT: Duration = Duration::from_secs(900);
@@ -349,13 +355,16 @@ fn batch(o: &Options, jobs: &[String], closed: &AtomicBool, out: &mut impl Write
             }
         }
     }
+    // The tagger's and the lettering's memory: screens sent ahead wait side by side.
+    drop(seer);
     // When ComfyUI was done with the part before.
     let mut before: Option<Instant> = None;
     for (i, part) in sent.iter().enumerate() {
         let result = match part {
             _ if stopped() || i > 0 && leaving() => Err(Fail::Stop),
             Ok(part) => {
-                let begun = before.map_or(part.at, |b| b.max(part.at));
+                // Not before it left the queue: other screens' parts may be ahead of it.
+                let begun = std::cell::Cell::new(before.map_or(part.at, |b| b.max(part.at)));
                 // Asked to leave (`NEARLY`): the parts behind this one go at once, this one
                 // stays when it is nearly done.
                 let until = std::cell::Cell::new(None::<f64>);
@@ -366,17 +375,21 @@ fn batch(o: &Options, jobs: &[String], closed: &AtomicBool, out: &mut impl Write
                     if !leaving() {
                         return false;
                     }
-                    let spent = begun.elapsed().as_secs_f64();
+                    let spent = begun.get().elapsed().as_secs_f64();
                     let limit = until.get().unwrap_or_else(|| {
                         cancel(o, &sent[i + 1..]);
                         let pace = o.pace.lock().unwrap_or_else(|e| e.into_inner())[usize::from(!part.known)];
-                        let limit = stay(spent, pace);
+                        let limit = if pending(o, &part.id) { 0. } else { stay(spent, pace) };
                         until.set(Some(limit));
                         limit
                     });
                     spent > limit
                 };
-                wait(o, &part.id, &give_up).and_then(|history| {
+                let waiting = wait(o, &part.id, &give_up, &mut || {
+                    begun.set(Instant::now());
+                    say(out, QUEUED);
+                });
+                waiting.and_then(|history| {
                     before = Some(Instant::now());
                     if let Some(s) = took(&history) {
                         o.pace.lock().unwrap_or_else(|e| e.into_inner())[usize::from(!part.known)] = Some(s);
@@ -1064,8 +1077,10 @@ fn get_all(address: &str, paths: &[String]) -> Vec<Result<Vec<u8>, String>> {
 }
 
 /// Waits for the prompt's history entry; takes it out of the queue when asked to stop.
-fn wait(o: &Options, id: &str, stopped: &dyn Fn() -> bool) -> Result<Json, Fail> {
-    let started = Instant::now();
+/// `behind` is called now and then while others are before it in the queue.
+fn wait(o: &Options, id: &str, stopped: &dyn Fn() -> bool, behind: &mut dyn FnMut()) -> Result<Json, Fail> {
+    let sent = Instant::now();
+    let mut started = Instant::now();
     let mut looked = Instant::now();
     let mut missing = 0;
     loop {
@@ -1090,16 +1105,26 @@ fn wait(o: &Options, id: &str, stopped: &dyn Fn() -> bool) -> Result<Json, Fail>
             return Ok(entry.clone());
         }
         // Neither queued nor done: the server restarted or the job was removed.
-        if looked.elapsed() > Duration::from_secs(5) {
+        if looked.elapsed() > QUEUE_LOOK {
             looked = Instant::now();
             let queue = get_json(&o.address, "/queue", Duration::from_secs(30)).map_err(Fail::Server)?;
-            missing = if queued(&queue, "queue_running", id) || queued(&queue, "queue_pending", id) { 0 } else { missing + 1 };
+            let pending = queued(&queue, "queue_pending", id);
+            if pending && sent.elapsed() < QUEUE_LIMIT {
+                started = Instant::now();
+                behind();
+            }
+            missing = if pending || queued(&queue, "queue_running", id) { 0 } else { missing + 1 };
             if missing >= 2 {
                 return Err(Fail::Part("ComfyUI から依頼が消えました".to_owned()));
             }
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+/// Whether the prompt has not been begun yet.
+fn pending(o: &Options, id: &str) -> bool {
+    get_json(&o.address, "/queue", Duration::from_secs(2)).is_ok_and(|queue| queued(&queue, "queue_pending", id))
 }
 
 /// Whether the queue list holds this prompt ([number, id, ...] rows).

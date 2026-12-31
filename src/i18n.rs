@@ -348,6 +348,7 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("読書中は待ちます。NeeViewを最小化するか、5分操作しないと作り始めます。読書中も作るときは「読書中も作る」をオンにしてください。", "Waiting while you read. It starts when NeeView is minimized or after 5 minutes without input. Turn on \"Also while reading\" to make them while reading.", "阅读时等待。最小化NeeView或5分钟无操作后开始生成。若要阅读时也生成，请开启“阅读时也生成”。"),
     ("表示中のページのAIが終わるのを待っています。", "Waiting for the AI of the page on screen to finish.", "正在等待显示中页面的AI完成。"),
     ("AIで作っています。作っている間は、表示中のページの動きが止まります。", "Making with the AI. The motion of the page on screen stops meanwhile.", "AI生成中。生成期间显示中页面的动作会停止。"),
+    ("ComfyUIで作っています。次の画面も同時に準備して送ります。", "Making in ComfyUI. The next screens are prepared and sent meanwhile.", "正在用ComfyUI生成。同时准备并发送后面的画面。"),
     ("次の画面を準備しています（着色と動きの解析）。", "Preparing the next screen (coloring and motion analysis).", "正在准备下一个画面（上色和动作分析）。"),
     ("本が見つかりませんでした（jpg・png・webp・avifの入ったフォルダか、zip・cbz）。", "No books found (folders with jpg, png, webp or avif, or zip and cbz files).", "未找到书（含jpg、png、webp、avif的文件夹，或zip、cbz）。"),
     ("停止しました（{}画面を作り置き）", "Stopped ({} screens made ahead)", "已停止（已预先生成{}个画面）"),

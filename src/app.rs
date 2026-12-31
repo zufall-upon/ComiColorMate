@@ -950,9 +950,35 @@ struct BatchRun {
     paused: bool,
     /// Paused by an error (Job::gpu_failed) until the user resumes: what to say.
     error: Option<String>,
-    /// Time spent on screens (for the estimate) and when the current one began.
+    /// Time spent on screens (for the estimate), when the current one began and when
+    /// the last one was done: screens made side by side count the time between them.
     busy: Duration,
     screen_started: Option<Instant>,
+    last_done: Option<Instant>,
+}
+
+/// Screens of the folder prebuild under way at once in a ComfyUI with a GPU of its own:
+/// with one at a time it waited while the next was analysed and drafted here.
+const BATCH_SENT: usize = 4;
+
+/// Where an analysed screen of the folder prebuild belongs.
+#[derive(Clone, Copy)]
+struct BatchAt {
+    book: usize,
+    screen: usize,
+    screens: usize,
+    since: Instant,
+}
+
+/// The time one more finished screen adds to the estimate.
+fn screen_time(since: Instant, last_done: Option<Instant>, now: Instant) -> Duration {
+    now.saturating_duration_since(last_done.map_or(since, |t| t.max(since)))
+}
+
+/// Whether the folder prebuild may read its next screen: `waiting` analysed ones wait for
+/// their AI, `sent` are being made elsewhere, `here`: one is made by the usual queue.
+fn batch_reads_on(elsewhere: bool, waiting: usize, sent: usize, here: bool) -> bool {
+    !here && waiting == 0 && sent < if elsewhere { BATCH_SENT } else { 1 }
 }
 
 enum BatchStage {
@@ -966,14 +992,14 @@ enum BatchStage {
     Color(Instant),
     /// Its motion being analysed off screen since, for this generation.
     Analyze(Instant, u64),
-    /// Its AI parts being made (the prebuild queue).
-    Make,
 }
 
 /// AI parts being made for a screen read ahead (AI prebuild, NOTES 2026-12-18 P2).
 struct PrebuildRun {
     job: crate::ai_loop::Job,
     screen: crate::qwen::AheadScreen,
+    /// Of the folder prebuild.
+    batch: Option<BatchAt>,
     lending: Option<(crate::gpu::Lease, std::sync::mpsc::Receiver<()>, std::sync::mpsc::Receiver<()>)>,
 }
 
@@ -1095,7 +1121,9 @@ struct Reader {
     /// The folder prebuild (P3): its run, its screen analysed and waiting for the
     /// AI, the folder being picked, and the reader's view size (largest capture).
     batch: Option<BatchRun>,
-    batch_ready: Option<crate::qwen::AheadScreen>,
+    batch_ready: std::collections::VecDeque<(crate::qwen::AheadScreen, BatchAt)>,
+    /// The folder's screens being made in a ComfyUI with a GPU of its own (BATCH_SENT).
+    batch_sent: Vec<PrebuildRun>,
     batch_pick: Option<std::sync::mpsc::Receiver<Option<(std::path::PathBuf, crate::prebuild_batch::Depth, Vec<crate::prebuild_batch::Book>)>>>,
     view_box: Option<(u32, u32)>,
     /// The reader's view width and where the current capture starts in it (left).
@@ -1889,6 +1917,7 @@ impl Reader {
             Some(tr("読書中は待ちます。読書中も作るときは「作り置き」タブの「読書中も作る」をオンにしてください。"))
         } else if (crate::gpu::lent_busy() && !self.export.ai_busy())
             || self.prebuild.is_some()
+            || !self.batch_sent.is_empty()
             || ai_waiting
             || self.ai_loop.as_ref().is_some_and(|r| r.job.is_some() && !r.finished)
         {
@@ -2619,8 +2648,8 @@ impl Reader {
                 if let Some(b) = self.batch.take() {
                     crate::record(&self.log, &format!("AI一括: 停止 画面{}個作成", b.made));
                     self.batch_message = crate::i18n::trf("停止しました（{}画面を作り置き）", &[&b.made]);
-                    self.batch_ready = None;
-                    self.prebuild_queue.retain(|s| !s.batch);
+                    self.batch_ready.clear();
+                    self.batch_sent.clear();
                     self.prebuild = self.prebuild.take().filter(|r| !r.screen.batch);
                 }
             }
@@ -2666,14 +2695,16 @@ impl Reader {
             let unread = |k: &crate::prebuild_batch::Book| k.pages.len();
             let later: usize = b.books.iter().skip(b.book + 1).map(unread).sum();
             let current = if b.plan.is_some() { screens.saturating_sub(b.screen) } else { b.books.get(b.book).map_or(0, unread) };
-            let left = current + later;
+            // Read and sent, but not done.
+            let out = self.batch_out();
+            let left = current + later + out;
             progress = (b.done * 1000 / (b.done + left).max(1)) as u16;
             // Estimate three parts until the first actual screen time is available.
             let per = if b.made > 0 { b.busy.as_secs_f32() / b.made as f32 }
                 else { model.map_or(180., |m| 3. * m.part_seconds(b.make.faces(), p.ai_gentle, false) + 11.) };
             let minutes = (left as f32 * per / 60.).ceil() as u32;
             status = if b.plan.is_some() {
-                trf("本 {}/{} ・ 画面 {}/{} ・ 残り約{}分（目安）", &[&(b.book + 1), &b.books.len(), &(b.screen + 1).min(screens), &screens, &minutes])
+                trf("本 {}/{} ・ 画面 {}/{} ・ 残り約{}分（目安）", &[&(b.book + 1), &b.books.len(), &(b.screen.saturating_sub(out) + 1).min(screens), &screens, &minutes])
             } else {
                 trf("本 {}/{} を読み込んでいます", &[&(b.book + 1).min(b.books.len()), &b.books.len()])
             };
@@ -2714,6 +2745,8 @@ impl Reader {
             tr("読書中は待ちます。NeeViewを最小化するか、5分操作しないと作り始めます。読書中も作るときは「読書中も作る」をオンにしてください。")
         } else if page_ai {
             tr("表示中のページのAIが終わるのを待っています。")
+        } else if !self.batch_sent.is_empty() {
+            tr("ComfyUIで作っています。次の画面も同時に準備して送ります。")
         } else if self.prebuild.as_ref().is_some_and(|r| r.screen.batch) {
             tr("AIで作っています。作っている間は、表示中のページの動きが止まります。")
         } else {
@@ -2789,11 +2822,12 @@ impl Reader {
                         self.batch_message = crate::i18n::tr("本が見つかりませんでした（jpg・png・webp・avifの入ったフォルダか、zip・cbz）。").to_owned();
                     } else {
                         self.batch_message.clear();
-                        self.batch = Some(BatchRun { make: self.motion_profile.ai_make, root, books, book: 0, plan: None, screen: 0, stage: BatchStage::Next, started: Instant::now(), made: 0, done: 0, told: false, paused: false, error: None, busy: Duration::ZERO, screen_started: None });
+                        self.batch = Some(BatchRun { make: self.motion_profile.ai_make, root, books, book: 0, plan: None, screen: 0, stage: BatchStage::Next, started: Instant::now(), made: 0, done: 0, told: false, paused: false, error: None, busy: Duration::ZERO, screen_started: None, last_done: None });
                     }
                 }
             }
         }
+        let out = self.batch_out();
         let Some(b) = self.batch.as_mut() else { return };
         if let BatchStage::Plan(rx) = &b.stage {
             match rx.try_recv() {
@@ -2811,6 +2845,10 @@ impl Reader {
             b.stage = BatchStage::Next;
         }
         if matches!(b.stage, BatchStage::Next) && b.plan.as_ref().is_none_or(|p| b.screen >= p.screens.len()) {
+            // The last book's last screens are still being made.
+            if out > 0 && b.book + 1 >= b.books.len() {
+                return;
+            }
             if b.plan.take().is_some() {
                 b.book += 1;
             }
@@ -2841,7 +2879,8 @@ impl Reader {
         };
         let held = b.paused;
         let allowed = self.prebuild_allowed(true) && !held;
-        if !allowed || self.paused || self.prebuild.is_some() || self.batch_ready.is_some() || self.prebuild_queue.iter().any(|s| s.batch) {
+        let elsewhere = self.batch.as_ref().is_some_and(|b| self.made_elsewhere(b.make));
+        if !allowed || self.paused || !batch_reads_on(elsewhere, self.batch_ready.len(), self.batch_sent.len(), self.prebuild.is_some()) {
             return;
         }
         let b = self.batch.as_mut().unwrap();
@@ -2861,7 +2900,7 @@ impl Reader {
             b.stage = BatchStage::Next;
             return;
         }
-        if matches!(b.stage, BatchStage::Next | BatchStage::Make) && screen.color.is_none() {
+        if matches!(b.stage, BatchStage::Next) && screen.color.is_none() {
             b.screen_started.get_or_insert_with(Instant::now);
             let pages = screen.pages.clone();
             let (tx, rx) = std::sync::mpsc::channel();
@@ -2873,8 +2912,7 @@ impl Reader {
         }
         let color = screen.color.unwrap_or(false);
         let send = match b.stage {
-            BatchStage::Next | BatchStage::Make => {
-                // Make with nothing queued: the screen was dropped (setting off): again.
+            BatchStage::Next => {
                 b.screen_started.get_or_insert_with(Instant::now);
                 if color_ok && !color {
                     let device = self.platform.device().key.clone();
@@ -2932,13 +2970,21 @@ impl Reader {
         }
     }
 
-    /// The batch screen's motion is ready: its AI parts go next.
+    /// The folder's screens read, but not done: waiting for their AI or being made.
+    fn batch_out(&self) -> usize {
+        self.batch_ready.len() + self.batch_sent.len() + usize::from(self.prebuild.as_ref().is_some_and(|r| r.batch.is_some()))
+    }
+
+    /// The batch screen's motion is ready: its AI parts go next, and the next one is read.
     fn batch_analyzed(&mut self, screen: crate::qwen::AheadScreen) {
         let Some(b) = self.batch.as_mut() else { return };
-        let current = b.plan.as_ref().and_then(|p| p.screens.get(b.screen)).is_some_and(|s| s.pages == screen.pages);
+        let Some(plan) = &b.plan else { return };
+        let current = plan.screens.get(b.screen).is_some_and(|s| s.pages == screen.pages);
         if current && matches!(b.stage, BatchStage::Analyze(..)) {
-            b.stage = BatchStage::Make;
-            self.batch_ready = Some(screen);
+            let at = BatchAt { book: b.book, screen: b.screen, screens: plan.screens.len(), since: b.screen_started.take().unwrap_or_else(Instant::now) };
+            b.screen += 1;
+            b.stage = BatchStage::Next;
+            self.batch_ready.push_back((screen, at));
         }
     }
 
@@ -2952,17 +2998,13 @@ impl Reader {
         }
     }
 
-    fn batch_screen_done(&mut self) {
+    fn batch_screen_done(&mut self, at: BatchAt) {
         let Some(b) = self.batch.as_mut() else { return };
-        b.screen += 1;
         b.made += 1;
         b.done += 1;
-        if let Some(t) = b.screen_started.take() {
-            b.busy += t.elapsed();
-        }
-        b.stage = BatchStage::Next;
-        let total = b.plan.as_ref().map_or(0, |p| p.screens.len());
-        crate::record(&self.log, &format!("AI一括: 画面 {}/{}（本 {}/{}） 経過{:.0}分", b.screen, total, b.book + 1, b.books.len(), b.started.elapsed().as_secs_f32() / 60.));
+        let now = Instant::now();
+        b.busy += screen_time(at.since, b.last_done.replace(now), now);
+        crate::record(&self.log, &format!("AI一括: 画面 {}/{}（本 {}/{}） 経過{:.0}分", at.screen + 1, at.screens, at.book + 1, b.books.len(), b.started.elapsed().as_secs_f32() / 60.));
     }
 
     /// The closest complete screen is worth generating before analyzing more distant
@@ -2992,8 +3034,11 @@ impl Reader {
         let Some(b) = self.batch.as_mut() else { return };
         let moved = b.make.comfy() != make.comfy();
         b.make = make;
-        if moved && self.prebuild.as_ref().is_some_and(|r| r.screen.batch) {
-            self.put_back_prebuild(true);
+        if moved {
+            if self.prebuild.as_ref().is_some_and(|r| r.screen.batch) {
+                self.put_back_prebuild(true);
+            }
+            self.put_back_batch();
         }
     }
 
@@ -3001,10 +3046,64 @@ impl Reader {
     /// finished parts are saved). `keep`: false drops a screen of the read-ahead.
     fn put_back_prebuild(&mut self, keep: bool) {
         let Some(run) = self.prebuild.take() else { return };
-        if run.screen.batch {
-            self.batch_ready = Some(run.screen);
+        if let Some(at) = run.batch {
+            self.batch_ready.push_front((run.screen, at));
         } else if keep {
             self.prebuild_queue.push_front(run.screen);
+        }
+    }
+
+    /// The same for the folder's screens sent to ComfyUI, in their order.
+    fn put_back_batch(&mut self) {
+        for run in self.batch_sent.drain(..).rev() {
+            if let Some(at) = run.batch {
+                self.batch_ready.push_front((run.screen, at));
+            }
+        }
+    }
+
+    /// The folder's screens being made in a ComfyUI with a GPU of its own, side by side.
+    /// `stop`: why they must go back.
+    fn poll_batch_sent(&mut self, stop: Option<&str>) {
+        if self.batch_sent.is_empty() {
+            return;
+        }
+        if let Some(why) = stop {
+            crate::record(&self.log, &format!("AI作り置き: 中断（{why}） {}画面", self.batch_sent.len()));
+            self.put_back_batch();
+            return;
+        }
+        let mut i = 0;
+        while i < self.batch_sent.len() {
+            let run = &self.batch_sent[i];
+            let mut finished = false;
+            while let Ok(event) = run.job.events.try_recv() {
+                match event {
+                    crate::ai_loop::Event::Log(line) => crate::record(&self.log, &line.replacen("AIループ:", "AI作り置き:", 1)),
+                    crate::ai_loop::Event::Finished => finished = true,
+                    _ => {}
+                }
+            }
+            if !finished {
+                i += 1;
+                continue;
+            }
+            if run.job.gpu_failed() {
+                let why = run.job.problem().unwrap_or_else(|| crate::i18n::tr("ComfyUIで作れなかったので一時停止しました。ComfyUIの様子を確かめてから「再開」を押してください。").to_owned());
+                crate::record(&self.log, "AI作り置き: ComfyUIを使えないため一時停止しました（「再開」で続けます）");
+                self.put_back_batch();
+                if let Some(b) = self.batch.as_mut() {
+                    b.paused = true;
+                    b.error = Some(why);
+                }
+                return;
+            }
+            let run = self.batch_sent.remove(i);
+            let names: Vec<_> = run.screen.pages.iter().map(|p| p.rsplit(['\\', '/']).next().unwrap_or_default().to_owned()).collect();
+            crate::record(&self.log, &format!("AI作り置き: 完了 {names:?} 同時に作成中{}画面", self.batch_sent.len()));
+            if let Some(at) = run.batch {
+                self.batch_screen_done(at);
+            }
         }
     }
 
@@ -3031,6 +3130,18 @@ impl Reader {
         // while the reader is behind other windows or nobody has touched the PC for a while.
         let running_batch = self.prebuild.as_ref().is_some_and(|r| r.screen.batch);
         let batch_held = self.batch.as_ref().is_some_and(|b| b.paused);
+        let stop_batch = if off {
+            Some("設定がオフ")
+        } else if page_wants {
+            Some("表示中のページを優先")
+        } else if batch_held {
+            Some("一時停止")
+        } else if self.comfy_shares_gpu {
+            Some("ComfyUIがこのPCのGPUを使う設定になった")
+        } else {
+            (!self.prebuild_allowed(true)).then_some("読書に戻った")
+        };
+        self.poll_batch_sent(stop_batch);
         let elsewhere = self.prebuild.as_ref().is_some_and(|r| r.job.remote) && !self.comfy_shares_gpu;
         let allowed = self.prebuild_allowed(running_batch) || elsewhere && !running_batch;
         if self.prebuild.is_some() && (page_wants || off || !allowed || (running_batch && batch_held)) {
@@ -3074,8 +3185,8 @@ impl Reader {
                 crate::record(&self.log, &format!("AI作り置き: {cause}ため一時停止しました（「再開」で続けます）"));
                 let run = self.prebuild.take().unwrap();
                 self.prebuild_queue.clear();
-                if run.screen.batch {
-                    self.batch_ready = Some(run.screen);
+                if let Some(at) = run.batch {
+                    self.batch_ready.push_front((run.screen, at));
                     if let Some(b) = self.batch.as_mut() {
                         b.paused = true;
                         b.error = Some(why);
@@ -3084,9 +3195,10 @@ impl Reader {
             } else if finished {
                 let names: Vec<_> = run.screen.pages.iter().map(|p| p.rsplit(['\\', '/']).next().unwrap_or_default().to_owned()).collect();
                 crate::record(&self.log, &format!("AI作り置き: 完了 {names:?} 残り{}画面", self.prebuild_queue.len()));
-                let screen = self.prebuild.take().unwrap().screen;
-                if screen.batch {
-                    self.batch_screen_done();
+                let run = self.prebuild.take().unwrap();
+                let screen = run.screen;
+                if let Some(at) = run.batch {
+                    self.batch_screen_done(at);
                 } else if self.ai_ahead.as_ref().is_none_or(|a| a.pages == screen.pages && a.planned != Some(a.parts.len()))
                     && self.ai_ahead_wait.as_ref().is_none_or(|(s, _)| s.pages == screen.pages)
                 {
@@ -3103,7 +3215,9 @@ impl Reader {
         let while_reading = if !alone && elsewhere { self.next_ai_ahead() } else { None };
         let reader_ok = !self.prebuild_queue.is_empty() && (alone || while_reading.is_some());
         let first_screen = reader_ok.then(|| self.closest_ai_ahead()).flatten();
-        let batch_ok = self.batch_ready.is_some() && !batch_held && self.prebuild_allowed(true);
+        let batch_elsewhere = self.batch.as_ref().is_some_and(|b| self.made_elsewhere(b.make));
+        let batch_ok = !self.batch_ready.is_empty() && !batch_held && self.prebuild_allowed(true)
+            && self.batch_sent.len() < if batch_elsewhere { BATCH_SENT } else { 1 };
         if page_ai
             || !(reader_ok || batch_ok)
             || self.paused
@@ -3111,17 +3225,22 @@ impl Reader {
             // with NeeView closed or minimized it waited there for ever (Second 2026-12-19 13:25).
             || (first_screen.is_none() && self.view.is_some()
                 && (!self.prefetch_queue.is_empty() || !self.motion_queue.is_empty()))
-            || !(gpu_free || reader_ok && elsewhere)
+            || !(gpu_free || reader_ok && elsewhere || batch_ok && batch_elsewhere)
             || self.page_changed.elapsed() < QUIET
         {
             return;
         }
-        let Some(screen) = (if let Some(slot) = first_screen.or(while_reading) {
-            self.prebuild_queue.remove(slot)
+        // The reader's next screen does not wait behind the folder's.
+        if reader_ok && !self.batch_sent.is_empty() {
+            crate::record(&self.log, &format!("AI作り置き: 中断（次に読む画面を優先） {}画面", self.batch_sent.len()));
+            self.put_back_batch();
+        }
+        let Some((screen, at)) = (if let Some(slot) = first_screen.or(while_reading) {
+            self.prebuild_queue.remove(slot).map(|s| (s, None))
         } else if reader_ok {
-            self.prebuild_queue.pop_front()
+            self.prebuild_queue.pop_front().map(|s| (s, None))
         } else {
-            self.batch_ready.take()
+            self.batch_ready.pop_front().map(|(s, at)| (s, Some(at)))
         }) else { return };
         let names: Vec<_> = screen.pages.iter().map(|p| p.rsplit(['\\', '/']).next().unwrap_or_default().to_owned()).collect();
         // A page's own choice holds here too: it says where its picture may go.
@@ -3139,8 +3258,8 @@ impl Reader {
             Ok(model) => model,
             Err(why) if own.is_some() => {
                 crate::record(&self.log, &format!("AI作り置き: 飛ばす {names:?}（{why}）"));
-                if screen.batch {
-                    self.batch_screen_done();
+                if let Some(at) = at {
+                    self.batch_screen_done(at);
                 }
                 return;
             }
@@ -3151,13 +3270,25 @@ impl Reader {
                 if let Some(b) = self.batch.take_if(|_| screen.batch) {
                     crate::record(&self.log, &format!("AI一括: 停止（{why}） 画面{}個作成", b.made));
                     self.batch_message = why.to_owned();
-                    self.batch_ready = None;
+                    self.batch_ready.clear();
+                    self.batch_sent.clear();
                 }
                 return;
             }
         };
+        // A page of the folder with a place of its own on this PC: alone, once the GPU is free.
+        let sent = at.is_some() && self.made_elsewhere(make);
+        if let Some(at) = at.filter(|_| !sent && (!gpu_free || !self.batch_sent.is_empty())) {
+            self.batch_ready.push_front((screen, at));
+            return;
+        }
         let data = self.log.parent().unwrap().to_path_buf();
-        let Some(exe) = crate::ai_loop::exe(&data, make) else { return };
+        let Some(exe) = crate::ai_loop::exe(&data, make) else {
+            if let Some(at) = at {
+                self.batch_ready.push_front((screen, at));
+            }
+            return;
+        };
         // Colored on screen: the pages colored ahead; uncolored: drawn gray like the capture.
         let color_ok = self.color_enabled && self.platform.model() != crate::engine::Model::Sana;
         let colored = if color_ok && screen.batch {
@@ -3177,9 +3308,9 @@ impl Reader {
         };
         let panels: Vec<_> = screen.cues.iter().filter(|c| c.effect.scene.is_some()).map(|c| c.panel).collect();
         if panels.is_empty() {
-            if screen.batch {
+            if let Some(at) = at {
                 crate::record(&self.log, &format!("AI作り置き: 動く人物なし {names:?}"));
-                self.batch_screen_done();
+                self.batch_screen_done(at);
             }
             return;
         }
@@ -3215,7 +3346,12 @@ impl Reader {
             },
             prompt,
         );
-        self.prebuild = Some(PrebuildRun { job, screen, lending: None });
+        let run = PrebuildRun { job, screen, batch: at, lending: None };
+        if sent {
+            self.batch_sent.push(run);
+        } else {
+            self.prebuild = Some(run);
+        }
     }
 
     fn load_motion_profile(&mut self, force: bool) {
@@ -4079,7 +4215,7 @@ impl Reader {
         }
         // A prebuild queue is not progress on the current view. Only
         // show a prebuild's percentage while its worker reports work.
-        if let Some(run) = &self.prebuild {
+        if let Some(run) = self.prebuild.as_ref().or(self.batch_sent.first()) {
             // ComfyUI's first number takes seconds: shown as busy until then.
             let progress = run.job.progress().filter(|p| *p >= 0.01);
             if progress.is_some() || run.job.remote && run.job.comes_first() {
@@ -4209,7 +4345,8 @@ impl Reader {
             self.ai_loop = None;
             self.prebuild = None;
             self.prebuild_queue.clear();
-            self.batch_ready = None;
+            self.batch_ready.clear();
+            self.batch_sent.clear();
             if let Some(stop) = self.batch_scan_stop.take() {
                 stop.store(true, std::sync::atomic::Ordering::Relaxed);
             }
@@ -4265,6 +4402,7 @@ impl Reader {
         crate::record(&self.log, &format!("ComfyUIのアドレス: {address}"));
         crate::ai_loop::set_comfy(address);
         self.put_back_prebuild(true);
+        self.put_back_batch();
         if self.page_make().comfy() {
             self.place_changed();
             if self.candidate.is_some() {
@@ -6388,7 +6526,8 @@ pub fn run(data: &Path, runtime: PathBuf) -> Result<(), String> {
         ahead_skipped: None,
         prebuild_skipped: None,
         batch: None,
-        batch_ready: None,
+        batch_ready: Default::default(),
+        batch_sent: Vec::new(),
         batch_pick: None,
         view_box: None,
         reader_view: None,
@@ -6552,6 +6691,23 @@ fn pages_to_come(next: &[String], screen: &[String]) -> Option<usize> {
 
 #[cfg(test)]
 mod scheduling_tests {
+    #[test]
+    fn a_folders_screens_are_sent_side_by_side_only_to_another_gpu() {
+        use super::{batch_reads_on, screen_time, BATCH_SENT};
+        assert!((0..BATCH_SENT).all(|sent| batch_reads_on(true, 0, sent, false)));
+        assert!(!batch_reads_on(true, 0, BATCH_SENT, false), "enough are waiting there");
+        assert!(!batch_reads_on(true, 1, 0, false), "one read is to be sent first");
+        assert!(!batch_reads_on(true, 0, 0, true), "the reader's own comes first");
+        // On this PC's GPU one after the other, as before.
+        assert!(batch_reads_on(false, 0, 0, false) && !batch_reads_on(false, 0, 1, false) && !batch_reads_on(false, 0, 0, true));
+        // Two screens begun together and done 20 and 30 seconds later took 30 in all.
+        let t = std::time::Instant::now();
+        let at = |s| t + std::time::Duration::from_secs(s);
+        assert_eq!((screen_time(t, None, at(20)) + screen_time(t, Some(at(20)), at(30))).as_secs(), 30);
+        // A pause between two screens is not counted.
+        assert_eq!(screen_time(at(100), Some(at(20)), at(130)).as_secs(), 30);
+    }
+
     #[test]
     fn only_pages_to_come_are_made_while_reading() {
         let next: Vec<String> = ["p3", "p4", "p5"].map(Into::into).into();

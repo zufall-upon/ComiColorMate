@@ -2310,24 +2310,26 @@ pub fn export(data: PathBuf, model: Model, make: AiMake, exe: PathBuf, util: f32
 
 type Drafts = Box<dyn FnOnce(PathBuf) -> Result<(mpsc::Receiver<Drafting>, Option<Placed>), String> + Send>;
 
-/// The screen a ComfyUI with a GPU of its own is making ahead now: its page files and the
-/// variant. Held by that run's thread.
+/// A screen a ComfyUI with a GPU of its own is making ahead now: its page files and the
+/// variant. Held by that run's thread; several are under way at once.
 struct MakingAhead {
     files: Vec<String>,
     variant: String,
 }
-static MAKING_AHEAD: std::sync::Mutex<std::sync::Weak<MakingAhead>> = std::sync::Mutex::new(std::sync::Weak::new());
+static MAKING_AHEAD: std::sync::Mutex<Vec<std::sync::Weak<MakingAhead>>> = std::sync::Mutex::new(Vec::new());
 
 fn making_ahead(files: &[String], variant: &str) -> Arc<MakingAhead> {
     let now = Arc::new(MakingAhead { files: files.to_vec(), variant: variant.to_owned() });
-    *MAKING_AHEAD.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&now);
+    let mut all = MAKING_AHEAD.lock().unwrap_or_else(|e| e.into_inner());
+    all.retain(|m| m.strong_count() > 0);
+    all.push(Arc::downgrade(&now));
     now
 }
 
 /// Whether these pages are being made ahead with the same settings right now.
 fn is_made_ahead(files: &[String], variant: &str) -> bool {
-    MAKING_AHEAD.lock().unwrap_or_else(|e| e.into_inner()).upgrade()
-        .is_some_and(|m| m.variant == variant && m.files.len() == files.len() && files.iter().all(|f| m.files.contains(f)))
+    MAKING_AHEAD.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(std::sync::Weak::upgrade)
+        .any(|m| m.variant == variant && m.files.len() == files.len() && files.iter().all(|f| m.files.contains(f)))
 }
 
 /// `hidden`: a prebuild (no previews or parts sent). `ahead`: only saved parts,
@@ -3417,7 +3419,7 @@ fn run_batch(server: &mut Server, dir: &Path, ckpt_dir: &Path, todo: &[(usize, D
     let stdin = server.stdin.as_mut().ok_or("tool input closed")?;
     stdin.write_all(batch.as_bytes()).and_then(|_| stdin.flush()).map_err(|e| format!("ツールに渡せません: {e}"))?;
     // A part takes over a minute; a stuck tool must not hold the GPU (and the prefetch) for good.
-    let started = std::time::Instant::now();
+    let mut started = std::time::Instant::now();
     let limit = server.part_limit * todo.len().max(1) as u32;
     // When the page changed or the app wants the GPU: the stop file, then up to 10 s for the tool to stop
     // (longer for a ComfyUI on this PC's GPU, which nothing here can end).
@@ -3442,6 +3444,8 @@ fn run_batch(server: &mut Server, dir: &Path, ckpt_dir: &Path, todo: &[(usize, D
         }
         match server.lines.recv_timeout(Duration::from_millis(100)) {
             Ok(line) if line == "FFN cached" => server.weights_cached = true,
+            // Others' parts come first (the bridge limits how long).
+            Ok(line) if line == crate::comfy::QUEUED => started = std::time::Instant::now(),
             Ok(line) if line.starts_with(crate::comfy::TOOK) => {
                 if let Some(pace) = crate::comfy::parse_pace(&line[crate::comfy::TOOK.len()..]) {
                     *PACE.lock().unwrap_or_else(|e| e.into_inner()) = pace;
@@ -3987,6 +3991,8 @@ mod tests {
         let page = ["handover-page.png".to_owned()];
         // The same pages with other settings are not waited for.
         let ahead = making_ahead(&page, &variant);
+        // Another screen sent after it does not hide it.
+        let _next = making_ahead(&["next.png".to_owned()], &variant);
         assert!(is_made_ahead(&page, &variant) && !is_made_ahead(&page, "other") && !is_made_ahead(&[], &variant));
         let (tx, rx) = mpsc::channel();
         tx.send(Drafting::Count(1, String::new(), 0)).unwrap();

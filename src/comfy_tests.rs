@@ -14,6 +14,10 @@ enum Mode {
     Running,
     /// Done at the tenth look.
     Late,
+    /// Behind others for the first three looks at the queue, then done.
+    Behind,
+    /// Behind others for good.
+    Pending,
     Fails,
     /// The workflow is refused: an interpolation model is not there.
     Lacks,
@@ -21,6 +25,9 @@ enum Mode {
     /// more looks at the queue), and the models leave the card a little after /free.
     Slow,
 }
+
+/// The part waits behind another client's.
+const PENDING: &[u8] = br#"{"queue_running":[[1,"other",{}]],"queue_pending":[[2,"job-1",{}]]}"#;
 
 struct Fake {
     address: String,
@@ -58,6 +65,15 @@ impl Fake {
                 let reply = match mode {
                     Mode::Slow => Self::slow(&log.lock().unwrap()),
                     Mode::Late if request == "GET /history/job-1" && log.lock().unwrap().iter().filter(|r| r.0 == request).count() < 10 => Some(b"{}".to_vec()),
+                    Mode::Pending if request == "GET /queue" => Some(PENDING.to_vec()),
+                    Mode::Behind => {
+                        let looks = log.lock().unwrap().iter().filter(|r| r.0 == "GET /queue").count();
+                        match request.as_str() {
+                            "GET /queue" => Some(PENDING.to_vec()),
+                            "GET /history/job-1" if looks < 3 => Some(b"{}".to_vec()),
+                            _ => None,
+                        }
+                    }
                     _ => None,
                 }.unwrap_or_else(|| Self::reply(&request, mode));
                 let status = if mode == Mode::Lacks && request == "POST /prompt" { "400 Bad Request" } else { "200 OK" };
@@ -92,9 +108,9 @@ impl Fake {
             "POST /prompt" if mode == Mode::Lacks => text(LACKS_MODEL),
             "POST /prompt" => text(r#"{"prompt_id":"job-1","number":1}"#),
             "GET /history/job-1" => match mode {
-                Mode::Running | Mode::Lacks | Mode::Slow => text("{}"),
+                Mode::Running | Mode::Pending | Mode::Lacks | Mode::Slow => text("{}"),
                 Mode::Fails => text(r#"{"job-1":{"outputs":{},"status":{"status_str":"error","completed":false,"messages":[["execution_start",{}],["execution_error",{"exception_message":"out of memory\n"}]]}}}"#),
-                Mode::Done | Mode::Late => {
+                Mode::Done | Mode::Late | Mode::Behind => {
                     // An input picture listed by another node must not be taken for a frame.
                     let frames: Vec<String> = (0..9).map(|i| format!(r#"{{"filename":"f {i}.png","subfolder":"","type":"temp"}}"#)).collect();
                     text(&format!(r#"{{"job-1":{{"outputs":{{"1":{{"images":[{{"filename":"in.png","subfolder":"","type":"input"}}]}},"17":{{"images":[{}]}}}},"status":{{"status_str":"success","completed":true,"messages":[]}}}}}}"#, frames.join(",")))
@@ -725,6 +741,34 @@ fn a_part_nearly_done_is_finished_before_leaving() {
         assert_eq!(std::str::from_utf8(&deleted).unwrap(), r#"{"delete":["job-1"]}"#, "the one behind it first");
     }
     assert_eq!((stay(10., Some(14.)), stay(8., Some(14.)), stay(10., None)), (17., 0., 0.));
+}
+
+/// Several screens are sent at once: the time behind the others is told to the app, which
+/// does not count it, and a part not begun is given back at once when the page changes.
+#[test]
+fn a_part_behind_others_waits_and_is_given_back_at_once() {
+    let fake = Fake::start(Mode::Behind);
+    let parts = Parts::new("behind");
+    let out = bridge(&[&fake.address], parts.batch(1));
+    assert!(out.starts_with(&format!("{QUEUED}\n{QUEUED}\n")) && out.ends_with("PART 0 ok\nPROGRESS 1 1\nJOB ok\n"), "{out}");
+
+    let fake = Fake::start(Mode::Pending);
+    let parts = Parts::new("pending");
+    let stop = parts.0.join("stop");
+    let (seen, ask) = (fake.seen.clone(), stop.clone());
+    std::thread::spawn(move || {
+        while !seen.lock().unwrap().iter().any(|r| r.0 == "GET /queue") {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::fs::write(ask.with_extension("new"), NEARLY).unwrap();
+        std::fs::rename(ask.with_extension("new"), ask).unwrap();
+    });
+    // By its time alone it would count as nearly done and be waited for.
+    let started = Instant::now();
+    let out = bridge(&[&fake.address, "--stop-file", stop.to_str().unwrap(), PACE, "1.0,-"], parts.batch(1));
+    assert!(out.ends_with(&format!("JOB error {STOPPED}\n")) && !out.contains("PART"), "{out}");
+    assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+    assert!(fake.requests().iter().any(|r| r == "POST /queue"));
 }
 
 #[test]
