@@ -907,12 +907,48 @@ fn union(a: Option<(usize, usize, usize, usize)>, b: Option<(usize, usize, usize
 /// frames hold one loop period of the cue (ai_loop::draft_time). A cue played
 /// once holds the end of that period, its rest, until it plays again.
 /// With the AI window's double speed (set_ai_fast) the frames play twice a period.
-fn ai_phase(cue: &Cue, since: f32) -> f32 {
+fn ai_time(cue: &Cue, since: f32) -> AiTime {
     let times = if crate::panel_motion::Tuning::current().ai_fast { 2. } else { 1. };
-    loop_phase(since, cue.loop_period().as_secs_f32(), cue.repeat.is_some(), times)
+    let repeats = cue.repeat.is_some();
+    AiTime { phase: loop_phase(since, cue.loop_period().as_secs_f32(), repeats, times), since: repeats.then_some(since), times }
 }
 
-/// `ai_phase` for a loop of `period` seconds played `times` a period.
+/// Where a cue's AI loops are.
+#[derive(Clone, Copy)]
+struct AiTime {
+    /// Of those stretched over the cue's loop.
+    phase: f32,
+    /// Seconds since the cue began, where it goes on without a pause.
+    since: Option<f32>,
+    times: f32,
+}
+
+impl From<f32> for AiTime {
+    fn from(phase: f32) -> Self {
+        Self { phase, since: None, times: 1. }
+    }
+}
+
+impl AiTime {
+    /// The phase of a loop that takes `own` seconds by itself (`Part::own_loop`).
+    /// `looped`: the time into a page's file and its length, which it fits in whole
+    /// numbers. With pauses between the movements it is stretched like the others: it
+    /// would be cut off by the next one.
+    fn of(self, own: Option<f32>, looped: Option<(f32, f32)>) -> f32 {
+        match (own, looped, self.since) {
+            (Some(own), Some((at, length)), _) => (at * whole_loops(length, own) * self.times / length).rem_euclid(1.),
+            (Some(own), None, Some(since)) => loop_phase(since, own, true, self.times),
+            _ => self.phase,
+        }
+    }
+}
+
+/// How often a loop of `own` seconds plays in `length`.
+fn whole_loops(length: f32, own: f32) -> f32 {
+    (length / own).round().max(1.)
+}
+
+/// The phase of a loop of `period` seconds played `times` a period.
 fn loop_phase(since: f32, period: f32, repeats: bool, times: f32) -> f32 {
     let period = period.max(0.1);
     if repeats {
@@ -1079,7 +1115,7 @@ impl Patch {
             // The AI loop runs on through the rests: its frames were drawn
             // from the looping motion, rests included, from the cue's start.
             if self.scene.is_some() && !self.ai.is_empty() {
-                return self.rest_with_ai(ai_phase(cue, since), since);
+                return self.rest_with_ai(ai_time(cue, since), since);
             }
             return self.restore();
         };
@@ -1099,7 +1135,7 @@ impl Patch {
             scene.pinned = pinned;
             scene.draw(&self.clean, &mut self.pixels, w, h, time.as_secs_f32(), ramp * strength);
             let bounds = scene.bounds();
-            let bounds = union(bounds, self.blend_ai(ai_phase(cue, since)));
+            let bounds = union(bounds, self.blend_ai(ai_time(cue, since)));
             let bounds = union(union(bounds, old_fx), self.draw_fx(since, true));
             let first = !self.animated;
             self.animated = true;
@@ -1263,7 +1299,7 @@ impl Patch {
 
     /// A rest of the cue: the page, with the AI loop playing on over it. Only
     /// the first rest frame after the movement repaints the whole patch.
-    fn rest_with_ai(&mut self, phase: f32, seconds: f32) -> Option<Rect> {
+    fn rest_with_ai(&mut self, time: AiTime, seconds: f32) -> Option<Rect> {
         let full = !self.resting || !self.animated;
         let old_fx = if full {
             self.pixels.copy_from_slice(&self.clean);
@@ -1274,7 +1310,7 @@ impl Patch {
             self.clear_ai_rects();
             self.clear_fx()
         };
-        let union = union(union(self.blend_ai(phase), old_fx), self.draw_fx(seconds, false));
+        let union = union(union(self.blend_ai(time), old_fx), self.draw_fx(seconds, false));
         self.animated = true;
         let r = self.rect();
         match union {
@@ -1299,7 +1335,10 @@ impl Patch {
     /// has faded in, and gives a part RIFE's motion that came after it went on
     /// screen at its loop's start again (or while the loop holds still), so nothing
     /// jumps. blend_ai and the GPU (window_gpu) draw from it alike.
-    pub(super) fn ai_plan(&mut self, phase: f32) -> Vec<(usize, usize, f32, f32)> {
+    /// A part with a loop of its own length keeps its own time (`AiTime::of`).
+    fn ai_plan(&mut self, time: impl Into<AiTime>) -> Vec<(usize, usize, f32, f32)> {
+        let time = time.into();
+        let looped = self.fx_loop;
         let gone: Vec<bool> = (0..self.ai.len())
             .map(|i| self.ai[i + 1..].iter().any(|q| q.rect == self.ai[i].rect && q.shown.elapsed().as_secs_f32() >= 0.3))
             .collect();
@@ -1308,6 +1347,7 @@ impl Patch {
         let blend = f32::from(crate::panel_motion::Tuning::current().ai_blend) * 0.01;
         let mut plan = Vec::with_capacity(self.ai.len());
         for (k, part) in self.ai.iter_mut().enumerate() {
+            let phase = time.of(part.own_loop(), looped);
             if part.next.is_some() && (phase < part.last_phase - 1e-4 || (phase - part.last_phase).abs() < 1e-6) {
                 if let Some((flows, times)) = part.next.take() {
                     part.flows = flows;
@@ -1326,8 +1366,8 @@ impl Patch {
         plan
     }
 
-    fn blend_ai(&mut self, phase: f32) -> Option<(usize, usize, usize, usize)> {
-        let plan = self.ai_plan(phase);
+    fn blend_ai(&mut self, time: impl Into<AiTime>) -> Option<(usize, usize, usize, usize)> {
+        let plan = self.ai_plan(time);
         let width = self.area.w as usize;
         let mut union: Option<(usize, usize, usize, usize)> = None;
         for part in &self.ai {
@@ -1721,6 +1761,9 @@ impl PageMotion {
             }
         }
         let period = drawn.iter().map(|(_, cue, _)| cue.effect.duration()).max()? + crate::panel_motion::SHORTEST_REST;
+        // A longer AI loop plays whole (AiTime::of).
+        let own = drawn.iter().flat_map(|(.., patch)| patch.ai.iter().filter_map(crate::ai_loop::Part::own_loop)).fold(0., f32::max);
+        let period = period.max(Duration::from_millis((own * 1000.).round() as u64));
         let cues = drawn
             .into_iter()
             .map(|(_, cue, patch)| {
@@ -2732,6 +2775,12 @@ mod tests {
     #[test]
     fn ai_parts_at_double_speed_play_twice_a_period() {
         let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
+        // A loop of its own length: by itself, in a page's file in whole numbers, and with
+        // pauses between the movements over the cue's.
+        let on = AiTime { phase: 0.7, since: Some(6.3), times: 1. };
+        assert!(near(on.of(Some(5.04), None), 0.25) && near(on.of(None, None), 0.7));
+        assert!(near(on.of(Some(5.04), Some((1.26, 5.04))), 0.25) && near(on.of(Some(2.016), Some((0.42, 5.04))), 0.25));
+        assert!(near(AiTime::from(0.7).of(Some(5.04), None), 0.7));
         assert!(near(loop_phase(1., 4., true, 1.), 0.25));
         assert!(near(loop_phase(1., 4., true, 2.), 0.5));
         assert!(near(loop_phase(3., 4., true, 2.), 0.5));

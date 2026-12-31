@@ -1,4 +1,5 @@
 use crate::i18n::{tr, trf};
+use crate::scene_words::Play;
 use crate::{
     jobs::{Job, Worker, WorkerEvent},
     layout::Area,
@@ -772,6 +773,82 @@ fn sent_texts(parts: &[AiPart]) -> Vec<SentText> {
     parts.iter().map(|p| ((p.cue, p.rect), p.sent.clone())).collect()
 }
 
+/// How a part moves, as the ComfyUI window writes it before the part's text.
+fn play_mark(play: Play) -> &'static str {
+    match play {
+        Play::Act => crate::i18n::tr("[演技]"),
+        Play::Quiet => crate::i18n::tr("[静か]"),
+        Play::Led => "",
+    }
+}
+
+/// A part's text with that mark, from the one kept with it, and the other way round. The
+/// marks of every language count, and the kept ones.
+fn shown_text(kept: &str) -> String {
+    match Play::unmark(kept) {
+        (Some(play), text) => format!("{} {text}", play_mark(play)),
+        (None, text) => text.to_owned(),
+    }
+}
+fn play_of(shown: &str) -> (Option<Play>, &str) {
+    let shown = shown.trim();
+    for (play, marks) in [(Play::Act, ["[演技]", "[Acting]", "[表演]"]), (Play::Quiet, ["[静か]", "[Quiet]", "[安静]"])] {
+        if let Some(text) = marks.iter().find_map(|m| shown.strip_prefix(m)) {
+            return (Some(play), text.trim());
+        }
+    }
+    Play::unmark(shown)
+}
+
+/// `shown` (the window's text) with the part the caret is in made to move the other way:
+/// its text is made anew for that. `caret`: in characters (UTF-16, as the window counts).
+pub fn other_play(shown: &str, caret: usize) -> String {
+    let automatic = crate::i18n::tr("（文は自動で作ります）");
+    let mut at = 0;
+    let mut starts = Vec::new();
+    for line in shown.split_inclusive('\n') {
+        if line.trim_start().strip_prefix(&format!("[{}]", starts.len() + 1)).is_some() {
+            starts.push(at);
+        }
+        at += line.len();
+    }
+    let caret = shown.char_indices().scan(0, |n, (i, c)| { *n += c.len_utf16(); Some((*n, i)) }).find(|(n, _)| *n > caret).map_or(shown.len(), |(_, i)| i);
+    let part = starts.iter().rposition(|s| *s <= caret).unwrap_or(0);
+    let (from, to) = (starts.get(part).copied().unwrap_or(0), starts.get(part + 1).copied().unwrap_or(shown.len()));
+    let own = shown[from..to].trim();
+    let number = if starts.is_empty() { String::new() } else { format!("[{}] ", part + 1) };
+    let play = play_of(own.strip_prefix(number.trim_end()).unwrap_or(own)).0;
+    let other = play_mark(if play == Some(Play::Act) { Play::Quiet } else { Play::Act });
+    let gap = if to < shown.len() { "\n\n" } else { "" };
+    format!("{}{number}{other} {automatic}{gap}{}", &shown[..from], &shown[to..])
+}
+
+#[test]
+fn a_part_is_switched_between_quiet_and_acting_where_the_caret_is() {
+    use crate::i18n::tr;
+    let auto = tr("（文は自動で作ります）");
+    let (act, quiet) = (play_mark(Play::Act), play_mark(Play::Quiet));
+    let one = [(at(0), Some("[quiet] She blinks.".into()))];
+    let shown = sent_note(&one, false);
+    assert_eq!(shown, format!("{quiet} She blinks."));
+    let turned = other_play(&shown, 3);
+    assert_eq!(turned, format!("{act} {auto}"));
+    assert_eq!(typed_texts(&turned, &one), Some(vec![(at(0), "[act]".into())]));
+    assert_eq!(other_play(&turned, 0), format!("{quiet} {auto}"));
+    // The second of three; the others are sent as they were.
+    let more = [(at(0), Some("[act] 手 waves.".into())), (at(1), Some("wind".into())), (at(2), Some("[quiet] She blinks.".into()))];
+    let shown = sent_note(&more, false);
+    let caret = shown[..shown.find("wind").unwrap() + 2].encode_utf16().count();
+    let turned = other_play(&shown, caret);
+    assert_eq!(turned, format!("[1] {act} 手 waves.\n\n[2] {act} {auto}\n\n[3] {quiet} She blinks."));
+    assert_eq!(typed_texts(&turned, &more), Some(vec![(at(0), "[act] 手 waves.".into()), (at(1), "[act]".into()), (at(2), "[quiet] She blinks.".into())]));
+    // The mark written over by hand: the text was for the other one. Without a mark it moves as before.
+    assert_eq!(typed_texts("[Acting] She blinks.", &one), Some(vec![(at(0), "[act]".into())]));
+    assert_eq!(typed_texts("[演技] She jumps.", &one), Some(vec![(at(0), "[act] She jumps.".into())]));
+    assert_eq!(typed_texts("She jumps.", &one), Some(vec![(at(0), "[quiet] She jumps.".into())]));
+    assert_eq!(typed_texts("", &one), Some(Vec::new()));
+}
+
 /// What the ComfyUI window says was sent for the screen's parts, in the page's order;
 /// `making`: parts are still to come.
 fn sent_note(sent: &[SentText], making: bool) -> String {
@@ -786,17 +863,18 @@ fn sent_note(sent: &[SentText], making: bool) -> String {
     sent.sort_by_key(|(at, _)| *at);
     let one = sent.len() == 1;
     sent.iter().enumerate().map(|(i, (_, text))| {
-        let text = text.as_deref().unwrap_or(tr("（文の記録なし）"));
-        if one { text.to_owned() } else { format!("[{}] {text}", i + 1) }
+        let text = text.as_deref().map_or(tr("（文の記録なし）").to_owned(), shown_text);
+        if one { text } else { format!("[{}] {text}", i + 1) }
     }).collect::<Vec<_>>().join("\n\n")
 }
 
 /// The texts typed over `sent_note`'s, for the parts they are for. A part whose text was
-/// taken out gets its automatic one again (it is not among them). None: the numbers that
+/// taken out gets its automatic one again (it is not among them, or only with how it is to
+/// move, where that was changed). None: the numbers that
 /// tell the parts apart are not all there.
 fn typed_texts(typed: &str, sent: &[SentText]) -> Option<Vec<(crate::ai_loop::PartAt, std::sync::Arc<str>)>> {
-    let mut parts: Vec<_> = sent.iter().map(|(at, _)| *at).collect();
-    parts.sort_unstable();
+    let mut parts: Vec<_> = sent.iter().map(|(at, text)| (*at, Play::unmark(text.as_deref().unwrap_or_default()))).collect();
+    parts.sort_unstable_by_key(|(at, _)| *at);
     let mut texts = vec![String::new(); parts.len()];
     if let [text] = &mut texts[..] {
         typed.clone_into(text);
@@ -818,10 +896,16 @@ fn typed_texts(typed: &str, sent: &[SentText]) -> Option<Vec<(crate::ai_loop::Pa
             return None;
         }
     }
-    let unknown = crate::i18n::tr("（文の記録なし）");
-    Some(parts.into_iter().zip(texts).filter_map(|(at, text)| {
-        let text = text.trim();
-        (!text.is_empty() && text != unknown).then(|| (at, text.into()))
+    let none = [crate::i18n::tr("（文の記録なし）"), crate::i18n::tr("（文は自動で作ります）")];
+    Some(parts.into_iter().zip(texts).filter_map(|((at, (before, sent)), text)| {
+        let (play, text) = play_of(&text);
+        let changed = play.is_some() && play != before;
+        let text = if none.contains(&text) || changed && text == sent { "" } else { text };
+        match play {
+            Some(play) if changed || !text.is_empty() => Some((at, play.mark(text).trim().into())),
+            _ if text.is_empty() => None,
+            _ => Some((at, before.map_or(text.to_owned(), |play| play.mark(text)).into())),
+        }
     }).collect())
 }
 

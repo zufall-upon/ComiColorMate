@@ -302,8 +302,9 @@ fn what_is_left_to_the_ai_goes_without_a_draft() {
         let prompt = seen.iter().find(|r| r.0 == "POST /prompt").unwrap();
         let sent = Json::parse(std::str::from_utf8(&prompt.1).unwrap()).unwrap();
         let input = |id: &str, name: &str| sent.get("prompt").unwrap().get(id).unwrap().get("inputs").unwrap().get(name).unwrap().clone();
-        assert_eq!(input("9", "length"), Json::Number("49".into()));
-        assert_eq!(input("9", "positions"), Json::Text("0,48".into()));
+        // Nothing seen in it: the short one.
+        assert_eq!(input("9", "length"), Json::Number("33".into()));
+        assert_eq!(input("9", "positions"), Json::Text("0,32".into()));
         // The text, read without padding, and the empty tokens behind it.
         assert_eq!(input("9", "positive").list().unwrap()[0].text(), Some("67"));
         assert_eq!(input("67", "conditioning_to").list().unwrap()[0].text(), Some("7"));
@@ -359,11 +360,12 @@ fn act_sends_each_parts_motion_even_without_the_tagger() {
     assert!(sent[2].contains("the pose stays") && !sent[2].contains("hips"), "{sent:?}");
     let log = std::fs::read_to_string(parts.0.join("part0-ai.words")).unwrap();
     assert!(log.contains("faces=2, motions=slide_bar:down-left~303,ice_bar:body:right~400"), "{log}");
+    let sent: Vec<String> = sent.iter().enumerate().map(|(i, text)| if i == 2 { format!("[quiet] {text}") } else { text.clone() }).collect();
     for (i, text) in sent.iter().enumerate() {
         assert_eq!(&std::fs::read_to_string(parts.0.join(format!("part{i}-ai.sent"))).unwrap(), text, "what the app shows is what went out");
     }
     let recent = Json::parse(&std::fs::read_to_string(recent_path(&parts.0)).unwrap()).unwrap();
-    assert_eq!(recent.list().unwrap().iter().map(|s| s.text().unwrap()).collect::<Vec<_>>(), sent.iter().rev().collect::<Vec<_>>());
+    assert_eq!(recent.list().unwrap().iter().map(|s| s.text().unwrap()).collect::<Vec<_>>(), sent.iter().rev().map(|s| s.trim_start_matches("[quiet] ")).collect::<Vec<_>>());
 }
 
 /// A text typed for one part goes out as it is, without the words for every picture (they are
@@ -381,10 +383,38 @@ fn act_sends_a_typed_text_for_its_part_only() {
     assert!(result.ends_with("JOB ok\n"), "{result}");
     let sent = |i: usize| std::fs::read_to_string(parts.0.join(format!("part{i}-ai.sent"))).unwrap();
     assert_eq!(sent(0), typed);
-    assert!(sent(1).starts_with("Mine. ") && sent(1) != typed);
+    assert!(sent(1).starts_with("[quiet] Mine. "), "{}", sent(1));
     let seen = fake.seen.lock().unwrap();
     let out = seen.iter().filter(|r| r.0 == "POST /prompt").map(|r| Json::parse(std::str::from_utf8(&r.1).unwrap()).unwrap()).next().unwrap();
     assert_eq!(out.get("prompt").unwrap().get("7").unwrap().get("inputs").unwrap().get("text").unwrap().text(), Some(typed));
+}
+
+/// The frames, the steps and the playing speed go by how the part is to move.
+#[test]
+fn act_makes_a_part_as_it_is_to_move() {
+    let fake = Fake::start(Mode::Done);
+    let parts = Parts::new("act-play");
+    let mut lines = parts.batch(4);
+    lines[2] += &format!("\t{}", play_field(Play::Act).unwrap());
+    lines[3] += &format!("\t{}\t{}", play_field(Play::Act).unwrap(), text_field("She waves."));
+    lines[4] += "\tmotions=hip_bob";
+    let result = bridge(&[&fake.address, ACT, parts.0.to_str().unwrap()], lines);
+    assert!(result.ends_with("JOB ok\n"), "{result}");
+    let asked: Vec<Json> = fake.seen.lock().unwrap().iter().filter(|r| r.0 == "POST /prompt").map(|r| Json::parse(std::str::from_utf8(&r.1).unwrap()).unwrap()).collect();
+    let made = |i: usize| {
+        let input = |id: &str, name: &str| asked[i].get("prompt").unwrap().get(id).unwrap().get("inputs").unwrap().get(name).unwrap().to_string();
+        let sampler = |id: &str| ["steps", "start_at_step", "end_at_step"].map(|n| input(id, n)).join(" ");
+        let raw = std::fs::read(parts.0.join(format!("part{i}-ai.rgb"))).unwrap();
+        (input("9", "length") + &input("9", "positions"), sampler("12"), sampler("22"), crate::ai_loop::decode(&raw).unwrap().2)
+    };
+    let of = |length: &str, first: &str, second: &str, ms| (length.to_owned(), first.to_owned(), second.to_owned(), ms);
+    assert_eq!(made(0), of("33\"0,32\"", "2 0 1", "2 1 2", 63));
+    assert_eq!(made(1), of("81\"0,80\"", "4 0 2", "4 2 4", 63));
+    assert_eq!(made(2), made(1));
+    // The app's own motion leads: as the file says, over the draft's loop (0.64 s, 8 frames).
+    assert_eq!(made(3), of("49\"0,48\"", "2 0 1", "2 1 2", 80));
+    assert_eq!(std::fs::read_to_string(parts.0.join("part2-ai.sent")).unwrap(), "[act] She waves.");
+    assert!(std::fs::read_to_string(parts.0.join("part1-ai.sent")).unwrap().starts_with("[act] The character turns the head"));
 }
 
 /// What the installed lettering detector finds in SCENE_PICTURES and what is kept of it, as
@@ -419,8 +449,8 @@ fn words_for_pictures() {
     let data = PathBuf::from(std::env::var("CCM_DATA").unwrap());
     let mut seer = Seer::default();
     for picture in std::env::var("SCENE_PICTURES").unwrap().split(';') {
-        let (text, seen) = seer.look(&data, Seer::picture(Path::new(picture)).unwrap(), usize::from(!picture.contains("noface")), &[], None).unwrap();
-        println!("{picture}\n  {seen}\n  {text}");
+        let ((play, text), seen) = seer.look(&data, Seer::picture(Path::new(picture)).unwrap(), usize::from(!picture.contains("noface")), &[], None, None).unwrap();
+        println!("{picture}\n  {seen}\n  {}", play.mark(&text));
     }
 }
 

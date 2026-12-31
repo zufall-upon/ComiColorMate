@@ -124,6 +124,8 @@ const ID_SENT: usize = 44;
 const ID_REMAKE: usize = 45;
 const ID_KEEP: usize = 46;
 const ID_UNDO: usize = 47;
+/// The part the caret is in: quiet, or acted out (`app::other_play`).
+const ID_PLAY: usize = 48;
 /// Whole numbers ComfyUI's page keeps exactly are up to 2^53.
 const SEED_DIGITS: usize = 15;
 
@@ -270,9 +272,10 @@ fn build(window: Handle, s: f32) {
     create("STATIC", "", 0, x, 0, full, 0, ID_SENT_LABEL);
     // As the fields below, ES_READONLY until it can be typed over (refresh)
     create("EDIT", "", 0x0080_0000 | 0x0001_0000 | 0x0020_0000 | 0x4 | 0x40 | 0x1000 | 0x800, x, 0, full, 0, ID_SENT);
-    button(tr("この文で作り直す"), x, 194, 180, ID_REMAKE);
-    button(tr("このページに保存"), x + 188, 194, 180, ID_KEEP);
-    button(tr("送った文に戻す"), x + full - 160, 194, 160, ID_UNDO);
+    button(tr("静か⇔演技"), x, 194, 128, ID_PLAY);
+    button(tr("この文で作り直す"), x + 136, 194, 152, ID_REMAKE);
+    button(tr("このページに保存"), x + 296, 194, 152, ID_KEEP);
+    button(tr("送った文に戻す"), x + full - 152, 194, 152, ID_UNDO);
     create("STATIC", "", 0, x, 0, full, 0, ID_FACE_LABEL);
     words(ID_FACE);
     create("STATIC", "", 0, x, 0, full, 0, ID_NO_FACE_LABEL);
@@ -320,7 +323,7 @@ fn arrange(sent: bool) {
         for (id, x, y, w, h) in rows {
             MoveWindow(ctl(id), px(x), px(y), px(w), px(h), 1);
         }
-        for id in [ID_SENT_LABEL, ID_SENT, ID_REMAKE, ID_KEEP, ID_UNDO] {
+        for id in [ID_SENT_LABEL, ID_SENT, ID_PLAY, ID_REMAKE, ID_KEEP, ID_UNDO] {
             ShowWindow(ctl(id), if sent { 5 } else { 0 });
         }
         let (y, h, w) = if sent { (289, 34, full) } else { (286, 34, full - 148) };
@@ -352,6 +355,13 @@ pub fn type_over(text: Option<&str>) -> String {
         set_text(ID_SENT, text);
         mark();
     }
+    get_text(ID_SENT)
+}
+/// The text after a press of 静か⇔演技 with the caret at `at` (the shots' test).
+#[cfg(test)]
+pub fn press_play(at: usize) -> String {
+    unsafe { SendMessageW(ctl(ID_SENT), 0x00B1, at, at as isize) };
+    command(ID_PLAY);
     get_text(ID_SENT)
 }
 /// The change a press of 適用 queues (the shots' test).
@@ -458,6 +468,7 @@ pub fn refresh(view: &View) {
     }
     unsafe {
         SendMessageW(ctl(ID_SENT), 0x00CF, usize::from(!view.editable), 0); // EM_SETREADONLY
+        EnableWindow(ctl(ID_PLAY), Bool::from(view.editable));
         EnableWindow(ctl(ID_REMAKE), Bool::from(view.remake.is_some()));
         EnableWindow(ctl(ID_KEEP), Bool::from(view.keep.is_some()));
     }
@@ -521,6 +532,16 @@ fn command(id: usize) {
         ID_DICE => {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |t| t.as_nanos());
             set_text(ID_SEED, &(1 + crate::ai_prompt::digest(&now.to_le_bytes()) % 999_999_999).to_string());
+        }
+        ID_PLAY => {
+            let (text, mut at) = (get_text(ID_SENT), 0u32);
+            unsafe { SendMessageW(ctl(ID_SENT), 0x00B0, &raw mut at as usize, 0) }; // EM_GETSEL
+            // The control counts a line's end as two characters, `get_text` as one.
+            let before: Vec<u16> = text.replace('\n', "\r\n").encode_utf16().take(at as usize).filter(|c| *c != u16::from(b'\r')).collect();
+            set_text(ID_SENT, &crate::app::other_play(&text, before.len()));
+            // The caret stays in that part, so that another press turns it back.
+            unsafe { SendMessageW(ctl(ID_SENT), 0x00B1, at as usize, at as isize) }; // EM_SETSEL
+            mark();
         }
         ID_APPLY | ID_REMAKE | ID_KEEP | ID_UNDO => {
             let Some(view) = VIEW.with(|v| v.borrow().clone()) else { return };

@@ -263,7 +263,8 @@ pub type PartAt = (usize, (usize, usize, usize, usize));
 pub struct Again {
     /// Another motion than the settings' own.
     pub noise: Option<u64>,
-    /// The texts typed for some of its parts (ComfyAct); the others get their automatic ones.
+    /// The texts typed for some of its parts (ComfyAct), with how each is to move before it
+    /// (`scene_words::Play::mark`), or that alone; the others get their automatic ones.
     pub texts: Vec<(PartAt, Arc<str>)>,
 }
 
@@ -373,15 +374,16 @@ const COMFY_HQ: &str = "ai-loop-comfy-hq-6";
 const COMFY_HQ_NOFACE: &str = "ai-loop-comfy-hq-noface-6";
 /// Another number when the words of scene_words change what is made (11 and 12 were
 /// builds of their own).
-const COMFY_ACT: &str = "ai-loop-comfy-act-18";
-const COMFY_ACT_NOFACE: &str = "ai-loop-comfy-act-noface-18";
-const COMFY_ACT_CLOSE_ONLY: &str = "ai-loop-comfy-act-7";
-const COMFY_ACT_UNCHANGED: &str = "ai-loop-comfy-act-4";
+const COMFY_ACT: &str = "ai-loop-comfy-act-19";
+const COMFY_ACT_NOFACE: &str = "ai-loop-comfy-act-noface-19";
+/// Parts whose motion the app measured are made as before 19.
+const COMFY_ACT_LED: &str = "ai-loop-comfy-act-18";
 const COMFY_FACE: &str = "ai-loop-comfy-face-1";
 const COMFY_FACE_NOFACE: &str = "ai-loop-comfy-face-noface-1";
 /// Keep earlier names for unchanged prompts and parts chosen for a page.
-const BODY_VARIANTS: [(&str, &str); 28] = [
+const BODY_VARIANTS: [(&str, &str); 29] = [
     (COMFY_BODY, COMFY_NOFACE), (COMFY_HQ, COMFY_HQ_NOFACE), (COMFY_FACE, COMFY_FACE_NOFACE), (COMFY_ACT, COMFY_ACT_NOFACE),
+    (COMFY_ACT_LED, "ai-loop-comfy-act-noface-18"),
     ("ai-loop-comfy-act-17", "ai-loop-comfy-act-noface-17"),
     ("ai-loop-comfy-act-16", "ai-loop-comfy-act-noface-16"),
     ("ai-loop-comfy-act-15", "ai-loop-comfy-act-noface-15"),
@@ -390,10 +392,10 @@ const BODY_VARIANTS: [(&str, &str); 28] = [
     ("ai-loop-comfy-act-10", "ai-loop-comfy-act-noface-10"),
     ("ai-loop-comfy-act-9", "ai-loop-comfy-act-noface-9"),
     ("ai-loop-comfy-act-8", "ai-loop-comfy-act-noface-8"),
-    (COMFY_ACT_CLOSE_ONLY, "ai-loop-comfy-act-noface-7"),
+    ("ai-loop-comfy-act-7", "ai-loop-comfy-act-noface-7"),
     ("ai-loop-comfy-act-6", "ai-loop-comfy-act-noface-6"),
     ("ai-loop-comfy-act-5", "ai-loop-comfy-act-noface-5"),
-    (COMFY_ACT_UNCHANGED, "ai-loop-comfy-act-noface-4"),
+    ("ai-loop-comfy-act-4", "ai-loop-comfy-act-noface-4"),
     ("ai-loop-comfy-act-3", "ai-loop-comfy-act-noface-3"),
     ("ai-loop-comfy-act-2", "ai-loop-comfy-act-noface-2"),
     ("ai-loop-comfy-act-1", "ai-loop-comfy-act-noface-1"),
@@ -416,10 +418,9 @@ fn act_suffix(variant: &str) -> Option<&str> {
 
 fn draft_variant<'a>(variant: &'a str, d: &Draft) -> std::borrow::Cow<'a, str> {
     if let Some(rest) = act_suffix(variant) {
-        // Only hips and slides need new prompts. Keep the existing portrait clips.
-        if d.motions.iter().all(|m| m == "close_up") {
-            let base = if d.motions.is_empty() { COMFY_ACT_UNCHANGED } else { COMFY_ACT_CLOSE_ONLY };
-            return part_variant(&format!("{base}{rest}"), d.face).into_owned().into();
+        // Hips and slides are asked for as before (scene_words::Play::Led): keep their clips.
+        if d.motions.iter().any(|m| m != "close_up") {
+            return part_variant(&format!("{COMFY_ACT_LED}{rest}"), d.face).into_owned().into();
         }
     }
     part_variant(variant, d.face)
@@ -435,12 +436,10 @@ fn filed_rects(c: &crate::ai_cache::Cache, page: &str, variant: &str) -> Vec<[f6
     // Before the draft is built we only know its position. The actual
     // frame lookup below is always restricted to the draft's own variant.
     if let Some(rest) = act_suffix(variant) {
-        for base in [COMFY_ACT_CLOSE_ONLY, COMFY_ACT_UNCHANGED] {
-            let prior = format!("{base}{rest}");
-            parts.extend(c.page_parts(page, &prior));
-            if let Some(without) = faceless(&prior) {
-                parts.extend(c.page_parts(page, &without));
-            }
+        let prior = format!("{COMFY_ACT_LED}{rest}");
+        parts.extend(c.page_parts(page, &prior));
+        if let Some(without) = faceless(&prior) {
+            parts.extend(c.page_parts(page, &without));
         }
     }
     parts.into_iter().map(|(r, _)| r).collect()
@@ -1021,6 +1020,12 @@ pub struct Part {
 }
 
 impl Part {
+    /// The seconds of a loop that plays at its own speed (`scene_words::Play`); None: it is
+    /// stretched over its cue's.
+    pub fn own_loop(&self) -> Option<f32> {
+        crate::scene_words::Play::own_speed(self.frames.len(), self.frame_ms)
+            .then(|| self.frames.len() as f32 * self.frame_ms as f32 / 1000.)
+    }
     /// The frame and the way to the next (0..1) at `phase` of the loop.
     pub fn at(&self, phase: f32) -> (usize, f32) {
         crate::interp::locate(&self.times, self.frames.len(), phase)
@@ -3387,8 +3392,11 @@ fn job_line(paths: [&Path; 4], noface: bool, faces: usize, motions: &[String], t
     let noface = if noface { format!("\t{}", crate::comfy::NO_FACE) } else { String::new() };
     let faces = if faces < 2 { String::new() } else { format!("\t{}{faces}", crate::comfy::FACES) };
     let motions = if motions.is_empty() { String::new() } else { format!("\t{}{}", crate::comfy::MOTIONS, motions.join(",")) };
-    let text = text.map(|t| format!("\t{}", crate::comfy::text_field(t))).unwrap_or_default();
-    format!("{gif}\t{png}\t{base}\t{ckpt}{noface}{faces}{motions}{text}\n")
+    // "[act] She …": how it is to move goes apart; with nothing after it the text is automatic.
+    let (play, text) = text.map(crate::scene_words::Play::unmark).unwrap_or_default();
+    let play = play.and_then(crate::comfy::play_field).map(|f| format!("\t{f}")).unwrap_or_default();
+    let text = if text.is_empty() { String::new() } else { format!("\t{}", crate::comfy::text_field(text)) };
+    format!("{gif}\t{png}\t{base}\t{ckpt}{noface}{faces}{motions}{play}{text}\n")
 }
 
 /// Sends the parts to the tool as one batch and hands each over as the tool
@@ -3748,6 +3756,8 @@ mod tests {
         assert_eq!(job_line(paths, false, 2, &["slide_bar:left~303".into(), "ice_bar:body:down~400".into()], None), "a.gif\ta.png\ta-ai\ta.ckpt\tfaces=2\tmotions=slide_bar:left~303,ice_bar:body:down~400\n");
         assert_eq!(job_line(paths, true, 0, &["hip_bob".into()], None), "a.gif\ta.png\ta-ai\ta.ckpt\tnoface\tmotions=hip_bob\n");
         // One line, whatever was typed.
+        assert_eq!(job_line(paths, false, 1, &[], Some("[act] She waves.")), "a.gif\ta.png\ta-ai\ta.ckpt\tplay=act\ttext=\"She waves.\"\n");
+        assert_eq!(job_line(paths, false, 1, &[], Some("[quiet] ")), "a.gif\ta.png\ta-ai\ta.ckpt\tplay=quiet\n");
         assert_eq!(job_line(paths, false, 1, &[], Some("She\twaves.\nSlowly.")), "a.gif\ta.png\ta-ai\ta.ckpt\ttext=\"She\\u0009waves.\\u000aSlowly.\"\n");
     }
 
@@ -3766,9 +3776,9 @@ mod tests {
         // Another name makes everything saved so far anew. (ComfyUI's usual ones
         // went back to 1 with the recipe those were made by.)
         assert_eq!(AiMake::ALL.map(|make| Model::AniSora.variant(make, false)), [
-            "ai-loop-anisora-face-2", "ai-loop-anisora-2", "ai-loop-comfy-face-1", "ai-loop-comfy-1", "ai-loop-comfy-hq-6", "ai-loop-comfy-act-18",
+            "ai-loop-anisora-face-2", "ai-loop-anisora-2", "ai-loop-comfy-face-1", "ai-loop-comfy-1", "ai-loop-comfy-hq-6", "ai-loop-comfy-act-19",
         ]);
-        assert_eq!(part_variant(COMFY_ACT, false), "ai-loop-comfy-act-noface-18");
+        assert_eq!(part_variant(COMFY_ACT, false), "ai-loop-comfy-act-noface-19");
         for n in 1..=9 {
             assert_eq!(faceless(&format!("ai-loop-comfy-act-{n}")), Some(format!("ai-loop-comfy-act-noface-{n}")));
         }
@@ -4150,29 +4160,29 @@ mod tests {
     }
 
     #[test]
-    fn only_slides_and_hips_need_new_act_clips() {
+    fn slides_and_hips_keep_their_act_clips() {
         let (_, screen) = screens(0);
         let mut d = draft_at(&screen, (40, 30, 64, 48));
         let variant = &format!("{COMFY_ACT}-own123");
-        let faceless = format!("{COMFY_ACT_NOFACE}-own123");
-        assert_eq!(draft_variant(variant, &d), "ai-loop-comfy-act-4-own123");
+        let faceless = "ai-loop-comfy-act-noface-18-own123";
+        assert_eq!(draft_variant(variant, &d), *variant);
         for cue in ["slide_bar:down-right~303", "slide_bar", "ice_bar:head:left", "hip_bob~400", "ice_bar", "ice_bar:body:right"] {
             d.motions = vec![cue.into()];
-            assert_eq!(draft_variant(variant, &d), *variant, "{cue}");
+            assert_eq!(draft_variant(variant, &d), "ai-loop-comfy-act-18-own123", "{cue}");
         }
         d.motions = vec!["close_up".into()];
-        assert_eq!(draft_variant(variant, &d), "ai-loop-comfy-act-7-own123");
+        assert_eq!(draft_variant(variant, &d), *variant);
         d.motions.clear();
         let chosen = saved_variant(COMFY_ACT, 42);
         assert_eq!(draft_variant(&chosen, &d), chosen);
         d.face = false;
-        assert_eq!(draft_variant(variant, &d), "ai-loop-comfy-act-noface-4-own123");
+        assert_eq!(draft_variant(variant, &d), format!("{COMFY_ACT_NOFACE}-own123"));
         d.motions = vec!["hip_bob~400@left".into(), "ice_bar~300@right".into()];
         assert_eq!(draft_variant(variant, &d), faceless);
         d.motions.push("slide_bar:up".into());
         assert_eq!(draft_variant(variant, &d), faceless);
         d.face = true;
-        assert_eq!(draft_variant(variant, &d), *variant);
+        assert_eq!(draft_variant(variant, &d), "ai-loop-comfy-act-18-own123");
         assert_eq!(draft_variant(COMFY_HQ, &d), COMFY_HQ);
     }
 

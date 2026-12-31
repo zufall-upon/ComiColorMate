@@ -1,6 +1,7 @@
 //! Words for the video model from the anime tags and the app's motion in a part: fixed rules,
 //! no language model. For the choice that leaves the motion to the AI (AiMake::ComfyAct):
-//! no draft leads it there, so the words say what goes on in the picture. With one text
+//! no draft leads it there, so the words say what goes on in the picture, and how many
+//! frames and steps it takes goes by that too (`Play`). With one text
 //! for every picture a character eating noodles put them back and began to talk.
 
 use crate::panel_motion::{HeldStick, Kind, Puppet};
@@ -129,6 +130,9 @@ pub const TAGS: &[&str] = &[
     "nude", "topless", "tongue_out", "drooling", "blush", "sweat", "ahegao", "cum", "saliva", "after_sex",
     "penis", "pussy", "breasts", "nipples", "erection", "anus", "testicles",
     "speech_bubble", "comic", "text_focus", "monochrome", "greyscale",
+    "cup", "mug", "teacup", "wine_glass", "drinking_glass", "bottle", "can", "holding_cup", "holding_bottle", "holding_can",
+    "screaming", "raised_fist", "clenched_hand", "arm_up", "arms_up", "hand_up", "hands_up",
+    "looking_back", "turning_head", "yawning", "spinning", "throwing", "stretching",
 ];
 
 /// From where a tag counts, as for the app's own motion.
@@ -138,13 +142,317 @@ const CRYING: f32 = 0.70;
 /// For what moves by itself in the air: saying it where there is little of it harms nothing.
 const LIKELY: f32 = 0.3;
 
-/// The text for a part. `score`: the tagger's, 0 to 1. `faces`: how many the part shows;
+/// How a part moves where the motion is left to the AI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Play {
+    /// Nobody does anything: two seconds of a blink and the breath.
+    Quiet,
+    /// Somebody does something: five seconds of it, one step after another.
+    Act,
+    /// The app measured or tagged a motion of its own (`tell`): three seconds, as every
+    /// part was made before there were the other two.
+    Led,
+}
+
+impl Play {
+    /// The video's frames, the first and the last of them the same picture, and the
+    /// steps of the two samplers together.
+    pub fn recipe(self) -> (usize, usize) {
+        match self {
+            Self::Quiet => (33, 2),
+            Self::Act => (81, 4),
+            Self::Led => (49, 2),
+        }
+    }
+
+    /// The time between two frames, where the part plays at its own speed: 16 a second.
+    /// The others are stretched over the loop of the app's own motion.
+    pub fn frame_ms(self) -> Option<u32> {
+        (self != Self::Led).then_some(63)
+    }
+
+    /// Whether a finished part of `frames`, `ms` apart, plays at its own speed.
+    pub fn own_speed(frames: usize, ms: u32) -> bool {
+        [Self::Quiet, Self::Act].iter().any(|p| p.recipe().0 == frames + 1 && p.frame_ms() == Some(ms))
+    }
+
+    /// How much there is to do for ComfyUI, against `Led`.
+    pub fn work(self) -> f64 {
+        let of = |p: Self| { let (frames, steps) = p.recipe(); (frames.div_ceil(4) * steps) as f64 };
+        of(self) / of(Self::Led)
+    }
+
+    /// In the job line and before the text kept with a part; none for `Led`.
+    pub fn name(self) -> Option<&'static str> {
+        match self {
+            Self::Quiet => Some("quiet"),
+            Self::Act => Some("act"),
+            Self::Led => None,
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        [Self::Quiet, Self::Act].into_iter().find(|p| p.name() == Some(name))
+    }
+
+    /// `text` with how its part moves before it, as it is kept with the part: "[act] She …".
+    pub fn mark(self, text: &str) -> String {
+        self.name().map_or(text.to_owned(), |name| format!("[{name}] {text}"))
+    }
+
+    /// The other way round: how the part moves, where that is said, and the text alone.
+    pub fn unmark(text: &str) -> (Option<Self>, &str) {
+        let text = text.trim();
+        let marked = || {
+            let (name, rest) = text.strip_prefix('[')?.split_once(']')?;
+            Some((Some(Self::from_name(name.trim())?), rest.trim()))
+        };
+        marked().unwrap_or((None, text))
+    }
+}
+
+/// How a part moves and the text for it. `asked`: the user chose it for this part.
+/// A motion the app measured keeps its own words; of the others, those that show
+/// somebody doing something are acted out.
+pub fn plan(score: impl Fn(&str) -> f32, faces: usize, motions: &[&str], lettering: Option<bool>, asked: Option<Play>) -> (Play, String) {
+    match asked {
+        Some(Play::Act) => {
+            let text = performance(&score, faces, lettering).unwrap_or_else(|| ending(&score, faces, lettering, &any_performance(&score, faces)));
+            (Play::Act, text)
+        }
+        // Only what the picture looks like, nothing of what goes on in it.
+        Some(Play::Quiet) => (Play::Quiet, words(|tag| if CALM.contains(&tag) { score(tag) } else { 0. }, faces, &[], lettering)),
+        Some(Play::Led) | None => {
+            let (text, led) = tell(&score, faces, motions, lettering);
+            if led == Some(Lead::Sure) {
+                return (Play::Led, text);
+            }
+            match performance(&score, faces, lettering) {
+                Some(text) => (Play::Act, text),
+                None if led.is_some() => (Play::Led, text),
+                None => (Play::Quiet, text),
+            }
+        }
+    }
+}
+
+/// The tags a calm picture may have too.
+const CALM: &[&str] = &[
+    "1girl", "1boy", "2girls", "2boys", "multiple_girls", "multiple_boys", "3girls", "3boys", "sleeping",
+    "steam", "snow", "snowing", "rain", "smoke", "fire", "petals", "falling_petals", "falling_leaves", "water", "ocean", "waves", "bubble",
+    "wind", "floating_hair", "lantern", "cat", "dog", "bird", "holding_animal",
+    "speech_bubble", "comic", "text_focus", "monochrome", "greyscale",
+];
+
+/// Who a picture shows: "She", "she", "her", and the s of "lifts".
+struct Who {
+    she: &'static str,
+    low: &'static str,
+    her: &'static str,
+    s: &'static str,
+}
+
+impl Who {
+    fn of(score: &dyn Fn(&str) -> f32, faces: usize) -> Self {
+        let has = |tags: &[&str]| tags.iter().any(|tag| score(tag) >= SURE);
+        let (girl, boy) = (has(&["1girl"]), has(&["1boy"]));
+        let several = girl && boy || has(&["2girls", "2boys", "3girls", "3boys", "multiple_girls", "multiple_boys"]);
+        let (she, low, her, s) = match (several, girl, boy) {
+            // As in `tell`: the others show no face to act with.
+            (true, ..) if faces == 1 => ("The character whose face shows", "the character", "the", "s"),
+            (true, ..) => ("They", "they", "their", ""),
+            (_, true, _) => ("She", "she", "her", "s"),
+            (_, _, true) => ("He", "he", "his", "s"),
+            _ => ("The character", "the character", "the", "s"),
+        };
+        Self { she, low, her, s }
+    }
+
+    /// "{She} lift{s} {her} head" for them.
+    fn say(&self, text: &str) -> String {
+        let es = if self.s.is_empty() { "" } else { "es" };
+        text.replace("{She}", self.she).replace("{she}", self.low).replace("{her}", self.her).replace("{s}", self.s).replace("{es}", es)
+    }
+}
+
+const LARGE: &str = "Large, clear body movement.";
+const FAST: &str = "Large, fast, dynamic body movement.";
+
+/// What the picture's tags say is going on, as two or three steps in their order.
+/// None: nothing does. A blink, the breath and swaying hair are not named here: the
+/// model did those and nothing else. Things and hands only where a tag shows them.
+fn performance(score: &dyn Fn(&str) -> f32, faces: usize, lettering: Option<bool>) -> Option<String> {
+    let has = |tags: &[&str]| tags.iter().any(|tag| score(tag) >= SURE);
+    if has(&["sleeping"]) {
+        return None;
+    }
+    let who = Who::of(score, faces);
+    let steps = rush(&has)
+        .or_else(|| (faces > 0).then(|| with_face(score, &has)).flatten())
+        .or_else(|| with_body(&has))?;
+    Some(ending(score, faces, lettering, &who.say(&steps)))
+}
+
+/// Movements of the whole body that go before what the face does.
+fn rush(has: &dyn Fn(&[&str]) -> bool) -> Option<String> {
+    let (steps, how) = if has(&["fighting", "battle", "punching", "kicking"]) {
+        ("The blow follows through with force, the whole body turns with it, then {she} pull{s} back and throw{s} {her} weight into the next one.", FAST)
+    } else if has(&["running"]) {
+        ("{She} run{s} at full speed, arms and legs swinging in turn, lean{s} into it and push{es} on harder.", FAST)
+    } else if has(&["dancing", "spinning"]) {
+        ("{She} sway{s} to one side, turn{s} the whole body with a swing of the arms, then sway{s} back to the other side.", LARGE)
+    } else if has(&["paddle", "racket"]) {
+        ("{She} draw{s} back, swing{s} hard with the whole body, then follow{s} through and step{s} back.", FAST)
+    } else if has(&["jumping"]) {
+        ("{She} rise{s} higher into the air, stretch{es} the whole body out, then come{s} down with bent knees.", FAST)
+    } else if has(&["riding_bicycle"]) {
+        ("{She} pedal{s} hard, lean{s} forward over the handlebars, then sit{s} up again as the wheels roll on.", LARGE)
+    } else {
+        return None;
+    };
+    Some(format!("{steps} {how}"))
+}
+
+/// What a face is busy with.
+fn with_face(score: &dyn Fn(&str) -> f32, has: &dyn Fn(&[&str]) -> bool) -> Option<String> {
+    let crying = score("crying") >= CRYING;
+    let happy = !crying && !has(&["tears", "angry"]);
+    let fist = has(&["raised_fist"]) || has(&["clenched_hand"]) && has(&["arm_up", "arms_up", "hand_up", "hands_up"]);
+    // The end of a bite or a sip.
+    let glad = if happy { "turn{s} {her} head toward the viewer and laugh{s} with {her} mouth open" } else { "turn{s} {her} head and look{s} up" };
+    let food = food(has);
+    let (steps, how) = if has(&["mochi_trail"]) {
+        // The hands stay out of it: "with the hands" made an arm of the strip.
+        (format!("{{She}} pull{{s}} {{her}} head back so that the strip of soft {food} at {{her}} mouth stretches long and thin, then bite{{s}} it off, chew{{s}} with full cheeks and swallow{{s}}. The strip stays {food}; the arms stay where they are."), LARGE)
+    } else if has(&["eating"]) && has(&["noodles", "ramen"]) {
+        (format!("{{She}} lean{{s}} forward and slurp{{s}} the noodles up into {{her}} mouth, chew{{s}} with full cheeks, then lift{{s}} {{her}} head, {glad}."), LARGE)
+    } else if has(&["tongue_out"]) && has(&["ice_cream"]) {
+        (format!("{{She}} lick{{s}} up the side of the ice cream with a long stroke of the tongue, close{{s}} {{her}} mouth to taste it, then {glad}."), LARGE)
+    } else if has(&["eating"]) {
+        (format!("{{She}} open{{s}} {{her}} mouth wide, take{{s}} a big bite of the {food} and chew{{s}} with full cheeks, then {glad}."), LARGE)
+    } else if has(&["drinking"]) {
+        let cup = [("mug", "mug"), ("teacup", "cup"), ("cup", "cup"), ("wine_glass", "glass"), ("drinking_glass", "glass"), ("bottle", "bottle"), ("can", "can")]
+            .into_iter().find(|(tag, _)| has(&[tag])).map(|(_, name)| name);
+        let held = has(&["holding_cup", "holding_bottle", "holding_can"]);
+        (if has(&["drinking_straw"]) {
+            format!("{{She}} lean{{s}} in and suck{{s}} at the straw, {{her}} cheeks drawn in, then let{{s}} go of it, {glad}.")
+        } else if let Some(cup) = cup.or(held.then_some("cup")).filter(|_| held) {
+            format!("{{She}} lift{{s}} the {cup} to {{her}} mouth, tilt{{s}} it and take{{s}} a sip, then lower{{s}} the {cup}, {glad}.")
+        } else {
+            format!("{{She}} tilt{{s}} {{her}} head back and take{{s}} a long sip, then lower{{s}} {{her}} head, {glad}.")
+        }, LARGE)
+    } else if has(&["shouting", "screaming"]) || has(&["open_mouth"]) && has(&["angry"]) {
+        (if fist {
+            "{She} lean{s} forward, swing{s} the raised fist down hard and shake{s} {her} head while shouting, then pull{s} back and pant{s} with {her} shoulders heaving.".to_owned()
+        } else {
+            "{She} lean{s} forward and shout{s} with {her} mouth wide open, shake{s} {her} head hard, then pull{s} back and pant{s} with {her} shoulders heaving.".to_owned()
+        }, FAST)
+    } else if crying {
+        ("{She} lower{s} {her} head and sob{s} with {her} shoulders shaking, then lift{s} {her} face with tears running down {her} cheeks and shake{s} {her} head.".to_owned(), LARGE)
+    } else if has(&["laughing"]) {
+        ("{She} throw{s} {her} head back and laugh{s} out loud with {her} mouth wide open, then lean{s} forward with {her} shoulders bouncing and look{s} up with a big smile.".to_owned(), LARGE)
+    } else if has(&["singing"]) {
+        ("{She} lift{s} {her} chin and sing{s} with {her} mouth wide open, sway{s} the whole body to one side and then to the other.".to_owned(), LARGE)
+    } else if has(&["yawning"]) {
+        ("{She} tilt{s} {her} head back and yawn{s} with {her} mouth wide open, then let{s} {her} head sink forward and shake{s} it awake.".to_owned(), LARGE)
+    } else if has(&["open_mouth"]) && has(&["smile"]) {
+        ("{She} tilt{s} {her} head to one side and laugh{s} with {her} mouth open, then lean{s} toward the viewer and nod{s} with a bright smile.".to_owned(), LARGE)
+    } else if has(&["looking_back", "turning_head"]) {
+        ("{She} turn{s} {her} head away, then turn{s} it back over {her} shoulder toward the viewer and tilt{s} it to one side.".to_owned(), LARGE)
+    } else {
+        return None;
+    };
+    Some(format!("{steps} {how}"))
+}
+
+/// The other things a body does, with or without a face in the picture.
+fn with_body(has: &dyn Fn(&[&str]) -> bool) -> Option<String> {
+    let steps = if has(&["swimming"]) {
+        "{She} pull{s} through the water with one arm and then the other, kick{s} with the legs and glide{s} on."
+    } else if has(&["walking"]) {
+        "{She} walk{s} on with long steps, the arms swinging, then turn{s} the upper body to look to the side."
+    } else if has(&["hug"]) {
+        "{She} pull{s} the hug tighter, rock{s} from one side to the other, then lean{s} {her} head in closer."
+    } else if has(&["waving"]) {
+        "{She} wave{s} {her} raised hand widely from side to side, lean{s} forward with it, then straighten{s} up again."
+    } else if has(&["playing_instrument"]) {
+        "{She} play{s} the instrument with quick fingers, sway{s} the whole body to one side, then to the other."
+    } else if has(&["cooking"]) {
+        "{She} stir{s} the food with wide turns of the arm, lean{s} in to look, then straighten{s} up again."
+    } else if has(&["throwing"]) {
+        "{She} draw{s} the arm far back, throw{s} with the whole body, then follow{s} through."
+    } else if has(&["stretching"]) {
+        "{She} stretch{es} the whole body upward, lean{s} to one side, then let{s} the shoulders drop."
+    } else {
+        return None;
+    };
+    Some(format!("{steps} {LARGE}"))
+}
+
+/// For a picture with nothing going on that the user wants acted out all the same.
+fn any_performance(score: &dyn Fn(&str) -> f32, faces: usize) -> String {
+    let steps = if faces == 0 {
+        "The body turns to one side, leans forward, then turns back and straightens up."
+    } else if score("sleeping") >= SURE {
+        "{She} stir{s} in {her} sleep, turn{s} {her} head to the other side, then settle{s} down again. The eyes stay closed."
+    } else {
+        "{She} turn{s} {her} head and look{s} away to the side, then turn{s} back, lean{s} toward the viewer and tilt{s} {her} head."
+    };
+    Who::of(score, faces).say(&format!("{steps} {LARGE}"))
+}
+
+/// What stays as drawn, after the steps.
+fn ending(score: &dyn Fn(&str) -> f32, faces: usize, lettering: Option<bool>, steps: &str) -> String {
+    let has = |tags: &[&str]| tags.iter().any(|tag| score(tag) >= SURE);
+    let mut say = vec![steps];
+    if faces == 0 {
+        // Faces grew on bellies and hands.
+        say.push("This is a close view with no face in it: skin and cloth keep their drawn shapes and markings.");
+    }
+    say.push("Static camera, no cuts. Clean line art, same character design.");
+    say.push(if has(&["monochrome", "greyscale"]) { "It stays a black and white ink drawing." } else { "The colors stay the same." });
+    if has(&["comic"]) {
+        say.push("Panel borders stay exactly as drawn.");
+    }
+    say.push(text_rule(lettering.unwrap_or_else(|| has(&["speech_bubble", "comic", "text_focus"]))));
+    say.join(" ")
+}
+
+/// "There is no text" where there was some made a face of a balloon; without the
+/// second sentence subtitles came up.
+fn text_rule(lettering: bool) -> &'static str {
+    if lettering {
+        "Speech balloons and letters already drawn stay exactly as they are. No subtitles, no captions, no other text appears."
+    } else {
+        "There is no text in the video, no subtitles and no captions."
+    }
+}
+
+fn food(has: &dyn Fn(&[&str]) -> bool) -> String {
+    ["mochi", "rice", "onigiri", "cake", "bread", "burger", "ice_cream", "fruit", "cookie"].into_iter()
+        .find(|food| has(&[food])).map_or("food".to_owned(), |food| food.replace('_', " "))
+}
+
+/// What leads the motion the app has words of its own for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lead {
+    /// Measured in the picture, or said by its tags.
+    Sure,
+    /// Taken from the mouth alone: something the face is busy with goes before it.
+    Guess,
+}
+/// The text for a part that is not acted out. `score`: the tagger's, 0 to 1. `faces`: how many the part shows;
 /// nothing speaks of a face's parts without one (they grew on bellies and hands), nor of
 /// everybody's where several people show only one.
 /// `lettering`: the video model sees some (its balloons were taken out); None: only the
 /// tags can say.
 /// What the rules do not know stays calm: a blink, the breath, hair and clothes.
 pub fn words(score: impl Fn(&str) -> f32, faces: usize, motions: &[&str], lettering: Option<bool>) -> String {
+    tell(&score, faces, motions, lettering).0
+}
+
+/// `words`, and what leads the motion in them, if anything does.
+fn tell(score: &dyn Fn(&str) -> f32, faces: usize, motions: &[&str], lettering: Option<bool>) -> (String, Option<Lead>) {
     let face = faces > 0;
     let has = |tags: &[&str]| tags.iter().any(|tag| score(tag) >= SURE);
     let (girl, boy) = (has(&["1girl"]), has(&["1boy"]));
@@ -371,20 +679,19 @@ pub fn words(score: impl Fn(&str) -> f32, faces: usize, motions: &[&str], letter
     if has(&["comic"]) {
         say.push("Panel borders stay exactly as drawn.".to_owned());
     }
-    // "There is no text" where there was some made a face of a balloon; without the
-    // second sentence subtitles came up.
-    say.push(if lettering.unwrap_or_else(|| has(&["speech_bubble", "comic", "text_focus"])) {
-        "Speech balloons and letters already drawn stay exactly as they are. No subtitles, no captions, no other text appears."
+    say.push(text_rule(lettering.unwrap_or_else(|| has(&["speech_bubble", "comic", "text_focus"]))).to_owned());
+    let lead = if slide || body.is_some() || pair.is_some() || act_any || rated || parts {
+        Some(Lead::Sure)
     } else {
-        "There is no text in the video, no subtitles and no captions."
-    }.to_owned());
-    say.join(" ")
+        // A tongue is out for ice cream too.
+        (head_tag || state).then_some(Lead::Guess)
+    };
+    (say.join(" "), lead)
 }
 
 /// What the face is busy with: the first that fits.
 fn face_action(has: &dyn Fn(&[&str]) -> bool, she: &str, low: &str, her: &str, s: &str) -> Option<String> {
-    let food = ["mochi", "rice", "onigiri", "cake", "bread", "burger", "ice_cream", "fruit", "cookie"].into_iter()
-        .find(|food| has(&[food])).map_or("food".to_owned(), |food| food.replace('_', " "));
+    let food = food(has);
     Some(if has(&["mochi_trail"]) {
         // "Pulls it with the hands" made an arm of the strip.
         format!("{she} eat{s} the {food}: a long strip of soft {food} is stretched from {her} mouth to the rest of the {food}. {she} pull{s} it with the mouth, the strip gets longer and thinner, sags and swings like rubber, {her} lips and cheeks move as {low} chew{s}. The strip stays {food}; the arms stay where they are.")
@@ -471,6 +778,78 @@ mod tests {
         let two = of(&["1girl", "1boy", "crying"], true);
         assert!(two.starts_with("They cry quietly.") && two.contains("The anime characters blink slowly"), "{two}");
         assert!(of(&["1boy", "running"], true).starts_with("He keeps running"));
+    }
+
+    fn planned(tags: &[&str], faces: usize, motions: &[&str], asked: Option<Play>) -> (Play, String) {
+        assert!(tags.iter().all(|t| TAGS.contains(t)), "{tags:?}");
+        plan(|t| if tags.contains(&t) { 0.9 } else { 0.1 }, faces, motions, Some(false), asked)
+    }
+
+    #[test]
+    fn a_picture_with_something_going_on_is_acted_out() {
+        let (play, text) = planned(&["1girl", "drinking", "mug", "holding_cup", "monochrome"], 1, &[], None);
+        assert_eq!((play, text.as_str()), (Play::Act, "She lifts the mug to her mouth, tilts it and takes a sip, then lowers the mug, turns her head toward the viewer and laughs with her mouth open. Large, clear body movement. Static camera, no cuts. Clean line art, same character design. It stays a black and white ink drawing. There is no text in the video, no subtitles and no captions."));
+        let (play, text) = planned(&["1boy", "shouting", "raised_fist"], 1, &[], None);
+        assert!(play == Play::Act && text.starts_with("He leans forward, swings the raised fist down hard and shakes his head while shouting, then pulls back"), "{text}");
+        // Nothing of the calm words, no things or hands that are not there, whole sentences.
+        let acts: &[&[&str]] = &[&["drinking"], &["drinking", "drinking_straw"], &["drinking", "tongue_out"], &["ice_cream", "tongue_out"], &["eating"], &["eating", "noodles"], &["mochi_trail", "mochi"], &["shouting"], &["screaming"],
+            &["open_mouth", "angry"], &["crying"], &["laughing"], &["singing"], &["yawning"], &["open_mouth", "smile"], &["looking_back"], &["fighting"], &["running"],
+            &["dancing"], &["racket"], &["jumping"], &["riding_bicycle"], &["swimming"], &["walking"], &["hug"], &["waving"], &["playing_instrument"], &["cooking"], &["throwing"], &["stretching"]];
+        for people in [&["1girl"][..], &["1boy"], &["1girl", "1boy"], &[]] {
+            for tags in acts {
+                let all: Vec<&str> = people.iter().chain(*tags).copied().collect();
+                for faces in [1, 2] {
+                    let (play, text) = planned(&all, faces, &[], None);
+                    assert_eq!(play, Play::Act, "{all:?}");
+                    for no in ["blink", "breath", "hair", "mall, calm", "subtle", "pose stays", "{", "}", "  "] {
+                        assert!(!text.contains(no), "{no}: {text}");
+                    }
+                    if !tags.contains(&"waving") {
+                        assert!(!text.contains("hand ") && !text.contains("hands") && !text.contains("fist") && !text.contains("mug"), "{text}");
+                    }
+                }
+            }
+        }
+        let two = planned(&["1girl", "1boy", "laughing"], 2, &[], None).1;
+        assert!(two.starts_with("They throw their head back and laugh out loud"), "{two}");
+        // No face: nothing a face does, and none is to be drawn.
+        assert_eq!(planned(&["drinking", "mug"], 0, &[], None).0, Play::Quiet);
+        assert!(planned(&["running"], 0, &[], None).1.contains("no face in it"));
+    }
+
+    #[test]
+    fn the_rest_stays_quiet_or_as_the_app_leads_it() {
+        for tags in [&[][..], &["1girl"], &["1girl", "smile"], &["1girl", "open_mouth"], &["1girl", "tears"], &["1girl", "sleeping", "open_mouth", "smile"], &["1girl", "holding_book"]] {
+            let (play, text) = planned(tags, 1, &[], None);
+            assert_eq!((play, text), (Play::Quiet, words(|t| if tags.contains(&t) { 0.9 } else { 0.1 }, 1, &[], Some(false))), "{tags:?}");
+        }
+        assert_eq!(planned(&["1girl"], 1, &["close_up"], None).0, Play::Quiet);
+        for motions in [&["hip_bob"][..], &["slide_bar:left~303"]] {
+            assert_eq!(planned(&["1girl", "eating"], 1, motions, None).0, Play::Led);
+        }
+        assert_eq!(planned(&["1girl", "open_mouth", "breath"], 1, &[], None).0, Play::Led);
+        assert_eq!(planned(&["1girl", "open_mouth", "breath", "shouting"], 1, &[], None).0, Play::Act);
+    }
+
+    #[test]
+    fn the_users_choice_goes_before_the_tags() {
+        let (play, text) = planned(&["1girl", "eating", "noodles", "steam"], 1, &[], Some(Play::Quiet));
+        assert!(play == Play::Quiet && text.contains("Small, calm") && !text.contains("noodles") && text.contains("steam"), "{text}");
+        let (play, text) = planned(&["1girl"], 1, &["hip_bob"], Some(Play::Act));
+        assert!(play == Play::Act && text.starts_with("She turns her head and looks away") && !text.contains("hips"), "{text}");
+        assert!(planned(&["1girl", "eating", "noodles"], 1, &[], Some(Play::Act)).1.contains("slurps the noodles"));
+        assert!(planned(&[], 0, &[], Some(Play::Act)).1.starts_with("The body turns to one side"));
+    }
+
+    #[test]
+    fn a_text_says_how_its_part_moves() {
+        for play in [Play::Quiet, Play::Act] {
+            assert_eq!(Play::unmark(&play.mark("She waves.")), (Some(play), "She waves."));
+            assert!(Play::own_speed(play.recipe().0 - 1, play.frame_ms().unwrap()));
+        }
+        assert_eq!((Play::Led.mark("She waves."), Play::unmark(" [2] She waves. ")), ("She waves.".to_owned(), (None, "[2] She waves.")));
+        assert!(!Play::own_speed(48, 64) && !Play::own_speed(32, 96));
+        assert!(Play::Quiet.work() < 1. && Play::Act.work() > 3.);
     }
 
     #[test]

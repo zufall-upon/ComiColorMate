@@ -1027,7 +1027,7 @@ impl Renderer {
             }
             let Some(fixed) = fixed else { continue };
             let (since, ramp, time) = cue_timing(cue, elapsed);
-            let plan = if p.ai.is_empty() { Vec::new() } else { p.ai_plan(ai_phase(cue, since)) };
+            let plan = if p.ai.is_empty() { Vec::new() } else { p.ai_plan(ai_time(cue, since)) };
             if bare {
                 // What an AI part fades in over.
                 c = Consts { area: [0, 0, width as i32, height as i32], misc: [o, 0., 0., 0.], ..Default::default() };

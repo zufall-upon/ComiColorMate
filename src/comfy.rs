@@ -24,10 +24,13 @@
 //!   `workflow_hq.json` there replaces it (workflow_hq_low_only.json).
 //!
 //! A third one leaves the motion to the AI (`--act`): the original as first and last
-//! picture, 49 frames, 1 + 1 steps at 432x352 (2 + 2 at 624x432 took 78 s a part and
-//! filled a 24 GB card until ComfyUI fell over; this takes 13 s; with 2 + 1 the motion was overdone and faces changed), and words made for each part from what
-//! the anime tagger sees in it (scene_words).
+//! picture at 432x352 (2 + 2 steps at 624x432 filled a 24 GB card until ComfyUI fell
+//! over), and words made for each part from what the anime tagger sees in it
+//! (scene_words). The frames and steps go by that too (`Play`): 33 and 1 + 1 where nobody
+//! does anything, 81 and 2 + 2 for something acted out, the file's own 49 and 1 + 1 where
+//! the app leads the motion.
 
+use crate::scene_words::Play;
 use std::io::{BufRead, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
@@ -46,6 +49,11 @@ pub const NO_FACE: &str = "noface";
 pub const FACES: &str = "faces=";
 /// Per-rig direction, scale (%) and optional side, e.g. "motions=slide_bar:left~303,hip_bob~400".
 pub const MOTIONS: &str = "motions=";
+/// How the user wants this very part to move ("play=act", `Play::name`), for `ACT`.
+const PLAY: &str = "play=";
+pub fn play_field(play: Play) -> Option<String> {
+    play.name().map(|name| format!("{PLAY}{name}"))
+}
 /// ... and with the text the user typed for this very part (JSON), sent as it is (`ACT`).
 const TEXT: &str = "text=";
 pub fn text_field(text: &str) -> String {
@@ -193,7 +201,8 @@ struct Options {
     client: Option<String>,
 }
 
-/// Seconds of a part whose words ComfyUI knew, and of one with new words.
+/// Seconds of a part whose words ComfyUI knew, and of one with new words; of one as long
+/// as `Play::Led`, the others go by `Play::work`.
 pub type Pace = [Option<f64>; 2];
 
 pub fn pace_text(pace: &Pace) -> String {
@@ -341,9 +350,10 @@ fn batch(o: &Options, jobs: &[String], closed: &AtomicBool, out: &mut impl Write
                     let motions: Vec<_> = more.iter().find_map(|f| f.strip_prefix(MOTIONS))
                         .into_iter().flat_map(|names| names.split(',')).collect();
                     let typed = more.iter().find_map(|f| Json::parse(f.strip_prefix(TEXT)?)?.text().map(str::to_owned));
+                    let play = more.iter().find_map(|f| Play::from_name(f.strip_prefix(PLAY)?));
                     match typed {
-                        Some(text) => seer.typed(data, text, Path::new(png)),
-                        None => seer.words(data, &o.words, Path::new(png), Path::new(base), faces, &motions),
+                        Some(text) => seer.typed(data, text, Path::new(png), play.unwrap_or(Play::Led)),
+                        None => seer.words(data, &o.words, Path::new(png), Path::new(base), faces, &motions, play),
                     }
                 });
                 submit(o, &workflow, i, Path::new(gif), Path::new(png), Path::new(base), face, seen.as_ref())
@@ -403,7 +413,7 @@ fn batch(o: &Options, jobs: &[String], closed: &AtomicBool, out: &mut impl Write
                     let limit = until.get().unwrap_or_else(|| {
                         cancel(o, &sent[i + 1..]);
                         let pace = o.pace.lock().unwrap_or_else(|e| e.into_inner())[usize::from(!part.known)];
-                        let limit = if pending(o, &part.id) { 0. } else { stay(spent, pace) };
+                        let limit = if pending(o, &part.id) { 0. } else { stay(spent, pace.map(|s| s * part.play.work())) };
                         until.set(Some(limit));
                         limit
                     });
@@ -416,7 +426,7 @@ fn batch(o: &Options, jobs: &[String], closed: &AtomicBool, out: &mut impl Write
                         say(out, QUEUED);
                     } else if told.elapsed() >= TELL {
                         told = Instant::now();
-                        let pace = *o.pace.lock().unwrap_or_else(|e| e.into_inner());
+                        let pace = o.pace.lock().unwrap_or_else(|e| e.into_inner()).map(|s| s.map(|s| s * part.play.work()));
                         if let Some(f) = about_done(begun.get().elapsed().as_secs_f64(), pace, part.known) {
                             say(out, &format!("{DOING}{:.3}", (i as f64 + f) / jobs.len() as f64));
                         }
@@ -425,7 +435,7 @@ fn batch(o: &Options, jobs: &[String], closed: &AtomicBool, out: &mut impl Write
                 waiting.and_then(|history| {
                     before = Some(Instant::now());
                     if let Some(s) = took(&history) {
-                        o.pace.lock().unwrap_or_else(|e| e.into_inner())[usize::from(!part.known)] = Some(s);
+                        o.pace.lock().unwrap_or_else(|e| e.into_inner())[usize::from(!part.known)] = Some(s / part.play.work());
                         let pace = pace_text(&o.pace.lock().unwrap_or_else(|e| e.into_inner()));
                         say(out, &format!("{TOOK}{pace}"));
                     }
@@ -467,29 +477,30 @@ struct Seer {
     lettering: Option<Option<ccm_motion_ort::Koharu>>,
 }
 
-/// The words for a part, and where its balloons and lettering are.
-type Seen = (Words, Option<crate::balloons::Found>);
+/// The words for a part, how it is to move, and where its balloons and lettering are.
+type Seen = (Words, Play, Option<crate::balloons::Found>);
 
 impl Seer {
     /// What was seen and said goes beside the part's result too, for the app's log.
-    fn words(&mut self, data: &Path, own: &Words, png: &Path, base: &Path, faces: usize, motions: &[&str]) -> Seen {
+    #[allow(clippy::too_many_arguments)]
+    fn words(&mut self, data: &Path, own: &Words, png: &Path, base: &Path, faces: usize, motions: &[&str], asked: Option<Play>) -> Seen {
         let picture = Self::picture(png);
         // Without the finder, or where it fails, the part is made all the same.
         let kept = picture.as_ref().ok().and_then(|p| self.balloons(data, p).ok().flatten());
         let lettering = kept.as_ref().map(crate::balloons::Found::lettering);
-        let (text, seen) = picture.and_then(|p| self.look(data, p, faces, motions, lettering))
-            .unwrap_or_else(|e| (crate::scene_words::words(|_| 0., faces, motions, lettering), e));
+        let ((play, text), seen) = picture.and_then(|p| self.look(data, p, faces, motions, lettering, asked))
+            .unwrap_or_else(|e| (crate::scene_words::plan(|_| 0., faces, motions, lettering, asked), e));
         let found = if motions.is_empty() { String::new() } else { format!(", {MOTIONS}{}", motions.join(",")) };
-        let _ = std::fs::write(base.with_extension("words"), format!("{seen}, {FACES}{faces}{found}{} -> {text}",
-            if kept.is_some() { ", balloons kept" } else { "" }));
+        let _ = std::fs::write(base.with_extension("words"), format!("{seen}, {FACES}{faces}{found}{} -> {}",
+            if kept.is_some() { ", balloons kept" } else { "" }, play.mark(&text)));
         let pick = |set: &str| if set.trim().is_empty() { text.clone() } else { format!("{} {text}", set.trim()) };
-        (Words { face: pick(&own.face), no_face: pick(&own.no_face) }, kept)
+        (Words { face: pick(&own.face), no_face: pick(&own.no_face) }, play, kept)
     }
 
     /// The user's own text for this part: only its balloons are looked for.
-    fn typed(&mut self, data: &Path, text: String, png: &Path) -> Seen {
+    fn typed(&mut self, data: &Path, text: String, png: &Path, play: Play) -> Seen {
         let kept = Self::picture(png).ok().and_then(|p| self.balloons(data, &p).ok().flatten());
-        (Words { face: text.clone(), no_face: text }, kept)
+        (Words { face: text.clone(), no_face: text }, play, kept)
     }
 
     fn picture(png: &Path) -> Result<ccm_motion_core::img::Rgb, String> {
@@ -506,9 +517,9 @@ impl Seer {
         Ok(crate::balloons::find(picture, &finder.detect(picture)?))
     }
 
-    fn look(&mut self, data: &Path, picture: ccm_motion_core::img::Rgb, faces: usize, motions: &[&str], lettering: Option<bool>) -> Result<(String, String), String> {
+    fn look(&mut self, data: &Path, picture: ccm_motion_core::img::Rgb, faces: usize, motions: &[&str], lettering: Option<bool>, asked: Option<Play>) -> Result<((Play, String), String), String> {
         use ccm_motion_core::expression::Tagger;
-        use crate::scene_words::{words, TAGS};
+        use crate::scene_words::{plan, TAGS};
         let started = Instant::now();
         if self.tagger.is_none() {
             self.tagger = Some(crate::lite::tagger(data).transpose()?);
@@ -518,7 +529,7 @@ impl Seer {
         let score = |tag: &str| scores.get(tag) as f32;
         let mut seen: Vec<_> = TAGS.iter().filter(|t| score(t) >= 0.2).map(|t| format!("{t} {:.2}", score(t))).collect();
         seen.push(format!("{:.2}s", started.elapsed().as_secs_f32()));
-        Ok((words(score, faces, motions, lettering), seen.join(", ")))
+        Ok((plan(score, faces, motions, lettering, asked), seen.join(", ")))
     }
 }
 
@@ -601,6 +612,8 @@ struct Sent {
     at: Instant,
     /// Its words were sent before (`keep_recent`).
     known: bool,
+    /// How it is to move (`ACT`).
+    play: Play,
     output: String,
     base: PathBuf,
     loop_s: f64,
@@ -942,6 +955,31 @@ fn fill(workflow: &mut Json, images: &[String], size: (usize, usize), seed: Opti
     output.ok_or_else(|| "ワークフローに「CCM output」がありません".to_owned())
 }
 
+/// How the part is to move, into the built-in workflow (`ACT`): the video's length, with
+/// the picture as its first and last frame, and the steps, half of them for each model.
+fn fill_play(workflow: &mut Json, play: Play) {
+    let Json::Map(nodes) = workflow else { return };
+    let (frames, steps) = play.recipe();
+    let number = |n: usize| Json::Number(n.to_string());
+    for (_, node) in nodes.iter_mut() {
+        let kind = node.get("class_type").and_then(Json::text).unwrap_or_default().to_owned();
+        let Some(inputs) = node.get_mut("inputs") else { continue };
+        match kind.as_str() {
+            "CCMKeys" => {
+                inputs.set("length", number(frames));
+                inputs.set("positions", Json::Text(format!("0,{}", frames - 1)));
+            }
+            "KSamplerAdvanced" => {
+                let first = inputs.get("add_noise").and_then(Json::text) == Some("enable");
+                inputs.set("steps", number(steps));
+                inputs.set("start_at_step", number(if first { 0 } else { steps / 2 }));
+                inputs.set("end_at_step", number(if first { steps / 2 } else { steps }));
+            }
+            _ => {}
+        }
+    }
+}
+
 /// The workflow's "CCM key N" nodes, counted from 0.
 fn key_count(workflow: &Json) -> Result<usize, Flaw> {
     let Json::Map(nodes) = workflow else { return Err(Flaw::NotApi) };
@@ -1016,7 +1054,7 @@ fn submit(o: &Options, workflow: &Json, index: usize, gif: &Path, png: &Path, ba
     let count = key_count(workflow).map_err(|flaw| Fail::Refused(flaw.code()))?;
     let pixels = asked_pixels(workflow);
     let (mut keys, size, loop_s) = key_pictures(gif, png, o.face, count, pixels).map_err(Fail::Part)?;
-    let kept = seen.and_then(|(_, found)| found.as_ref()).and_then(|found| {
+    let kept = seen.and_then(|(.., found)| found.as_ref()).and_then(|found| {
         let sent = image::load_from_memory(&keys[0]).ok()?.to_rgb8();
         Some(crate::balloons::Kept::new(found, sent.into_raw(), size))
     });
@@ -1047,13 +1085,14 @@ fn submit(o: &Options, workflow: &Json, index: usize, gif: &Path, png: &Path, ba
     let mut known = true;
     match seen {
         // Its own words blink and talk where it suits the picture.
-        Some((words, _)) => {
+        Some((words, play, _)) => {
             fill_prompts(&mut workflow, false, words, 0, face);
+            fill_play(&mut workflow, *play);
             if let Some(data) = &o.act {
                 let text = if face { &words.face } else { &words.no_face };
                 known = keep_recent(&mut workflow, &recent_path(data), text);
                 // Beside the part's result: what the app shows as sent for it.
-                let _ = std::fs::write(base.with_extension("sent"), text);
+                let _ = std::fs::write(base.with_extension("sent"), play.mark(text));
             }
         }
         None => fill_prompts(&mut workflow, o.workflow.is_some(), &o.words, o.expression, face),
@@ -1074,7 +1113,8 @@ fn submit(o: &Options, workflow: &Json, index: usize, gif: &Path, png: &Path, ba
         }
         return Err(Fail::Refused(refusal(&reply).unwrap_or_else(|| format!("HTTP {status}: {}", reply.chars().take(300).collect::<String>()))));
     };
-    Ok(Sent { id, at: Instant::now(), known, output, base: base.to_path_buf(), loop_s, kept, stages })
+    let play = seen.map_or(Play::Led, |(_, play, _)| *play);
+    Ok(Sent { id, at: Instant::now(), known, play, output, base: base.to_path_buf(), loop_s, kept, stages })
 }
 
 /// Fetches a finished part's frames and writes them as the tool does.
@@ -1106,7 +1146,7 @@ fn collect(o: &Options, part: &Sent, history: &Json, stopped: &dyn Fn() -> bool)
     if let Some(kept) = &part.kept {
         kept.put_back(&mut frames, (w as usize, h as usize));
     }
-    let frame_ms = (part.loop_s * 1000. / frames.len() as f64).round().max(10.) as u32;
+    let frame_ms = part.play.frame_ms().unwrap_or_else(|| (part.loop_s * 1000. / frames.len() as f64).round().max(10.) as u32);
     let raw = crate::ai_loop::encode_raw(w as usize, h as usize, frame_ms, &frames);
     std::fs::write(part.base.with_extension("rgb"), raw).map_err(|e| Fail::Part(e.to_string()))
 }
