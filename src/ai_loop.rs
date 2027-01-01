@@ -3787,7 +3787,7 @@ mod tests {
         assert_eq!(AiMake::ALL.map(|make| Model::AniSora.variant(make, false)), [
             "ai-loop-anisora-face-2", "ai-loop-anisora-2", "ai-loop-comfy-face-1", "ai-loop-comfy-1", "ai-loop-comfy-hq-6", "ai-loop-comfy-act-24",
         ]);
-        assert_eq!(part_variant(COMFY_ACT, false), "ai-loop-comfy-act-noface-20");
+        assert_eq!(part_variant(COMFY_ACT, false), "ai-loop-comfy-act-noface-24");
         for n in 1..=9 {
             assert_eq!(faceless(&format!("ai-loop-comfy-act-{n}")), Some(format!("ai-loop-comfy-act-noface-{n}")));
         }

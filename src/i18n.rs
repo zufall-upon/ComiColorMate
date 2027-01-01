@@ -909,6 +909,10 @@ mod tests {
             let text = std::fs::read_to_string(&path).unwrap();
             for call in ["tr(\"", "trf(\""] {
                 for (at, _) in text.match_indices(call) {
+                    // The end of another name, as in push_str("…").
+                    if text[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_') {
+                        continue;
+                    }
                     let rest = &text[at + call.len()..];
                     let mut key = String::new();
                     let mut chars = rest.chars();
