@@ -145,12 +145,9 @@ const LIKELY: f32 = 0.3;
 /// How a part moves where the motion is left to the AI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Play {
-    /// Nobody does anything: two seconds of a blink and the breath.
-    Quiet,
-    /// Somebody does something: five seconds of it, one step after another.
+    /// Five seconds of somebody doing something, one step after another.
     Act,
-    /// The app measured or tagged a motion of its own (`tell`): three seconds, as every
-    /// part was made before there were the other two.
+    /// Every other part (`tell`): three seconds, as all were made before there was acting.
     Led,
 }
 
@@ -159,7 +156,6 @@ impl Play {
     /// steps of the two samplers together.
     pub fn recipe(self) -> (usize, usize) {
         match self {
-            Self::Quiet => (33, 2),
             Self::Act => (81, 4),
             Self::Led => (49, 2),
         }
@@ -171,9 +167,10 @@ impl Play {
         (self != Self::Led).then_some(63)
     }
 
-    /// Whether a finished part of `frames`, `ms` apart, plays at its own speed.
+    /// Whether a finished part of `frames`, `ms` apart, plays at its own speed. Pages may
+    /// still hold the short calm ones of 32 frames that were made for a while.
     pub fn own_speed(frames: usize, ms: u32) -> bool {
-        [Self::Quiet, Self::Act].iter().any(|p| p.recipe().0 == frames + 1 && p.frame_ms() == Some(ms))
+        Self::Act.frame_ms() == Some(ms) && (frames + 1 == Self::Act.recipe().0 || frames == 32)
     }
 
     /// How much there is to do for ComfyUI, against `Led`.
@@ -185,14 +182,13 @@ impl Play {
     /// In the job line and before the text kept with a part; none for `Led`.
     pub fn name(self) -> Option<&'static str> {
         match self {
-            Self::Quiet => Some("quiet"),
             Self::Act => Some("act"),
             Self::Led => None,
         }
     }
 
     pub fn from_name(name: &str) -> Option<Self> {
-        [Self::Quiet, Self::Act].into_iter().find(|p| p.name() == Some(name))
+        (Self::Act.name() == Some(name)).then_some(Self::Act)
     }
 
     /// `text` with how its part moves before it, as it is kept with the part: "[act] She …".
@@ -201,8 +197,12 @@ impl Play {
     }
 
     /// The other way round: how the part moves, where that is said, and the text alone.
+    /// "[quiet]", kept with parts for a while, says nothing any more.
     pub fn unmark(text: &str) -> (Option<Self>, &str) {
         let text = text.trim();
+        if let Some(rest) = text.strip_prefix("[quiet]") {
+            return (None, rest.trim());
+        }
         let marked = || {
             let (name, rest) = text.strip_prefix('[')?.split_once(']')?;
             Some((Some(Self::from_name(name.trim())?), rest.trim()))
@@ -213,36 +213,22 @@ impl Play {
 
 /// How a part moves and the text for it. `asked`: the user chose it for this part.
 /// A motion the app measured keeps its own words; of the others, those that show
-/// somebody doing something are acted out.
+/// somebody doing something are acted out, and the rest are made as they always were.
 pub fn plan(score: impl Fn(&str) -> f32, faces: usize, motions: &[&str], lettering: Option<bool>, asked: Option<Play>) -> (Play, String) {
     match asked {
         Some(Play::Act) => {
             let text = performance(&score, faces, lettering).unwrap_or_else(|| ending(&score, faces, lettering, &any_performance(&score, faces)));
             (Play::Act, text)
         }
-        // Only what the picture looks like, nothing of what goes on in it.
-        Some(Play::Quiet) => (Play::Quiet, words(|tag| if CALM.contains(&tag) { score(tag) } else { 0. }, faces, &[], lettering)),
         Some(Play::Led) | None => {
             let (text, led) = tell(&score, faces, motions, lettering);
             if led == Some(Lead::Sure) {
                 return (Play::Led, text);
             }
-            match performance(&score, faces, lettering) {
-                Some(text) => (Play::Act, text),
-                None if led.is_some() => (Play::Led, text),
-                None => (Play::Quiet, text),
-            }
+            performance(&score, faces, lettering).map_or((Play::Led, text), |text| (Play::Act, text))
         }
     }
 }
-
-/// The tags a calm picture may have too.
-const CALM: &[&str] = &[
-    "1girl", "1boy", "2girls", "2boys", "multiple_girls", "multiple_boys", "3girls", "3boys", "sleeping",
-    "steam", "snow", "snowing", "rain", "smoke", "fire", "petals", "falling_petals", "falling_leaves", "water", "ocean", "waves", "bubble",
-    "wind", "floating_hair", "lantern", "cat", "dog", "bird", "holding_animal",
-    "speech_bubble", "comic", "text_focus", "monochrome", "greyscale",
-];
 
 /// Who a picture shows: "She", "she", "her", and the s of "lifts".
 struct Who {
@@ -389,12 +375,30 @@ fn with_body(has: &dyn Fn(&[&str]) -> bool) -> Option<String> {
     Some(format!("{steps} {LARGE}"))
 }
 
-/// For a picture with nothing going on that the user wants acted out all the same.
+/// For a picture whose tags name nothing that goes on and that the user wants acted out all
+/// the same: somebody talks, or only shows a face.
 fn any_performance(score: &dyn Fn(&str) -> f32, faces: usize) -> String {
+    let has = |tags: &[&str]| tags.iter().any(|tag| score(tag) >= SURE);
+    // Not every panel of a page the same: one of two, always the same one for a picture.
+    let other = (TAGS.iter().map(|tag| score(tag)).sum::<f32>() * 1000.) as u32 % 2 == 1;
     let steps = if faces == 0 {
         "The body turns to one side, leans forward, then turns back and straightens up."
-    } else if score("sleeping") >= SURE {
+    } else if has(&["sleeping"]) {
         "{She} stir{s} in {her} sleep, turn{s} {her} head to the other side, then settle{s} down again. The eyes stay closed."
+    } else if has(&["angry"]) {
+        "{She} lean{s} forward with a glare, shake{s} {her} head hard, then turn{s} {her} face away and look{s} back at the viewer."
+    } else if has(&["open_mouth"]) {
+        if other {
+            "{She} turn{s} {her} head to one side while talking, then turn{s} back, lean{s} closer to the viewer and talk{s} on with {her} mouth opening wide."
+        } else {
+            "{She} lean{s} forward and talk{s} with {her} mouth opening wide, nod{s} firmly, then lean{s} back and tilt{s} {her} head to one side while talking on."
+        }
+    } else if has(&["tears"]) {
+        "{She} lower{s} {her} head and turn{s} it away, then lift{s} {her} face again and look{s} up."
+    } else if has(&["smile"]) {
+        "{She} tilt{s} {her} head to one side with a bright smile, lean{s} toward the viewer, then nod{s} and straighten{s} up again."
+    } else if other {
+        "{She} lower{s} {her} head and look{s} down, then lift{s} it, turn{s} to the other side and lean{s} toward the viewer."
     } else {
         "{She} turn{s} {her} head and look{s} away to the side, then turn{s} back, lean{s} toward the viewer and tilt{s} {her} head."
     };
@@ -813,17 +817,27 @@ mod tests {
         let two = planned(&["1girl", "1boy", "laughing"], 2, &[], None).1;
         assert!(two.starts_with("They throw their head back and laugh out loud"), "{two}");
         // No face: nothing a face does, and none is to be drawn.
-        assert_eq!(planned(&["drinking", "mug"], 0, &[], None).0, Play::Quiet);
+        assert_eq!(planned(&["drinking", "mug"], 0, &[], None).0, Play::Led);
         assert!(planned(&["running"], 0, &[], None).1.contains("no face in it"));
     }
 
     #[test]
-    fn the_rest_stays_quiet_or_as_the_app_leads_it() {
-        for tags in [&[][..], &["1girl"], &["1girl", "smile"], &["1girl", "open_mouth"], &["1girl", "tears"], &["1girl", "sleeping", "open_mouth", "smile"], &["1girl", "holding_book"]] {
-            let (play, text) = planned(tags, 1, &[], None);
-            assert_eq!((play, text), (Play::Quiet, words(|t| if tags.contains(&t) { 0.9 } else { 0.1 }, 1, &[], Some(false))), "{tags:?}");
+    fn a_picture_with_nothing_going_on_is_made_as_before_unless_asked() {
+        let starts = [(&[][..], "The character"), (&["1girl"], "She"), (&["1girl", "smile"], "She tilts her head to one side with a bright smile"), (&["1boy", "open_mouth"], "He"),
+            (&["1girl", "tears"], "She lowers her head and turns it away"), (&["1girl", "angry"], "She leans forward with a glare"), (&["1girl", "sleeping", "open_mouth", "smile"], "She stirs in her sleep"), (&["1girl", "holding_book"], "She")];
+        for (tags, start) in starts {
+            assert_eq!(planned(tags, 1, &[], None), (Play::Led, words(|t| if tags.contains(&t) { 0.9 } else { 0.1 }, 1, &[], Some(false))), "{tags:?}");
+            let (play, text) = planned(tags, 1, &[], Some(Play::Act));
+            assert!(play == Play::Act && text.starts_with(start) && text.contains(LARGE), "{tags:?}: {text}");
+            for no in ["blink", "breath", "hair", "mall, calm", "subtle", "pose stays", "hand", "{", "}", "  "] {
+                assert!(!text.contains(no), "{no}: {text}");
+            }
+            assert_eq!(text.contains(" talk"), tags == ["1boy", "open_mouth"], "{text}");
         }
-        assert_eq!(planned(&["1girl"], 1, &["close_up"], None).0, Play::Quiet);
+        // Talking, two ways of it; the same picture always the same.
+        let talk = |girl: f32| plan(|t| match t { "1girl" => girl, "open_mouth" => 0.9, _ => 0. }, 1, &[], None, Some(Play::Act)).1;
+        assert!(talk(0.9) != talk(0.901) && talk(0.9) == talk(0.9) && [talk(0.9), talk(0.901)].iter().all(|t| t.contains("talk")), "{} {}", talk(0.9), talk(0.901));
+        assert_eq!(planned(&["1girl"], 1, &["close_up"], None).0, Play::Led);
         for motions in [&["hip_bob"][..], &["slide_bar:left~303"]] {
             assert_eq!(planned(&["1girl", "eating"], 1, motions, None).0, Play::Led);
         }
@@ -833,23 +847,20 @@ mod tests {
 
     #[test]
     fn the_users_choice_goes_before_the_tags() {
-        let (play, text) = planned(&["1girl", "eating", "noodles", "steam"], 1, &[], Some(Play::Quiet));
-        assert!(play == Play::Quiet && text.contains("Small, calm") && !text.contains("noodles") && text.contains("steam"), "{text}");
         let (play, text) = planned(&["1girl"], 1, &["hip_bob"], Some(Play::Act));
-        assert!(play == Play::Act && text.starts_with("She turns her head and looks away") && !text.contains("hips"), "{text}");
+        assert!(play == Play::Act && text.contains("toward the viewer") && !text.contains("hips"), "{text}");
         assert!(planned(&["1girl", "eating", "noodles"], 1, &[], Some(Play::Act)).1.contains("slurps the noodles"));
         assert!(planned(&[], 0, &[], Some(Play::Act)).1.starts_with("The body turns to one side"));
     }
 
     #[test]
     fn a_text_says_how_its_part_moves() {
-        for play in [Play::Quiet, Play::Act] {
-            assert_eq!(Play::unmark(&play.mark("She waves.")), (Some(play), "She waves."));
-            assert!(Play::own_speed(play.recipe().0 - 1, play.frame_ms().unwrap()));
-        }
+        assert_eq!(Play::unmark(&Play::Act.mark("She waves.")), (Some(Play::Act), "She waves."));
+        assert_eq!(Play::unmark("[quiet] She blinks."), (None, "She blinks."), "kept by the version before");
         assert_eq!((Play::Led.mark("She waves."), Play::unmark(" [2] She waves. ")), ("She waves.".to_owned(), (None, "[2] She waves.")));
+        assert!(Play::own_speed(80, 63) && Play::own_speed(32, 63));
         assert!(!Play::own_speed(48, 64) && !Play::own_speed(32, 96));
-        assert!(Play::Quiet.work() < 1. && Play::Act.work() > 3.);
+        assert!(Play::Act.work() > 3.);
     }
 
     #[test]

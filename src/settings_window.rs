@@ -2299,7 +2299,7 @@ mod tests {
             shot_of(crate::comfy_window::hwnd(), format!("{code}-comfy-act-ready.png"));
             let typed = "[1] The head nods twice, slowly. The hair follows a little later.\n\n[2] A hand waves slowly. The sleeve follows it.";
             assert!(matches!(&crate::comfy_window::press_apply()[..], [crate::ai_window::Change::ComfyApply { .. }]));
-            // One press for the part the caret is in, and another back.
+            // For the part the caret is in.
             let acted = crate::comfy_window::press_play(comfy.sent.as_ref().unwrap().find("[2]").unwrap() + 9);
             assert!(acted.starts_with("[1] The head turns") && acted.ends_with(&format!("[2] {} {}", tr("[演技]"), tr("（文は自動で作ります）"))), "{acted}");
             pump(300);

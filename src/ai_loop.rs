@@ -374,16 +374,18 @@ const COMFY_HQ: &str = "ai-loop-comfy-hq-6";
 const COMFY_HQ_NOFACE: &str = "ai-loop-comfy-hq-noface-6";
 /// Another number when the words of scene_words change what is made (11 and 12 were
 /// builds of their own).
-const COMFY_ACT: &str = "ai-loop-comfy-act-19";
-const COMFY_ACT_NOFACE: &str = "ai-loop-comfy-act-noface-19";
+const COMFY_ACT: &str = "ai-loop-comfy-act-20";
+const COMFY_ACT_NOFACE: &str = "ai-loop-comfy-act-noface-20";
 /// Parts whose motion the app measured are made as before 19.
 const COMFY_ACT_LED: &str = "ai-loop-comfy-act-18";
 const COMFY_FACE: &str = "ai-loop-comfy-face-1";
 const COMFY_FACE_NOFACE: &str = "ai-loop-comfy-face-noface-1";
 /// Keep earlier names for unchanged prompts and parts chosen for a page.
-const BODY_VARIANTS: [(&str, &str); 29] = [
+const BODY_VARIANTS: [(&str, &str); 30] = [
     (COMFY_BODY, COMFY_NOFACE), (COMFY_HQ, COMFY_HQ_NOFACE), (COMFY_FACE, COMFY_FACE_NOFACE), (COMFY_ACT, COMFY_ACT_NOFACE),
     (COMFY_ACT_LED, "ai-loop-comfy-act-noface-18"),
+    // Where nobody did anything it was a short calm loop.
+    ("ai-loop-comfy-act-19", "ai-loop-comfy-act-noface-19"),
     ("ai-loop-comfy-act-17", "ai-loop-comfy-act-noface-17"),
     ("ai-loop-comfy-act-16", "ai-loop-comfy-act-noface-16"),
     ("ai-loop-comfy-act-15", "ai-loop-comfy-act-noface-15"),
@@ -3757,7 +3759,7 @@ mod tests {
         assert_eq!(job_line(paths, true, 0, &["hip_bob".into()], None), "a.gif\ta.png\ta-ai\ta.ckpt\tnoface\tmotions=hip_bob\n");
         // One line, whatever was typed.
         assert_eq!(job_line(paths, false, 1, &[], Some("[act] She waves.")), "a.gif\ta.png\ta-ai\ta.ckpt\tplay=act\ttext=\"She waves.\"\n");
-        assert_eq!(job_line(paths, false, 1, &[], Some("[quiet] ")), "a.gif\ta.png\ta-ai\ta.ckpt\tplay=quiet\n");
+        assert_eq!(job_line(paths, false, 1, &[], Some("[act] ")), "a.gif\ta.png\ta-ai\ta.ckpt\tplay=act\n");
         assert_eq!(job_line(paths, false, 1, &[], Some("She\twaves.\nSlowly.")), "a.gif\ta.png\ta-ai\ta.ckpt\ttext=\"She\\u0009waves.\\u000aSlowly.\"\n");
     }
 
@@ -3776,9 +3778,9 @@ mod tests {
         // Another name makes everything saved so far anew. (ComfyUI's usual ones
         // went back to 1 with the recipe those were made by.)
         assert_eq!(AiMake::ALL.map(|make| Model::AniSora.variant(make, false)), [
-            "ai-loop-anisora-face-2", "ai-loop-anisora-2", "ai-loop-comfy-face-1", "ai-loop-comfy-1", "ai-loop-comfy-hq-6", "ai-loop-comfy-act-19",
+            "ai-loop-anisora-face-2", "ai-loop-anisora-2", "ai-loop-comfy-face-1", "ai-loop-comfy-1", "ai-loop-comfy-hq-6", "ai-loop-comfy-act-20",
         ]);
-        assert_eq!(part_variant(COMFY_ACT, false), "ai-loop-comfy-act-noface-19");
+        assert_eq!(part_variant(COMFY_ACT, false), "ai-loop-comfy-act-noface-20");
         for n in 1..=9 {
             assert_eq!(faceless(&format!("ai-loop-comfy-act-{n}")), Some(format!("ai-loop-comfy-act-noface-{n}")));
         }

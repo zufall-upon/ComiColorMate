@@ -124,7 +124,7 @@ const ID_SENT: usize = 44;
 const ID_REMAKE: usize = 45;
 const ID_KEEP: usize = 46;
 const ID_UNDO: usize = 47;
-/// The part the caret is in: quiet, or acted out (`app::other_play`).
+/// The part the caret is in is acted out (`app::act_out`).
 const ID_PLAY: usize = 48;
 /// Whole numbers ComfyUI's page keeps exactly are up to 2^53.
 const SEED_DIGITS: usize = 15;
@@ -272,7 +272,7 @@ fn build(window: Handle, s: f32) {
     create("STATIC", "", 0, x, 0, full, 0, ID_SENT_LABEL);
     // As the fields below, ES_READONLY until it can be typed over (refresh)
     create("EDIT", "", 0x0080_0000 | 0x0001_0000 | 0x0020_0000 | 0x4 | 0x40 | 0x1000 | 0x800, x, 0, full, 0, ID_SENT);
-    button(tr("静か⇔演技"), x, 194, 128, ID_PLAY);
+    button(tr("演技にする"), x, 194, 128, ID_PLAY);
     button(tr("この文で作り直す"), x + 136, 194, 152, ID_REMAKE);
     button(tr("このページに保存"), x + 296, 194, 152, ID_KEEP);
     button(tr("送った文に戻す"), x + full - 152, 194, 152, ID_UNDO);
@@ -357,7 +357,7 @@ pub fn type_over(text: Option<&str>) -> String {
     }
     get_text(ID_SENT)
 }
-/// The text after a press of 静か⇔演技 with the caret at `at` (the shots' test).
+/// The text after a press of 演技にする with the caret at `at` (the shots' test).
 #[cfg(test)]
 pub fn press_play(at: usize) -> String {
     unsafe { SendMessageW(ctl(ID_SENT), 0x00B1, at, at as isize) };
@@ -538,8 +538,8 @@ fn command(id: usize) {
             unsafe { SendMessageW(ctl(ID_SENT), 0x00B0, &raw mut at as usize, 0) }; // EM_GETSEL
             // The control counts a line's end as two characters, `get_text` as one.
             let before: Vec<u16> = text.replace('\n', "\r\n").encode_utf16().take(at as usize).filter(|c| *c != u16::from(b'\r')).collect();
-            set_text(ID_SENT, &crate::app::other_play(&text, before.len()));
-            // The caret stays in that part, so that another press turns it back.
+            set_text(ID_SENT, &crate::app::act_out(&text, before.len()));
+            // The caret stays in that part.
             unsafe { SendMessageW(ctl(ID_SENT), 0x00B1, at as usize, at as isize) }; // EM_SETSEL
             mark();
         }

@@ -302,9 +302,9 @@ fn what_is_left_to_the_ai_goes_without_a_draft() {
         let prompt = seen.iter().find(|r| r.0 == "POST /prompt").unwrap();
         let sent = Json::parse(std::str::from_utf8(&prompt.1).unwrap()).unwrap();
         let input = |id: &str, name: &str| sent.get("prompt").unwrap().get(id).unwrap().get("inputs").unwrap().get(name).unwrap().clone();
-        // Nothing seen in it: the short one.
-        assert_eq!(input("9", "length"), Json::Number("33".into()));
-        assert_eq!(input("9", "positions"), Json::Text("0,32".into()));
+        // Nothing seen in it: as the file says.
+        assert_eq!(input("9", "length"), Json::Number("49".into()));
+        assert_eq!(input("9", "positions"), Json::Text("0,48".into()));
         // The text, read without padding, and the empty tokens behind it.
         assert_eq!(input("9", "positive").list().unwrap()[0].text(), Some("67"));
         assert_eq!(input("67", "conditioning_to").list().unwrap()[0].text(), Some("7"));
@@ -360,12 +360,11 @@ fn act_sends_each_parts_motion_even_without_the_tagger() {
     assert!(sent[2].contains("the pose stays") && !sent[2].contains("hips"), "{sent:?}");
     let log = std::fs::read_to_string(parts.0.join("part0-ai.words")).unwrap();
     assert!(log.contains("faces=2, motions=slide_bar:down-left~303,ice_bar:body:right~400"), "{log}");
-    let sent: Vec<String> = sent.iter().enumerate().map(|(i, text)| if i == 2 { format!("[quiet] {text}") } else { text.clone() }).collect();
     for (i, text) in sent.iter().enumerate() {
         assert_eq!(&std::fs::read_to_string(parts.0.join(format!("part{i}-ai.sent"))).unwrap(), text, "what the app shows is what went out");
     }
     let recent = Json::parse(&std::fs::read_to_string(recent_path(&parts.0)).unwrap()).unwrap();
-    assert_eq!(recent.list().unwrap().iter().map(|s| s.text().unwrap()).collect::<Vec<_>>(), sent.iter().rev().map(|s| s.trim_start_matches("[quiet] ")).collect::<Vec<_>>());
+    assert_eq!(recent.list().unwrap().iter().map(|s| s.text().unwrap()).collect::<Vec<_>>(), sent.iter().rev().map(String::as_str).collect::<Vec<_>>());
 }
 
 /// A text typed for one part goes out as it is, without the words for every picture (they are
@@ -383,7 +382,7 @@ fn act_sends_a_typed_text_for_its_part_only() {
     assert!(result.ends_with("JOB ok\n"), "{result}");
     let sent = |i: usize| std::fs::read_to_string(parts.0.join(format!("part{i}-ai.sent"))).unwrap();
     assert_eq!(sent(0), typed);
-    assert!(sent(1).starts_with("[quiet] Mine. "), "{}", sent(1));
+    assert!(sent(1).starts_with("Mine. "), "{}", sent(1));
     let seen = fake.seen.lock().unwrap();
     let out = seen.iter().filter(|r| r.0 == "POST /prompt").map(|r| Json::parse(std::str::from_utf8(&r.1).unwrap()).unwrap()).next().unwrap();
     assert_eq!(out.get("prompt").unwrap().get("7").unwrap().get("inputs").unwrap().get("text").unwrap().text(), Some(typed));
@@ -408,11 +407,12 @@ fn act_makes_a_part_as_it_is_to_move() {
         (input("9", "length") + &input("9", "positions"), sampler("12"), sampler("22"), crate::ai_loop::decode(&raw).unwrap().2)
     };
     let of = |length: &str, first: &str, second: &str, ms| (length.to_owned(), first.to_owned(), second.to_owned(), ms);
-    assert_eq!(made(0), of("33\"0,32\"", "2 0 1", "2 1 2", 63));
+    // Nothing going on, or the app's own motion leads: as the file says, over the draft's
+    // loop (0.64 s, 8 frames).
+    assert_eq!(made(0), of("49\"0,48\"", "2 0 1", "2 1 2", 80));
     assert_eq!(made(1), of("81\"0,80\"", "4 0 2", "4 2 4", 63));
     assert_eq!(made(2), made(1));
-    // The app's own motion leads: as the file says, over the draft's loop (0.64 s, 8 frames).
-    assert_eq!(made(3), of("49\"0,48\"", "2 0 1", "2 1 2", 80));
+    assert_eq!(made(3), made(0));
     assert_eq!(std::fs::read_to_string(parts.0.join("part2-ai.sent")).unwrap(), "[act] She waves.");
     assert!(std::fs::read_to_string(parts.0.join("part1-ai.sent")).unwrap().starts_with("[act] The character turns the head"));
 }

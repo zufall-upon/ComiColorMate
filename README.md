@@ -77,7 +77,7 @@ AI生成補完の動きを、自分で用意したComfyUI（同じPCでも、自
 
 モデル（約27.5 GB）と、同梱の小さなノードをComfyUIに入れる必要があります。**[ComfyUIの用意のしかた](docs/comfyui/README.md)** を見て入れたら、設定の「導入」タブでアドレスを確かめ、「AI生成補完・作り置き…」で「ComfyUI・」で始まる項目を選びます。読んでいるページの絵が、暗号化されない通信でそのComfyUIに送られます。
 
-「ComfyUI・AIにおまかせ（大きく動く）」は、下絵を使わず、絵に合わせた文をアプリが自動で作って、大きく動かします。飲む・笑うなどの場面は約5秒の演技に、ほかは約2秒の静かな動きにします。1パーツの時間は、RX 6950 XTで演技が約2分20秒、静かが約50秒でした。送った文はアプリの画面で見て、絵ごとに直して作り直せます。
+「ComfyUI・AIにおまかせ（大きく動く）」は、下絵を使わず、絵に合わせた文をアプリが自動で作って、大きく動かします。飲む・笑うなどの場面は、約5秒の演技にします。1パーツの時間は、RX 7900 XTXで演技が約1分、ほかが約14秒でした（RX 6950 XTでは約2分20秒と約65秒）。送った文はアプリの画面で見て、絵ごとに直して作り直せます。
 
 送る文、使うワークフロー、シード、まばたき・口の動きの強さは、アプリの画面で変えられます。標準のワークフローを書き出してComfyUIで直し、自分のワークフローとして使うこともできます。
 
@@ -137,7 +137,7 @@ The AI motion can be made by a ComfyUI you set up yourself, on the same PC or an
 
 ComfyUI needs the models (about 27.5 GB) and a small node that comes with the app. Follow **[Setting up ComfyUI](docs/comfyui/README.md#english)**, test the address on the Setup tab in Settings, then choose an item starting with "ComfyUI:" in the AI generation window. Pictures of the pages you read are sent to that ComfyUI over an unencrypted connection.
 
-"ComfyUI: left to the AI (large motion)" uses no drafts: the app writes a text that suits each picture and the picture moves more. Somebody drinking, laughing and so on gets about 5 seconds of acting, other pictures about 2 seconds of quiet motion. On an RX 6950 XT a part took about 2 minutes 20 seconds for acting and about 50 seconds for quiet. The app shows the text it sent; you can edit it for one picture and make its motion again.
+"ComfyUI: left to the AI (large motion)" uses no drafts: the app writes a text that suits each picture and the picture moves more. Somebody drinking, laughing and so on gets about 5 seconds of acting. On an RX 7900 XTX a part took about 1 minute for acting and about 14 seconds otherwise (on an RX 6950 XT about 2 minutes 20 seconds and about 65 seconds). The app shows the text it sent; you can edit it for one picture and make its motion again.
 
 You can change the prompt, the workflow, the seed and the strength of blinks and mouths on the app's screen. You can also export the standard workflow, edit it in ComfyUI and use it as your own.
 
@@ -197,7 +197,7 @@ v0.6.0 及更早版本没有此功能：请退出程序后，将新的 ZIP 解�
 
 需要把模型（约 27.5 GB）和随附的小节点放入 ComfyUI。请按 **[ComfyUI 的准备方法](docs/comfyui/README.md#简体中文)** 放好，在设置的"安装"标签页测试地址，然后在 AI 生成补全窗口中选择以"ComfyUI·"开头的项目。正在阅读的页面图片会通过未加密的通信发送到该 ComfyUI。
 
-“ComfyUI·交给AI（大幅动作）”不使用草图，由应用根据图片自动编写提示词，动作幅度更大。喝东西、大笑等场面会生成约 5 秒的表演，其他画面为约 2 秒的安静动作。在 RX 6950 XT 上，每个部件的表演约需 2 分 20 秒，安静约需 50 秒。应用会显示已发送的提示词，可以逐图修改并重新生成。
+“ComfyUI·交给AI（大幅动作）”不使用草图，由应用根据图片自动编写提示词，动作幅度更大。喝东西、大笑等场面会生成约 5 秒的表演。在 RX 7900 XTX 上，每个部件的表演约需 1 分钟，其他约需 14 秒（在 RX 6950 XT 上约为 2 分 20 秒和 65 秒）。应用会显示已发送的提示词，可以逐图修改并重新生成。
 
 可以在应用画面中更改提示词、工作流、种子以及眨眼与口部动作的强度。也可以导出标准工作流，在 ComfyUI 中修改后作为自己的工作流使用。
 

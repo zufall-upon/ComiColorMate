@@ -19,7 +19,7 @@ ComiColorMateの「AI生成補完」を、自分で用意した[ComfyUI](https:/
 | 測ったVRAM（カード全体の最大） | 23.1 GiB | 14.5 GiB |
 | 1パーツの時間: 体と顔 | 約8秒 | 約8秒 |
 | 1パーツの時間: 体と顔（高画質） | 約17秒 | 約17秒 |
-| 1パーツの時間: AIにおまかせ（大きく動く） | RX 6950 XTで演技が約2分20秒、静かが約50秒（RX 7900 XTXでは未測定） | 使えません |
+| 1パーツの時間: AIにおまかせ（大きく動く） | 演技は、RX 7900 XTXで約1分、RX 6950 XTで約2分20秒。ほかは、RX 7900 XTXで約14秒、RX 6950 XTで約65秒 | 使えません |
 | 絵の違い | こちらを基準に調整しています | 口や体の動きが小さくなり、色合いが揺れることがあります |
 
 時間はRX 7900 XTXで、2パーツ目からの値です。ComfyUIを起動した直後の1パーツ目は、モデルの読み込みで約1分かかりました。使ったPCのメモリ（RAM）は32 GBです。
@@ -77,14 +77,13 @@ ComiColorMateにつなぐ前に、サンプルの下絵で動くか確かめら�
 
 **AIにおまかせ（大きく動く）**（v0.7.2から）: 下絵を使わず、元の絵だけから、場面に合わせて大きく動かします。
 
-- ComiColorMateが絵の中身を小さなAIで見分け、コマごとに次のどちらかに分けて、決まった規則で英語の文にして送ります。
+- ComiColorMateが絵の中身を小さなAIで見分け、コマごとに次のどちらかの作り方を選んで、決まった規則で英語の文にして送ります。
   - **演技**: 飲む・食べる・笑う・泣く・叫ぶ・走るなど、何かをしている絵です。順番のある動作を2〜3個書いて送ります。81枚・4ステップで作り、約5秒で1回りします。
-  - **静か**: それ以外の絵です。まばたき・呼吸・髪と服の揺れを頼みます。33枚・2ステップで作り、約2秒で1回りします。
-  - アプリが動く向きまで見つけた所は、どちらでもなく、これまでと同じ作り方（49枚・2ステップ）です。
-- 5秒と2秒の速さで動くのは、動きの頻度が「常に」のときです。ほかの頻度では、コマの動きの長さに合わせて縮めます。
+  - **ふつうの動き**: それ以外の絵と、アプリが動く向きまで見つけた所です。これまでと同じ作り方（49枚・2ステップ）です。
+- 演技が約5秒の速さで動くのは、動きの頻度が「常に」のときです。ほかの頻度では、コマの動きの長さに合わせて縮めます。
 - フキダシと、まわりが動かない所の文字は、元の絵のまま残します。フキダシを消した絵をComfyUIに送り、できた動きの上に元のフキダシを戻します。見つけられなかったフキダシや、動く所にある描き文字は、形が変わることがあります。
 - 「ComfyUIの作り方…」には、いまの絵に送った文が出ます。直して「この文で作り直す」を押すと、その絵の動きだけを直した文で作り直します。残すには「このページに保存」を押します。文を消して空にした所は、自動の文に戻ります。動く所がいくつもあるときは [1] [2] と番号が付くので、番号は行の始めに残してください。
-- 文の前の [演技] [静か] が、そのコマの分け方です。変えたいコマの文にカーソルを置いて「静か⇔演技」を押し、「この文で作り直す」を押します。文はその分け方に合わせて自動で作ります。
+- 文の前に [演技] と付いたコマが、演技で作ったコマです。付いていないコマも演技にするには、その文にカーソルを置いて「演技にする」を押し、「この文で作り直す」を押します。文は自動で作ります。
 - 「どの絵にも足す文」に自分の文を入れると、自動の文の前に付きます。シードも効きます。「まばたき・口の動き」のつまみと、選んだワークフローは使いません。いつも同梱の [`workflow_act.json`](workflow_act.json) の構成で、枚数とステップ数だけを上のように変えて作ります。
 - 標準の2モデル（HIGHとLOW）が必要です。
 - 元の絵にない物（しっぽ、鳥、湯気など）が一瞬出る、細い線や小さな模様が動いている間にくずれる、ということがあります。気に入らないときは、作り直すか、ほかの項目を選んでください。
@@ -140,7 +139,7 @@ How to have ComiColorMate's AI generation made by a [ComfyUI](https://github.com
 | VRAM measured (peak of the whole card) | 23.1 GiB | 14.5 GiB |
 | Time for a part: body and face | about 8 s | about 8 s |
 | Time for a part: body and face (high quality) | about 17 s | about 17 s |
-| Time for a part: left to the AI (large motion) | on an RX 6950 XT about 2 min 20 s for acting, about 50 s for quiet (not measured on an RX 7900 XTX) | cannot be used |
+| Time for a part: left to the AI (large motion) | acting: about 1 min on an RX 7900 XTX, about 2 min 20 s on an RX 6950 XT; others: about 14 s and about 65 s | cannot be used |
 | Picture | the one the app is tuned for | mouths and bodies move less, and the colors may shift a little |
 
 Times are for an RX 7900 XTX, from the second part on. The first part after ComfyUI starts took about a minute, as the models are loaded. The PC had 32 GB of RAM.
@@ -198,14 +197,13 @@ Motion made with "Regenerate preview" on the AI tab is a trial and is not saved 
 
 **Left to the AI (large motion)** (from v0.7.2): no drafts; from the original picture alone, with a large motion that suits the scene.
 
-- ComiColorMate recognizes what is in the picture with a small AI, sorts each panel into one of these two, and turns it into an English text by fixed rules.
+- ComiColorMate recognizes what is in the picture with a small AI, picks one of these two ways for each panel, and turns it into an English text by fixed rules.
   - **Acting**: somebody does something, such as drinking, eating, laughing, crying, shouting or running. The text names two or three actions in their order. 81 frames in 4 steps, a loop of about 5 seconds.
-  - **Quiet**: all other pictures. The text asks for a blink, breathing, and hair and clothes that sway. 33 frames in 2 steps, a loop of about 2 seconds.
-  - Where the app itself found which way something moves, it is neither: that is made as before (49 frames, 2 steps).
-- The loops take 5 and 2 seconds with the motion frequency "Always". With the others they are shortened to the panel's own motion.
+  - **Usual motion**: all other pictures, and those where the app itself found which way something moves. They are made as before (49 frames, 2 steps).
+- Acting takes about 5 seconds with the motion frequency "Always". With the others it is shortened to the panel's own motion.
 - Speech balloons, and lettering where nothing round it moves, stay as in the original: the picture is sent to ComfyUI without its balloons, and the original ones are put back over the motion. A balloon that was not found, and lettering drawn over moving parts, may change shape.
 - "ComfyUI settings…" shows the prompt sent for the picture on screen. Edit it and press "Make again with this" to make the motion of that picture alone again with it; "Save to this page" keeps the result. A prompt you clear goes back to the automatic one. With several moving parts they are numbered [1], [2]…: keep the numbers at the start of their lines.
-- [Acting] or [Quiet] in front of a prompt says how that panel was sorted. To change it, put the cursor in its prompt, press "Quiet ⇔ acting" and then "Make again with this". The prompt is made automatically to suit.
+- [Acting] in front of a prompt marks a panel that was acted out. To have another one acted out too, put the cursor in its prompt, press "Act it out" and then "Make again with this". The prompt is made automatically.
 - Your own prompt, if you set one in "Added for every picture", goes before the automatic text, and the seed works too. The blink & mouth cue and a workflow you have chosen are not used: it is always made with the nodes of [`workflow_act.json`](workflow_act.json); only the frames and steps change as above.
 - It needs both standard models (HIGH and LOW).
 - Things that are not in the picture (a tail, a bird, steam) may show for a moment, and thin lines and small patterns may break up while they move. If you do not like the result, make it again or choose another item.
@@ -261,7 +259,7 @@ While the app's prompt is empty, the text in your workflow is used. While the se
 | 实测显存（整张显卡的峰值） | 23.1 GiB | 14.5 GiB |
 | 每个部件的时间：身体和脸 | 约 8 秒 | 约 8 秒 |
 | 每个部件的时间：身体和脸（高画质） | 约 17 秒 | 约 17 秒 |
-| 每个部件的时间：交给AI（大幅动作） | 在 RX 6950 XT 上，表演约 2 分 20 秒，安静约 50 秒（未在 RX 7900 XTX 上测量） | 无法使用 |
+| 每个部件的时间：交给AI（大幅动作） | 表演：在 RX 7900 XTX 上约 1 分钟，在 RX 6950 XT 上约 2 分 20 秒；其他：约 14 秒和约 65 秒 | 无法使用 |
 | 画面差别 | 应用按此调整 | 嘴和身体的动作较小，色调可能略有波动 |
 
 时间为 RX 7900 XTX 上从第二个部件起的数值。ComfyUI 启动后的第一个部件因加载模型，约需 1 分钟。所用电脑的内存为 32 GB。
@@ -319,14 +317,13 @@ While the app's prompt is empty, the text in your workflow is used. While the se
 
 **交给AI（大幅动作）**（v0.7.2 起）：不使用草图，只根据原图，按场景做出大幅动作。
 
-- ComiColorMate 用小型 AI 识别画面内容，把每个分格分为以下两种之一，并按固定规则写成英文提示词。
+- ComiColorMate 用小型 AI 识别画面内容，为每个分格选择以下两种方式之一，并按固定规则写成英文提示词。
   - **表演**：正在做某事的画面，如喝、吃、笑、哭、喊、跑等。提示词按顺序写出 2～3 个动作。以 81 帧、4 步生成，约 5 秒循环一次。
-  - **安静**：其他画面。只要求眨眼、呼吸以及头发和衣服的摆动。以 33 帧、2 步生成，约 2 秒循环一次。
-  - 应用自己识别出运动方向的部分不属于这两种，仍按以前的方式生成（49 帧、2 步）。
-- 只有动作频率设为“始终”时才按 5 秒和 2 秒循环；其他频率会缩短到该分格自身动作的长度。
+  - **普通动作**：其他画面，以及应用自己识别出运动方向的部分。按以前的方式生成（49 帧、2 步）。
+- 只有动作频率设为“始终”时，表演才按约 5 秒循环；其他频率会缩短到该分格自身动作的长度。
 - 对话框以及周围没有动作的文字保持原图不变：发送给 ComfyUI 的图片会去掉对话框，再把原来的对话框放回生成的动作之上。未能识别的对话框和画在运动部分上的文字可能会变形。
 - “ComfyUI 生成设置…”中会显示已为当前图片发送的提示词。修改后按“用此提示词重新生成”，只用它重新生成这张图片的动画；要保留请按“保存到此页”。清空的部分会恢复为自动提示词。有多个动作部分时会标上 [1]、[2] 等编号，请把编号保留在行首。
-- 提示词前的 [表演] 或 [安静] 表示该分格的分类。要更改时，把光标放在该提示词中，按“安静⇔表演”，再按“用此提示词重新生成”。提示词会按新的分类自动生成。
+- 提示词前带有 [表演] 的分格是以表演方式生成的。要让其他分格也表演时，把光标放在该提示词中，按“改为表演”，再按“用此提示词重新生成”。提示词会自动生成。
 - 如果在“每张图片都附加的提示词”中填写了自己的提示词，会放在自动提示词之前，种子也有效。不使用眨眼与口部动作的滑块和所选的工作流，始终使用 [`workflow_act.json`](workflow_act.json) 的节点结构，只按上述方式改变帧数和步数。
 - 需要标准的两个模型（HIGH 和 LOW）。
 - 可能会短暂出现原图中没有的东西（尾巴、鸟、热气等），细线和小图案在动作中也可能变形。不满意时，请重新生成或选择其他项目。
