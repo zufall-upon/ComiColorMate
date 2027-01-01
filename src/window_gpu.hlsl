@@ -78,12 +78,6 @@ float4 ps_copy(VSOut i) : SV_Target {
     return shown((float3)bytes_at(p));
 }
 
-// The glisten of tears and sweat, as effects::overlay made it: laid by its blend
-// state, out = picture * (what is there is drawn) + under * (1 - a).
-float4 ps_fx(VSOut i) : SV_Target {
-    return Src.Load(int3(int2(i.pos.xy) - area.xy, 0));
-}
-
 // The gauge along the edge.
 float4 ps_fill(VSOut i) : SV_Target {
     return float4(misc2.yzw * misc.x, misc.x);

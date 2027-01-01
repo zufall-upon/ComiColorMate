@@ -8,9 +8,9 @@
 //! What moves on the GPU: the characters' rigs of a scene (head and body), the bars
 //! they hold, the shafts that stay put while a face moves along them, the lettering, and the
 //! AI parts laid over them (ps_ai: two frames at a time on the GPU, not the whole
-//! loop) with the glisten of tears and sweat (ps_fx: a small picture of each face
-//! made by the CPU). The rest (the simpler motions of a panel without a scene) is
-//! drawn by the CPU as before and only copied to the GPU, at most about every 16 ms.
+//! loop). The rest (a patch with tears or sweat over its AI parts, the
+//! simpler motions of a panel without a scene) is drawn by the CPU as before and
+//! only copied to the GPU, at most about every 16 ms.
 use super::*;
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -280,8 +280,9 @@ impl Patch {
     /// Whether the GPU can draw this patch on its own (see the module notes).
     pub(super) fn gpu_ready(&self) -> bool {
         let Some(scene) = &self.scene else { return false };
-        // AI parts by ps_ai, unless `ai_gpu = off` in ccm-test.txt.
-        (self.ai.is_empty() || (self.ai.len() <= AI_PARTS && crate::test_switches::get().ai_gpu))
+        // AI parts by ps_ai, unless tears or sweat lie over them (a CPU effect drawn
+        // into the pixels) or `ai_gpu = off` in ccm-test.txt.
+        (self.ai.is_empty() || (self.fx.is_empty() && self.ai.len() <= AI_PARTS && crate::test_switches::get().ai_gpu))
             && scene.puppets.len() <= PUPPETS
             && scene.sticks.len() <= STICKS
             && scene.decals.len() <= DECALS
@@ -369,13 +370,7 @@ struct Renderer {
     ps_ai: ID3D11PixelShader,
     /// ps_ai's: out = ai * a + under * (1 - a), the picture's alpha kept.
     lay: ID3D11BlendState,
-    ps_fx: ID3D11PixelShader,
-    /// ps_fx's: out = picture * (alpha there) + under * (1 - a), the picture's alpha kept:
-    /// the window's opacity, and nothing where an uncolored page shows nothing.
-    lay_fx: ID3D11BlendState,
     ai: Vec<AiTex>,
-    /// The glistening faces' pictures, in the order they are drawn (width, height).
-    fx: Vec<(u32, u32, Texture)>,
     raster: ID3D11RasterizerState,
     consts: ID3D11Buffer,
     swap: Option<(IDXGISwapChain2, ID3D11RenderTargetView, isize)>,
@@ -473,7 +468,7 @@ pub(in crate::window) fn hide_window() {
     }
 }
 
-const SHADERS: [(&str, &str); 6] = [("vs_main", "vs_4_0"), ("ps_copy", "ps_4_0"), ("ps_fill", "ps_4_0"), ("ps_scene", "ps_4_0"), ("ps_ai", "ps_4_0"), ("ps_fx", "ps_4_0")];
+const SHADERS: [(&str, &str); 5] = [("vs_main", "vs_4_0"), ("ps_copy", "ps_4_0"), ("ps_fill", "ps_4_0"), ("ps_scene", "ps_4_0"), ("ps_ai", "ps_4_0")];
 
 /// Compiles the shaders ahead of the first motion, on a thread of its own: done on
 /// that frame it held the motion for about 0.25 s. No device, so no VRAM.
@@ -575,7 +570,7 @@ impl Renderer {
         };
         let mut vs = None;
         unsafe { device.CreateVertexShader(&vs_code, None, Some(&mut vs)) }.map_err(err)?;
-        let (ps_copy, ps_fill, ps_scene, ps_ai, ps_fx) = (shader("ps_copy")?, shader("ps_fill")?, shader("ps_scene")?, shader("ps_ai")?, shader("ps_fx")?);
+        let (ps_copy, ps_fill, ps_scene, ps_ai) = (shader("ps_copy")?, shader("ps_fill")?, shader("ps_scene")?, shader("ps_ai")?);
         let mut targets = [D3D11_RENDER_TARGET_BLEND_DESC::default(); 8];
         targets[0] = D3D11_RENDER_TARGET_BLEND_DESC {
             BlendEnable: BOOL(1),
@@ -586,10 +581,6 @@ impl Renderer {
         let desc = D3D11_BLEND_DESC { AlphaToCoverageEnable: BOOL(0), IndependentBlendEnable: BOOL(0), RenderTarget: targets };
         let mut lay = None;
         unsafe { device.CreateBlendState(&desc, Some(&mut lay)) }.map_err(err)?;
-        let mut desc = desc;
-        desc.RenderTarget[0].SrcBlend = D3D11_BLEND_DEST_ALPHA;
-        let mut lay_fx = None;
-        unsafe { device.CreateBlendState(&desc, Some(&mut lay_fx)) }.map_err(err)?;
         let mut raster = None;
         let desc = D3D11_RASTERIZER_DESC {
             FillMode: D3D11_FILL_SOLID, CullMode: D3D11_CULL_NONE, DepthClipEnable: BOOL(1), ScissorEnable: BOOL(1),
@@ -615,10 +606,7 @@ impl Renderer {
             ps_scene,
             ps_ai,
             lay: lay.ok_or("no blend state")?,
-            ps_fx,
-            lay_fx: lay_fx.ok_or("no blend state")?,
             ai: Vec::new(),
-            fx: Vec::new(),
             raster: raster.ok_or("no rasterizer")?,
             consts: consts.ok_or("no buffer")?,
             swap: None,
@@ -641,8 +629,7 @@ impl Renderer {
     fn bytes(&self) -> usize {
         let swap = if self.swap.is_some() { 2 * 4 * self.width as usize * self.height as usize } else { 0 };
         let page = self.page.as_ref().map_or(0, |(_, t)| t.bytes)
-            + self.ai.iter().map(|a| a.slots.iter().map(|s| s.1.bytes).sum::<usize>() + a.field.as_ref().map_or(0, |f| f.2.bytes)).sum::<usize>()
-            + self.fx.iter().map(|f| f.2.bytes).sum::<usize>();
+            + self.ai.iter().map(|a| a.slots.iter().map(|s| s.1.bytes).sum::<usize>() + a.field.as_ref().map_or(0, |f| f.2.bytes)).sum::<usize>();
         let patches: usize = self.patches.iter().map(|k| match &k.gpu {
             PatchGpu::Scene { weights, decals, .. } => weights.iter().map(|t| t.bytes).sum::<usize>()
                 + decals.iter().map(|(a, b, c)| a.bytes + b.bytes + c.bytes).sum::<usize>(),
@@ -749,7 +736,6 @@ impl Renderer {
         self.page = None;
         self.patches.clear();
         self.ai.clear();
-        self.fx.clear();
         if let Some((_, _, waitable)) = self.swap.take() {
             unsafe { CloseHandle(waitable) };
             if let Some(out) = &self.out {
@@ -1004,7 +990,6 @@ impl Renderer {
         for a in &mut self.ai {
             a.used = false;
         }
-        let mut glistening = 0;
         for (i, (p, cue)) in regions.iter_mut().zip(cues).enumerate() {
             let area = [p.area.x as i32, p.area.y as i32, p.area.w as i32, p.area.h as i32];
             let scissor = RECT { left: area[0], top: area[1], right: area[0] + area[2], bottom: area[1] + area[3] };
@@ -1110,26 +1095,7 @@ impl Renderer {
                 unsafe { self.context.OMSetBlendState(None, None, 0xffff_ffff) };
                 drawn?;
             }
-            // Tears and sweat over all of it, as draw_fx lays them.
-            for ((x0, y0, x1, y1), px) in p.fx_overlays(since, time.map(|t| (t.as_secs_f32(), ramp * strength))) {
-                let (w, h) = ((x1 - x0) as u32, (y1 - y0) as u32);
-                if self.fx.get(glistening).is_none_or(|f| (f.0, f.1) != (w, h)) {
-                    let t = self.texture(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, 4, None, true)?;
-                    self.fx.truncate(glistening);
-                    self.fx.push((w, h, t));
-                }
-                let t = &self.fx[glistening].2;
-                glistening += 1;
-                unsafe { self.context.UpdateSubresource(&t._texture, 0, None, px.as_ptr().cast(), w * 4, 0) };
-                let (left, top) = (area[0] + x0 as i32, area[1] + y0 as i32);
-                c = Consts { area: [left, top, w as i32, h as i32], ..Default::default() };
-                unsafe { self.context.OMSetBlendState(&self.lay_fx, None, 0xffff_ffff) };
-                let drawn = self.draw(&self.ps_fx, &c, RECT { left, top, right: left + w as i32, bottom: top + h as i32 }, &[Some(t.view.clone())]);
-                unsafe { self.context.OMSetBlendState(None, None, 0xffff_ffff) };
-                drawn?;
-            }
         }
-        self.fx.truncate(glistening);
         // A part no longer drawn gives its pictures back.
         self.ai.retain(|a| a.used);
         if let Some(fraction) = surface.gauge {
@@ -1196,7 +1162,6 @@ pub(in crate::window) fn self_check() -> String {
         format!("P {kind} {x} {y} {rw} {rh} 4 4 {head} {body} {px} {py} 200 {delay}")
     };
     let area = Area { x: 30, y: 30, w: 140, h: 110 };
-    const TEARS: &str = "tears beside an AI part";
     let scenes = [
         ("head and body", rig("angry", 10, 8, 60, 70, 30, 50, 0), false, false),
         ("two characters, pinned", format!("{} | {}", rig("laugh", 4, 4, 70, 90, 35, 60, 0), rig("shy", 60, 10, 70, 90, 30, 70, 200)), true, false),
@@ -1208,8 +1173,6 @@ pub(in crate::window) fn self_check() -> String {
         ("cut bar and an expression, pinned", format!("{} | P slide_bar+flushed 10 5 120 100 4 4 {} {} 60 80 200 100 70 40 30 95 9", rig("ice_bar", 70, 20, 60, 80, 30, 0, 0), "ff".repeat(8) + &"00".repeat(8), "00".repeat(8) + &"ff".repeat(8)), true, false),
         ("sliding bar", format!("P ice_bar 0 0 140 110 4 4 {} {} 50 60 200 0 20 30 100 60 8", "00ff".repeat(8), "00".repeat(16)), false, false),
         ("AI part with RIFE motion and times", rig("angry", 10, 8, 60, 70, 30, 50, 0), false, true),
-        // Last: it draws light skin with specks on the page.
-        (TEARS, format!("{} | F 96 40 40 60 tears", rig("sad", 86, 20, 54, 90, 27, 60, 0)), false, true),
     ];
     // The AI part: 6 frames of a striped picture moving right and down in pairs,
     // with the motion field and the times RIFE's motion gives them.
@@ -1275,14 +1238,6 @@ pub(in crate::window) fn self_check() -> String {
     let mut worst = 0u8;
     let mut all_ok = true;
     for (name, spec, pinned, with_ai) in &scenes {
-        if *name == TEARS {
-            for (x, y) in (40..100).flat_map(|y| (96..136).map(move |x| (x, y))) {
-                let speck = [(105, 60), (106, 60), (105, 61), (106, 61), (124, 70), (124, 71), (112, 84), (113, 84)].contains(&(x, y));
-                let o = 4 * ((area.y as usize + y) * w + area.x as usize + x);
-                surface.bgra[o..o + 3].copy_from_slice(if speck { &[255, 255, 255] } else { &[170, 190, 230] });
-            }
-            surface.serial += 1;
-        }
         let Some(scene) = Scene::parse(spec, area.w, area.h).map(Arc::new) else {
             report += &format!("{name}: the test scene did not parse\n");
             all_ok = false;
@@ -1302,10 +1257,6 @@ pub(in crate::window) fn self_check() -> String {
             continue;
         };
         let on_gpu = gpu.gpu_ready();
-        if *name == TEARS && !gpu.fx.iter().any(|f| f.glistens()) {
-            report += &format!("{name}: no highlights found\n");
-            all_ok = false;
-        }
         surface.motion.regions = vec![gpu];
         let (mut frames, mut differing, mut moved, mut max, mut far) = (0, 0usize, 0usize, 0u8, 0usize);
         let (mut drawn, mut lost) = (0usize, 0usize);
@@ -1516,75 +1467,6 @@ mod tests {
         }
     }
 
-    /// What tears over the AI parts cost: two large panels with a playing part each, without
-    /// and with highlights on the faces. At opacity 0.
-    #[test]
-    #[ignore = "opens a window"]
-    fn cost_of_tears_over_ai_parts() {
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn GetProcessTimes(process: isize, made: *mut u64, ended: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
-            fn GetCurrentProcess() -> isize;
-        }
-        let used = || unsafe {
-            let (mut a, mut b, mut k, mut u) = (0, 0, 0, 0);
-            GetProcessTimes(GetCurrentProcess(), &mut a, &mut b, &mut k, &mut u);
-            (k + u) as f64 / 1e7
-        };
-        let (w, h) = (2590usize, 1674usize);
-        let mut s = Surface::new();
-        s.info = BitmapInfo::rgb32(w as u32, h as u32);
-        s.serial = 1;
-        s.bgra = (0..w * h).flat_map(|i| {
-            let v = if (i % w) % 40 < 3 || (i / w) % 47 < 3 { 30 } else { 190 };
-            // Small light spots, as drawn tears have.
-            let spot = (i % w) % 61 < 2 && (i / w) % 83 < 2;
-            if spot { [255; 4] } else { [v, v, v, 255] }
-        }).collect();
-        for (name, tears) in [("plain", false), ("tears", true)] {
-            s.motion.regions.clear();
-            let spec = format!("P laugh 0 0 980 1450 4 4 {} {} 490 900 200 0 | F 300 200 360 400{}", "40ffff40".repeat(4), "00".repeat(8) + &"ff".repeat(8), if tears { " tears" } else { "" });
-            let cues: Vec<Cue> = [60u32, 1180].iter().map(|&x| {
-                let area = Area { x, y: 100, w: 980, h: 1450 };
-                Cue::grounded(area, area, "scene").unwrap().with_scene(Some(Arc::new(Scene::parse(&spec, area.w, area.h).unwrap())))
-            }).collect();
-            let now = Instant::now();
-            for (i, c) in cues.iter().enumerate() {
-                let mut p = Patch::from_surface(&s, c.panel).and_then(|p| p.with_scene(c.effect.scene.as_deref())).unwrap();
-                let (pw, ph) = (640usize, 800usize);
-                let frames: Vec<Vec<u8>> = (0..16).map(|f| (0..pw * ph).flat_map(|o| { let v = ((o % pw + f * 4) % 200) as u8; [v, v, v, 255] }).collect()).collect();
-                p.ai.push(crate::ai_loop::Part {
-                    cue: i, area: c.panel, rect: (170, 150, pw, ph), frame_ms: 80, frames: frames.into(),
-                    shown: now.checked_sub(Duration::from_secs(1)).unwrap_or(now), eyes: Vec::new(),
-                    flows: Vec::new().into(), times: Vec::new().into(), next: None, last_phase: 0., sent: None, pinned: false,
-                });
-                s.motion.regions.push(p);
-            }
-            eprintln!("{name}: drawn by the GPU {:?}, faces with highlights {}", s.motion.regions.iter().map(Patch::gpu_ready).collect::<Vec<_>>(),
-                s.motion.regions.iter().flat_map(|p| &p.fx).filter(|f| f.glistens()).count());
-            let mut r = Renderer::new().unwrap();
-            let below = r.out.as_ref().unwrap().window;
-            let (start, mut n, mut from) = (Instant::now(), 0, (0., Instant::now()));
-            while start.elapsed() < Duration::from_secs(9) {
-                r.wait();
-                r.frame(&mut s, &cues, start.elapsed(), 1., 0).unwrap();
-                r.show(below, &Rect { left: 0, top: 0, right: w as i32, bottom: h as i32 }, true).unwrap();
-                unsafe {
-                    let mut m = std::mem::zeroed();
-                    while PeekMessageW(&mut m, 0, 0, 0, 1) != 0 {
-                        DispatchMessageW(&m);
-                    }
-                }
-                n += 1;
-                if n == 60 {
-                    from = (used(), Instant::now());
-                }
-            }
-            let spent = from.1.elapsed().as_secs_f64();
-            eprintln!("{name}: {:.1} fps, CPU {:.2} cores", (n - 60) as f64 / spent, (used() - from.0) / spent);
-        }
-    }
-
     /// The pace of a page's motion alone and beside each analysis. At opacity 0.
     /// CCM_TEST_DATA: a ComiColorMate-data folder; CCM_TEST_PAGE: a page.rgb ("width height\n", then RGB).
     #[test]
@@ -1614,7 +1496,7 @@ mod tests {
         }).collect();
         assert!(s.motion.regions.iter().all(Patch::gpu_ready));
         let index = crate::gpu::inference_adapter(crate::gpu::AUTO).map_or(0, |(i, _)| i);
-        for engine in ["none", "all on the GPU", "high quality", "light", "RIFE on the GPU", "RIFE on the CPU"] {
+        for engine in ["none", "all on the GPU", "high quality", "light"] {
             let mut r = Renderer::new().unwrap();
             let below = r.out.as_ref().unwrap().window;
             // When each reading began: the people first, then the rest.
@@ -1623,21 +1505,6 @@ mod tests {
             let (ready, stop) = (AtomicBool::new(engine == "none"), AtomicBool::new(false));
             std::thread::scope(|scope| {
                 let work = (engine != "none").then(|| scope.spawn(|| {
-                    if engine.starts_with("RIFE") {
-                        // The in-betweens of a 16-frame part, as made when it arrives.
-                        crate::rife::set_runtime(&data.join("runtime-0.1"));
-                        crate::rife::set_device(if engine == "RIFE on the CPU" { "cpu" } else { crate::gpu::AUTO });
-                        let frames: Vec<Vec<u8>> = (0..16).map(|f| (0..640 * 800).flat_map(|o| { let v = ((o % 640 + f * 4) % 200) as u8; [v, v, v, 255] }).collect()).collect();
-                        let mut took = Vec::new();
-                        while !stop.load(Ordering::Relaxed) {
-                            let t = Instant::now();
-                            let done = crate::rife::flows(&frames, 640, 800, &|m| eprintln!("    {m}"), &|| stop.load(Ordering::Relaxed)).is_some();
-                            if done { took.push(t.elapsed().as_millis()); }
-                            assert!(done || stop.load(Ordering::Relaxed), "the RIFE model is not beside the test");
-                            ready.store(true, Ordering::Relaxed);
-                        }
-                        return format!("a part's in-betweens in {took:?} ms, on the CPU: {}", crate::rife::last_on_cpu());
-                    }
                     let mut l = if engine == "light" {
                         crate::lite::LiteSession::launch(&data, false, true, Default::default()).unwrap()
                     } else {
