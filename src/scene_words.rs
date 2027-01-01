@@ -217,10 +217,17 @@ impl Play {
 pub fn plan(score: impl Fn(&str) -> f32, faces: usize, motions: &[&str], lettering: Option<bool>, asked: Option<Play>) -> (Play, String) {
     match asked {
         Some(Play::Act) => {
-            let text = performance(&score, faces, lettering).unwrap_or_else(|| ending(&score, faces, lettering, &any_performance(&score, faces)));
+            let text = contact_performance(&score, faces, motions, lettering, false)
+                .or_else(|| performance(&score, faces, lettering))
+                .unwrap_or_else(|| ending(&score, faces, lettering, &any_performance(&score, faces)));
             (Play::Act, text)
         }
         Some(Play::Led) | None => {
+            if asked.is_none() {
+                if let Some(text) = contact_performance(&score, faces, motions, lettering, true) {
+                    return (Play::Act, text);
+                }
+            }
             let (text, led) = tell(&score, faces, motions, lettering);
             if led == Some(Lead::Sure) {
                 return (Play::Led, text);
@@ -228,6 +235,142 @@ pub fn plan(score: impl Fn(&str) -> f32, faces: usize, motions: &[&str], letteri
             performance(&score, faces, lettering).map_or((Play::Led, text), |text| (Play::Act, text))
         }
     }
+}
+
+/// The tag line that names a contact scene, as in `tell`.
+fn tag_line(score: &dyn Fn(&str) -> f32) -> String {
+    let mut line: Vec<String> = Vec::new();
+    for tag in ["1girl", "1boy", "2girls", "2boys", "multiple_girls", "multiple_boys"] {
+        if score(tag) >= SURE { line.push(tag.replace('_', " ")); }
+    }
+    for tag in ["fellatio", "irrumatio", "deepthroat", "cunnilingus", "oral",
+                "paizuri", "handjob", "footjob", "masturbation", "thigh_sex", "fingering", "sex_toy", "vibrator", "dildo",
+                "sex", "vaginal", "anal", "cowgirl_position", "missionary", "doggystyle", "sex_from_behind",
+                "girl_on_top", "boy_on_top", "standing_sex",
+                "nude", "topless", "tongue_out", "drooling", "blush", "sweat", "ahegao", "cum", "saliva", "after_sex",
+                "penis", "pussy", "breasts", "nipples", "erection", "anus", "testicles",
+                "explicit", "questionable"] {
+        if score(tag) >= LIKELY { line.push(tag.replace('_', " ")); }
+    }
+    format!("{}.", line.join(", "))
+}
+
+/// A contact scene acted out over the longer recipe. Only what the tags
+/// show is said: the driver where one is named or measured, and the
+/// reaction the state tags already draw. Where the peak is already in
+/// the picture, the face carries the rest of it; the driver only keeps
+/// going beside it. None: no contact scene here.
+fn contact_performance(score: &dyn Fn(&str) -> f32, faces: usize, motions: &[&str], lettering: Option<bool>, peak_only: bool) -> Option<String> {
+    let has = |tags: &[&str]| tags.iter().any(|tag| score(tag) >= SURE);
+    if has(&["sleeping"]) {
+        return None;
+    }
+    let act = |tags: &[&str]| tags.iter().any(|tag| score(tag) >= LIKELY);
+    let head_act = act(&["fellatio", "irrumatio", "deepthroat", "cunnilingus", "oral"]);
+    let shaft_act = act(&["paizuri", "handjob", "footjob", "masturbation", "thigh_sex", "fingering", "sex_toy", "vibrator", "dildo"]);
+    let hip_act = act(&["sex", "vaginal", "anal", "cowgirl_position", "missionary", "doggystyle", "sex_from_behind", "girl_on_top", "boy_on_top", "standing_sex"]);
+    let act_any = head_act || shaft_act || hip_act;
+    let state = act(&["tongue_out", "drooling", "ahegao", "cum", "saliva", "after_sex"]);
+    let parts = act(&["penis", "pussy", "erection", "anus", "testicles"]);
+    let rated = has(&["explicit", "questionable"]);
+    let tagged = act_any || rated || state || parts;
+    let slide = slide_way(motions).is_some();
+    let body = hip_pair(motions.iter().copied()).is_some()
+        || motions.iter().any(|m| Hip::from_name(m).is_some());
+    let face = faces > 0;
+    let head_tag = face && !slide && score("crying") < CRYING
+        && has(&["open_mouth"]) && has(&["breath", "tongue_out", "drooling", "ahegao"]);
+    // The peak is already drawn where these stand; what is left to act
+    // is the reaction to it, not the peak again.
+    let peak = act(&["cum", "after_sex", "ahegao"]);
+    // A tongue out for ice cream is state too: a contact scene needs
+    // the rating, the parts, or the peak beside the cue or the state.
+    let sure = act_any || rated || parts || peak;
+    if !act_any && !(sure && (slide || body || head_tag)) && !(state && face && sure) {
+        return None;
+    }
+    // On its own, only the peak is acted out: a driver still going
+    // reads stronger in the short recipe, and the longer one only
+    // thins it out. Asked for, either phase is acted out.
+    if peak_only && !peak && (act_any || slide || body) {
+        return None;
+    }
+    let breasts = score("breasts") >= LIKELY;
+    let driver = if hip_act || (tagged && body && !slide && !head_act) {
+        if breasts {
+            "The hips slam back and forth in a fast piston motion, faster and deeper, the whole body shaking with each thrust and the breasts bouncing."
+        } else {
+            "The hips slam back and forth in a fast piston motion, faster and deeper, the whole body shaking with each thrust."
+        }
+    } else if head_act {
+        "The head bobs fast and deep, sucking in and out with large movement, faster and deeper. The partner stays visible and in contact with the mouth through the whole motion; nothing disappears."
+    } else if shaft_act {
+        "Fast stroking back and forth with large movement, faster and harder, the contact never breaking."
+    } else if slide || head_tag {
+        "Fast, deep movement back and forth with large travel, faster and deeper, the contact never breaking."
+    } else {
+        ""
+    };
+    // The reaction the picture already shows, at most two of its signs.
+    let mut reaction: Vec<&str> = Vec::new();
+    for (tag, text) in [
+        ("tears", "Tears well up and roll down the cheeks."),
+        ("tongue_out", "The tongue stays out, trembling."),
+        ("drooling", "Drool spills from the lips."),
+        ("saliva", "Saliva stretches and drips."),
+        ("sweat", "Sweat beads and runs down the skin."),
+        ("blush", "The cheeks flush deeper."),
+        ("open_mouth", "The mouth opens and closes slowly."),
+    ] {
+        if face && score(tag) >= LIKELY && reaction.len() < 2 {
+            reaction.push(text);
+        }
+    }
+    let steps = if peak && face {
+        // The face leads; the driver keeps going beside it, as drawn.
+        let mut steps = String::new();
+        if !driver.is_empty() {
+            steps.push_str("The movement keeps going fast beside it. ");
+        }
+        steps.push_str(&reaction.join(" "));
+        if !steps.is_empty() { steps.push(' '); }
+        steps.push_str("The expression changes strongly, the whole face reacting.");
+        steps
+    } else if peak {
+        // No face to react with: the driver carries the peak itself.
+        format!("{driver} The whole body trembles and shakes.")
+    } else if driver.is_empty() {
+        let mut steps = reaction.join(" ");
+        if !steps.is_empty() { steps.push(' '); }
+        steps.push_str("The expression changes strongly, the whole face reacting.");
+        steps
+    } else {
+        // The measured direction and the rhythm the short recipe had,
+        // scaled to the longer one: without them the same words over
+        // five seconds read slow and small.
+        let mut steps = driver.to_owned();
+        if let Some(way) = slide_way(motions) {
+            steps.push_str(&format!(" The head slides {way} and back along the same straight line, in firm, full strokes."));
+        } else if let Some(hip) = motions.iter().rev().filter_map(|m| Hip::from_name(m)).max_by_key(|m| m.priority()) {
+            if hip_act || body {
+                let action = hip.action().replace(", pausing briefly at the far end of each stroke", "");
+                steps.push_str(&format!(" The {action}"));
+            }
+        }
+        let times = if hip_act || body { "five" } else { "four" };
+        steps.push_str(&format!(" The motion starts immediately and repeats {times} times in a firm, even rhythm. Hair and soft parts follow a moment behind the main movement."));
+        if !reaction.is_empty() {
+            steps.push(' ');
+            steps.push_str(&reaction.join(" "));
+        }
+        steps
+    };
+    // The short recipe's closing, not the acting one: fewer words
+    // beside the driver, more of the motion.
+    let text = format!("{} {} Static camera, no cuts, no new objects. Clean line art, same character design and colors. {}",
+        tag_line(score), steps,
+        text_rule(lettering.unwrap_or_else(|| has(&["speech_bubble", "comic", "text_focus"]))));
+    Some(text)
 }
 
 /// Who a picture shows: "She", "she", "her", and the s of "lifts".
@@ -511,20 +654,7 @@ fn tell(score: &dyn Fn(&str) -> f32, faces: usize, motions: &[&str], lettering: 
     // The tags name the act directly; the sentences after them only say
     // what tags cannot: direction, rhythm, and what must stay intact.
     if tagged {
-        let mut line: Vec<String> = Vec::new();
-        for tag in ["1girl", "1boy", "2girls", "2boys", "multiple_girls", "multiple_boys"] {
-            if score(tag) >= SURE { line.push(tag.replace('_', " ")); }
-        }
-        for tag in ["fellatio", "irrumatio", "deepthroat", "cunnilingus", "oral",
-                    "paizuri", "handjob", "footjob", "masturbation", "thigh_sex", "fingering", "sex_toy", "vibrator", "dildo",
-                    "sex", "vaginal", "anal", "cowgirl_position", "missionary", "doggystyle", "sex_from_behind",
-                    "girl_on_top", "boy_on_top", "standing_sex",
-                    "nude", "topless", "tongue_out", "drooling", "blush", "sweat", "ahegao", "cum", "saliva", "after_sex",
-                    "penis", "pussy", "breasts", "nipples", "erection", "anus", "testicles",
-                    "explicit", "questionable"] {
-            if score(tag) >= LIKELY { line.push(tag.replace('_', " ")); }
-        }
-        say.push(format!("{}.", line.join(", ")));
+        say.push(tag_line(score));
     }
     // Tags name the scene, not the strength. Say the strength plainly.
     // Name the visible result, not only the driver: a piston reads from
@@ -843,6 +973,32 @@ mod tests {
         }
         assert_eq!(planned(&["1girl", "open_mouth", "breath"], 1, &[], None).0, Play::Led);
         assert_eq!(planned(&["1girl", "open_mouth", "breath", "shouting"], 1, &[], None).0, Play::Act);
+    }
+
+    #[test]
+    fn a_contact_scene_is_acted_out_by_its_phase() {
+        // Going on: the driver leads, the signs in the picture follow.
+        assert_eq!(planned(&["1girl", "1boy", "fellatio", "oral", "handjob", "blush", "explicit"], 1, &[], None).0, Play::Led);
+        let (play, text) = planned(&["1girl", "1boy", "fellatio", "oral", "handjob", "blush", "explicit"], 1, &[], Some(Play::Act));
+        assert!(play == Play::Act && text.starts_with("1girl, 1boy, fellatio, oral, handjob, blush, explicit. The head bobs fast and deep"), "{text}");
+        assert!(text.contains("nothing disappears") && text.contains("repeats four times") && text.contains("cheeks flush deeper"), "{text}");
+        let (play, text) = planned(&["1girl", "1boy", "sex", "doggystyle", "breasts", "sweat", "explicit"], 1, &["hip_bob"], Some(Play::Act));
+        assert!(play == Play::Act && text.contains("piston motion, faster and deeper") && text.contains("breasts bouncing") && text.contains("repeats five times") && text.contains("Sweat beads"), "{text}");
+        // The peak already drawn: the face leads, the driver slows beside it.
+        let (play, text) = planned(&["1girl", "1boy", "tongue_out", "cum", "tears", "blush", "penis", "explicit"], 1, &["slide_bar:left~303"], None);
+        assert!(play == Play::Act && text.contains("The movement keeps going fast beside it. Tears well up"), "{text}");
+        assert!(text.contains("tongue stays out") && text.contains("expression changes strongly"), "{text}");
+        // No face at the peak: the driver carries it.
+        let (play, text) = planned(&["sex", "vaginal", "cum", "explicit"], 0, &["hip_bob"], None);
+        assert!(play == Play::Act && text.contains("piston motion") && text.contains("trembles and shakes") && !text.contains("Tears"), "{text}");
+        // State alone with a face: only the reaction.
+        let (play, text) = planned(&["1girl", "tongue_out", "cum", "explicit"], 1, &[], None);
+        assert!(play == Play::Act && text.contains("tongue stays out") && !text.contains("piston"), "{text}");
+        // Asked for, the same words; asked against, the old ones.
+        assert_eq!(planned(&["1girl", "sex", "explicit"], 1, &[], Some(Play::Act)).0, Play::Act);
+        assert_eq!(planned(&["1girl", "sex", "explicit"], 1, &[], Some(Play::Led)).0, Play::Led);
+        // A tongue out for ice cream is not a contact scene.
+        assert!(planned(&["1girl", "tongue_out", "ice_cream"], 1, &[], None).1.contains("ice cream"));
     }
 
     #[test]
