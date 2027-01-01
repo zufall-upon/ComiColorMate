@@ -234,10 +234,11 @@ fn each_book(
                 crate::record(log, &format!("書き出し: {}/{}冊目 完了 {}", at + 1, books.len(), counted(&summary.counts)));
                 (ended.counts, ended.path) = (summary.counts, summary.path);
             }
-            Err(Fault::Stopped) => return Err(Fault::Stopped),
+            // After a GPU error the next book's AI could hang the GPU again.
+            Err(end @ (Fault::Stopped | Fault::Ai(_))) => return Err(end),
             Err(Fault::Page(e)) => {
                 shelf.failed += 1;
-                crate::record(log, &format!("書き出し: {}/{}冊目 開けません {e}", at + 1, books.len()));
+                crate::record(log, &format!("書き出し: {}/{}冊目 読めません {e}", at + 1, books.len()));
                 last = Some(e);
             }
             Err(Fault::Colorizer(e) | Fault::Fatal(e)) => {
@@ -459,10 +460,10 @@ impl<'a> AiRun<'a> {
             crate::record(self.log, &format!("書き出し AI: {} のAIパーツは {}/{} だけです", page.name, collected.parts.len(), collected.planned));
         }
         if failed && remote {
-            return Err(Fault::Fatal(problem.unwrap_or_else(|| tr("ComfyUIで作れなかったため、書き出しを止めました。もう一度「書き出す」を押すと続きから作ります。").into())));
+            return Err(Fault::Ai(problem.unwrap_or_else(|| tr("ComfyUIで作れなかったため、書き出しを止めました。もう一度「書き出す」を押すと続きから作ります。").into())));
         }
         if failed {
-            return Err(Fault::Fatal(tr("GPUのエラーのため、書き出しを止めました。もう一度「書き出す」を押すと続きから作ります。").into()));
+            return Err(Fault::Ai(tr("GPUのエラーのため、書き出しを止めました。もう一度「書き出す」を押すと続きから作ります。").into()));
         }
         Ok(AiParts { blend, ..collected })
     }
@@ -1190,7 +1191,7 @@ impl Panel {
                     self.message = trf("中止しました（{}/{}ページ済み）。もう一度「書き出す」を押すと続きから作ります。", &[&made, &total]);
                     crate::record(log, &format!("書き出し: 中止 {}", counted(&self.counts)));
                 }
-                Err(Fault::Page(e) | Fault::Colorizer(e) | Fault::Fatal(e)) => {
+                Err(Fault::Page(e) | Fault::Colorizer(e) | Fault::Ai(e) | Fault::Fatal(e)) => {
                     self.message = trf("書き出せませんでした: {}", &[&crate::i18n::tr_str(&e)]);
                     crate::record(log, &format!("書き出し: エラー {made}/{total} {e}"));
                 }
@@ -1519,6 +1520,17 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Marks every file of a zip as encrypted.
+    fn lock_with_password(zip: &Path) {
+        let mut bytes = std::fs::read(zip).unwrap();
+        for (mark, flags) in [(b"PK\x03\x04", 6), (b"PK\x01\x02", 8)] {
+            let at: Vec<usize> = bytes.windows(4).enumerate().filter(|(_, w)| w == mark).map(|(i, _)| i).collect();
+            assert!(!at.is_empty());
+            at.into_iter().for_each(|i| bytes[i + flags] |= 1);
+        }
+        std::fs::write(zip, bytes).unwrap();
+    }
+
     #[test]
     fn a_folder_of_books_goes_out_book_by_book() {
         let dir = folder("shelf");
@@ -1560,6 +1572,27 @@ mod tests {
         assert_eq!(export(None, 0).0.unwrap().shelf, Some(Shelf { made: 3, there: 0, failed: 1 }));
         assert!(shelf.join("vol 10 (color).cbz").is_file());
         assert_eq!(export(None, 0).0.unwrap().shelf, Some(Shelf { made: 0, there: 3, failed: 1 }));
+        // Books whose pages need a password open all right, and are left out like unreadable ones.
+        for name in ["vol 4.zip", "vol 5.zip"] {
+            book(&shelf.join(name), &[("1.png", &mono(120, 180, 1))]);
+            lock_with_password(&shelf.join(name));
+            assert!(Source::open(&shelf.join(name)).is_ok());
+        }
+        book(&shelf.join("vol 6.zip"), &[("1.png", &mono(120, 180, 1))]);
+        let done = each_book(&shelf, Some(&to), Output::Cbz, &go, &log, &|_| {}, &mut |book| {
+            let params = Params { source: book.to_owned(), output: Output::Cbz, to: Some(to.clone()), ..params(&dir) };
+            run(&params, &mut opened(&params, &go)?, &mut Fake::default(), None, &go, &mut |_| {})
+        });
+        assert_eq!(done.unwrap().shelf, Some(Shelf { made: 1, there: 3, failed: 3 }));
+        assert!(to.join("vol 6.cbz").is_file());
+        // After a GPU error no other book is begun.
+        let mut begun = 0;
+        let hung = each_book(&shelf, Some(&dir), Output::Book, &go, &log, &|_| {}, &mut |_| {
+            begun += 1;
+            Err(Fault::Ai("the GPU hung".into()))
+        });
+        assert!(matches!(hung, Err(Fault::Ai(e)) if e == "the GPU hung"));
+        assert_eq!(begun, 1);
         // Trouble that is not one book's ends it.
         let broken = each_book(&shelf, Some(&dir), Output::Book, &AtomicBool::new(false), &log, &|_| {}, &mut |_| Err(Fault::Fatal("the disk is full".into())));
         assert!(matches!(broken, Err(Fault::Fatal(e)) if e == "the disk is full"));

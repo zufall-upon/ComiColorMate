@@ -64,10 +64,13 @@ impl Output {
 #[derive(Debug)]
 pub enum Fault {
     Stopped,
-    /// This page cannot be drawn: it stays as it is and counts as failed.
+    /// This page cannot be drawn: it stays as it is and counts as failed. From `run`: the
+    /// book cannot be read.
     Page(String),
     /// Coloring failed. The page stays as it is; several in a row end the export.
     Colorizer(String),
+    /// The AI's GPU or server gave out: nothing more is started, no other book either.
+    Ai(String),
     Fatal(String),
 }
 
@@ -425,16 +428,20 @@ pub struct Source {
 struct Unpacked {
     dir: PathBuf,
     files: Vec<(String, PathBuf)>,
+    /// Open while this lives, for nobody else: what tells the folder from one left by a crash.
+    in_use: Option<File>,
 }
 
 impl Drop for Unpacked {
     fn drop(&mut self) {
+        self.in_use = None;
         let _ = fs::remove_dir_all(&self.dir);
     }
 }
 
 const UNPACK_LIMIT: Duration = Duration::from_secs(30 * 60);
 const UNPACKED_NAME: &str = "ccm-book-";
+const IN_USE: &str = "in-use";
 
 /// The book unpacked, by its path, size and time: used again while anything holds it.
 type Held = (PathBuf, (u64, Option<std::time::SystemTime>), Weak<Unpacked>);
@@ -451,16 +458,15 @@ fn unpack(book: &Path, wanted: &dyn Fn() -> bool) -> Result<Arc<Unpacked>, Strin
         }
     }
     let root = std::env::temp_dir();
-    // What a crash left behind; a day old is nobody's any more.
     for old in fs::read_dir(&root).into_iter().flatten().flatten() {
-        let aged = old.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|t| t > Duration::from_secs(24 * 3600));
-        if aged && old.file_name().to_string_lossy().starts_with(UNPACKED_NAME) {
-            let _ = fs::remove_dir_all(old.path());
+        if old.file_name().to_string_lossy().starts_with(UNPACKED_NAME) {
+            clear_left(&old.path(), Duration::from_secs(24 * 3600));
         }
     }
     let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_nanos());
-    let mut made = Unpacked { dir: root.join(format!("{UNPACKED_NAME}{}-{unique}", std::process::id())), files: Vec::new() };
+    let mut made = Unpacked { dir: root.join(format!("{UNPACKED_NAME}{}-{unique}", std::process::id())), files: Vec::new(), in_use: None };
     fs::create_dir(&made.dir).map_err(error)?;
+    made.in_use = Some(held_open(&made.dir.join(IN_USE)).map_err(error)?);
     let (dir, files) = (made.dir.clone(), &mut made.files);
     crate::tar_archive::each(book, UNPACK_LIMIT, wanted, &mut |_, name, size, data| {
         let base = name.rsplit(['/', '\\']).next().unwrap_or_default();
@@ -485,6 +491,25 @@ fn unpack(book: &Path, wanted: &dyn Fn() -> bool) -> Result<Arc<Unpacked>, Strin
     let made = Arc::new(made);
     *held = Some((book.to_owned(), stamp, Arc::downgrade(&made)));
     Ok(made)
+}
+
+/// A new file that nobody else can open or remove while this is open.
+fn held_open(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 0);
+    options.open(path)
+}
+
+/// Removes an unpacked book that a crash left behind, once it is older than `age`. One in
+/// use stays however old it is: an export with AI motion can take days.
+fn clear_left(dir: &Path, age: Duration) {
+    let aged = fs::metadata(dir).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|t| t > age);
+    let free = || fs::remove_file(dir.join(IN_USE)).map_or_else(|e| e.kind() == std::io::ErrorKind::NotFound, |()| true);
+    if aged && free() {
+        let _ = fs::remove_dir_all(dir);
+    }
 }
 
 fn zipped(book: &Path) -> bool {
@@ -878,7 +903,7 @@ pub fn run(
             continue;
         }
         stopped()?;
-        let original = source.read(index).map_err(Fault::Fatal)?;
+        let original = source.read(index).map_err(Fault::Page)?;
         let name = source.pages[index].name.clone();
         let (kind, flags, drawn) = match render.render(&name, &original) {
             Ok(drawn) => {
@@ -921,7 +946,7 @@ pub fn run(
     stopped()?;
     let mut names: Vec<String> = (0..source.len()).map(|i| records[&i].name.clone()).collect();
     for extra in &source.extras {
-        let bytes = read_entry(&mut source.zip, extra).map_err(Fault::Fatal)?;
+        let bytes = read_entry(&mut source.zip, extra).map_err(Fault::Page)?;
         let target = work.join("pages").join(&extra.name);
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).map_err(fatal)?;
@@ -1186,8 +1211,19 @@ pub mod tests {
         assert_eq!(out.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["b/9.webp", "b/10.png", "ComicInfo.xml"]);
         assert!(out[1].1 == two);
         assert!(made_before(&packed, Some(&to), Output::Cbz) && !made_before(&packed, Some(&to), Output::Book));
+        // An export can take longer than what a crash left is kept: another app's start leaves it alone.
+        let unpacked = lying[0].parent().unwrap().to_owned();
+        let left = unpacked.with_file_name(format!("{UNPACKED_NAME}left-{}", std::process::id()));
+        fs::create_dir(&left).unwrap();
+        fs::write(left.join("0"), b"x").unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        for dir in [&unpacked, &left] {
+            clear_left(dir, Duration::ZERO);
+        }
+        assert!(lying.iter().all(|f| f.is_file()), "the pages in use stay");
+        assert!(!left.exists(), "what nobody holds goes");
         drop(source);
-        assert!(lying.iter().all(|f| !f.exists()), "what was unpacked is gone");
+        assert!(lying.iter().all(|f| !f.exists()) && !unpacked.exists(), "what was unpacked is gone");
         assert!(Source::open_while(&packed, &|| false).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
