@@ -55,6 +55,8 @@ AI生成補完（試験的）では、画像から動画を作るAI（Index-AniS
 
 NeeViewへの登録（ページ送り・メニュー・先読み・動画の保存）は、設定の「導入」タブの「NeeViewに登録…」から行えます。詳しくは同梱の `はじめに.html` と [詳しい説明](docs/details-ja.md) をご覧ください。
 
+画面の動きの表示がおかしいときは、`ComiColorMate.exe` の隣に `gpu-motion-off.txt` という名前の空のファイルを置くと、GPUを使わずに描きます（消すと戻ります）。NPUのあるPCでは、表情の解析をNPUに任せることもできます（実験的、[NPUの説明](docs/npu.md)）。
+
 ### 更新するとき
 
 設定の「データ」タブの「更新」で、「更新する」→「再起動して更新」を押します。「この版はスキップ」「前の版に戻す」も同じ欄です。新しい版の自動確認は最初からオンで、GitHubに接続します（チェックを外すか、起動引数 `--no-update-check` で止められます）。NeeViewだけを対象に起動しているときは、差し替えるだけで起動し直しません。
@@ -115,6 +117,8 @@ Color and animation are turned on or off for all books at once. To skip one book
 
 To add page turning, the menu, prefetch and saving with a key to NeeView, use Register… on the Setup tab. See the bundled `はじめに.html` (Japanese, English and Chinese) and the [detailed guide (Japanese)](docs/details-ja.md).
 
+If the motion on screen looks wrong, put an empty file named `gpu-motion-off.txt` next to `ComiColorMate.exe`: it is then drawn without the GPU (delete the file to go back). On a PC with an NPU, expressions can be read on the NPU (experimental, see [NPU](docs/npu.md)).
+
 ### Updating
 
 On the Data tab in Settings, under Updates, press "Update", then "Restart and update". "Skip this version" and "Go back to v…" are there too. The automatic check for new versions is on by default and connects to GitHub (untick it, or start with `--no-update-check`). When started for NeeView only, the files are swapped and the app is not restarted.
@@ -174,6 +178,8 @@ AI 动画补全（实验性）在 Windows 上通过 DirectML 运行图生视频�
 | 退出 | 右键单击图标 →"退出" |
 
 如需在 NeeView 中注册翻页、菜单、预读和按键保存动画，请使用设置"安装"标签页中的"注册…"。详见附带的 `はじめに.html`（日语、英语、中文）和[详细说明（日语）](docs/details-ja.md)。
+
+如果画面上的动画显示异常，请在 `ComiColorMate.exe` 旁边放一个名为 `gpu-motion-off.txt` 的空文件，即可不使用 GPU 绘制（删除后恢复）。在带有 NPU 的电脑上，还可以用 NPU 分析表情（实验性，见 [NPU 说明](docs/npu.md)）。
 
 ### 更新
 

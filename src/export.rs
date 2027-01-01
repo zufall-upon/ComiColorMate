@@ -1,5 +1,5 @@
-//! Colored book export: a new .zip, or a folder of page files, made from a zip,
-//! cbz or image folder. The original is only read. Finished pages wait in a work folder, so a stopped
+//! Colored book export: a new .zip or .cbz, or a folder of page files, made from a zip,
+//! cbz, rar, cbr, 7z or cb7 book or an image folder. The original is only read. Finished pages wait in a work folder, so a stopped
 //! export goes on where it was, and the result gets its final name only when it
 //! is complete. How a page is drawn is a `Render`, how it is colored a
 //! `Colorize`, where its motion comes from an `Analyze`: all can be replaced
@@ -14,7 +14,8 @@ use std::hash::{Hash, Hasher};
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 use zip::{write::FileOptions, CompressionMethod, ZipArchive, ZipWriter};
 
 const MAX_ENTRIES: usize = 20_000;
@@ -46,6 +47,18 @@ pub enum Output {
     Book,
     /// A new folder with one file per page.
     Files,
+    /// One new .cbz: the same file under the name readers of comics look for.
+    Cbz,
+}
+
+impl Output {
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Book => ".zip",
+            Self::Cbz => ".cbz",
+            Self::Files => "",
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -398,9 +411,121 @@ struct Entry {
 pub struct Source {
     pub path: PathBuf,
     zip: Option<ZipArchive<File>>,
+    /// The files of a rar or 7z book, which are read from there.
+    unpacked: Option<Arc<Unpacked>>,
+    /// The folder the result goes to; beside the book where none was chosen.
+    pub to: Option<PathBuf>,
     pages: Vec<Entry>,
     /// ComicInfo.xml, copied as it is.
     extras: Vec<Entry>,
+}
+
+/// The pages of a rar or 7z book in a folder of their own, removed with the last use:
+/// such a book is read from its start each time, too slow page by page.
+struct Unpacked {
+    dir: PathBuf,
+    files: Vec<(String, PathBuf)>,
+}
+
+impl Drop for Unpacked {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+const UNPACK_LIMIT: Duration = Duration::from_secs(30 * 60);
+const UNPACKED_NAME: &str = "ccm-book-";
+
+/// The book unpacked, by its path, size and time: used again while anything holds it.
+type Held = (PathBuf, (u64, Option<std::time::SystemTime>), Weak<Unpacked>);
+
+fn unpack(book: &Path, wanted: &dyn Fn() -> bool) -> Result<Arc<Unpacked>, String> {
+    static HELD: Mutex<Option<Held>> = Mutex::new(None);
+    let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    let error = |e: std::io::Error| e.to_string();
+    let meta = fs::metadata(book).map_err(error)?;
+    let stamp = (meta.len(), meta.modified().ok());
+    if let Some((path, was, unpacked)) = held.as_ref() {
+        if let Some(unpacked) = unpacked.upgrade().filter(|_| path == book && *was == stamp) {
+            return Ok(unpacked);
+        }
+    }
+    let root = std::env::temp_dir();
+    // What a crash left behind; a day old is nobody's any more.
+    for old in fs::read_dir(&root).into_iter().flatten().flatten() {
+        let aged = old.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|t| t > Duration::from_secs(24 * 3600));
+        if aged && old.file_name().to_string_lossy().starts_with(UNPACKED_NAME) {
+            let _ = fs::remove_dir_all(old.path());
+        }
+    }
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_nanos());
+    let mut made = Unpacked { dir: root.join(format!("{UNPACKED_NAME}{}-{unique}", std::process::id())), files: Vec::new() };
+    fs::create_dir(&made.dir).map_err(error)?;
+    let (dir, files) = (made.dir.clone(), &mut made.files);
+    crate::tar_archive::each(book, UNPACK_LIMIT, wanted, &mut |_, name, size, data| {
+        let base = name.rsplit(['/', '\\']).next().unwrap_or_default();
+        if !image_name(base) && !base.eq_ignore_ascii_case("ComicInfo.xml") {
+            return Ok(true);
+        }
+        if files.len() >= MAX_ENTRIES {
+            return Err("too many files in the archive".into());
+        }
+        if size > MAX_ENTRY {
+            return Err("too large".into());
+        }
+        // Its name in the book never becomes a path.
+        let file = dir.join(files.len().to_string());
+        if std::io::copy(data, &mut File::create(&file).map_err(error)?).map_err(error)? != size {
+            return Err("書庫を読めません".into());
+        }
+        files.push((name.trim_start_matches("./").to_owned(), file));
+        Ok(true)
+    })?;
+    made.files.sort_by(|a, b| crate::prebuild_batch::natural(&a.0, &b.0).then_with(|| a.0.cmp(&b.0)));
+    let made = Arc::new(made);
+    *held = Some((book.to_owned(), stamp, Arc::downgrade(&made)));
+    Ok(made)
+}
+
+fn zipped(book: &Path) -> bool {
+    book.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("zip") || e.eq_ignore_ascii_case("cbz"))
+}
+
+/// Whether a file of this name can be exported.
+pub fn book_file(path: &Path) -> bool {
+    zipped(path) || crate::tar_archive::reads(path)
+}
+
+fn holds_pages(folder: &Path) -> bool {
+    fs::read_dir(folder).is_ok_and(|entries| {
+        entries.flatten().any(|e| e.file_type().is_ok_and(|t| t.is_file()) && image_name(&e.file_name().to_string_lossy()))
+    })
+}
+
+/// The books a choice stands for: itself, or those in a folder without pages of its own
+/// (book files and folders with pages, one level deep, in order). Results of earlier
+/// exports are not taken for books.
+pub fn books(chosen: &Path) -> Vec<PathBuf> {
+    if !chosen.is_dir() || holds_pages(chosen) {
+        return vec![chosen.to_owned()];
+    }
+    let mut found: Vec<(String, PathBuf)> = fs::read_dir(chosen).into_iter().flatten().flatten().filter_map(|entry| {
+        let (path, kind) = (entry.path(), entry.file_type().ok()?);
+        let stem = if kind.is_dir() { path.file_name() } else { path.file_stem() }?.to_string_lossy().into_owned();
+        let book = if kind.is_dir() { holds_pages(&path) } else { kind.is_file() && book_file(&path) };
+        (book && !is_result(&stem)).then(|| (entry.file_name().to_string_lossy().into_owned(), path))
+    }).collect();
+    found.sort_by(|a, b| crate::prebuild_batch::natural(&a.0, &b.0).then_with(|| a.0.cmp(&b.0)));
+    if found.is_empty() {
+        return vec![chosen.to_owned()];
+    }
+    found.into_iter().map(|(_, path)| path).collect()
+}
+
+/// "name (color)" and "name (color) (2)".
+fn is_result(stem: &str) -> bool {
+    let plain = stem.strip_suffix(')').and_then(|s| s.rsplit_once(" (")).filter(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).map_or(stem, |(s, _)| s);
+    plain.ends_with(MARK)
 }
 
 fn image_name(name: &str) -> bool {
@@ -447,7 +572,12 @@ fn free_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
 
 impl Source {
     pub fn open(path: &Path) -> Result<Self, String> {
-        let mut source = Self { path: path.to_owned(), zip: None, pages: Vec::new(), extras: Vec::new() };
+        Self::open_while(path, &|| true)
+    }
+
+    /// `open`, given up as soon as `wanted` says no: a rar or 7z book is unpacked first.
+    pub fn open_while(path: &Path, wanted: &dyn Fn() -> bool) -> Result<Self, String> {
+        let mut source = Self { path: path.to_owned(), zip: None, unpacked: None, to: None, pages: Vec::new(), extras: Vec::new() };
         let mut found: Vec<(String, usize, PathBuf)> = Vec::new();
         if path.is_dir() {
             for entry in fs::read_dir(path).map_err(|e| e.to_string())? {
@@ -457,10 +587,13 @@ impl Source {
                 }
             }
             found.sort_by(|a, b| crate::prebuild_batch::natural(&a.0, &b.0).then_with(|| a.0.cmp(&b.0)));
+        } else if crate::tar_archive::reads(path) {
+            let unpacked = unpack(path, wanted)?;
+            found.extend(unpacked.files.iter().map(|(name, file)| (name.clone(), 0, file.clone())));
+            source.unpacked = Some(unpacked);
         } else {
-            let archive = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("zip") || e.eq_ignore_ascii_case("cbz"));
-            if !archive {
-                return Err(crate::i18n::tr("書き出せるのは zip・cbz と画像フォルダーです。").into());
+            if !zipped(path) {
+                return Err(crate::i18n::tr("書き出せるのは zip・cbz・rar・cbr・7z・cb7 と画像フォルダーです。").into());
             }
             let file = File::open(path).map_err(|e| e.to_string())?;
             let mut zip = ZipArchive::new(file).map_err(|e| e.to_string())?;
@@ -509,6 +642,11 @@ impl Source {
         self.pages.iter().map(|p| p.name.clone()).collect()
     }
 
+    /// Where a rar or 7z book's pages lie while this lives, in the order of `names`.
+    pub fn unpacked_files(&self) -> Option<Vec<PathBuf>> {
+        self.unpacked.as_ref().map(|_| self.pages.iter().map(|p| p.file.clone()).collect())
+    }
+
     pub fn read(&mut self, page: usize) -> Result<Vec<u8>, String> {
         read_entry(&mut self.zip, &self.pages[page])
     }
@@ -521,13 +659,14 @@ impl Source {
             Ok((meta.len(), time.map_or(0, |t| t.as_nanos())))
         };
         let mut hash = std::collections::hash_map::DefaultHasher::new();
+        let one_file = self.zip.is_some() || self.unpacked.is_some();
         for entry in self.pages.iter().chain(&self.extras) {
             entry.name.hash(&mut hash);
-            if self.zip.is_none() {
+            if !one_file {
                 stamp(&entry.file)?.hash(&mut hash);
             }
         }
-        if self.zip.is_some() {
+        if one_file {
             stamp(&self.path)?.hash(&mut hash);
         }
         Ok(format!("{} {:016x}", self.pages.len(), hash.finish()))
@@ -698,7 +837,7 @@ fn stem_of(name: &str) -> String {
     name[..name.rfind('.').unwrap_or(name.len())].to_lowercase()
 }
 
-/// Exports `source` beside itself. `recipe` describes the choices that decide the
+/// Exports `source` beside itself, or to the folder chosen in it. `recipe` describes the choices that decide the
 /// pages' content: finished pages are reused only while it and the book are the same.
 pub fn run(
     source: &mut Source,
@@ -714,8 +853,9 @@ pub fn run(
     let stopped = || if stop.load(Ordering::Acquire) { Err(Fault::Stopped) } else { Ok(()) };
     let fatal = |e: std::io::Error| Fault::Fatal(e.to_string());
     let recipe = format!("{}\n{recipe}", source.identity().map_err(Fault::Fatal)?);
-    // Say so now, not after the whole book, when nothing can be made beside it.
-    let folder = source.path.parent().ok_or_else(|| Fault::Fatal("the book has no parent folder".into()))?;
+    // Say so now, not after the whole book, when nothing can be made there.
+    let named = result_name(&source.path, source.to.as_deref()).map_err(Fault::Fatal)?;
+    let folder = named.parent().ok_or_else(|| Fault::Fatal("the book has no parent folder".into()))?;
     let trial = folder.join(format!("ccm-export-{}.part", std::process::id()));
     OpenOptions::new().write(true).create_new(true).open(&trial).map_err(fatal)?;
     fs::remove_file(&trial).map_err(fatal)?;
@@ -789,35 +929,49 @@ pub fn run(
         fs::write(target, bytes).map_err(fatal)?;
         names.push(extra.name.clone());
     }
-    let path = finish(&source.path, output, &work.join("pages"), &names, stop)?;
+    let path = finish(&named, output, &work.join("pages"), &names, stop)?;
     drop(log);
     // Only our own work folder; a failure here leaves files that the next export removes.
     let _ = fs::remove_dir_all(work);
     Ok(Summary { counts, path })
 }
 
-/// The path beside the book that carries its name: "name (color)".
-fn beside(book: &Path) -> Result<PathBuf, String> {
-    let folder = book.parent().ok_or("the book has no parent folder")?;
+/// What tells a result from the book it lies beside.
+const MARK: &str = " (color)";
+
+/// The result's path without its extension: "name (color)" beside the book, and the
+/// book's own name in another folder.
+fn result_name(book: &Path, to: Option<&Path>) -> Result<PathBuf, String> {
+    let own = book.parent().ok_or("the book has no parent folder")?;
     let stem = if book.is_dir() { book.file_name() } else { book.file_stem() };
-    Ok(folder.join(format!("{} (color)", stem.map(|s| s.to_string_lossy()).unwrap_or_else(|| "book".into()))))
+    let stem = stem.map(|s| s.to_string_lossy()).unwrap_or_else(|| "book".into());
+    let same = |a: &Path, b: &Path| a == b || fs::canonicalize(a).is_ok_and(|a| fs::canonicalize(b).is_ok_and(|b| a == b));
+    Ok(match to.filter(|to| !same(to, own)) {
+        Some(to) => to.join(&*stem),
+        None => own.join(format!("{stem}{MARK}")),
+    })
 }
 
-/// Puts the finished pages beside the book under a name nothing else has.
-fn finish(book: &Path, output: Output, pages: &Path, names: &[String], stop: &AtomicBool) -> Result<PathBuf, Fault> {
+/// Whether the book's result is there already.
+pub fn made_before(book: &Path, to: Option<&Path>, output: Output) -> bool {
+    result_name(book, to).is_ok_and(|named| {
+        let mut name = named.into_os_string();
+        name.push(output.extension());
+        Path::new(&name).exists()
+    })
+}
+
+/// Puts the finished pages at `named`, or under the next name nothing else has.
+fn finish(named: &Path, output: Output, pages: &Path, names: &[String], stop: &AtomicBool) -> Result<PathBuf, Fault> {
     let fatal = |e: std::io::Error| Fault::Fatal(e.to_string());
-    let named = beside(book).map_err(Fault::Fatal)?;
     let folder = named.parent().ok_or_else(|| Fault::Fatal("the book has no parent folder".into()))?;
     let stem = named.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    let extension = match output {
-        Output::Book => ".zip",
-        Output::Files => "",
-    };
+    let extension = output.extension();
     let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_nanos());
     let part = folder.join(format!("{stem}{extension}.{}-{unique}.part", std::process::id()));
     // Both calls fail when the name exists: what is removed on failure is ours.
     let file = match output {
-        Output::Book => Some(OpenOptions::new().write(true).create_new(true).open(&part).map_err(fatal)?),
+        Output::Book | Output::Cbz => Some(OpenOptions::new().write(true).create_new(true).open(&part).map_err(fatal)?),
         Output::Files => {
             fs::create_dir(&part).map_err(fatal)?;
             None
@@ -840,7 +994,7 @@ fn finish(book: &Path, output: Output, pages: &Path, names: &[String], stop: &At
     });
     if written.is_err() {
         let _ = match output {
-            Output::Book => fs::remove_file(&part),
+            Output::Book | Output::Cbz => fs::remove_file(&part),
             Output::Files => fs::remove_dir_all(&part),
         };
     }
@@ -1007,6 +1161,46 @@ pub mod tests {
         assert!(fs::read(&source).unwrap() == before, "the original is unchanged");
         assert_eq!(listed(&dir), ["sample (color).zip", "sample.zip", "work"]);
         assert!(listed(&dir.join("work")).is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_7z_book_comes_out_whole_and_in_order_in_the_chosen_folder() {
+        let (one, two) = (mono(120, 180, 1), color(120, 180));
+        let files: [(&str, &[u8]); 4] = [("b/10.png", &two), ("b/9.png", &one), ("ComicInfo.xml", b"<i/>"), ("note.txt", b"x")];
+        let Some((dir, packed)) = crate::tar_archive::tests::make_7z("export-7z", &files) else { return };
+        let to = dir.join("to");
+        fs::create_dir(&to).unwrap();
+        let mut source = Source::open(&packed).unwrap();
+        let lying = source.unpacked_files().unwrap();
+        assert!(lying.len() == 2 && lying.iter().all(|f| f.is_file()));
+        assert_eq!(source.names(), ["b/9.png", "b/10.png"]);
+        // Opened again meanwhile, it is not unpacked again.
+        assert_eq!(Source::open(&packed).unwrap().unpacked_files().unwrap(), lying);
+        source.to = Some(to.clone());
+        let stop = AtomicBool::new(false);
+        let mut render = Pages { colorize: Fake::default(), quality: 90, limit: 0, motion: None, stop: &stop, unanalyzed: 0, ai_failures: 0 };
+        let done = run(&mut source, Output::Cbz, &dir.join("work"), "r", &mut render, &stop, &mut |_| {}).unwrap();
+        assert_eq!(done.path, to.join("本 [1] あ.cbz"));
+        let out = members(&done.path);
+        assert_eq!(out.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["b/9.webp", "b/10.png", "ComicInfo.xml"]);
+        assert!(out[1].1 == two);
+        assert!(made_before(&packed, Some(&to), Output::Cbz) && !made_before(&packed, Some(&to), Output::Book));
+        drop(source);
+        assert!(lying.iter().all(|f| !f.exists()), "what was unpacked is gone");
+        assert!(Source::open_while(&packed, &|| false).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn earlier_results_are_told_from_books() {
+        for (stem, result) in [("a (color)", true), ("a (color) (2)", true), ("a", false), ("a (2)", false), ("a (color) b", false)] {
+            assert_eq!(is_result(stem), result, "{stem}");
+        }
+        // The book's own folder is no other folder, however it is written.
+        let dir = folder("names");
+        let book = dir.join("x.zip");
+        assert_eq!(result_name(&book, Some(&dir.join("."))).unwrap(), dir.join("x (color)"));
         fs::remove_dir_all(dir).unwrap();
     }
 

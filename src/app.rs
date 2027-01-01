@@ -2186,6 +2186,7 @@ impl Reader {
             view: self.view_box,
             log: self.log.clone(),
             work: data.join("export"),
+            to: None,
         };
         self.export.begin(&self.settings, params, self.worker.exporter(), self.qwen.analyzer());
     }
@@ -2748,6 +2749,7 @@ impl Reader {
                     self.error(e, Instant::now());
                 }
             }
+            Change::ExportTo(folder) => self.export.choose_target(folder.map(PathBuf::from)),
             Change::ExportOutput(i) => {
                 if let Err(e) = self.export.choose(&self.settings, "export_output", i) {
                     self.error(e, Instant::now());
@@ -3324,7 +3326,7 @@ impl Reader {
                 let (cause, why) = if run.job.remote {
                     ("ComfyUIを使えない", run.job.problem().unwrap_or_else(|| crate::i18n::tr("ComfyUIで作れなかったので一時停止しました。ComfyUIの様子を確かめてから「再開」を押してください。").to_owned()))
                 } else {
-                    ("GPUエラーの", crate::i18n::tr("GPUでエラーが出たので一時停止しました。PCの様子を確かめてから「再開」を押してください。").to_owned())
+                    ("GPUエラーの", run.job.problem().unwrap_or_else(|| crate::i18n::tr("GPUでエラーが出たので一時停止しました。PCの様子を確かめてから「再開」を押してください。").to_owned()))
                 };
                 crate::record(&self.log, &format!("AI作り置き: {cause}ため一時停止しました（「再開」で続けます）"));
                 let run = self.prebuild.take().unwrap();

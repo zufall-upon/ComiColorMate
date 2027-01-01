@@ -53,6 +53,11 @@ impl Model {
         Ok(model)
     }
 
+    /// Whether no card of this PC (the largest has `card_gb`) can run it, the fast files or not.
+    pub fn too_large_for(self, card_gb: f64) -> bool {
+        self.fits(card_gb, || true).is_err()
+    }
+
     /// Whether a card of this size can run it; `fast`: the fast files are in place.
     fn fits(self, card_gb: f64, fast: impl FnOnce() -> bool) -> Result<(), &'static str> {
         if self.small_card(card_gb) {
@@ -1215,11 +1220,12 @@ pub struct Job {
     making: Arc<AtomicBool>,
     /// Others' parts are before this run's there.
     queued: Arc<AtomicBool>,
-    /// What the ComfyUI server lacks, in words for the screen.
+    /// What the ComfyUI server lacks, or that the VRAM did not do, in words for the screen.
     problem: Arc<std::sync::Mutex<Option<String>>>,
 }
 impl Job {
-    /// Why ComfyUI could not take the parts, when it lacks a node or a model.
+    /// Why the parts could not be made, where more than an error is known: ComfyUI lacks a
+    /// node or a model, or this PC's GPU has too little VRAM free.
     pub fn problem(&self) -> Option<String> {
         self.problem.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
@@ -2853,6 +2859,9 @@ fn launch(data: PathBuf, model: Model, make: AiMake, exe: Option<PathBuf>, util:
                     }
                     say(format!("AIループ: 残り{}個 失敗 {e}", todo.len()));
                     if gpu_fatal(&e) {
+                        if e.contains("VRAM不足") {
+                            *why.lock().unwrap_or_else(|e| e.into_inner()) = Some(crate::i18n::tr("GPUの専用VRAMの空きが足りず、AIの動きを作れませんでした。VRAMを使うほかのアプリを閉じてから、もう一度お試しください。").to_owned());
+                        }
                         failed.store(true, Ordering::Relaxed);
                         // Going on hung the GPU again for every part (3 TDRs, NOTES 2026-12-18 15:23).
                         say("AIループ: GPUエラーのため、このページの残りのパーツは作りません".to_string());
@@ -3539,6 +3548,7 @@ mod tests {
             assert!(Model::AniSora.fits(card, || false).is_err_and(|e| e.contains("高速版にする")));
         }
         assert!(Model::AniSora.fits(11.81, || true).is_err_and(|e| e.contains("12GB以上")));
+        assert!(Model::AniSora.too_large_for(8.59) && !Model::AniSora.too_large_for(12.87));
         for card in [13.0, 17.16] {
             assert_eq!(Model::AniSora.fits(card, || false), Ok(()));
         }

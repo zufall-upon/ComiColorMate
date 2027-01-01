@@ -216,6 +216,8 @@ pub enum Change {
     PauseResume,
     Stop,
     ExportSource(String),
+    /// The folder for the results; None: beside the book.
+    ExportTo(Option<String>),
     ExportOutput(usize),
     ExportQuality(usize),
     ExportLimit(usize),
@@ -301,6 +303,9 @@ const ID_EXPORT_BAR: usize = 71;
 const ID_EXPORT_STATUS: usize = 72;
 const ID_EXPORT_MOTION: usize = 73;
 const ID_EXPORT_REDO: usize = 75;
+const ID_EXPORT_TO: usize = 92;
+const ID_EXPORT_TO_PICK: usize = 93;
+const ID_EXPORT_TO_BESIDE: usize = 94;
 const ID_PARTS: usize = 79;
 const ID_RUN_NAME: usize = 76;
 const ID_RUN_CHOICES: usize = 77;
@@ -315,7 +320,7 @@ pub const LISTED: [&str; 5] = [MOTIONS[0], MOTIONS[1], MAKE_NOTE, "オフ", "上
 const MAKE_NOTE: &str = "このPC: VRAM 12GB以上（12GBは未確認）とAIパックが必要です。\nComfyUI: 別に用意が必要です。絵をそのサーバーに送ります。";
 const QUALITIES: [&str; 3] = ["高画質", "標準", "小さめ"];
 const LIMITS: [&str; 4] = ["なし", "2MB", "1MB", "512KB"];
-const OUTPUTS: [&str; 2] = ["1冊にまとめる（zip）", "ページごとの画像（フォルダー）"];
+const OUTPUTS: [&str; 3] = ["1冊にまとめる（zip）", "ページごとの画像（フォルダー）", "1冊にまとめる（cbz）"];
 /// The pages: AI生成, 作り置き, and the book export, the latter's second inner tab.
 const PAGE_AHEAD: usize = 1;
 const PAGE_EXPORT: usize = 2;
@@ -626,8 +631,10 @@ fn build(hwnd: Handle) {
     label(hwnd, tr("着色して動く本を、新しく作ります。元の本は変えません。"), x0, 28, full);
     heading(hwnd, tr("1. 本を選ぶ"), 52);
     create(hwnd, "EDIT", "", 0x80 | 0x800, 0x200, x0, 76, full, 22, ID_EXPORT_SOURCE);
-    button(hwnd, tr("zip・cbzを選ぶ…"), x0, 101, half, ID_EXPORT_FILE);
-    button(hwnd, tr("画像フォルダーを選ぶ…"), x0 + half + 8, 101, half, ID_EXPORT_FOLDER);
+    button(hwnd, tr("本のファイルを選ぶ…"), x0, 101, half, ID_EXPORT_FILE);
+    tip(ID_EXPORT_FILE, tr("zip・cbz・rar・cbr・7z・cb7を選べます。rarと7zはWindows 11 23H2以降で読めます"));
+    button(hwnd, tr("フォルダーを選ぶ…"), x0 + half + 8, 101, half, ID_EXPORT_FOLDER);
+    tip(ID_EXPORT_FOLDER, tr("画像の入ったフォルダーは1冊として書き出します。本のファイルや画像フォルダーが並んでいるフォルダーを選ぶと、その中の本を順に全部書き出します。もう書き出してある本は飛ばします"));
     heading(hwnd, tr("2. 仕上がりを選ぶ"), 133);
     // What each choice gives is in its name; the hover text has the details.
     label(hwnd, tr("動き"), x0, 157, 104);
@@ -642,13 +649,19 @@ fn build(hwnd: Handle) {
     tip(ID_EXPORT_LIMIT, tr("超えるページは画質を下げます。解像度は下げません。動くページは先にコマ数を減らし、それでも超えるときは静止画にします"));
     label(hwnd, tr("保存の形"), x0, 247, 104);
     combo(hwnd, x0 + 108, 247, full - 108, ID_EXPORT_OUTPUT, &OUTPUTS.map(tr));
-    tip(ID_EXPORT_OUTPUT, tr("元の本と同じ場所に「名前 (color)」で作ります。同じ名前があるときは番号を付けます"));
-    check(hwnd, tr("キャッシュを利用しない（AIの動きを作り直す）"), x0, 272, full, ID_EXPORT_REDO);
+    tip(ID_EXPORT_OUTPUT, tr("zipとcbzは中身が同じで、名前の終わりだけが違います。同じ名前があるときは番号を付けます"));
+    label(hwnd, tr("保存先"), x0, 273, 56);
+    create(hwnd, "EDIT", "", 0x80 | 0x800, 0x200, x0 + 60, 273, full - 60 - 132, 22, ID_EXPORT_TO);
+    button(hwnd, tr("選ぶ…"), x0 + full - 126, 272, 54, ID_EXPORT_TO_PICK);
+    button(hwnd, tr("元の隣"), x0 + full - 66, 272, 66, ID_EXPORT_TO_BESIDE);
+    tip(ID_EXPORT_TO_PICK, tr("選んだフォルダーには、元の本と同じ名前で作ります。アプリを終えると「元の本の隣」に戻ります"));
+    tip(ID_EXPORT_TO_BESIDE, tr("元の本と同じ場所に「名前 (color)」で作ります"));
+    check(hwnd, tr("キャッシュを利用しない（AIの動きを作り直す）"), x0, 298, full, ID_EXPORT_REDO);
     tip(ID_EXPORT_REDO, tr("普段はオフのままで、保存済みのAIの動きを使って早く作ります。動きが気に入らないときだけオンにすると、別の動きを作って置き換えます。読書中の表示も新しい動きになります"));
-    heading(hwnd, tr("3. 書き出す"), 298);
-    button(hwnd, tr("書き出す"), x0, 326, 2 * bw + 8, ID_EXPORT_START);
-    button(hwnd, tr("保存先を開く"), x0 + 2 * (bw + 8), 326, bw, ID_EXPORT_OPEN);
-    create(hwnd, "STATIC", "", 0, 0, x0, 360, full, 60, ID_EXPORT_STATUS);
+    heading(hwnd, tr("3. 書き出す"), 324);
+    button(hwnd, tr("書き出す"), x0, 352, 2 * bw + 8, ID_EXPORT_START);
+    button(hwnd, tr("保存先を開く"), x0 + 2 * (bw + 8), 352, bw, ID_EXPORT_OPEN);
+    create(hwnd, "STATIC", "", 0, 0, x0, 386, full, 60, ID_EXPORT_STATUS);
 
     building(Some(PAGE_RUNNING));
     heading(hwnd, tr("書き出し中"), 40);
@@ -877,7 +890,13 @@ pub fn refresh(view: &View) {
     let shown = old.as_ref().map(|o| &o.export);
     if shown.is_none_or(|o| o.source != export.source) {
         set_text(ID_EXPORT_SOURCE, &export.source);
-        set_text(ID_RUN_NAME, export.source.rsplit(['\\', '/']).next().unwrap_or_default());
+    }
+    if shown.is_none_or(|o| (&o.source, &o.book) != (&export.source, &export.book)) {
+        let name = if export.book.is_empty() { export.source.rsplit(['\\', '/']).next().unwrap_or_default() } else { &export.book };
+        set_text(ID_RUN_NAME, name);
+    }
+    if shown.is_none_or(|o| o.to != export.to) {
+        set_text(ID_EXPORT_TO, if export.to.is_empty() { tr("元の本の隣") } else { &export.to });
     }
     for (id, value, before) in [
         (ID_EXPORT_OUTPUT, export.output, shown.map(|o| o.output)),
@@ -911,6 +930,8 @@ pub fn refresh(view: &View) {
     }
     enable(ID_EXPORT_FILE, !export.running);
     enable(ID_EXPORT_FOLDER, !export.running);
+    enable(ID_EXPORT_TO_PICK, !export.running);
+    enable(ID_EXPORT_TO_BESIDE, !export.running && !export.to.is_empty());
     enable(ID_EXPORT_START, !export.running && !export.source.is_empty());
     enable(ID_EXPORT_STOP, export.running);
     enable(ID_EXPORT_REDO, !export.running && export.motion >= 2);
@@ -1048,10 +1069,22 @@ fn command(id: usize, code: u32) {
                 Some(if std::path::Path::new(&export.source).is_dir() { export.source.clone() } else { export.folder() })
             }).unwrap_or_default();
             picker(move |owner| {
-                pick_folder(owner, &initial, tr("書き出す本の画像フォルダーを選んでください"))
+                pick_folder(owner, &initial, tr("書き出す本の画像フォルダーか、本が並んでいるフォルダーを選んでください"))
                     .map(|f| Change::ExportSource(f.display().to_string()))
             });
         }
+        ID_EXPORT_TO_PICK if clicked => {
+            let initial = UI.with(|ui| {
+                let ui = ui.borrow();
+                let export = ui.view.as_ref().map(|v| &v.export)?;
+                Some(if export.to.is_empty() { export.folder() } else { export.to.clone() })
+            }).unwrap_or_default();
+            picker(move |owner| {
+                pick_folder(owner, &initial, tr("書き出した本を入れるフォルダーを選んでください"))
+                    .map(|f| Change::ExportTo(Some(f.display().to_string())))
+            });
+        }
+        ID_EXPORT_TO_BESIDE if clicked => push(Change::ExportTo(None)),
         ID_EXPORT_OUTPUT if selected => push(Change::ExportOutput(combo_selection(ID_EXPORT_OUTPUT).unwrap_or(0))),
         ID_EXPORT_QUALITY if selected => push(Change::ExportQuality(combo_selection(ID_EXPORT_QUALITY).unwrap_or(0))),
         ID_EXPORT_LIMIT if selected => push(Change::ExportLimit(combo_selection(ID_EXPORT_LIMIT).unwrap_or(0))),

@@ -22,6 +22,8 @@ mod comfy_progress;
 mod comfy_window;
 #[cfg(any(windows, test))]
 mod cover;
+#[cfg(windows)]
+mod crash;
 mod effects;
 mod engine;
 #[cfg(windows)]
@@ -340,6 +342,10 @@ fn main() {
     }
     if args.first().is_some_and(|a| a == npu::FLAG) {
         std::process::exit(npu::serve(&args[1..]));
+    }
+    #[cfg(windows)]
+    if let Some(dir) = std::env::current_exe().ok().as_deref().and_then(Path::parent) {
+        crash::watch(&dir.join("ComiColorMate-data/ComiColorMate.log"));
     }
     if let Err(e) = run() {
         if let Ok(exe) = std::env::current_exe() {

@@ -1958,7 +1958,14 @@ fn command(id: usize, code: u32) {
                     push(Change::Uninstall(Pack::AiLoop));
                 }
             } else {
-                push(Change::Install(Pack::AiLoop));
+                let card = crate::gpu::largest_vram_gb();
+                // As Windows shows it: 12 GB is 12 x 1024 x 1024 x 1024 bytes.
+                let shown = format!("{:.1}", card * 1e9 / f64::from(1u32 << 30));
+                if !crate::ai_loop::Model::AniSora.too_large_for(card)
+                    || confirm(&trf("このPCのGPUの専用VRAMは約{}GBです。「このPC」でAIの動きを作るには12GB以上が必要なので、入れても使えません。（ComfyUIで作るときは、このパックはいりません。）\n\nそれでもダウンロードしますか？（約11.4 GB）", &[&shown]))
+                {
+                    push(Change::Install(Pack::AiLoop));
+                }
             }
         }
         ID_NEEVIEW | ID_UPDATE_NEEVIEW if clicked => push(Change::RegisterNeeView),

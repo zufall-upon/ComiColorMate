@@ -17,7 +17,7 @@
 <p>NeeViewやブラウザで白黒漫画を読むと、線や網点を残したまま淡い色が浮かび、コマの人物や擬音が動きます。処理はすべてこのPCの中で行い、原本は書き換えません。</p>
 <h3>読み始める</h3>
 <ol>
-<li>ZIPを展開して <code>ComiColorMate.exe</code> をダブルクリックします。タスクトレイ（時計の横、隠れている場合は「∧」の中）にComiColorMateのアイコンが出ます。初回は小さな窓が開くので、言語・着色・コマの動きを選んで「はじめる」を押します。<code>motion-lite</code> フォルダーはexeの隣に置いたままにしてください。</li>
+<li>ZIPを展開して <code>ComiColorMate.exe</code> をダブルクリックします。タスクトレイ（時計の横、隠れている場合は「∧」の中）にComiColorMateのアイコンが出ます。初回は小さな窓が開くので、言語・着色・コマの動きを選んで「はじめる」を押します。<code>motion-lite</code> フォルダーと <code>rife</code> フォルダーはexeの隣に置いたままにしてください。</li>
 <li>NeeView、Chrome、Edge、Firefoxのどれかで白黒漫画を開き、そのウィンドウを手前にします。ページを止めると色がつき、コマが動きます。オフラインでも使えます（ネットにつながるときは、新しい版をGitHubに自動で確かめます）。</li>
 <li>着色や解析の途中は、画面の右上に小さなゲージと数字が出ます（橙: このページの着色、水色: 動きの解析、灰色: 先読みで残っているページ数）。</li>
 </ol>
@@ -54,7 +54,7 @@
 <h3>動画で保存</h3>
 <p>漫画を手前に表示し、アニメが見えている状態で「この作品」タブの「GIFに保存」「WebPに保存」「MP4に保存」のどれかを押します。GIFとWebPは6秒のくり返し（WebPのほうがなめらかで色もきれいです）、MP4は6・15・30秒から選べて、GIFよりなめらかです（音はありません）。「ビデオ」内の <code>ComiColorMate</code> に保存します。進み具合と結果はボタンの下に出て、「保存先を開く」でフォルダーを開けます。FFmpegや再起動は不要で、NeeView以外のビューアやブラウザでも使えます。録画中は右上のゲージを隠し、設定ウィンドウも映りません。録画中にページをめくっても録画は続きます。ビューアのウィンドウを動かしたり、大きさを変えたりすると中断します。録画するのはページの部分だけで、タイトルバーは入りません。ページの上にほかのウィンドウや通知が重なると、それも映ります。</p>
 <h3>着色した本の書き出し</h3>
-<p>zip・cbz・画像フォルダーの本を着色して、新しい本（zip、またはページごとの画像）を作ります。元の本は変えません。タスクトレイのメニューの「着色した本の書き出し…」か、「作り置き」タブの中の「本の書き出し」で開きます。「動き」を「軽い動き」にすると、動くページをくり返し動くWebPにします。「このPC・」か「ComfyUI・」で始まる項目にすると、AI生成補完の動きも入れます（「このPC・」はパックと専用VRAM 12GB以上のGPU、「ComfyUI・」は別に用意したComfyUIが必要で、1ページに数分かかることがあります）。読書中に作ったAIの動きは、作り直さずに使います。描き直したページは <code>.webp</code> になり、そのまま入るページは名前も中身も変わりません。</p>
+<p>zip・cbz・rar・cbr・7z・cb7と画像フォルダーの本を着色して、新しい本（zip・cbz、またはページごとの画像）を作ります。元の本は変えません。本が並んでいるフォルダーを選ぶと、中の本を順に全部書き出します。保存先のフォルダーも選べます。タスクトレイのメニューの「着色した本の書き出し…」か、「作り置き」タブの中の「本の書き出し」で開きます。「動き」を「軽い動き」にすると、動くページをくり返し動くWebPにします。「このPC・」か「ComfyUI・」で始まる項目にすると、AI生成補完の動きも入れます（「このPC・」はパックと専用VRAM 12GB以上のGPU、「ComfyUI・」は別に用意したComfyUIが必要で、1ページに数分かかることがあります）。読書中に作ったAIの動きは、作り直さずに使います。描き直したページは <code>.webp</code> になり、そのまま入るページは名前も中身も変わりません。</p>
 <h3>やめるとき（アンインストール）</h3>
 <ol>
 <li>アイコンを右クリック →「終了」でアプリを終了します。</li>
@@ -70,7 +70,7 @@
 <p>Read black-and-white manga in NeeView or a browser, and soft colors appear while the lines and screentones stay, and characters and sound effects in the panels move. Everything runs on this PC, and your files are never changed.</p>
 <h3>Getting started</h3>
 <ol>
-<li>Extract the ZIP and double-click <code>ComiColorMate.exe</code>. The ComiColorMate icon appears in the system tray (next to the clock, or under "∧" if hidden). The first time, a small window opens: choose the language, the coloring and how much the panels move, then press Start. Keep the <code>motion-lite</code> folder next to the EXE.</li>
+<li>Extract the ZIP and double-click <code>ComiColorMate.exe</code>. The ComiColorMate icon appears in the system tray (next to the clock, or under "∧" if hidden). The first time, a small window opens: choose the language, the coloring and how much the panels move, then press Start. Keep the <code>motion-lite</code> and <code>rife</code> folders next to the EXE.</li>
 <li>Open a black-and-white manga in NeeView, Chrome, Edge or Firefox and bring its window to the front. When the page stays still, it is colored and its panels move. It works offline (when online, it automatically asks GitHub for new versions).</li>
 <li>While coloring or analysis runs, a small gauge with numbers appears at the top right (orange: coloring this page, light blue: motion analysis, gray: pages left to color ahead).</li>
 </ol>
@@ -107,7 +107,7 @@
 <h3>Save a moving page</h3>
 <p>Bring the manga to the front with its motion playing, then press Save GIF, Save WebP or Save MP4 on the This title tab. The GIF and the WebP loop for six seconds (the WebP is smoother and has better color); the MP4 can be 6, 15 or 30 seconds long and is smoother (no sound). They are saved in <code>Videos\ComiColorMate</code>. Progress and the result appear under the button, and Open folder shows the folder. No FFmpeg or restart is needed, and it works with any supported viewer or browser. The gauge at the top right is hidden while recording, and the settings window does not appear in the file. You can turn pages while recording; moving or resizing the viewer's window stops it. Only the page is recorded, not the title bar. Other windows or notifications over the page will appear.</p>
 <h3>Export a colored book</h3>
-<p>Colors a zip, cbz or image folder into a new book (a zip, or one picture per page). The original is not changed. Open it with Export colored book… in the tray menu, or Export book inside the Make ahead tab. With Motion set to Light motion, pages that move become looping animated WebP. A choice starting with "This PC" or "ComfyUI" puts the AI generation motion in as well ("This PC" needs the pack and a GPU with 12 GB or more of dedicated VRAM, "ComfyUI" one you set up yourself; a page can take minutes). AI motion made while reading is used as it is. Redrawn pages become <code>.webp</code>; pages that go in as they are keep their name and content.</p>
+<p>Colors a zip, cbz, rar, cbr, 7z or cb7 book or an image folder into a new book (a zip or cbz, or one picture per page). The original is not changed. Choose a folder that holds books to export all of them one after another. You can also choose the folder for the results. Open it with Export colored book… in the tray menu, or Export book inside the Make ahead tab. With Motion set to Light motion, pages that move become looping animated WebP. A choice starting with "This PC" or "ComfyUI" puts the AI generation motion in as well ("This PC" needs the pack and a GPU with 12 GB or more of dedicated VRAM, "ComfyUI" one you set up yourself; a page can take minutes). AI motion made while reading is used as it is. Redrawn pages become <code>.webp</code>; pages that go in as they are keep their name and content.</p>
 <h3>Uninstalling</h3>
 <ol>
 <li>Exit the app: right-click the icon and choose Exit.</li>
@@ -123,7 +123,7 @@
 <p>在 NeeView 或浏览器中阅读黑白漫画时，会在保留线条和网点的同时浮现淡淡的颜色，分格中的人物和拟声词也会动起来。所有处理都在这台电脑上完成，不会修改原文件。</p>
 <h3>开始阅读</h3>
 <ol>
-<li>解压 ZIP 并双击 <code>ComiColorMate.exe</code>。系统托盘（时钟旁边，若被隐藏则在"∧"中）会出现 ComiColorMate 图标。首次启动时会打开一个小窗口，选择语言、上色和分格动画后按"开始"。请把 <code>motion-lite</code> 文件夹保留在 exe 旁边。</li>
+<li>解压 ZIP 并双击 <code>ComiColorMate.exe</code>。系统托盘（时钟旁边，若被隐藏则在"∧"中）会出现 ComiColorMate 图标。首次启动时会打开一个小窗口，选择语言、上色和分格动画后按"开始"。请把 <code>motion-lite</code> 和 <code>rife</code> 文件夹保留在 exe 旁边。</li>
 <li>在 NeeView、Chrome、Edge 或 Firefox 中打开黑白漫画，并把窗口放到前台。页面停留时会上色，分格也会动起来。可离线使用（联网时会自动向 GitHub 检查新版本）。</li>
 <li>上色或分析进行中时，画面右上角会显示小进度条和数字（橙色：本页上色，浅蓝：动画分析，灰色：预读剩余页数）。</li>
 </ol>
@@ -160,7 +160,7 @@
 <h3>保存为动态文件</h3>
 <p>把漫画放到前台并在动画播放时，按"此作品"标签页中的"保存 GIF"、"保存 WebP"或"保存 MP4"。GIF 和 WebP 为 6 秒循环（WebP 更流畅，色彩更好），MP4 可选 6、15 或 30 秒，更加流畅（无声音）。文件保存在"视频"中的 <code>ComiColorMate</code>。进度和结果显示在按钮下方，"打开保存位置"可打开文件夹。无需 FFmpeg 或重启，NeeView 以外的阅读器和浏览器也能用。录制时右上角的进度条会隐藏，设置窗口也不会被录进去。录制过程中翻页不会中断；移动阅读器窗口或改变其大小会中断。只录制页面部分，不包含标题栏。页面上方叠加的其他窗口或通知会被录进去。</p>
 <h3>导出上色书籍</h3>
-<p>将 zip、cbz 或图片文件夹中的书上色，生成一本新书（zip，或每页一张图片）。原书保持不变。可从托盘菜单的"导出上色书籍…"或"预先生成"标签页内的"导出书籍"打开。将"动画"设为"轻微动画"后，会动的页面会保存为循环播放的动画 WebP。设为以"本机·"或"ComfyUI·"开头的项目时，还会写入 AI 生成补全的动作（"本机·"需要对应的包和 12GB 以上专用显存的 GPU，"ComfyUI·"需要自行准备的 ComfyUI，一页可能需要数分钟）。阅读时生成的 AI 动画会直接使用，不会重新生成。重新绘制的页面变为 <code>.webp</code>，原样放入的页面名称和内容都不变。</p>
+<p>将 zip、cbz、rar、cbr、7z、cb7 或图片文件夹中的书上色，生成一本新书（zip 或 cbz，或每页一张图片）。原书保持不变。选择存放多本书的文件夹时，会依次导出其中所有书籍。也可以选择保存位置。可从托盘菜单的"导出上色书籍…"或"预先生成"标签页内的"导出书籍"打开。将"动画"设为"轻微动画"后，会动的页面会保存为循环播放的动画 WebP。设为以"本机·"或"ComfyUI·"开头的项目时，还会写入 AI 生成补全的动作（"本机·"需要对应的包和 12GB 以上专用显存的 GPU，"ComfyUI·"需要自行准备的 ComfyUI，一页可能需要数分钟）。阅读时生成的 AI 动画会直接使用，不会重新生成。重新绘制的页面变为 <code>.webp</code>，原样放入的页面名称和内容都不变。</p>
 <h3>卸载</h3>
 <ol>
 <li>右键单击图标 →"退出"，退出程序。</li>

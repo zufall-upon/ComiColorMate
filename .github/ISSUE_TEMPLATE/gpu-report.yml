@@ -48,6 +48,16 @@ body:
     validations:
       required: true
   - type: dropdown
+    id: drawing
+    attributes:
+      label: 画面の動きの表示 / Motion on screen / 画面上的动画显示
+      description: おかしいときは、exeの隣に空の `gpu-motion-off.txt` を置いて（CPUで描きます）直るか試してください。 / If it looks wrong, put an empty `gpu-motion-off.txt` next to the EXE (drawn by the CPU) and see whether that helps. / 若显示异常，请在 exe 旁放一个空的 `gpu-motion-off.txt`（改用 CPU 绘制），看是否恢复正常。
+      options:
+        - おかしくない / Looks right / 正常
+        - おかしいが、gpu-motion-off.txt で直る / Wrong, and gpu-motion-off.txt helps / 异常，使用 gpu-motion-off.txt 后正常
+        - gpu-motion-off.txt を置いてもおかしい / Wrong even with gpu-motion-off.txt / 使用 gpu-motion-off.txt 后仍异常
+        - 試していない・分からない / Not tried or not sure / 未尝试或不清楚
+  - type: dropdown
     id: fast
     attributes:
       label: 「高速版にする」 / "Make faster" / "启用加速版"

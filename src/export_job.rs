@@ -97,13 +97,38 @@ pub struct Params {
     pub log: PathBuf,
     /// Holds the work folders of unfinished exports.
     pub work: PathBuf,
+    /// Where the results go; beside each book where none was chosen.
+    pub to: Option<PathBuf>,
 }
 
+/// What a folder of books came to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Shelf {
+    made: usize,
+    /// Left alone: their results were there already.
+    there: usize,
+    failed: usize,
+}
+
+/// How an export ended, and what it left last.
+#[derive(Debug)]
+struct Ended {
+    counts: Counts,
+    path: PathBuf,
+    /// For a folder of books.
+    shelf: Option<Shelf>,
+}
+
+/// Books in a row that fail this way end a folder's export: the trouble is not the books'.
+const BOOKS_FAILED_IN_A_ROW: usize = 2;
+
 enum Event {
+    /// The book begun, of how many, in a folder of books.
+    Book(usize, usize, String),
     Counts(Counts),
     /// AI parts of the page in work: how many are there, how many it should have.
     Ai(usize, usize),
-    Done(Result<Summary, Fault>),
+    Done(Result<Ended, Fault>),
 }
 
 /// The running export. Dropping it stops it.
@@ -130,7 +155,7 @@ impl Drop for Task {
     }
 }
 
-fn start(params: Params, exporter: Exporter, analyzer: Analyzer) -> Result<Task, String> {
+fn start(mut params: Params, exporter: Exporter, analyzer: Analyzer) -> Result<Task, String> {
     let (tx, events) = mpsc::channel();
     let stop = Arc::new(AtomicBool::new(false));
     let gate = Arc::new(AtomicBool::new(false));
@@ -141,25 +166,95 @@ fn start(params: Params, exporter: Exporter, analyzer: Analyzer) -> Result<Task,
         .spawn(move || {
             // The AI drafts and the animations are drawn on this thread and its own.
             let _fixed = params.tuning.apply();
-            let gpu = Gpu { params: &params, exporter, stop: &stopped, gate: &open };
-            let progress = tx.clone();
-            let report = move |done, planned| {
-                let _ = progress.send(Event::Ai(done, planned));
+            let report = |done, planned| {
+                let _ = tx.send(Event::Ai(done, planned));
             };
-            let motion: Option<Box<dyn Analyze + '_>> = params.motion.then(|| {
-                let ai = params.ai.as_ref().map(|choice| AiRun::new(&params, choice, &shared, &report));
-                let store = Store::open(&params.db).ok();
-                let view = params.view.or_else(|| store.as_ref().map(Analyzer::usual_view));
-                let reading = Reading { analyzer, lite: params.lite, device: params.device.clone(), stop: &stopped, gate: &open, ai, view, pages: BookPages::new(&params.source), store, log: Some(&params.log) };
-                Box::new(reading) as Box<dyn Analyze + '_>
-            });
-            let done = run(&params, gpu, motion, &stopped, &mut |counts| {
-                let _ = tx.send(Event::Counts(counts));
+            let chosen = params.source.clone();
+            let log = params.log.clone();
+            let (to, output) = (params.to.clone(), params.output);
+            let done = each_book(&chosen, to.as_deref(), output, &stopped, &log, &|event| drop(tx.send(event)), &mut |book| {
+                params.source = book.to_owned();
+                // Held through the book: a rar or 7z one is unpacked once then.
+                let mut source = opened(&params, &stopped)?;
+                let gpu = Gpu { params: &params, exporter: exporter.clone(), stop: &stopped, gate: &open };
+                let motion: Option<Box<dyn Analyze + '_>> = params.motion.then(|| {
+                    let ai = params.ai.as_ref().map(|choice| AiRun::new(&params, choice, &shared, &report));
+                    let store = Store::open(&params.db).ok();
+                    let view = params.view.or_else(|| store.as_ref().map(Analyzer::usual_view));
+                    let reading = Reading { analyzer: &analyzer, lite: params.lite, device: params.device.clone(), stop: &stopped, gate: &open, ai, view, pages: BookPages::new(&params.source), store, log: Some(&params.log) };
+                    Box::new(reading) as Box<dyn Analyze + '_>
+                });
+                run(&params, &mut source, gpu, motion, &stopped, &mut |counts| {
+                    let _ = tx.send(Event::Counts(counts));
+                })
             });
             let _ = tx.send(Event::Done(done));
         })
         .map_err(|e| e.to_string())?;
     Ok(Task { events, stop, gate, ai, thread: Some(thread) })
+}
+
+/// The params' book, opened for the export.
+fn opened(params: &Params, stop: &AtomicBool) -> Result<Source, Fault> {
+    let mut source = Source::open_while(&params.source, &|| !stop.load(Ordering::Acquire))
+        .map_err(|e| if stop.load(Ordering::Acquire) { Fault::Stopped } else { Fault::Page(e) })?;
+    source.to = params.to.clone();
+    Ok(source)
+}
+
+/// Exports the chosen book, or every book of the chosen folder by `make`: one that
+/// cannot be read (`Fault::Page`) is left out, one whose result is there is not made again.
+fn each_book(
+    chosen: &Path,
+    to: Option<&Path>,
+    output: Output,
+    stop: &AtomicBool,
+    log: &Path,
+    tell: &dyn Fn(Event),
+    make: &mut dyn FnMut(&Path) -> Result<Summary, Fault>,
+) -> Result<Ended, Fault> {
+    let books = export::books(chosen);
+    if books.first().is_some_and(|b| b == chosen) {
+        return make(chosen).map(|s| Ended { counts: s.counts, path: s.path, shelf: None });
+    }
+    // Looked up before the first is made: two books of one name both get a result.
+    let there: Vec<bool> = books.iter().map(|b| export::made_before(b, to, output)).collect();
+    let mut shelf = Shelf { there: there.iter().filter(|t| **t).count(), ..Shelf::default() };
+    let mut ended = Ended { counts: Counts::default(), path: to.unwrap_or(chosen).to_owned(), shelf: None };
+    let (mut in_a_row, mut last) = (0, None);
+    for (at, book) in books.iter().enumerate().filter(|(at, _)| !there[*at]) {
+        if stop.load(Ordering::Acquire) {
+            return Err(Fault::Stopped);
+        }
+        tell(Event::Book(at + 1, books.len(), book.file_name().unwrap_or_default().to_string_lossy().into_owned()));
+        match make(book) {
+            Ok(summary) => {
+                shelf.made += 1;
+                in_a_row = 0;
+                crate::record(log, &format!("書き出し: {}/{}冊目 完了 {}", at + 1, books.len(), counted(&summary.counts)));
+                (ended.counts, ended.path) = (summary.counts, summary.path);
+            }
+            Err(Fault::Stopped) => return Err(Fault::Stopped),
+            Err(Fault::Page(e)) => {
+                shelf.failed += 1;
+                crate::record(log, &format!("書き出し: {}/{}冊目 開けません {e}", at + 1, books.len()));
+                last = Some(e);
+            }
+            Err(Fault::Colorizer(e) | Fault::Fatal(e)) => {
+                shelf.failed += 1;
+                in_a_row += 1;
+                crate::record(log, &format!("書き出し: {}/{}冊目 エラー {e}", at + 1, books.len()));
+                if in_a_row >= BOOKS_FAILED_IN_A_ROW {
+                    return Err(Fault::Fatal(e));
+                }
+                last = Some(e);
+            }
+        }
+    }
+    match last.filter(|_| shelf.made + shelf.there == 0) {
+        Some(e) => Err(Fault::Fatal(e)),
+        None => Ok(Ended { shelf: Some(shelf), ..ended }),
+    }
 }
 
 /// What the colorizing model does for an export.
@@ -242,7 +337,7 @@ fn wait_turn(stop: &AtomicBool, gate: &AtomicBool) -> Result<(), Fault> {
 
 /// The reading analysis of the viewer, one export page at a time through its worker.
 struct Reading<'a> {
-    analyzer: Analyzer,
+    analyzer: &'a Analyzer,
     lite: bool,
     device: String,
     stop: &'a AtomicBool,
@@ -260,13 +355,17 @@ struct Reading<'a> {
 struct BookPages {
     book: PathBuf,
     names: Vec<String>,
+    /// A rar or 7z book's pages unpacked, in the same order, and what keeps them there.
+    unpacked: Option<(Vec<PathBuf>, Source)>,
     loader: crate::prefetch::Loader,
 }
 
 impl BookPages {
     fn new(book: &Path) -> Self {
-        let names = Source::open(book).map(|s| s.names()).unwrap_or_default();
-        Self { book: book.to_owned(), names, loader: Default::default() }
+        let source = Source::open(book).ok();
+        let names = source.as_ref().map(Source::names).unwrap_or_default();
+        let unpacked = source.and_then(|s| Some((s.unpacked_files()?, s)));
+        Self { book: book.to_owned(), names, unpacked, loader: Default::default() }
     }
 
     /// The page and those before and after it, as the reader names them.
@@ -274,8 +373,12 @@ impl BookPages {
         let path = |n: &str| self.book.join(n).to_string_lossy().replace('/', "\\");
         let own = (path(name), size);
         let at = self.names.iter().position(|n| n == name);
-        let beside: Vec<String> = at.into_iter().flat_map(|i| [i.checked_sub(1), Some(i + 1)]).flatten().filter_map(|i| self.names.get(i)).map(|n| path(n)).collect();
-        let beside = beside.into_iter().filter_map(|p| self.loader.dimensions(&p).ok().map(|size| (p, size))).collect();
+        let beside: Vec<(String, String)> = at.into_iter().flat_map(|i| [i.checked_sub(1), Some(i + 1)]).flatten().filter_map(|i| {
+            let named = path(self.names.get(i)?);
+            let file = self.unpacked.as_ref().and_then(|(files, _)| files.get(i)).map_or_else(|| named.clone(), |f| f.display().to_string());
+            Some((named, file))
+        }).collect();
+        let beside = beside.into_iter().filter_map(|(named, file)| self.loader.dimensions(&file).ok().map(|size| (named, size))).collect();
         (own, beside)
     }
 }
@@ -731,6 +834,7 @@ fn recipe(params: &Params) -> Result<String, String> {
 
 fn run<P: Paint>(
     params: &Params,
+    source: &mut Source,
     paint: P,
     motion: Option<Box<dyn Analyze + '_>>,
     stop: &AtomicBool,
@@ -739,9 +843,8 @@ fn run<P: Paint>(
     let work = export::work_folder(&params.work, &params.source);
     let colorize = BookColors { params, paint, stop, work: work.clone(), colors: None };
     let mut render = Pages { colorize, quality: params.quality, limit: params.limit, motion, stop, unanalyzed: 0, ai_failures: 0 };
-    let mut source = Source::open(&params.source).map_err(Fault::Fatal)?;
     let recipe = recipe(params).map_err(Fault::Fatal)?;
-    export::run(&mut source, params.output, &work, &recipe, &mut render, stop, told)
+    export::run(source, params.output, &work, &recipe, &mut render, stop, told)
 }
 
 /// The counts for the log.
@@ -770,13 +873,31 @@ fn finished_text(name: &str, c: &Counts) -> String {
     text
 }
 
+/// How a folder of books went, for the screen.
+fn shelf_text(shelf: Shelf) -> String {
+    let mut text = trf("完了: {}冊を書き出しました", &[&shelf.made]);
+    for (count, label) in [(shelf.there, "・もうある{}冊はそのまま"), (shelf.failed, "・書き出せなかった本{}冊（ログに理由）")] {
+        if count > 0 {
+            text.push_str(&trf(label, &[&count]));
+        }
+    }
+    text
+}
+
+/// What `View::output` stands for.
+const OUTPUTS: [Output; 3] = [Output::Book, Output::Files, Output::Cbz];
+
 /// The export's part of the settings window.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct View {
     pub source: String,
     /// Where the pickers open: the folder used last, else the reader's book's.
     pub folders: [String; 2],
-    /// 0 one .zip, 1 a folder of page files.
+    /// Where the results go; empty: beside the book.
+    pub to: String,
+    /// The book of a folder of books that is being made.
+    pub book: String,
+    /// 0 one .zip, 1 a folder of page files, 2 one .cbz.
     pub output: usize,
     pub quality: usize,
     pub limit: usize,
@@ -821,6 +942,10 @@ pub struct Panel {
     /// The folder a book was last picked in; else the reader's book's.
     folder: String,
     near: String,
+    /// The folder for the results, until the app ends; None: beside the book.
+    to: Option<PathBuf>,
+    /// The book being made, of how many, in a folder of books.
+    book: Option<(usize, usize, String)>,
     output: usize,
     quality: usize,
     limit: usize,
@@ -858,7 +983,7 @@ impl Panel {
             self.loaded = true;
             self.source = store.setting("export_source").ok().flatten().unwrap_or_default();
             self.folder = store.setting("export_folder").ok().flatten().unwrap_or_default();
-            self.output = number("export_output", 0, 2);
+            self.output = number("export_output", 0, OUTPUTS.len());
             self.quality = number("export_quality", export::FIRST_QUALITY, export::QUALITIES.len());
             self.limit = number("export_limit", 0, export::LIMITS.len());
             let kept = store.setting("export_motion").ok().flatten().and_then(|v| v.parse().ok());
@@ -874,8 +999,7 @@ impl Panel {
         }
         if self.source.is_empty() {
             if let Some(path) = reading.strip_prefix("book:").map(Path::new) {
-                let extension = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
-                if path.is_dir() || (path.is_file() && (extension == "zip" || extension == "cbz")) {
+                if path.is_dir() || (path.is_file() && export::book_file(path)) {
                     self.source = path.display().to_string();
                 }
             }
@@ -898,12 +1022,19 @@ impl Panel {
         Ok(())
     }
 
+    /// The folder the results go to; None: beside the book.
+    pub fn choose_target(&mut self, folder: Option<PathBuf>) {
+        if self.task.is_none() {
+            self.to = folder;
+        }
+    }
+
     pub fn choose(&mut self, store: &Store, key: &str, value: usize) -> Result<(), String> {
         if self.task.is_some() {
             return Ok(());
         }
         let (field, count) = match key {
-            "export_output" => (&mut self.output, 2),
+            "export_output" => (&mut self.output, OUTPUTS.len()),
             "export_quality" => (&mut self.quality, export::QUALITIES.len()),
             "export_motion" => {
                 self.motion_open = false;
@@ -961,7 +1092,9 @@ impl Panel {
         // The suggested book is remembered once it is used.
         let _ = store.save_setting("export_source", &self.source);
         params.source = PathBuf::from(&self.source);
-        params.output = if self.output == 1 { Output::Files } else { Output::Book };
+        params.to = self.to.clone();
+        params.output = OUTPUTS[self.output];
+        self.book = None;
         params.motion = self.motion >= 1;
         if !self.wants_ai() {
             params.ai = None;
@@ -1026,6 +1159,12 @@ impl Panel {
                     self.counts = counts;
                     continue;
                 }
+                Ok(Event::Book(at, of, name)) => {
+                    self.book = Some((at, of, name));
+                    self.counts = Counts::default();
+                    (self.page_ai, self.reused, self.active) = (None, None, Duration::ZERO);
+                    continue;
+                }
                 Ok(Event::Ai(done, planned)) => {
                     self.page_ai = Some((done, planned));
                     continue;
@@ -1036,11 +1175,16 @@ impl Panel {
             };
             let (total, made) = (self.counts.total, self.counts.done);
             match done {
-                Ok(summary) => {
-                    let name = summary.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                    self.message = finished_text(&name, &summary.counts);
-                    crate::record(log, &format!("書き出し: 完了 {}", counted(&summary.counts)));
-                    self.result = Some(summary.path);
+                Ok(Ended { path, shelf: Some(shelf), .. }) => {
+                    self.message = shelf_text(shelf);
+                    crate::record(log, &format!("書き出し: フォルダー完了 {shelf:?}"));
+                    self.result = Some(path);
+                }
+                Ok(ended) => {
+                    let name = ended.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                    self.message = finished_text(&name, &ended.counts);
+                    crate::record(log, &format!("書き出し: 完了 {}", counted(&ended.counts)));
+                    self.result = Some(ended.path);
                 }
                 Err(Fault::Stopped) => {
                     self.message = trf("中止しました（{}/{}ページ済み）。もう一度「書き出す」を押すと続きから作ります。", &[&made, &total]);
@@ -1055,6 +1199,7 @@ impl Panel {
         }
         self.task = None;
         self.stopping = false;
+        self.book = None;
     }
 
     pub fn result(&self) -> Option<&Path> {
@@ -1083,6 +1228,9 @@ impl Panel {
             Some(_) if self.stopping => tr("中止しています…").to_owned(),
             Some(_) => {
                 let mut text = trf("書き出し中: {}/{}ページ", &[&done, &total]);
+                if let Some((at, of, _)) = &self.book {
+                    text.insert_str(0, &trf("{}/{}冊目・", &[at, of]));
+                }
                 if let Some((parts, planned)) = self.page_ai {
                     text.push_str(&trf("・このページのAI {}/{}", &[&parts, &planned]));
                 }
@@ -1092,7 +1240,11 @@ impl Panel {
                     text.push_str(why);
                 } else if let Some((page_only, minutes)) = self.minutes_left() {
                     text.push('\n');
-                    let label = if page_only { "このページのAIは残り約{}分（目安）" } else { "残り約{}分（目安）" };
+                    let label = match (page_only, &self.book) {
+                        (true, _) => "このページのAIは残り約{}分（目安）",
+                        (false, None) => "残り約{}分（目安）",
+                        (false, Some(_)) => "この本は残り約{}分（目安）",
+                    };
                     text.push_str(&trf(label, &[&minutes]));
                 }
                 text
@@ -1102,15 +1254,20 @@ impl Panel {
         View {
             source: self.source.clone(),
             folders: [self.folder.clone(), self.near.clone()],
+            to: self.to.as_ref().map(|t| t.display().to_string()).unwrap_or_default(),
+            book: self.book.as_ref().map(|(.., name)| name.clone()).unwrap_or_default(),
             output: self.output,
             quality: self.quality,
             limit: self.limit,
             motion: self.motion,
             running: self.task.is_some(),
-            progress: match (self.result.is_some(), total) {
-                (true, _) => 1000,
-                (false, 0) => 0,
-                (false, total) => (done * 1000 / total) as u16,
+            progress: {
+                let page = if total == 0 { 0 } else { done * 1000 / total };
+                match (self.result.is_some(), &self.book) {
+                    (true, _) => 1000,
+                    (false, None) => page as u16,
+                    (false, Some((at, of, _))) => (((at - 1) * 1000 + page) / of) as u16,
+                }
             },
             status,
             finished: self.result.is_some(),
@@ -1163,6 +1320,7 @@ mod tests {
             view: None,
             log: dir.join("test.log"),
             work: dir.join("work"),
+            to: None,
         }
     }
 
@@ -1336,7 +1494,7 @@ mod tests {
         let params = params(&dir);
         book(&params.source, &[("p1.png", &mono(120, 180, 1)), ("p2.png", &mono(120, 180, 2)), ("p3.png", &color(120, 180))]);
         let go = AtomicBool::new(false);
-        let export = |fake: &mut Fake| run(&params, fake, None, &go, &mut |_| {}).unwrap();
+        let export = |fake: &mut Fake| run(&params, &mut opened(&params, &go).unwrap(), fake, None, &go, &mut |_| {}).unwrap();
         // Nothing saved: the book's own color page gives the colors and the reference, once.
         let mut fake = Fake::default();
         let first = export(&mut fake);
@@ -1362,6 +1520,53 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_of_books_goes_out_book_by_book() {
+        let dir = folder("shelf");
+        let (shelf, to) = (dir.join("shelf"), dir.join("to"));
+        std::fs::create_dir_all(shelf.join("vol 10")).unwrap();
+        std::fs::create_dir_all(&to).unwrap();
+        for name in ["vol 2.zip", "vol 1.cbz", "vol 1 (color).zip"] {
+            book(&shelf.join(name), &[("1.png", &mono(120, 180, 1))]);
+        }
+        std::fs::write(shelf.join("vol 3.zip"), b"not a book").unwrap();
+        std::fs::write(shelf.join("vol 10/1.png"), mono(120, 180, 2)).unwrap();
+        let go = AtomicBool::new(false);
+        let log = dir.join("test.log");
+        let export = |to: Option<&Path>, stop_at: usize| {
+            let told = std::cell::RefCell::new(Vec::new());
+            let tell = |event| if let Event::Book(at, of, name) = event {
+                assert_eq!(of, 4);
+                told.borrow_mut().push((at, name));
+            };
+            let mut n = 0;
+            go.store(false, Ordering::Release);
+            let done = each_book(&shelf, to, Output::Cbz, &go, &log, &tell, &mut |book| {
+                n += 1;
+                go.store(n == stop_at, Ordering::Release);
+                let params = Params { source: book.to_owned(), output: Output::Cbz, to: to.map(Path::to_owned), ..params(&dir) };
+                run(&params, &mut opened(&params, &go)?, &mut Fake::default(), None, &go, &mut |_| {})
+            });
+            (done, told.into_inner().into_iter().map(|(at, name)| format!("{at} {name}")).collect::<Vec<_>>())
+        };
+        // Stopped in the second book; the next time the first one is not made again.
+        let (done, told) = export(Some(&to), 2);
+        assert!(matches!(done, Err(Fault::Stopped)) && told == ["1 vol 1.cbz", "2 vol 2.zip"], "{told:?}");
+        let (done, told) = export(Some(&to), 0);
+        let done = done.unwrap();
+        assert_eq!(told, ["2 vol 2.zip", "3 vol 3.zip", "4 vol 10"]);
+        assert_eq!((done.shelf, &done.path), (Some(Shelf { made: 2, there: 1, failed: 1 }), &to.join("vol 10.cbz")));
+        assert_eq!(members(&to.join("vol 2.cbz")).len(), 1);
+        // Beside the books the results have names of their own, and are no books.
+        assert_eq!(export(None, 0).0.unwrap().shelf, Some(Shelf { made: 3, there: 0, failed: 1 }));
+        assert!(shelf.join("vol 10 (color).cbz").is_file());
+        assert_eq!(export(None, 0).0.unwrap().shelf, Some(Shelf { made: 0, there: 3, failed: 1 }));
+        // Trouble that is not one book's ends it.
+        let broken = each_book(&shelf, Some(&dir), Output::Book, &AtomicBool::new(false), &log, &|_| {}, &mut |_| Err(Fault::Fatal("the disk is full".into())));
+        assert!(matches!(broken, Err(Fault::Fatal(e)) if e == "the disk is full"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn the_readers_color_strength_is_kept() {
         let dir = folder("strength");
         let mut params = params(&dir);
@@ -1370,7 +1575,7 @@ mod tests {
         let go = AtomicBool::new(false);
         let mut blue = |strength| {
             params.strength = strength;
-            let done = run(&params, &mut Fake::default(), None, &go, &mut |_| {}).unwrap();
+            let done = run(&params, &mut opened(&params, &go).unwrap(), &mut Fake::default(), None, &go, &mut |_| {}).unwrap();
             let page = export::decode_page(&members(&done.path)[0].1).unwrap().unwrap();
             // The paper, away from the lines.
             page.rgb[(15 * 120 + 15) * 3 + 2]
@@ -1388,7 +1593,8 @@ mod tests {
         // No analysis models beside this folder: the worker cannot start them.
         let worker = crate::qwen::Worker::new(&data).unwrap();
         let (stop, gate) = (AtomicBool::new(false), AtomicBool::new(true));
-        let mut reading = Reading { analyzer: worker.analyzer(), lite: true, device: String::new(), stop: &stop, gate: &gate, ai: None, view: Some((300, 200)), pages: BookPages::new(&dir), store: None, log: None };
+        let analyzer = worker.analyzer();
+        let mut reading = Reading { analyzer: &analyzer, lite: true, device: String::new(), stop: &stop, gate: &gate, ai: None, view: Some((300, 200)), pages: BookPages::new(&dir), store: None, log: None };
         let page = Arc::new(export::decode_page(&mono(120, 180, 1)).unwrap().unwrap());
         assert!(matches!(reading.cues("1.png", Arc::clone(&page)), Err(Fault::Fatal(_))));
         // Reading comes first: a closed gate holds the export, and a stop ends the wait.

@@ -123,7 +123,7 @@ fn file_dialog(owner: isize, save: bool, kind: &str, suffix: &str, name: &str) -
 /// The book to export: a zip or cbz, the picker opened at `folder`.
 pub fn pick_book(owner: isize, folder: &str) -> Option<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
-    let filter: Vec<u16> = "zip, cbz\0*.zip;*.cbz\0\0".encode_utf16().collect();
+    let filter: Vec<u16> = "zip, cbz, rar, cbr, 7z, cb7\0*.zip;*.cbz;*.rar;*.cbr;*.7z;*.cb7\0\0".encode_utf16().collect();
     let start: Vec<u16> = folder.encode_utf16().chain(Some(0)).collect();
     let mut file = vec![0u16; 32_768];
     let mut init: FileDialog = unsafe { std::mem::zeroed() };
