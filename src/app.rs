@@ -469,9 +469,49 @@ struct Playback {
     duration: Duration,
     start: Instant,
     has_played: bool,
+    /// It has come to rest and is not drawn until something new is there.
+    still: bool,
     /// Fuller scenes waiting for their panel to come to rest: swapping a
     /// scene mid-movement made the panel jump.
     pending: Vec<(usize, crate::panel_motion::Cue)>,
+}
+
+impl Playback {
+    /// The AI loops on each cue (`Platform::ai_lengths`) play whole: until when it moves.
+    fn take_ai_lengths(&mut self, lengths: impl Iterator<Item = Duration>) {
+        for (cue, length) in self.cues.iter_mut().zip(lengths) {
+            cue.ai = length;
+        }
+        self.duration = self.cues.iter().map(|c| c.end()).max().unwrap_or_default();
+    }
+
+    /// Where the motion plays once, a cue that has come to rest plays again for the AI part
+    /// that is there only now.
+    fn show_late_part(&mut self, cue: usize, elapsed: Duration) {
+        if let Some(cue) = self.cues.get_mut(cue).filter(|c| elapsed >= c.end()) {
+            cue.delay = elapsed;
+        }
+    }
+}
+
+#[test]
+fn a_late_ai_part_plays_once_to_its_end() {
+    let area = crate::layout::Area { x: 0, y: 0, w: 100, h: 100 };
+    let cue = crate::panel_motion::Cue::grounded(area, area, "breathe").unwrap();
+    let own = cue.effect.duration();
+    let long = Duration::from_millis(5040);
+    assert!(own < long);
+    let mut play = Playback { cues: vec![cue.clone(), cue], duration: own, start: Instant::now(), has_played: false, still: false, pending: Vec::new() };
+    play.cues[1].delay = Duration::from_secs(1);
+    // Made long after both have come to rest.
+    let late = Duration::from_secs(60);
+    play.show_late_part(1, late);
+    play.take_ai_lengths([Duration::ZERO, long].into_iter());
+    assert_eq!((play.cues[0].delay, play.cues[1].delay, play.duration), (Duration::ZERO, late, late + long));
+    assert!(at_rest(&play.cues[0], late) && !at_rest(&play.cues[1], late + own) && at_rest(&play.cues[1], late + long));
+    // One that moves, or has not begun, keeps its time.
+    play.show_late_part(1, late + own);
+    assert_eq!(play.cues[1].delay, late);
 }
 
 /// Ready-to-paint animations for a few recently viewed screens, shared with
@@ -1099,7 +1139,7 @@ fn at_rest(cue: &crate::panel_motion::Cue, elapsed: Duration) -> bool {
     let Some(local) = elapsed.checked_sub(cue.delay) else {
         return true;
     };
-    let duration = cue.effect.duration();
+    let duration = if cue.repeat.is_some() { cue.effect.duration() } else { cue.length() };
     match cue.repeat {
         Some(period) if !period.is_zero() => {
             Duration::from_nanos((local.as_nanos() % period.as_nanos()) as u64) >= duration
@@ -1460,7 +1500,7 @@ impl Reader {
         self.ai_shown = Some(AiShown { generation: self.generation, make: self.page_make(), sent });
         self.ai_loop = Some(AiLoopRun { planned: Some(planned), done: planned, finished: true, replayed: true,
             make: self.page_make(), ..AiLoopRun::idle(self.generation, cues.len()) });
-        self.playback = Some(Playback { cues, duration, start, has_played: false, pending: Vec::new() });
+        self.playback = Some(Playback { cues, duration, start, has_played: false, still: false, pending: Vec::new() });
         self.ai_hold = None;
         crate::record(&self.log, &format!("AI instant replay gen={} parts={} elapsed={}ms",
             self.generation, planned, self.page_changed.elapsed().as_millis()));
@@ -1537,6 +1577,9 @@ impl Reader {
                         let rect = part.rect;
                         let ready = part.clone();
                         if self.platform.add_ai_part(part, instant) {
+                            if let Some(play) = self.playback.as_mut().filter(|_| !self.platform.motion_repeat()) {
+                                play.show_late_part(ready.cue, self.motion_frozen.unwrap_or_else(Instant::now).saturating_duration_since(play.start));
+                            }
                             self.ai_shown.get_or_insert_with(|| AiShown { generation: run.generation, make: run.make, sent: Vec::new() })
                                 .sent.push(((ready.cue, ready.rect), ready.sent.clone()));
                             run.replay_parts.push(ready);
@@ -1554,7 +1597,12 @@ impl Reader {
                         if run.fresh {
                             let parts = std::mem::take(&mut run.replacements);
                             let sent = sent_texts(&parts);
+                            let cues: Vec<_> = parts.iter().map(|p| p.cue).collect();
                             if self.platform.replace_ai_parts(parts, run.planned) {
+                                if let Some(play) = self.playback.as_mut().filter(|_| !self.platform.motion_repeat()) {
+                                    let elapsed = self.motion_frozen.unwrap_or_else(Instant::now).saturating_duration_since(play.start);
+                                    cues.into_iter().for_each(|cue| play.show_late_part(cue, elapsed));
+                                }
                                 self.ai_shown = Some(AiShown { generation: run.generation, make: run.make, sent });
                             } else {
                                 run.done = 0;
@@ -4135,6 +4183,12 @@ impl Reader {
         let soon = Instant::now() + Duration::from_millis(500);
         if let Some(play) = &mut self.playback {
             if play.has_played {
+                // At rest for good (it plays once, and waits for AI parts): all of it again.
+                if !self.platform.motion_repeat() && play.start.elapsed() >= play.duration {
+                    crate::panel_motion::schedule(&mut play.cues, crate::panel_motion::pace(self.platform.motion_pace()).0);
+                    play.duration = play.cues.iter().map(|c| c.end()).max().unwrap_or_default();
+                    play.start = soon;
+                }
                 play.start = play.start.min(soon);
             }
             return;
@@ -5273,20 +5327,26 @@ impl Reader {
                         play.pending.push((index, cue));
                     }
                 }
+                play.take_ai_lengths(self.platform.ai_lengths());
                 if !swapped.is_empty() {
-                    play.duration = play.cues.iter().map(|c| c.end()).max().unwrap_or_default();
                     if !self.platform.prepare_motion(&play.cues, &swapped) {
                         crate::record(&self.log, "motion swap failed");
                     }
                 }
+                // Played once, the page waits for its AI parts, which take far longer to make than
+                // it moves; it is not drawn meanwhile. Ending here stopped their making.
+                let waits = !continuous && !self.platform.motion_repeat() && self.motion_profile.ai_loop && !self.motion_profile.ai_draft_only;
+                play.still = waits && play.has_played && elapsed >= play.duration + Duration::from_millis(500);
                 let drawn = Instant::now();
                 let large = self.view.as_ref().is_some_and(|v| big_view(v.width, v.height));
                 self.platform.set_cpu_patch_pace(Duration::from_millis(motion_period(self.motion_profile.fps60, large)));
                 self.platform.set_smooth_motion(self.motion_profile.fps60);
-                self.platform.draw_motion(&play.cues, elapsed, 1.);
-                record_gpu_motion_notes(&mut self.platform, &self.log);
-                motion_fps_sample(&self.log, self.platform.motion_frame_cost(), self.platform.motion_path(), drawn,
-                    self.view.as_ref().map(|v| (v.width, v.height)));
+                if !play.still {
+                    self.platform.draw_motion(&play.cues, elapsed, 1.);
+                    record_gpu_motion_notes(&mut self.platform, &self.log);
+                    motion_fps_sample(&self.log, self.platform.motion_frame_cost(), self.platform.motion_path(), drawn,
+                        self.view.as_ref().map(|v| (v.width, v.height)));
+                }
                 if drawn.elapsed() >= Duration::from_millis(40) {
                     crate::record(
                         &self.log,
@@ -5309,6 +5369,8 @@ impl Reader {
                         play.duration = play.cues.iter().map(|c| c.end()).max().unwrap_or_default();
                         play.has_played = true;
                         play.start = now + rest;
+                    } else if waits {
+                        play.has_played = true;
                     } else {
                         self.platform.finish_motion();
                         self.played = self.playback.take().map(|p| (self.generation, p));
@@ -5563,6 +5625,7 @@ impl Reader {
             duration: Duration::ZERO,
             start: earliest_start.max(Instant::now()),
             has_played: false,
+            still: false,
             pending: Vec::new(),
         });
         let mut added = false;
@@ -6344,7 +6407,7 @@ impl Reader {
                 } else if self
                     .playback
                     .as_ref()
-                    .is_some_and(|p| Instant::now() >= p.start)
+                    .is_some_and(|p| Instant::now() >= p.start && !p.still)
                 {
                     if self.platform.gpu_motion_active() {
                         // The GPU frame waits for the screen itself (window_gpu.rs).

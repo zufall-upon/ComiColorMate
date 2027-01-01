@@ -26,9 +26,8 @@
 //! A third one leaves the motion to the AI (`--act`): the original as first and last
 //! picture at 432x352 (2 + 2 steps at 624x432 filled a 24 GB card until ComfyUI fell
 //! over), and words made for each part from what the anime tagger sees in it
-//! (scene_words). The frames and steps go by that too (`Play`): 33 and 1 + 1 where nobody
-//! does anything, 81 and 2 + 2 for something acted out, the file's own 49 and 1 + 1 where
-//! the app leads the motion.
+//! (scene_words). The frames and steps go by that too (`Play`): 81 and 2 + 2 for something
+//! acted out, the file's own 49 and 1 + 1 for the rest.
 
 use crate::scene_words::Play;
 use std::io::{BufRead, Read, Write};

@@ -910,7 +910,7 @@ fn union(a: Option<(usize, usize, usize, usize)>, b: Option<(usize, usize, usize
 fn ai_time(cue: &Cue, since: f32) -> AiTime {
     let times = if crate::panel_motion::Tuning::current().ai_fast { 2. } else { 1. };
     let repeats = cue.repeat.is_some();
-    AiTime { phase: loop_phase(since, cue.loop_period().as_secs_f32(), repeats, times), since: repeats.then_some(since), times }
+    AiTime { phase: loop_phase(since, cue.loop_period().as_secs_f32(), repeats, times), since: Some(since), repeats, times }
 }
 
 /// Where a cue's AI loops are.
@@ -918,26 +918,29 @@ fn ai_time(cue: &Cue, since: f32) -> AiTime {
 struct AiTime {
     /// Of those stretched over the cue's loop.
     phase: f32,
-    /// Seconds since the cue began, where it goes on without a pause.
+    /// Seconds since the cue began.
     since: Option<f32>,
+    /// It goes on without a pause.
+    repeats: bool,
     times: f32,
 }
 
 impl From<f32> for AiTime {
     fn from(phase: f32) -> Self {
-        Self { phase, since: None, times: 1. }
+        Self { phase, since: None, repeats: false, times: 1. }
     }
 }
 
 impl AiTime {
     /// The phase of a loop that takes `own` seconds by itself (`Part::own_loop`).
     /// `looped`: the time into a page's file and its length, which it fits in whole
-    /// numbers. With pauses between the movements it is stretched like the others: it
-    /// would be cut off by the next one.
+    /// numbers. With pauses between the movements it plays once to its end, where it is as it
+    /// began, and waits there (`Cue::length` keeps the time for it).
     fn of(self, own: Option<f32>, looped: Option<(f32, f32)>) -> f32 {
         match (own, looped, self.since) {
             (Some(own), Some((at, length)), _) => (at * whole_loops(length, own) * self.times / length).rem_euclid(1.),
-            (Some(own), None, Some(since)) => loop_phase(since, own, true, self.times),
+            (Some(own), None, Some(since)) if self.repeats || since < own => loop_phase(since, own, true, self.times),
+            (Some(_), None, Some(_)) => 0.999,
             _ => self.phase,
         }
     }
@@ -2221,6 +2224,11 @@ impl Platform {
         ai_drafts_from(&self.surface.bgra, width, self.surface.info.height.unsigned_abs(), cues, whole, make, expression, data, snap, Vec::new())
     }
 
+    /// For each cue, the longest AI loop on it that plays at its own speed (`Cue::ai`).
+    pub fn ai_lengths(&self) -> impl Iterator<Item = Duration> + '_ {
+        self.surface.motion.regions.iter().map(|p| Duration::from_secs_f32(p.ai.iter().filter_map(crate::ai_loop::Part::own_loop).fold(0., f32::max)))
+    }
+
     pub fn add_ai_part(&mut self, part: crate::ai_loop::Part, instant: bool) -> bool {
         self.surface.add_ai_part(part, instant)
     }
@@ -2775,12 +2783,15 @@ mod tests {
     #[test]
     fn ai_parts_at_double_speed_play_twice_a_period() {
         let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
-        // A loop of its own length: by itself, in a page's file in whole numbers, and with
-        // pauses between the movements over the cue's.
-        let on = AiTime { phase: 0.7, since: Some(6.3), times: 1. };
+        // A loop of its own length: by itself, and in a page's file in whole numbers.
+        let on = AiTime { phase: 0.7, since: Some(6.3), repeats: true, times: 1. };
         assert!(near(on.of(Some(5.04), None), 0.25) && near(on.of(None, None), 0.7));
         assert!(near(on.of(Some(5.04), Some((1.26, 5.04))), 0.25) && near(on.of(Some(2.016), Some((0.42, 5.04))), 0.25));
         assert!(near(AiTime::from(0.7).of(Some(5.04), None), 0.7));
+        // With pauses between the movements: once, as fast, then held at the end.
+        let once = |since| AiTime { phase: 0.97, since: Some(since), repeats: false, times: 1. }.of(Some(5.04), None);
+        assert!(near(once(1.26), 0.25) && near(once(4.9), 4.9 / 5.04) && near(once(5.04), 0.999) && near(once(60.), 0.999));
+        assert!(near(AiTime { phase: 0.97, since: Some(60.), repeats: false, times: 1. }.of(None, None), 0.97));
         assert!(near(loop_phase(1., 4., true, 1.), 0.25));
         assert!(near(loop_phase(1., 4., true, 2.), 0.5));
         assert!(near(loop_phase(3., 4., true, 2.), 0.5));

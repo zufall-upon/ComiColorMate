@@ -449,6 +449,8 @@ pub struct Cue {
     pub delay: Duration,
     /// With the continuous pace each cue loops on its own with this period.
     pub repeat: Option<Duration>,
+    /// The length of an AI loop on it that plays at its own speed (ai_loop::Part::own_loop).
+    pub ai: Duration,
 }
 
 impl Cue {
@@ -478,6 +480,7 @@ impl Cue {
             panel_index: 0,
             delay: Duration::ZERO,
             repeat: None,
+            ai: Duration::ZERO,
         })
     }
     /// The cue moved by (dx, dy) pixels: analysed on the pages' cut of the screen,
@@ -522,8 +525,12 @@ impl Cue {
         cue.effect.scene = self.effect.scene.as_ref().map(|s| Arc::new(s.resized(area, to)));
         Some(cue)
     }
+    /// How long it moves when it plays once: a longer AI loop plays whole.
+    pub fn length(&self) -> Duration {
+        self.effect.duration().max(self.ai)
+    }
     pub fn end(&self) -> Duration {
-        self.delay + self.effect.duration()
+        self.delay + self.length()
     }
     /// The loop period with the continuous pace: the motion and a rest that
     /// differs per panel, so the panels drift apart instead of pausing together.
