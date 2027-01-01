@@ -569,6 +569,32 @@ impl SceneRender {
         Some((x0, y0, x1, y1))
     }
 
+    /// How far the characters' motion carries the face at (x, y), as `draw` leaves it in
+    /// dx, dy there. Along a held bar the face goes as the head does; that the bar's own
+    /// picture is compressed is left out.
+    fn shift_at(&self, x: usize, y: usize, seconds: f32, ramp: f32) -> (f32, f32) {
+        let (mut dx, mut dy) = (0., 0.);
+        for p in &self.puppets {
+            let (px, py, pw, _) = p.rect;
+            let (ax, ay, aw, ah) = p.active;
+            if !(px + ax..px + ax + aw).contains(&x) || !(py + ay..py + ay + ah).contains(&y) {
+                continue;
+            }
+            let (rx, ry) = (x - px, y - py);
+            let (hw, bw) = (p.head[ry * pw + rx], p.body[ry * pw + rx]);
+            if let Some(f) = p.frame(seconds, ramp).filter(|_| hw + bw >= 0.002) {
+                let (ox, oy) = (rx as f32 - p.pivot.0, ry as f32 - p.pivot.1);
+                dx += hw * ((f.cos - 1.) * ox - f.sin * oy + f.head_x) + bw * f.mx;
+                dy += hw * (f.sin * ox + (f.cos - 1.) * oy + f.chin_drop + f.head_y) + bw * f.my;
+            }
+            if let Some((bar, advance)) = p.bar_advance(seconds, ramp) {
+                dx += bar.axis.0 * advance.max(0.) * hw;
+                dy += bar.axis.1 * advance.max(0.) * hw;
+            }
+        }
+        (dx, dy)
+    }
+
     /// `ramp` (0..1) scales the characters' motion as it first fades in.
     fn draw(&mut self, clean: &[u8], pixels: &mut [u8], width: usize, height: usize, seconds: f32, ramp: f32) {
         let (w, h) = ((width - 1) as f32, (height - 1) as f32);
@@ -1259,6 +1285,26 @@ impl Patch {
             out = union(out, Some(b));
         }
         out
+    }
+
+    /// The pictures of the tears and sweat to lay over this patch (patch-local boxes,
+    /// see effects::overlay), as draw_fx draws them; `motion`: the scene's time and
+    /// strength while it moves. For the GPU, which has no displacement to look up.
+    fn fx_overlays(&self, seconds: f32, motion: Option<(f32, f32)>) -> Vec<((usize, usize, usize, usize), Vec<u8>)> {
+        if self.ai.is_empty() {
+            return Vec::new();
+        }
+        let (w, h) = (self.area.w as usize, self.area.h as usize);
+        self.fx.iter().filter(|fx| fx.glistens()).filter_map(|fx| {
+            let (x, y, fw, fh) = fx.face;
+            let (cx, cy) = (((x + fw / 2.) as usize).min(w - 1), ((y + fh / 2.) as usize).min(h - 1));
+            let shift = match (&self.scene, motion) {
+                (Some(scene), Some((at, ramp))) => scene.shift_at(cx, cy, at, ramp),
+                _ => (0., 0.),
+            };
+            let time = self.fx_loop.map_or(seconds, |(at, length)| crate::effects::looped(fx, at, length));
+            crate::effects::overlay(w, h, fx, shift, time)
+        }).collect()
     }
 
     /// Tears and sweat over the faces, `seconds` from the cue's start, once the

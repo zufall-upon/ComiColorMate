@@ -25,6 +25,8 @@ struct Glint {
     y: u16,
     strength: f32,
     around: [u8; 3],
+    /// Its own colour on the page (BGR).
+    own: [u8; 3],
 }
 
 /// One face's effect.
@@ -36,6 +38,13 @@ pub struct FaceFx {
     /// then glisten only from the eyes down.
     pub eyes: Option<[Box4; 2]>,
     glints: Vec<Glint>,
+}
+
+impl FaceFx {
+    /// Whether there is anything on this face to make glisten.
+    pub fn glistens(&self) -> bool {
+        !self.glints.is_empty()
+    }
 }
 
 /// The faces whose character is sad or nervous (a face belongs to the rig
@@ -132,7 +141,8 @@ fn find_glints(clean: &[u8], pw: usize, ph: usize, face: Box4) -> Vec<Glint> {
                 continue;
             }
             let around = [m[1].round() as u8, m[2].round() as u8, m[3].round() as u8];
-            glints.push(Glint { x: xx as u16, y: yy as u16, strength: ((lift - 20.) / 50.).clamp(0.3, 1.), around });
+            let own = [clean[o], clean[o + 1], clean[o + 2]];
+            glints.push(Glint { x: xx as u16, y: yy as u16, strength: ((lift - 20.) / 50.).clamp(0.3, 1.), around, own });
         }
     }
     let area = ((x1 - x0) * (y1 - y0)) as f32;
@@ -180,12 +190,19 @@ pub fn looped(fx: &FaceFx, at: f32, length: f32) -> f32 {
     at / length.max(0.001) * passes * period
 }
 
-/// Makes `fx`'s highlights glisten at time `t` (seconds), its face moved by
-/// `shift`: a band of shine runs down the face, each glint dimmed towards
-/// its surroundings between passes and brightened, with a faint glow
-/// around it, as the band goes by. Returns the box drawn over (x0, y0, x1,
-/// y1), to restore before the next frame.
-pub fn draw(px: &mut [u8], pw: usize, ph: usize, fx: &FaceFx, shift: (f32, f32), t: f32) -> Option<(usize, usize, usize, usize)> {
+/// A face's highlights at one moment: the box they and their glow lie in (x0, y0,
+/// x1, y1), each glint (x, y) with how much of its contrast to its surroundings
+/// shows (below 1 dimmed, above 1 brightened), and the glow's strength over the box.
+struct Shine {
+    bounds: (usize, usize, usize, usize),
+    glints: Vec<(usize, usize, Glint, f32)>,
+    glow: Vec<f32>,
+}
+
+/// `fx`'s highlights at time `t` (seconds), its face moved by `shift`: a band of
+/// shine runs down the face, each glint dimmed towards its surroundings between
+/// passes and brightened, with a faint glow around it, as the band goes by.
+fn shine(pw: usize, ph: usize, fx: &FaceFx, shift: (f32, f32), t: f32) -> Option<Shine> {
     let (_, fy, _, fh) = fx.face;
     let (sx, sy) = (shift.0.round() as i64, shift.1.round() as i64);
     // Tears: from the eyes to two eye heights under them (not the mouth).
@@ -219,16 +236,12 @@ pub fn draw(px: &mut [u8], pw: usize, ph: usize, fx: &FaceFx, shift: (f32, f32),
         is_glint[(g.1 - by0) * bw + g.0 - bx0] = true;
     }
     let mut glow = vec![0f32; bw * (by1 - by0)];
+    let mut out = Vec::with_capacity(glints.len());
     for &(x, y, g) in &glints {
         // The band: one pass down the face per period, soft-edged.
         let phase = (t / period - (y as f32 - fy - sy as f32) / (1.6 * fh)).rem_euclid(1.);
         let level = smooth(1. - (phase - 0.5).abs() / 0.22);
-        let o = (y * pw + x) * 4;
-        let k = (0.5 + 0.7 * level) * g.strength + (1. - g.strength);
-        for c in 0..3 {
-            let (v, a) = (f32::from(px[o + c]), f32::from(g.around[c]));
-            px[o + c] = (a + (v - a) * k).round().clamp(0., 255.) as u8;
-        }
+        out.push((x, y, g, (0.5 + 0.7 * level) * g.strength + (1. - g.strength)));
         for (dx, dy) in [(-1i64, 0i64), (1, 0), (0, -1), (0, 1)] {
             let (nx, ny) = ((x as i64 + dx) as usize, (y as i64 + dy) as usize);
             let i = (ny - by0) * bw + nx - bx0;
@@ -237,16 +250,49 @@ pub fn draw(px: &mut [u8], pw: usize, ph: usize, fx: &FaceFx, shift: (f32, f32),
             }
         }
     }
+    Some(Shine { bounds: (bx0, by0, bx1, by1), glints: out, glow })
+}
+
+/// Draws `fx`'s highlights (see `shine`) into the picture. Returns the box drawn
+/// over (x0, y0, x1, y1), to restore before the next frame.
+pub fn draw(px: &mut [u8], pw: usize, ph: usize, fx: &FaceFx, shift: (f32, f32), t: f32) -> Option<(usize, usize, usize, usize)> {
+    let Shine { bounds, glints, glow } = shine(pw, ph, fx, shift, t)?;
+    for (x, y, g, k) in glints {
+        let o = (y * pw + x) * 4;
+        for c in 0..3 {
+            let (v, a) = (f32::from(px[o + c]), f32::from(g.around[c]));
+            px[o + c] = (a + (v - a) * k).round().clamp(0., 255.) as u8;
+        }
+    }
+    let bw = bounds.2 - bounds.0;
     for (i, &a) in glow.iter().enumerate() {
         if a > 0. {
-            let o = ((by0 + i / bw) * pw + bx0 + i % bw) * 4;
+            let o = ((bounds.1 + i / bw) * pw + bounds.0 + i % bw) * 4;
             for c in 0..3 {
                 let v = f32::from(px[o + c]);
                 px[o + c] = (v + (255. - v) * a).round() as u8;
             }
         }
     }
-    Some((bx0, by0, bx1, by1))
+    Some(bounds)
+}
+
+/// What `draw` does as a picture to lay over, for the GPU: its box (x0, y0, x1, y1)
+/// and its BGRA pixels, out = picture + under * (1 - alpha). A brightened glint adds
+/// what it gains over the page's own colour, whatever lies under it.
+pub fn overlay(pw: usize, ph: usize, fx: &FaceFx, shift: (f32, f32), t: f32) -> Option<((usize, usize, usize, usize), Vec<u8>)> {
+    let Shine { bounds, glints, glow } = shine(pw, ph, fx, shift, t)?;
+    let bw = bounds.2 - bounds.0;
+    let mut px: Vec<u8> = glow.iter().flat_map(|a| [(255. * a).round() as u8; 4]).collect();
+    for (x, y, g, k) in glints {
+        let o = ((y - bounds.1) * bw + x - bounds.0) * 4;
+        for c in 0..3 {
+            let (v, a) = (f32::from(g.own[c]), f32::from(g.around[c]));
+            px[o + c] = if k < 1. { a * (1. - k) } else { (v - a) * (k - 1.) }.round().clamp(0., 255.) as u8;
+        }
+        px[o + 3] = (255. * (1. - k)).round().clamp(0., 255.) as u8;
+    }
+    Some((bounds, px))
 }
 
 #[cfg(test)]
@@ -291,6 +337,35 @@ mod tests {
         }
         // The speck dims and comes back over time.
         assert!(seen.len() > 4, "{seen:?}");
+    }
+
+    #[test]
+    fn laid_over_the_page_it_is_what_draw_draws() {
+        let page = face_page();
+        for (kind, shift) in [(Drop::Tears, (0., 0.)), (Drop::Sweat, (3., -2.))] {
+            let fx = fx_on(&page, kind);
+            // The face moved: its page with it.
+            let moved: Vec<u8> = (0..200 * 200).flat_map(|i| {
+                let (x, y) = ((i % 200) as i32 - shift.0 as i32, (i / 200) as i32 - shift.1 as i32);
+                let o = ((y.clamp(0, 199) * 200 + x.clamp(0, 199)) * 4) as usize;
+                [page[o], page[o + 1], page[o + 2], 255]
+            }).collect();
+            for k in 0..32 {
+                let t = k as f32 * 0.1;
+                let mut want = moved.clone();
+                let bounds = draw(&mut want, 200, 200, &fx, shift, t).unwrap();
+                let (b, over) = overlay(200, 200, &fx, shift, t).unwrap();
+                assert_eq!(b, bounds);
+                let mut got = moved.clone();
+                for (i, o) in over.chunks_exact(4).enumerate() {
+                    let at = ((b.1 + i / (b.2 - b.0)) * 200 + b.0 + i % (b.2 - b.0)) * 4;
+                    for c in 0..3 {
+                        got[at + c] = (f32::from(o[c]) + f32::from(got[at + c]) * (1. - f32::from(o[3]) / 255.)).round().min(255.) as u8;
+                    }
+                }
+                assert!(want.iter().zip(&got).all(|(a, b)| a.abs_diff(*b) <= 2), "{kind:?} at {t}");
+            }
+        }
     }
 
     #[test]
