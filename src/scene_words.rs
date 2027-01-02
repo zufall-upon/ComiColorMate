@@ -651,7 +651,13 @@ fn tell(score: &dyn Fn(&str) -> f32, faces: usize, motions: &[&str], lettering: 
     // A close view may show no act tag at all, only the parts in contact.
     let parts = !asleep && act(&["penis", "pussy", "erection", "anus", "testicles"]);
     let act_any = head_act || shaft_act || hip_act;
-    let tagged = act_any || rated || state || parts;
+    // A faceless close view may score every tag under its usual line;
+    // even a weak sign of the parts in contact names the scene, where
+    // the calm close-view words would leave it all but still.
+    let weak_close = !face && !asleep && !act_any
+        && ["sex", "vaginal", "anal", "penis", "pussy", "erection", "anus", "testicles", "explicit", "questionable"]
+            .iter().any(|tag| score(tag) >= 0.15);
+    let tagged = act_any || rated || state || parts || weak_close;
 
     // The tags name the act directly; the sentences after them only say
     // what tags cannot: direction, rhythm, and what must stay intact.
@@ -680,7 +686,7 @@ fn tell(score: &dyn Fn(&str) -> f32, faces: usize, motions: &[&str], lettering: 
     if (head_act || shaft_act) && !hip_act {
         say.push("The whole body undulates and trembles with each movement, arching and twisting.".into());
     }
-    if tagged && !act_any && (body.is_some() || pair.is_some()) && !slide && !head_tag {
+    if tagged && !act_any && (body.is_some() || pair.is_some() || weak_close) && !slide && !head_tag {
         say.push(piston.into());
     }
     if tagged && !act_any && (slide || head_tag) {
