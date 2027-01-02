@@ -379,18 +379,20 @@ const COMFY_HQ: &str = "ai-loop-comfy-hq-6";
 const COMFY_HQ_NOFACE: &str = "ai-loop-comfy-hq-noface-6";
 /// Another number when the words of scene_words change what is made (11 and 12 were
 /// builds of their own).
-const COMFY_ACT: &str = "ai-loop-comfy-act-24";
-const COMFY_ACT_NOFACE: &str = "ai-loop-comfy-act-noface-24";
+const COMFY_ACT: &str = "ai-loop-comfy-act-26";
+const COMFY_ACT_NOFACE: &str = "ai-loop-comfy-act-noface-26";
 /// Parts whose motion the app measured are made as before 19; 21 acts
 /// some of them out, and they cannot be told from the rest here, so
 /// their clips are made again too.
-const COMFY_ACT_LED: &str = "ai-loop-comfy-act-24";
+const COMFY_ACT_LED: &str = "ai-loop-comfy-act-26";
 const COMFY_FACE: &str = "ai-loop-comfy-face-1";
 const COMFY_FACE_NOFACE: &str = "ai-loop-comfy-face-noface-1";
 /// Keep earlier names for unchanged prompts and parts chosen for a page.
-const BODY_VARIANTS: [(&str, &str); 35] = [
+const BODY_VARIANTS: [(&str, &str); 37] = [
     (COMFY_BODY, COMFY_NOFACE), (COMFY_HQ, COMFY_HQ_NOFACE), (COMFY_FACE, COMFY_FACE_NOFACE), (COMFY_ACT, COMFY_ACT_NOFACE),
-    (COMFY_ACT_LED, "ai-loop-comfy-act-noface-24"),
+    (COMFY_ACT_LED, "ai-loop-comfy-act-noface-26"),
+    ("ai-loop-comfy-act-25", "ai-loop-comfy-act-noface-25"),
+    ("ai-loop-comfy-act-24", "ai-loop-comfy-act-noface-24"),
     ("ai-loop-comfy-act-23", "ai-loop-comfy-act-noface-23"),
     ("ai-loop-comfy-act-22", "ai-loop-comfy-act-noface-22"),
     ("ai-loop-comfy-act-21", "ai-loop-comfy-act-noface-21"),
@@ -3795,9 +3797,9 @@ mod tests {
         // Another name makes everything saved so far anew. (ComfyUI's usual ones
         // went back to 1 with the recipe those were made by.)
         assert_eq!(AiMake::ALL.map(|make| Model::AniSora.variant(make, false)), [
-            "ai-loop-anisora-face-2", "ai-loop-anisora-2", "ai-loop-comfy-face-1", "ai-loop-comfy-1", "ai-loop-comfy-hq-6", "ai-loop-comfy-act-24",
+            "ai-loop-anisora-face-2", "ai-loop-anisora-2", "ai-loop-comfy-face-1", "ai-loop-comfy-1", "ai-loop-comfy-hq-6", "ai-loop-comfy-act-26",
         ]);
-        assert_eq!(part_variant(COMFY_ACT, false), "ai-loop-comfy-act-noface-24");
+        assert_eq!(part_variant(COMFY_ACT, false), "ai-loop-comfy-act-noface-26");
         for n in 1..=9 {
             assert_eq!(faceless(&format!("ai-loop-comfy-act-{n}")), Some(format!("ai-loop-comfy-act-noface-{n}")));
         }
@@ -4183,11 +4185,11 @@ mod tests {
         let (_, screen) = screens(0);
         let mut d = draft_at(&screen, (40, 30, 64, 48));
         let variant = &format!("{COMFY_ACT}-own123");
-        let faceless = "ai-loop-comfy-act-noface-24-own123";
+        let faceless = "ai-loop-comfy-act-noface-26-own123";
         assert_eq!(draft_variant(variant, &d), *variant);
         for cue in ["slide_bar:down-right~303", "slide_bar", "ice_bar:head:left", "hip_bob~400", "ice_bar", "ice_bar:body:right"] {
             d.motions = vec![cue.into()];
-            assert_eq!(draft_variant(variant, &d), "ai-loop-comfy-act-24-own123", "{cue}");
+            assert_eq!(draft_variant(variant, &d), "ai-loop-comfy-act-26-own123", "{cue}");
         }
         d.motions = vec!["close_up".into()];
         assert_eq!(draft_variant(variant, &d), *variant);
@@ -4201,7 +4203,7 @@ mod tests {
         d.motions.push("slide_bar:up".into());
         assert_eq!(draft_variant(variant, &d), faceless);
         d.face = true;
-        assert_eq!(draft_variant(variant, &d), "ai-loop-comfy-act-24-own123");
+        assert_eq!(draft_variant(variant, &d), "ai-loop-comfy-act-26-own123");
         assert_eq!(draft_variant(COMFY_HQ, &d), COMFY_HQ);
     }
 

@@ -330,7 +330,8 @@ fn contact_performance(score: &dyn Fn(&str) -> f32, faces: usize, motions: &[&st
         // The face leads; the driver keeps going beside it, as drawn.
         let mut steps = String::new();
         if !driver.is_empty() {
-            steps.push_str("The movement keeps going fast beside it. ");
+            steps.push_str(driver);
+            steps.push_str(" The whole body undulates and trembles with each movement, arching and twisting. The movement keeps going fast beside the reaction. ");
         }
         steps.push_str(&reaction.join(" "));
         if !steps.is_empty() { steps.push(' '); }
@@ -358,6 +359,7 @@ fn contact_performance(score: &dyn Fn(&str) -> f32, faces: usize, motions: &[&st
             }
         }
         let times = if hip_act || body { "five" } else { "four" };
+        steps.push_str(" The whole body undulates and trembles with each movement, arching and twisting.");
         steps.push_str(&format!(" The motion starts immediately and repeats {times} times in a firm, even rhythm. Hair and soft parts follow a moment behind the main movement."));
         if !reaction.is_empty() {
             steps.push(' ');
@@ -673,6 +675,11 @@ fn tell(score: &dyn Fn(&str) -> f32, faces: usize, motions: &[&str], lettering: 
     if shaft_act {
         say.push("Fast stroking back and forth with large movement, again and again.".into());
     }
+    // The receiver's whole body answers the driver; without this the
+    // motion stays at the contact point and the body lies still.
+    if (head_act || shaft_act) && !hip_act {
+        say.push("The whole body undulates and trembles with each movement, arching and twisting.".into());
+    }
     if tagged && !act_any && (body.is_some() || pair.is_some()) && !slide && !head_tag {
         say.push(piston.into());
     }
@@ -981,12 +988,12 @@ mod tests {
         assert_eq!(planned(&["1girl", "1boy", "fellatio", "oral", "handjob", "blush", "explicit"], 1, &[], None).0, Play::Led);
         let (play, text) = planned(&["1girl", "1boy", "fellatio", "oral", "handjob", "blush", "explicit"], 1, &[], Some(Play::Act));
         assert!(play == Play::Act && text.starts_with("1girl, 1boy, fellatio, oral, handjob, blush, explicit. The head bobs fast and deep"), "{text}");
-        assert!(text.contains("nothing disappears") && text.contains("repeats four times") && text.contains("cheeks flush deeper"), "{text}");
+        assert!(text.contains("nothing disappears") && text.contains("whole body undulates") && text.contains("repeats four times") && text.contains("cheeks flush deeper"), "{text}");
         let (play, text) = planned(&["1girl", "1boy", "sex", "doggystyle", "breasts", "sweat", "explicit"], 1, &["hip_bob"], Some(Play::Act));
         assert!(play == Play::Act && text.contains("piston motion, faster and deeper") && text.contains("breasts bouncing") && text.contains("repeats five times") && text.contains("Sweat beads"), "{text}");
-        // The peak already drawn: the face leads, the driver slows beside it.
+        // The peak already drawn: the face leads, the driver named and kept fast beside it.
         let (play, text) = planned(&["1girl", "1boy", "tongue_out", "cum", "tears", "blush", "penis", "explicit"], 1, &["slide_bar:left~303"], None);
-        assert!(play == Play::Act && text.contains("The movement keeps going fast beside it. Tears well up"), "{text}");
+        assert!(play == Play::Act && text.contains("Fast, deep movement") && text.contains("keeps going fast beside the reaction. Tears well up"), "{text}");
         assert!(text.contains("tongue stays out") && text.contains("expression changes strongly"), "{text}");
         // No face at the peak: the driver carries it.
         let (play, text) = planned(&["sex", "vaginal", "cum", "explicit"], 0, &["hip_bob"], None);
