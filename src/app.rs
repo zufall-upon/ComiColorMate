@@ -6040,8 +6040,10 @@ impl Reader {
             self.platform.follow_compare_key(self.view.as_ref());
             let mut caller_gone = !closing && self.platform.caller_exited();
             let batch_on = self.batch.is_some() || self.batch_pick.is_some() || self.export.running();
+            let unread = self.export.unread(crate::settings_window::hwnd() != 0, caller_gone);
+            let told = unread != crate::export_job::Unread::No;
             // A restarted reader takes over (looked for every 2 s while the batch runs).
-            if caller_gone && (!batch_on || self.caller_checked.elapsed() >= Duration::from_secs(2)) {
+            if caller_gone && (!(batch_on || told) || self.caller_checked.elapsed() >= Duration::from_secs(2)) {
                 self.caller_checked = Instant::now();
                 if self.platform.rewatch_caller() {
                     crate::record(&self.log, "呼び出し元のアプリが起動し直したので、そちらに合わせて続ける");
@@ -6055,6 +6057,14 @@ impl Reader {
                     crate::record(&self.log, "呼び出し元のアプリが終了したが、作り置きか書き出しの途中なので続ける（終わったら終了）");
                     self.caller_told = true;
                 }
+                caller_gone = false;
+            }
+            // Nor does an export's error go away with the app before it was read.
+            if unread == crate::export_job::Unread::Show {
+                crate::record(&self.log, "書き出しがエラーで止まったので、書き出しの画面に理由を出しておく（閉じるまで終了しない）");
+                self.open_export_window();
+            }
+            if told {
                 caller_gone = false;
             }
             if !closing && (events.quit || caller_gone) {

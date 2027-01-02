@@ -384,6 +384,38 @@ impl BookPages {
     }
 }
 
+/// How long a page is tried again while ComfyUI cannot be used: a tunnel or the server
+/// comes back by itself, and an export of hours ended at one connection timed out
+/// (2027-01-02 10:31).
+const COMFY_PATIENCE: Duration = Duration::from_secs(300);
+/// Before each of those tries; the last one again and again.
+const COMFY_WAITS: [Duration; 4] = [Duration::from_secs(5), Duration::from_secs(10), Duration::from_secs(20), Duration::from_secs(30)];
+
+/// `work` until it gives something (None: to be tried again), for `patience` after its
+/// first failure. None: it never did. `told` hears the seconds before the next try.
+fn persist<T>(stop: &AtomicBool, patience: Duration, waits: &[Duration], told: &dyn Fn(u64), mut work: impl FnMut() -> Result<Option<T>, Fault>) -> Result<Option<T>, Fault> {
+    let mut since = None;
+    let mut waits = waits.iter().copied();
+    let mut wait = Duration::ZERO;
+    loop {
+        if let Some(done) = work()? {
+            return Ok(Some(done));
+        }
+        wait = waits.next().unwrap_or(wait);
+        let until = Instant::now() + wait;
+        if until > *since.get_or_insert_with(Instant::now) + patience {
+            return Ok(None);
+        }
+        told(wait.as_secs());
+        while Instant::now() < until {
+            if stop.load(Ordering::Acquire) {
+                return Err(Fault::Stopped);
+            }
+            std::thread::sleep(Duration::from_millis(50).min(wait));
+        }
+    }
+}
+
 /// AI parts for the moving pages of an export, one page at a time.
 struct AiRun<'a> {
     choice: &'a AiChoice,
@@ -429,6 +461,14 @@ impl<'a> AiRun<'a> {
             crate::record(self.log, &format!("書き出し AI: ページが大きいので軽い動きだけにします（{width}x{height}）"));
             return Ok(AiParts::default());
         }
+        let told = |seconds| crate::record(self.log, &format!("書き出し AI: ComfyUIを使えないので、{seconds}秒後に {} をやり直します", page.name));
+        let made = persist(stop, COMFY_PATIENCE, &COMFY_WAITS, &told, || self.try_parts(page, cues, &panels, stop, gate))?;
+        made.ok_or_else(|| Fault::Ai(tr("ComfyUIで作れなかったため、書き出しを止めました。もう一度「書き出す」を押すと続きから作ります。").into()))
+    }
+
+    /// The same, once. None: ComfyUI could not be used, for no reason that stays.
+    fn try_parts(&self, page: &Shown, cues: &[Cue], panels: &[crate::layout::Area], stop: &AtomicBool, gate: &AtomicBool) -> Result<Option<AiParts>, Fault> {
+        let (width, height) = (page.drawn.width, page.drawn.height);
         // Drafting is heavy too: not while the reader is busy.
         wait_turn(stop, gate)?;
         let path = self.book.join(page.name);
@@ -436,9 +476,9 @@ impl<'a> AiRun<'a> {
         if !choice.make.comfy() && self.choice.make.comfy() && (crate::ai_loop::Model::available(&self.data, &mut None, choice.make).is_err() || crate::ai_loop::local_exe(&self.data).is_none()) {
             // Chosen for this page, but this PC cannot: never sent elsewhere instead.
             crate::record(self.log, &format!("書き出し AI: {} は「このPC」で作るページですが、このPCでは作れないので軽い動きにします", page.name));
-            return Ok(AiParts { planned: panels.len(), ..AiParts::default() });
+            return Ok(Some(AiParts { planned: panels.len(), ..AiParts::default() }));
         }
-        let whole = vec![page.color_picture && crate::app::one_picture(&panels, width, height); cues.len()];
+        let whole = vec![page.color_picture && crate::app::one_picture(panels, width, height); cues.len()];
         let bgra: Vec<u8> = page.drawn.rgb.chunks_exact(3).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
         let variant = choice.model.variant(choice.make, choice.fast17);
         let chosen = choice.saved.map(|id| crate::ai_loop::chosen_variant(&self.data, variant, choice.make, id));
@@ -460,12 +500,13 @@ impl<'a> AiRun<'a> {
             crate::record(self.log, &format!("書き出し AI: {} のAIパーツは {}/{} だけです", page.name, collected.parts.len(), collected.planned));
         }
         if failed && remote {
-            return Err(Fault::Ai(problem.unwrap_or_else(|| tr("ComfyUIで作れなかったため、書き出しを止めました。もう一度「書き出す」を押すと続きから作ります。").into())));
+            // A node or a model it lacks does not come by waiting.
+            return problem.map_or(Ok(None), |problem| Err(Fault::Ai(problem)));
         }
         if failed {
             return Err(Fault::Ai(tr("GPUのエラーのため、書き出しを止めました。もう一度「書き出す」を押すと続きから作ります。").into()));
         }
-        Ok(AiParts { blend, ..collected })
+        Ok(Some(AiParts { blend, ..collected }))
     }
 
     fn collect(&self, job: &crate::ai_loop::Job, stop: &AtomicBool, gate: &AtomicBool) -> Result<AiParts, Fault> {
@@ -935,6 +976,15 @@ fn motion_of(code: usize, old_place: bool, hq: bool) -> Option<usize> {
     }
 }
 
+/// See `Panel::unread`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unread {
+    No,
+    /// The export's screen is to be opened now.
+    Show,
+    Yes,
+}
+
 /// The choices (kept in the settings) and the export running.
 #[derive(Default)]
 pub struct Panel {
@@ -957,6 +1007,9 @@ pub struct Panel {
     stopping: bool,
     counts: Counts,
     message: String,
+    /// The last export ended with an error, and whether the window that says so was open since.
+    failed: bool,
+    told: bool,
     result: Option<PathBuf>,
     /// The running export's AI: seconds a part takes (None: no AI), parts of
     /// the page in work, pages that waited in the work folder, and the time the
@@ -1109,6 +1162,7 @@ impl Panel {
         params.limit = export::LIMITS[self.limit];
         self.counts = Counts::default();
         self.result = None;
+        (self.failed, self.told) = (false, false);
         self.stopping = false;
         crate::record(&params.log, &format!("書き出し: 開始 画質{} 上限{} 動き{}", params.quality, params.limit, params.motion));
         match start(params, exporter, analyzer) {
@@ -1124,6 +1178,29 @@ impl Panel {
         if let Some(task) = &self.task {
             task.stop.store(true, Ordering::Release);
             self.stopping = true;
+        }
+    }
+
+    /// Whether an error that ended the export is still to be read, so that the app does not
+    /// end with it unseen. `open`: the window is open; `alone`: the reader has ended, and
+    /// only that window can tell. Closing the window means it was read.
+    pub fn unread(&mut self, open: bool, alone: bool) -> Unread {
+        if !self.failed {
+            return Unread::No;
+        }
+        match (open, self.told) {
+            (_, false) if alone => {
+                self.told = true;
+                Unread::Show
+            }
+            (false, true) => {
+                self.failed = false;
+                Unread::No
+            }
+            (open, _) => {
+                self.told |= open;
+                Unread::Yes
+            }
         }
     }
 
@@ -1194,6 +1271,7 @@ impl Panel {
                 Err(Fault::Page(e) | Fault::Colorizer(e) | Fault::Ai(e) | Fault::Fatal(e)) => {
                     self.message = trf("書き出せませんでした: {}", &[&crate::i18n::tr_str(&e)]);
                     crate::record(log, &format!("書き出し: エラー {made}/{total} {e}"));
+                    self.failed = true;
                 }
             }
             break;
@@ -1341,6 +1419,50 @@ mod tests {
         assert!(parts[0].flows.is_empty() && parts[0].times.is_empty());
         assert_eq!((parts[1].flows.len(), &parts[1].times[..]), (2, &[0., 0.9, 1.][..]));
         assert!(parts[1].next.is_none());
+    }
+
+    #[test]
+    fn a_page_is_tried_again_for_a_while_and_a_stop_ends_that_at_once() {
+        let stop = AtomicBool::new(false);
+        let (ms, told) = (Duration::from_millis, std::cell::Cell::new(0));
+        let tell = |_| told.set(told.get() + 1);
+        let mut tries = 0;
+        let third = persist(&stop, ms(60_000), &[ms(1), ms(2)], &tell, || {
+            tries += 1;
+            Ok((tries == 4).then_some("made"))
+        });
+        assert!(matches!(third, Ok(Some("made"))) && told.get() == 3);
+        let never = persist(&stop, ms(30), &[ms(10)], &tell, || Ok(None::<()>));
+        assert!(matches!(never, Ok(None)) && told.get() > 3);
+        let mut tries = 0;
+        let fault = persist(&stop, ms(60_000), &[ms(1)], &tell, || {
+            tries += 1;
+            Err::<Option<()>, _>(Fault::Ai("no such node".into()))
+        });
+        assert!(matches!(fault, Err(Fault::Ai(_))) && tries == 1);
+        let began = Instant::now();
+        let stopped = persist(&stop, ms(600_000), &[ms(300_000)], &|_| stop.store(true, Ordering::Release), || Ok(None::<()>));
+        assert!(matches!(stopped, Err(Fault::Stopped)) && began.elapsed() < ms(5_000));
+    }
+
+    #[test]
+    fn an_error_is_shown_once_and_holds_the_app_until_its_window_is_closed() {
+        let failed = || Panel { failed: true, ..Panel::default() };
+        assert_eq!(Panel::default().unread(false, true), Unread::No);
+        // The reader is gone: the window opens, stays, and is closed.
+        let mut panel = failed();
+        let seen = [(false, true), (true, true), (true, true), (false, true), (false, true)].map(|(open, alone)| panel.unread(open, alone));
+        assert_eq!(seen, [Unread::Show, Unread::Yes, Unread::Yes, Unread::No, Unread::No]);
+        // A window that does not open holds nothing.
+        let mut panel = failed();
+        assert_eq!([panel.unread(false, true), panel.unread(false, true)], [Unread::Show, Unread::No]);
+        // Read while the reader was there: not shown again after it.
+        let mut panel = failed();
+        let seen = [(false, false), (true, false), (false, false), (false, true)].map(|(open, alone)| panel.unread(open, alone));
+        assert_eq!(seen, [Unread::Yes, Unread::Yes, Unread::No, Unread::No]);
+        // Not read yet when the reader ends.
+        let mut panel = failed();
+        assert_eq!([panel.unread(false, false), panel.unread(false, true)], [Unread::Yes, Unread::Show]);
     }
 
     #[test]
